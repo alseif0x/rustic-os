@@ -142,6 +142,7 @@ type InternalNodeEntry = (u64, Box<[u64; INTERNAL_FANOUT]>);
 
 /// Staged refcount transaction guaranteeing that blocks freed from the previous committed
 /// generation are held in `pending_free` and never reallocated until after superblock flush.
+#[derive(Clone)]
 pub struct RefcountTx {
     alloc: RefcountAllocator,
     committed_internals: BTreeMap<(u32, u64), InternalNodeEntry>,

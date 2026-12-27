@@ -1,30 +1,29 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Top-level `RusticFs<D>` filesystem operations, atomic dual-superblock commits, and `fsck`.
+//! Top-level `RusticFs<D>` filesystem operations on the live tree and on branches.
 
-use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::string::{String, ToString};
 use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::block::{BLOCK_SIZE, BlockDevice};
+use crate::branch::{BranchLimits, RESERVED_PREFIX, TreeTable};
 use crate::btree::{
-    self, ExtentRecord, FileKind, InodeRecord, Node, TAG_DIRENT, TAG_EXTENT, TAG_INODE,
-    decode_child_ino, dirent_key, dirent_range, encode_child_ino, extent_key, extent_range,
-    inode_key, parse_dirent_key, parse_extent_key, parse_inode_key,
+    self, ExtentRecord, FileKind, InodeRecord, TAG_EXTENT, decode_child_ino, dirent_key,
+    dirent_range, encode_child_ino, extent_key, extent_range, inode_key, parse_dirent_key,
+    parse_extent_key,
 };
 use crate::checksum::{crc32c_finish, crc32c_init, crc32c_update};
 use crate::error::Error;
 use crate::format::{
-    FIRST_DATA_BLOCK, MIN_BLOCKS, ROOT_INO, Superblock, is_valid_block_ptr, load_best_superblock,
+    MIN_BLOCKS, ROOT_INO, Superblock, is_valid_block_ptr, load_best_superblock,
     write_superblock_slot,
 };
-use crate::refcount::{
-    RefcountAllocator, RefcountTx, collect_and_verify_refcounts, verify_refcount_root,
-};
+use crate::refcount::{RefcountAllocator, RefcountTx, verify_refcount_root};
 use crate::snapshot::{
     DiffEntry, SnapshotInfo, compute_snapshot_diff, read_snapshot_table, validate_snapshot_name,
     write_snapshot_table,
 };
+use crate::tree::{TreePath, TreeRef};
 
 /// Maximum contiguous physical blocks grouped into a single checksummed data extent (64 KiB).
 pub const MAX_EXTENT_BLOCKS: u32 = 16;
@@ -83,26 +82,13 @@ pub struct FsStats {
     pub snapshot_count: u32,
 }
 
-/// Integrity verification summary returned by [`RusticFs::fsck`].
-#[derive(Copy, Clone, Debug, Eq, PartialEq)]
-pub struct FsckReport {
-    pub generation: u64,
-    pub active_superblock: u8,
-    pub total_blocks: u64,
-    pub used_blocks: u64,
-    pub live_inodes: u64,
-    pub live_extents: u64,
-    pub snapshots_checked: u32,
-    pub data_blocks_verified: u64,
-    pub metadata_blocks_verified: u64,
-}
-
 /// Crash-safe Copy-on-Write filesystem engine over a 4 KiB [`BlockDevice`].
 pub struct RusticFs<D: BlockDevice> {
     pub(crate) dev: D,
     pub(crate) superblock: Superblock,
     pub(crate) allocator: RefcountAllocator,
-    pub(crate) snapshots: Vec<SnapshotInfo>,
+    pub(crate) table: TreeTable,
+    pub(crate) branch_limits: BranchLimits,
 }
 
 impl<D: BlockDevice> RusticFs<D> {
@@ -163,7 +149,8 @@ impl<D: BlockDevice> RusticFs<D> {
             dev,
             superblock,
             allocator,
-            snapshots: Vec::new(),
+            table: TreeTable::default(),
+            branch_limits: BranchLimits::for_volume(total_blocks),
         })
     }
 
@@ -182,7 +169,7 @@ impl<D: BlockDevice> RusticFs<D> {
             sb.refcount_height,
             sb.total_blocks,
         )?;
-        let (snapshots, _) = read_snapshot_table(&dev, sb.snap_table_block, sb.total_blocks)?;
+        let (entries, _) = read_snapshot_table(&dev, sb.snap_table_block, sb.total_blocks)?;
 
         // Verify live root B+Tree checksum and root directory inode.
         let root_raw = btree::get(
@@ -204,11 +191,14 @@ impl<D: BlockDevice> RusticFs<D> {
             sb.used_blocks,
         );
 
+        let table = TreeTable::load(&dev, sb.total_blocks, entries)?;
+
         Ok(Self {
             dev,
             superblock: sb,
             allocator,
-            snapshots,
+            table,
+            branch_limits: BranchLimits::for_volume(sb.total_blocks),
         })
     }
 
@@ -228,34 +218,28 @@ impl<D: BlockDevice> RusticFs<D> {
     }
 
     /// Returns metadata for the object at `path`.
-    pub fn stat(&self, path: &str) -> Result<Stat, Error> {
-        let ino = self.resolve_path(path)?;
-        let rec = self.read_inode(self.superblock.root_tree_block, ino)?;
-        Ok(Stat::from(rec))
+    pub fn stat<'p>(&self, path: impl Into<TreePath<'p>>) -> Result<Stat, Error> {
+        let (root, ino) = self.resolve_path_follow(path.into(), true)?;
+        Ok(Stat::from(self.read_inode(root, ino)?))
     }
 
     /// Lists entries in the directory at `path`, sorted lexicographically by name.
-    pub fn readdir(&self, path: &str) -> Result<Vec<DirEntry>, Error> {
-        let dir_ino = self.resolve_path(path)?;
-        let dir_rec = self.read_inode(self.superblock.root_tree_block, dir_ino)?;
+    pub fn readdir<'p>(&self, path: impl Into<TreePath<'p>>) -> Result<Vec<DirEntry>, Error> {
+        let (root, dir_ino) = self.resolve_path_follow(path.into(), true)?;
+        let dir_rec = self.read_inode(root, dir_ino)?;
         if dir_rec.kind != FileKind::Directory {
             return Err(Error::NotDirectory);
         }
 
         let (start, end) = dirent_range(dir_ino);
-        let raw_entries = btree::range_scan(
-            &self.dev,
-            self.superblock.root_tree_block,
-            self.superblock.total_blocks,
-            &start,
-            &end,
-        )?;
+        let total = self.superblock.total_blocks;
+        let raw_entries = btree::range_scan(&self.dev, root, total, &start, &end)?;
 
         let mut entries = Vec::with_capacity(raw_entries.len());
         for (k, v) in raw_entries {
             let (_, name) = parse_dirent_key(&k)?;
             let child_ino = decode_child_ino(&v)?;
-            let child_rec = self.read_inode(self.superblock.root_tree_block, child_ino)?;
+            let child_rec = self.read_inode(root, child_ino)?;
             entries.push(DirEntry {
                 name: name.to_string(),
                 ino: child_ino,
@@ -267,20 +251,29 @@ impl<D: BlockDevice> RusticFs<D> {
     }
 
     /// Creates a new empty directory at `path` and commits atomically.
-    pub fn mkdir(&mut self, path: &str, tick: u64) -> Result<Stat, Error> {
-        self.create_entry(path, FileKind::Directory, DEFAULT_DIR_MODE, tick)
+    pub fn mkdir<'p>(&mut self, path: impl Into<TreePath<'p>>, tick: u64) -> Result<Stat, Error> {
+        self.create_entry(path.into(), FileKind::Directory, DEFAULT_DIR_MODE, tick)
     }
 
     /// Creates a new empty regular file at `path` and commits atomically.
-    pub fn create_file(&mut self, path: &str, tick: u64) -> Result<Stat, Error> {
-        self.create_entry(path, FileKind::File, DEFAULT_FILE_MODE, tick)
+    pub fn create_file<'p>(
+        &mut self,
+        path: impl Into<TreePath<'p>>,
+        tick: u64,
+    ) -> Result<Stat, Error> {
+        self.create_entry(path.into(), FileKind::File, DEFAULT_FILE_MODE, tick)
     }
 
     /// Reads up to `out.len()` bytes from the file at `path` starting at `offset`.
     /// Verifies CRC32C checksums on every data extent touched and returns zeros for sparse holes.
-    pub fn read_at(&self, path: &str, offset: u64, out: &mut [u8]) -> Result<usize, Error> {
-        let ino = self.resolve_path(path)?;
-        let inode = self.read_inode(self.superblock.root_tree_block, ino)?;
+    pub fn read_at<'p>(
+        &self,
+        path: impl Into<TreePath<'p>>,
+        offset: u64,
+        out: &mut [u8],
+    ) -> Result<usize, Error> {
+        let (root, ino) = self.resolve_path_follow(path.into(), true)?;
+        let inode = self.read_inode(root, ino)?;
         if inode.kind != FileKind::File {
             return Err(Error::IsDirectory);
         }
@@ -300,7 +293,7 @@ impl<D: BlockDevice> RusticFs<D> {
 
             let covering = btree::get_floor(
                 &self.dev,
-                self.superblock.root_tree_block,
+                root,
                 self.superblock.total_blocks,
                 &ext_prefix,
                 &key,
@@ -352,7 +345,7 @@ impl<D: BlockDevice> RusticFs<D> {
                 // Sparse hole: fill zeros up to the next extent or end of request.
                 let next_ext = btree::get_next_with_prefix(
                     &self.dev,
-                    self.superblock.root_tree_block,
+                    root,
                     self.superblock.total_blocks,
                     &ext_prefix,
                     &key,
@@ -376,18 +369,21 @@ impl<D: BlockDevice> RusticFs<D> {
 
     /// Writes `data` to the file at `path` starting at `offset` via Copy-on-Write and commits atomically.
     /// Supports partial-block overwrites, extent splitting, multi-block contiguous extents, and sparse high offsets.
-    pub fn write_at(
+    pub fn write_at<'p>(
         &mut self,
-        path: &str,
+        path: impl Into<TreePath<'p>>,
         offset: u64,
         data: &[u8],
         tick: u64,
     ) -> Result<usize, Error> {
-        let ino = self.resolve_path(path)?;
-        let mut inode = self.read_inode(self.superblock.root_tree_block, ino)?;
+        let at = path.into();
+        self.require_writable(at.tree)?;
+        let (mut root, ino) = self.resolve_path_follow(at, true)?;
+        let mut inode = self.read_inode(root, ino)?;
         if inode.kind != FileKind::File {
             return Err(Error::IsDirectory);
         }
+        self.require_confined_data(at.tree, root, &inode)?;
         let end_offset = offset
             .checked_add(data.len() as u64)
             .ok_or(Error::InvalidArg)?;
@@ -402,26 +398,17 @@ impl<D: BlockDevice> RusticFs<D> {
         let tail_partial = last_blk != first_blk && !end_offset.is_multiple_of(BLOCK_SIZE as u64);
 
         let head_existing = if head_partial {
-            Some(self.read_logical_block_verified(
-                self.superblock.root_tree_block,
-                ino,
-                first_blk,
-            )?)
+            Some(self.read_logical_block_verified(root, ino, first_blk)?)
         } else {
             None
         };
         let tail_existing = if tail_partial {
-            Some(self.read_logical_block_verified(
-                self.superblock.root_tree_block,
-                ino,
-                last_blk,
-            )?)
+            Some(self.read_logical_block_verified(root, ino, last_blk)?)
         } else {
             None
         };
 
         let next_gen = self.next_generation()?;
-        let mut root = self.superblock.root_tree_block;
         let mut tx = self.allocator.begin_tx();
 
         // Step 1: Remove or split every existing extent overlapping `[first_blk, last_blk]`.
@@ -580,32 +567,32 @@ impl<D: BlockDevice> RusticFs<D> {
             inode.encode(),
         )?;
 
-        self.commit_tx(
-            tx,
-            next_gen,
-            new_root,
-            self.superblock.snap_table_block,
-            self.superblock.next_inode,
-            self.superblock.next_snap_id,
-            None,
-        )?;
+        self.commit_growth(tx, at.tree, new_root, self.superblock.next_inode)?;
         Ok(data.len())
     }
 
     /// Resizes the regular file at `path` to `new_size` bytes and commits atomically.
     /// Extending creates sparse zero-filled holes; shrinking reclaims truncated blocks and zeros tail bytes.
-    pub fn truncate(&mut self, path: &str, new_size: u64, tick: u64) -> Result<(), Error> {
-        let ino = self.resolve_path(path)?;
-        let mut inode = self.read_inode(self.superblock.root_tree_block, ino)?;
+    pub fn truncate<'p>(
+        &mut self,
+        path: impl Into<TreePath<'p>>,
+        new_size: u64,
+        tick: u64,
+    ) -> Result<(), Error> {
+        let at = path.into();
+        self.require_writable(at.tree)?;
+        let (mut root, ino) = self.resolve_path_follow(at, true)?;
+        let mut inode = self.read_inode(root, ino)?;
         if inode.kind != FileKind::File {
             return Err(Error::IsDirectory);
         }
+        self.require_confined_data(at.tree, root, &inode)?;
         if new_size == inode.size {
             return Ok(());
         }
 
+        let growing = new_size > inode.size;
         let next_gen = self.next_generation()?;
-        let mut root = self.superblock.root_tree_block;
         let mut tx = self.allocator.begin_tx();
 
         if new_size < inode.size {
@@ -734,52 +721,38 @@ impl<D: BlockDevice> RusticFs<D> {
             inode.encode(),
         )?;
 
-        self.commit_tx(
-            tx,
-            next_gen,
-            new_root,
-            self.superblock.snap_table_block,
-            self.superblock.next_inode,
-            self.superblock.next_snap_id,
-            None,
-        )
+        if growing || tx.used_blocks() > self.superblock.used_blocks {
+            self.commit_growth(tx, at.tree, new_root, self.superblock.next_inode)
+        } else {
+            self.commit_tree(tx, at.tree, new_root, self.superblock.next_inode)
+        }
     }
 
     /// Removes the regular file or symlink at `path`, decrementing its link count and
     /// releasing unshared data blocks when the last link is removed.
-    pub fn unlink(&mut self, path: &str, tick: u64) -> Result<(), Error> {
-        self.unlink_impl(path, tick)
+    pub fn unlink<'p>(&mut self, path: impl Into<TreePath<'p>>, tick: u64) -> Result<(), Error> {
+        self.unlink_impl(path.into(), tick)
     }
 
     /// Removes an empty directory at `path` and commits atomically.
-    pub fn rmdir(&mut self, path: &str, tick: u64) -> Result<(), Error> {
-        let components = parse_path(path)?;
-        if components.is_empty() {
-            return Err(Error::InvalidArg);
-        }
-        let (parent_ino, name) = self.resolve_parent(&components)?;
-        let mut parent_rec = self.read_inode(self.superblock.root_tree_block, parent_ino)?;
+    pub fn rmdir<'p>(&mut self, path: impl Into<TreePath<'p>>, tick: u64) -> Result<(), Error> {
+        let at = path.into();
+        self.require_writable(at.tree)?;
+        let (mut root, parent_ino, name) = self.resolve_parent_follow(at, Error::InvalidArg)?;
+        let mut parent_rec = self.read_inode(root, parent_ino)?;
         let child_ino = self
-            .lookup_dirent(self.superblock.root_tree_block, parent_ino, name)?
+            .lookup_dirent(root, parent_ino, name)?
             .ok_or(Error::NotFound)?;
-        let child_rec = self.read_inode(self.superblock.root_tree_block, child_ino)?;
+        let child_rec = self.read_inode(root, child_ino)?;
         if child_rec.kind != FileKind::Directory {
             return Err(Error::NotDirectory);
         }
 
-        let (start, end) = dirent_range(child_ino);
-        if btree::range_has_any(
-            &self.dev,
-            self.superblock.root_tree_block,
-            self.superblock.total_blocks,
-            &start,
-            &end,
-        )? {
+        if self.has_children(root, child_ino)? {
             return Err(Error::NotEmpty);
         }
 
         let next_gen = self.next_generation()?;
-        let mut root = self.superblock.root_tree_block;
         let mut tx = self.allocator.begin_tx();
 
         let (new_root, _) = btree::remove(
@@ -811,36 +784,36 @@ impl<D: BlockDevice> RusticFs<D> {
             parent_rec.encode(),
         )?;
 
-        self.commit_tx(
-            tx,
-            next_gen,
-            new_root,
-            self.superblock.snap_table_block,
-            self.superblock.next_inode,
-            self.superblock.next_snap_id,
-            None,
-        )
+        self.commit_tree(tx, at.tree, new_root, self.superblock.next_inode)
     }
 
     /// Atomically renames or moves `old_path` to `new_path` and commits.
-    pub fn rename(&mut self, old_path: &str, new_path: &str, tick: u64) -> Result<(), Error> {
-        let old_parts = parse_path(old_path)?;
-        let new_parts = parse_path(new_path)?;
-        if old_parts.is_empty() || new_parts.is_empty() {
+    /// `new_path` is taken from the same tree as `old_path`.
+    pub fn rename<'p>(
+        &mut self,
+        old_path: impl Into<TreePath<'p>>,
+        new_path: &str,
+        tick: u64,
+    ) -> Result<(), Error> {
+        let old = old_path.into();
+        let new = TreePath::new(old.tree, new_path);
+        self.require_writable(old.tree)?;
+        if parse_path(old.path)?.is_empty() || parse_path(new.path)?.is_empty() {
             return Err(Error::InvalidArg);
         }
 
-        let (old_parent_ino, old_name) = self.resolve_parent(&old_parts)?;
-        let (new_parent_ino, new_name) = self.resolve_parent(&new_parts)?;
+        let (mut root, old_parent_ino, old_name) =
+            self.resolve_parent_follow(old, Error::InvalidArg)?;
+        let (_, new_parent_ino, new_name) = self.resolve_parent_follow(new, Error::InvalidArg)?;
         let src_ino = self
-            .lookup_dirent(self.superblock.root_tree_block, old_parent_ino, old_name)?
+            .lookup_dirent(root, old_parent_ino, old_name)?
             .ok_or(Error::NotFound)?;
 
         if old_parent_ino == new_parent_ino && old_name == new_name {
             return Ok(());
         }
 
-        let mut src_rec = self.read_inode(self.superblock.root_tree_block, src_ino)?;
+        let mut src_rec = self.read_inode(root, src_ino)?;
         if src_rec.kind == FileKind::Directory {
             // Prevent moving a directory inside its own subtree.
             let mut cur = new_parent_ino;
@@ -851,19 +824,18 @@ impl<D: BlockDevice> RusticFs<D> {
                 if cur == ROOT_INO {
                     break;
                 }
-                let rec = self.read_inode(self.superblock.root_tree_block, cur)?;
+                let rec = self.read_inode(root, cur)?;
                 cur = rec.parent_ino;
             }
         }
 
-        let dst_existing =
-            self.lookup_dirent(self.superblock.root_tree_block, new_parent_ino, new_name)?;
+        let dst_existing = self.lookup_dirent(root, new_parent_ino, new_name)?;
         let mut dst_to_delete: Option<(u64, FileKind)> = None;
         if let Some(dst_ino) = dst_existing {
             if dst_ino == src_ino {
                 return Ok(());
             }
-            let dst_rec = self.read_inode(self.superblock.root_tree_block, dst_ino)?;
+            let dst_rec = self.read_inode(root, dst_ino)?;
             match (src_rec.kind, dst_rec.kind) {
                 (FileKind::Directory, FileKind::File | FileKind::Symlink) => {
                     return Err(Error::NotDirectory);
@@ -872,14 +844,7 @@ impl<D: BlockDevice> RusticFs<D> {
                     return Err(Error::IsDirectory);
                 }
                 (FileKind::Directory, FileKind::Directory) => {
-                    let (start, end) = dirent_range(dst_ino);
-                    if btree::range_has_any(
-                        &self.dev,
-                        self.superblock.root_tree_block,
-                        self.superblock.total_blocks,
-                        &start,
-                        &end,
-                    )? {
+                    if self.has_children(root, dst_ino)? {
                         return Err(Error::NotEmpty);
                     }
                 }
@@ -888,16 +853,14 @@ impl<D: BlockDevice> RusticFs<D> {
             dst_to_delete = Some((dst_ino, dst_rec.kind));
         }
 
-        let mut old_parent_rec =
-            self.read_inode(self.superblock.root_tree_block, old_parent_ino)?;
+        let mut old_parent_rec = self.read_inode(root, old_parent_ino)?;
         let mut new_parent_rec = if new_parent_ino == old_parent_ino {
             old_parent_rec
         } else {
-            self.read_inode(self.superblock.root_tree_block, new_parent_ino)?
+            self.read_inode(root, new_parent_ino)?
         };
 
         let next_gen = self.next_generation()?;
-        let mut root = self.superblock.root_tree_block;
         let mut tx = self.allocator.begin_tx();
 
         let (new_root, _) = btree::remove(
@@ -993,15 +956,7 @@ impl<D: BlockDevice> RusticFs<D> {
             root = new_root;
         }
 
-        self.commit_tx(
-            tx,
-            next_gen,
-            root,
-            self.superblock.snap_table_block,
-            self.superblock.next_inode,
-            self.superblock.next_snap_id,
-            None,
-        )
+        self.commit_growth(tx, old.tree, root, self.superblock.next_inode)
     }
 
     /// Flushes the underlying block device.
@@ -1020,118 +975,68 @@ impl<D: BlockDevice> RusticFs<D> {
                 .total_blocks
                 .saturating_sub(self.superblock.used_blocks),
             generation: self.superblock.generation,
-            snapshot_count: self.snapshots.len() as u32,
+            snapshot_count: self.table.snapshots.len() as u32,
         }
     }
 
     /// Creates an O(1) immutable snapshot of the live tree root and commits atomically.
     pub fn snapshot_create(&mut self, name: &str, tick: u64) -> Result<SnapshotInfo, Error> {
         validate_snapshot_name(name)?;
-        if self.snapshots.iter().any(|s| s.name == name) {
+        if name.starts_with(RESERVED_PREFIX) {
+            return Err(Error::InvalidName);
+        }
+        if self.table.snapshots.iter().any(|s| s.name == name) {
             return Err(Error::SnapshotExists);
         }
 
-        let next_gen = self.next_generation()?;
-        let snap_id = self.superblock.next_snap_id;
-        let next_snap_id = snap_id.checked_add(1).ok_or(Error::NoSpace)?;
-
+        let mut commit = self.next_commit()?;
         let info = SnapshotInfo {
-            id: snap_id,
+            id: commit.next_snap_id,
             name: name.to_string(),
             root_tree_block: self.superblock.root_tree_block,
-            generation: next_gen,
+            generation: commit.generation,
             created_tick: tick,
         };
-        let mut new_snaps = self.snapshots.clone();
-        new_snaps.push(info.clone());
+        commit.next_snap_id = info.id.checked_add(1).ok_or(Error::NoSpace)?;
+        let mut table = self.table.clone();
+        table.snapshots.push(info.clone());
+        commit.table = Some(table);
 
         let mut tx = self.allocator.begin_tx();
         tx.inc_ref(&self.dev, self.superblock.root_tree_block)?;
-        let new_snap_table = write_snapshot_table(
-            &mut self.dev,
-            &mut tx,
-            &new_snaps,
-            Some(self.superblock.snap_table_block),
-        )?;
-
-        self.commit_tx(
-            tx,
-            next_gen,
-            self.superblock.root_tree_block,
-            new_snap_table,
-            self.superblock.next_inode,
-            next_snap_id,
-            Some(new_snaps),
-        )?;
+        self.commit_tx(tx, commit)?;
         Ok(info)
     }
 
-    /// Lists all snapshots persisted on this filesystem.
+    /// Lists all snapshots persisted on this filesystem. Branches are not snapshots.
     pub fn snapshot_list(&self) -> Vec<SnapshotInfo> {
-        self.snapshots.clone()
+        self.table.snapshots.clone()
     }
 
     /// Rolls the live filesystem root back to snapshot `name`, reclaiming unshared live blocks atomically.
     pub fn snapshot_rollback(&mut self, name: &str, tick: u64) -> Result<(), Error> {
         let _ = tick;
-        let snap = self
-            .snapshots
-            .iter()
-            .find(|s| s.name == name)
-            .ok_or(Error::SnapshotNotFound)?;
-        let target_root = snap.root_tree_block;
+        let target_root = self.resolve_tree_root(Some(name))?;
         let old_live_root = self.superblock.root_tree_block;
-
-        let next_gen = self.next_generation()?;
         let mut tx = self.allocator.begin_tx();
 
         // Increment snapshot root before dropping old live root (safe even if target_root == old_live_root).
         tx.inc_ref(&self.dev, target_root)?;
         btree::drop_tree(&self.dev, &mut tx, old_live_root)?;
-
-        self.commit_tx(
-            tx,
-            next_gen,
-            target_root,
-            self.superblock.snap_table_block,
-            self.superblock.next_inode,
-            self.superblock.next_snap_id,
-            None,
-        )
+        self.commit_tree(tx, TreeRef::Live, target_root, self.superblock.next_inode)
     }
 
     /// Deletes snapshot `name`, reclaiming all unshared metadata and data blocks atomically.
     pub fn snapshot_delete(&mut self, name: &str) -> Result<(), Error> {
-        let idx = self
-            .snapshots
-            .iter()
-            .position(|s| s.name == name)
-            .ok_or(Error::SnapshotNotFound)?;
-        let snap_root = self.snapshots[idx].root_tree_block;
+        let snap_root = self.resolve_tree_root(Some(name))?;
+        let mut table = self.table.clone();
+        table.snapshots.retain(|s| s.name != name);
 
-        let mut new_snaps = self.snapshots.clone();
-        new_snaps.remove(idx);
-
-        let next_gen = self.next_generation()?;
         let mut tx = self.allocator.begin_tx();
-
         btree::drop_tree(&self.dev, &mut tx, snap_root)?;
-        let new_snap_table = write_snapshot_table(
-            &mut self.dev,
-            &mut tx,
-            &new_snaps,
-            Some(self.superblock.snap_table_block),
-        )?;
-
-        self.commit_tx(
-            tx,
-            next_gen,
-            self.superblock.root_tree_block,
-            new_snap_table,
-            self.superblock.next_inode,
-            self.superblock.next_snap_id,
-            Some(new_snaps),
-        )
+        let mut commit = self.next_commit()?;
+        commit.table = Some(table);
+        self.commit_tx(tx, commit)
     }
 
     /// Compares two filesystem roots (`None` = live tree, `Some(name)` = snapshot) in O(changed nodes).
@@ -1145,89 +1050,6 @@ impl<D: BlockDevice> RusticFs<D> {
         compute_snapshot_diff(&self.dev, root_a, root_b, self.superblock.total_blocks)
     }
 
-    /// Performs an exhaustive on-disk consistency check verifying dual superblocks, refcount tree
-    /// exactness, snapshot table, every B+Tree node across live and snapshot roots, every data
-    /// extent CRC32C, and live directory/inode/extent invariants.
-    pub fn fsck(&self) -> Result<FsckReport, Error> {
-        let (sb, active_slot) = load_best_superblock(&self.dev)?;
-        if sb.refcount_height != RefcountAllocator::height_for_blocks(sb.total_blocks) {
-            return Err(Error::Corrupt);
-        }
-
-        let (stored_rc, rc_tree_blocks) = collect_and_verify_refcounts(
-            &self.dev,
-            sb.refcount_root_block,
-            sb.refcount_height,
-            sb.total_blocks,
-        )?;
-        let mut expected_rc: BTreeMap<u64, u32> = BTreeMap::new();
-        for &blk in &rc_tree_blocks {
-            *expected_rc.entry(blk).or_insert(0) += 1;
-        }
-        let mut metadata_blocks_verified = rc_tree_blocks.len() as u64;
-
-        let (snaps, snap_table_blocks) =
-            read_snapshot_table(&self.dev, sb.snap_table_block, sb.total_blocks)?;
-        for &blk in &snap_table_blocks {
-            *expected_rc.entry(blk).or_insert(0) += 1;
-        }
-        metadata_blocks_verified += snap_table_blocks.len() as u64;
-
-        let mut roots = Vec::with_capacity(1 + snaps.len());
-        roots.push(sb.root_tree_block);
-        for snap in &snaps {
-            roots.push(snap.root_tree_block);
-        }
-
-        let mut visited_btree: BTreeMap<u64, u8> = BTreeMap::new();
-        let mut data_blocks_verified = 0u64;
-        for root_blk in roots {
-            *expected_rc.entry(root_blk).or_insert(0) += 1;
-            let mut ancestors = BTreeSet::new();
-            self.fsck_walk_tree(
-                root_blk,
-                None,
-                None,
-                None,
-                sb.total_blocks,
-                &mut ancestors,
-                &mut visited_btree,
-                &mut expected_rc,
-                &mut metadata_blocks_verified,
-                &mut data_blocks_verified,
-            )?;
-        }
-
-        // Exact refcount match across every physical block in `2..total_blocks`.
-        if expected_rc.len() != stored_rc.len() {
-            return Err(Error::Corrupt);
-        }
-        for (&blk, &exp) in &expected_rc {
-            let exp_u16 = u16::try_from(exp).map_err(|_| Error::Corrupt)?;
-            if stored_rc.get(&blk) != Some(&exp_u16) {
-                return Err(Error::Corrupt);
-            }
-        }
-        if sb.used_blocks != FIRST_DATA_BLOCK + stored_rc.len() as u64 {
-            return Err(Error::Corrupt);
-        }
-
-        // Validate live tree logical structure (inodes, dirents, extents).
-        let (live_inodes, live_extents) = self.fsck_verify_live_namespace(&sb)?;
-
-        Ok(FsckReport {
-            generation: sb.generation,
-            active_superblock: active_slot,
-            total_blocks: sb.total_blocks,
-            used_blocks: sb.used_blocks,
-            live_inodes,
-            live_extents,
-            snapshots_checked: snaps.len() as u32,
-            data_blocks_verified,
-            metadata_blocks_verified,
-        })
-    }
-
     // ---- Internal helpers ----
 
     pub(crate) fn next_generation(&self) -> Result<u64, Error> {
@@ -1237,65 +1059,17 @@ impl<D: BlockDevice> RusticFs<D> {
             .ok_or(Error::NoSpace)
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn commit_tx(
-        &mut self,
-        tx: RefcountTx,
-        next_gen: u64,
-        new_root: u64,
-        new_snap_table: u64,
-        next_inode: u64,
-        next_snap_id: u64,
-        new_snapshots: Option<Vec<SnapshotInfo>>,
-    ) -> Result<(), Error> {
-        let rc_commit = tx.commit(&mut self.dev, next_gen)?;
-
-        // BARRIER 1: flush all CoW data, B+Tree, snapshot table, and refcount tree writes
-        // before touching the alternating superblock slot.
-        self.dev.flush()?;
-
-        let new_sb = Superblock {
-            generation: next_gen,
-            total_blocks: self.superblock.total_blocks,
-            root_tree_block: new_root,
-            refcount_root_block: rc_commit.root_block,
-            snap_table_block: new_snap_table,
-            next_inode,
-            next_snap_id,
-            used_blocks: rc_commit.used_blocks,
-            flags: self.superblock.flags,
-            refcount_height: self.superblock.refcount_height,
-        };
-
-        write_superblock_slot(&mut self.dev, new_sb.slot(), &new_sb)?;
-        // BARRIER 2: superblock is durable before promoting `pending_free` blocks to free.
-        self.dev.flush()?;
-
-        self.superblock = new_sb;
-        self.allocator.apply_commit(rc_commit);
-        if let Some(snaps) = new_snapshots {
-            self.snapshots = snaps;
-        }
-        Ok(())
-    }
-
     fn create_entry(
         &mut self,
-        path: &str,
+        at: TreePath<'_>,
         kind: FileKind,
         mode: u32,
         tick: u64,
     ) -> Result<Stat, Error> {
-        let components = parse_path(path)?;
-        if components.is_empty() {
-            return Err(Error::AlreadyExists);
-        }
-        let (parent_ino, name) = self.resolve_parent(&components)?;
-        let mut parent_rec = self.read_inode(self.superblock.root_tree_block, parent_ino)?;
-        if self
-            .lookup_dirent(self.superblock.root_tree_block, parent_ino, name)?
-            .is_some()
-        {
+        self.require_writable(at.tree)?;
+        let (mut root, parent_ino, name) = self.resolve_parent_follow(at, Error::AlreadyExists)?;
+        let mut parent_rec = self.read_inode(root, parent_ino)?;
+        if self.lookup_dirent(root, parent_ino, name)?.is_some() {
             return Err(Error::AlreadyExists);
         }
 
@@ -1321,7 +1095,6 @@ impl<D: BlockDevice> RusticFs<D> {
         parent_rec.modified_tick = tick;
         parent_rec.generation = next_gen;
 
-        let mut root = self.superblock.root_tree_block;
         let mut tx = self.allocator.begin_tx();
         let (r, _) = btree::insert(
             &mut self.dev,
@@ -1350,35 +1123,26 @@ impl<D: BlockDevice> RusticFs<D> {
             parent_rec.encode(),
         )?;
 
-        self.commit_tx(
-            tx,
-            next_gen,
-            r,
-            self.superblock.snap_table_block,
-            next_inode,
-            self.superblock.next_snap_id,
-            None,
-        )?;
+        self.commit_growth(tx, at.tree, r, next_inode)?;
         Ok(Stat::from(new_rec))
     }
 
-    fn resolve_path(&self, path: &str) -> Result<u64, Error> {
-        self.resolve_path_follow(path, true)
+    /// Tells whether directory `ino` has any entry.
+    pub(crate) fn has_children(&self, root: u64, ino: u64) -> Result<bool, Error> {
+        let (start, end) = dirent_range(ino);
+        btree::range_has_any(&self.dev, root, self.superblock.total_blocks, &start, &end)
     }
 
-    fn resolve_parent<'a>(&self, components: &[&'a str]) -> Result<(u64, &'a str), Error> {
-        self.resolve_parent_follow(components)
-    }
-
+    /// Reads an inode that must exist.
     pub(crate) fn read_inode(&self, root_blk: u64, ino: u64) -> Result<InodeRecord, Error> {
-        let raw = btree::get(
-            &self.dev,
-            root_blk,
-            self.superblock.total_blocks,
-            &inode_key(ino),
-        )?
-        .ok_or(Error::Corrupt)?;
-        InodeRecord::decode(&raw)
+        self.find_inode(root_blk, ino)?.ok_or(Error::Corrupt)
+    }
+
+    /// Reads an inode that may not exist in this tree.
+    pub(crate) fn find_inode(&self, root_blk: u64, ino: u64) -> Result<Option<InodeRecord>, Error> {
+        let total = self.superblock.total_blocks;
+        let raw = btree::get(&self.dev, root_blk, total, &inode_key(ino))?;
+        raw.map(|raw| InodeRecord::decode(&raw)).transpose()
     }
 
     pub(crate) fn lookup_dirent(
@@ -1398,6 +1162,7 @@ impl<D: BlockDevice> RusticFs<D> {
         match snap {
             None => Ok(self.superblock.root_tree_block),
             Some(name) => self
+                .table
                 .snapshots
                 .iter()
                 .find(|s| s.name == name)
@@ -1628,214 +1393,6 @@ impl<D: BlockDevice> RusticFs<D> {
         }
         let (new_root, _) = btree::remove(&mut self.dev, tx, root, next_gen, &inode_key(ino))?;
         Ok(new_root)
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn fsck_walk_tree(
-        &self,
-        blk: u64,
-        expected_level: Option<u8>,
-        min_key: Option<&[u8]>,
-        max_key: Option<&[u8]>,
-        total_blocks: u64,
-        ancestors: &mut BTreeSet<u64>,
-        visited: &mut BTreeMap<u64, u8>,
-        expected_rc: &mut BTreeMap<u64, u32>,
-        metadata_blocks_verified: &mut u64,
-        data_blocks_verified: &mut u64,
-    ) -> Result<(), Error> {
-        if !ancestors.insert(blk) {
-            return Err(Error::Corrupt);
-        }
-        if let Some(&prev_level) = visited.get(&blk) {
-            if let Some(exp) = expected_level
-                && prev_level != exp
-            {
-                return Err(Error::Corrupt);
-            }
-            ancestors.remove(&blk);
-            return Ok(());
-        }
-
-        let node = btree::verify_node_bounds(
-            &self.dev,
-            blk,
-            expected_level,
-            min_key,
-            max_key,
-            total_blocks,
-        )?;
-        visited.insert(blk, node.level());
-        *metadata_blocks_verified += 1;
-
-        match node {
-            Node::Internal {
-                level,
-                keys,
-                children,
-            } => {
-                for (i, &child_blk) in children.iter().enumerate() {
-                    *expected_rc.entry(child_blk).or_insert(0) += 1;
-                    let c_min = if i == 0 {
-                        min_key
-                    } else {
-                        Some(keys[i - 1].as_slice())
-                    };
-                    let c_max = if i < keys.len() {
-                        Some(keys[i].as_slice())
-                    } else {
-                        max_key
-                    };
-                    self.fsck_walk_tree(
-                        child_blk,
-                        Some(level - 1),
-                        c_min,
-                        c_max,
-                        total_blocks,
-                        ancestors,
-                        visited,
-                        expected_rc,
-                        metadata_blocks_verified,
-                        data_blocks_verified,
-                    )?;
-                }
-            }
-            Node::Leaf { entries } => {
-                let mut buf = [0u8; BLOCK_SIZE];
-                for (k, v) in entries {
-                    let Some(&tag) = k.first() else {
-                        return Err(Error::Corrupt);
-                    };
-                    match tag {
-                        TAG_INODE => {
-                            let key_ino = parse_inode_key(&k)?;
-                            let rec = InodeRecord::decode(&v)?;
-                            if rec.ino != key_ino {
-                                return Err(Error::Corrupt);
-                            }
-                        }
-                        TAG_DIRENT => {
-                            let _ = parse_dirent_key(&k)?;
-                            let _ = decode_child_ino(&v)?;
-                        }
-                        TAG_EXTENT => {
-                            let _ = parse_extent_key(&k)?;
-                            let ext = ExtentRecord::decode(&v)?;
-                            let mut crc = crc32c_init();
-                            for i in 0..u64::from(ext.block_len) {
-                                let phys = ext.phys_block.checked_add(i).ok_or(Error::Corrupt)?;
-                                if !is_valid_block_ptr(phys, total_blocks) {
-                                    return Err(Error::Corrupt);
-                                }
-                                self.dev.read_block(phys, &mut buf)?;
-                                crc = crc32c_update(crc, &buf);
-                                *expected_rc.entry(phys).or_insert(0) += 1;
-                            }
-                            if crc32c_finish(crc) != ext.data_crc32c {
-                                return Err(Error::Checksum);
-                            }
-                            *data_blocks_verified += u64::from(ext.block_len);
-                        }
-                        _ => return Err(Error::Corrupt),
-                    }
-                }
-            }
-        }
-
-        ancestors.remove(&blk);
-        Ok(())
-    }
-
-    fn fsck_verify_live_namespace(&self, sb: &Superblock) -> Result<(u64, u64), Error> {
-        let all_entries = btree::range_scan(
-            &self.dev,
-            sb.root_tree_block,
-            sb.total_blocks,
-            &[TAG_INODE],
-            &[TAG_EXTENT + 1],
-        )?;
-
-        let mut inodes: BTreeMap<u64, InodeRecord> = BTreeMap::new();
-        let mut dirent_refs: BTreeMap<u64, u32> = BTreeMap::new();
-        let mut extent_blocks_by_ino: BTreeMap<u64, u64> = BTreeMap::new();
-        let mut last_extent_end_by_ino: BTreeMap<u64, u64> = BTreeMap::new();
-        let mut live_extents = 0u64;
-
-        for (k, v) in &all_entries {
-            if k[0] == TAG_INODE {
-                let rec = InodeRecord::decode(v)?;
-                if rec.ino == 0 || rec.ino >= sb.next_inode {
-                    return Err(Error::Corrupt);
-                }
-                inodes.insert(rec.ino, rec);
-            }
-        }
-
-        let root_rec = inodes.get(&ROOT_INO).ok_or(Error::Corrupt)?;
-        if root_rec.kind != FileKind::Directory || root_rec.parent_ino != ROOT_INO {
-            return Err(Error::Corrupt);
-        }
-
-        for (k, v) in &all_entries {
-            match k[0] {
-                TAG_DIRENT => {
-                    let (parent_ino, _) = parse_dirent_key(k)?;
-                    let child_ino = decode_child_ino(v)?;
-                    let parent = inodes.get(&parent_ino).ok_or(Error::Corrupt)?;
-                    if parent.kind != FileKind::Directory {
-                        return Err(Error::Corrupt);
-                    }
-                    let child = inodes.get(&child_ino).ok_or(Error::Corrupt)?;
-                    if child_ino == ROOT_INO
-                        || (child.kind == FileKind::Directory && child.parent_ino != parent_ino)
-                    {
-                        return Err(Error::Corrupt);
-                    }
-                    *dirent_refs.entry(child_ino).or_insert(0) += 1;
-                }
-                TAG_EXTENT => {
-                    let (ino, file_block) = parse_extent_key(k)?;
-                    let ext = ExtentRecord::decode(v)?;
-                    let owner = inodes.get(&ino).ok_or(Error::Corrupt)?;
-                    if owner.kind == FileKind::Directory {
-                        return Err(Error::Corrupt);
-                    }
-                    if let Some(&prev_end) = last_extent_end_by_ino.get(&ino)
-                        && file_block < prev_end
-                    {
-                        return Err(Error::Corrupt);
-                    }
-                    let ext_end = file_block
-                        .checked_add(u64::from(ext.block_len))
-                        .ok_or(Error::Corrupt)?;
-                    last_extent_end_by_ino.insert(ino, ext_end);
-                    *extent_blocks_by_ino.entry(ino).or_insert(0) += u64::from(ext.block_len);
-                    live_extents += 1;
-                }
-                TAG_INODE => {}
-                _ => return Err(Error::Corrupt),
-            }
-        }
-
-        // Verify every non-root inode has valid dirent link counts and matching extent block count.
-        for (&ino, rec) in &inodes {
-            if ino != ROOT_INO {
-                let refs = dirent_refs.get(&ino).copied().unwrap_or(0);
-                if rec.kind == FileKind::Directory {
-                    if refs != 1 {
-                        return Err(Error::Corrupt);
-                    }
-                } else if refs == 0 || refs != rec.links {
-                    return Err(Error::Corrupt);
-                }
-            }
-            let actual_blocks = extent_blocks_by_ino.get(&ino).copied().unwrap_or(0);
-            if rec.blocks != actual_blocks {
-                return Err(Error::Corrupt);
-            }
-        }
-
-        Ok((inodes.len() as u64, live_extents))
     }
 }
 

@@ -92,5 +92,10 @@ unsafe_op_in_unsafe_fn = "deny"
 [workspace.lints.clippy]
 undocumented_unsafe_blocks = "deny"
 
+# These tests verify the checksum of every block they touch, which takes ten times longer
+# without optimization.
+[profile.test.package.rustic-rusticfs]
+opt-level = 2
+
 [profile.release]
 panic = "abort"

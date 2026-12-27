@@ -38,6 +38,12 @@ pub enum Error {
     Unsupported,
     /// Too many levels of symbolic links encountered while resolving a path.
     Loop,
+    /// The path leads out of the only folder a branch exposes.
+    OutsideBranch,
+    /// A branch would take more of the volume than it is allowed to.
+    QuotaExceeded,
+    /// The difference between two trees is too large to list or merge.
+    TooManyChanges,
 }
 
 impl fmt::Display for Error {
@@ -59,6 +65,9 @@ impl fmt::Display for Error {
             Self::SnapshotNotFound => "snapshot not found",
             Self::Unsupported => "unsupported operation",
             Self::Loop => "too many levels of symbolic links",
+            Self::OutsideBranch => "path leaves the folder of the branch",
+            Self::QuotaExceeded => "branch space limit reached",
+            Self::TooManyChanges => "too many changes to compare",
         };
         f.write_str(msg)
     }

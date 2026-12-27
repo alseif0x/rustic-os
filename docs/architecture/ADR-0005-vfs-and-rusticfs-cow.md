@@ -22,6 +22,8 @@ RusticOS needs a clean, scalable, crash-safe storage stack that supports multi-G
    - **`FAT32`** provides host-interchangeable volumes and UEFI boot-partition access using standard Linux/Windows/macOS disk tooling.
    - **`tmpfs`** provides fast, quota-bounded in-memory storage backed by VMOs for ephemeral caches, runtime sockets, and temporary build artifacts.
 
+Amended on 2026-12-27 with [writable branches](#amendment-writable-branches-2026-12-27).
+
 **Explicit removal:** `RUSTFS1` (v5), `Volume7` (V7), `crates/fs`, `crates/file-service`, `apps/file-server`, `tools/volume`, and the legacy V5/V7 host harnesses are removed in M0 (preserved permanently in Git tag `archive/pre-redesign-v7`, commit `b92e91e`).
 
 ## Alternatives and costs
@@ -51,3 +53,24 @@ No third-party filesystem source is copied.
 - **Format complexity creep:** `RusticFS` must stay strictly scoped to CoW blocks, extents, B-tree metadata, checksums, dual-root commits, and O(1) snapshots. Defer compression, deduplication, encryption-at-rest, and RAID until M2–M5 core milestones are complete.
 - **Host tooling ergonomics:** Provide a compact, pure-Rust host CLI (`mkfs.rusticfs` / `fsck.rusticfs` / `inspect`) sharing the exact same `rusticfs` library crate so host image provisioning and verification stay fast and single-sourced.
 - **Review trigger:** Revisit `RusticFS` space-amplification or write-barrier latency if M2/M3 workloads show unacceptable metadata overhead under QEMU or bare-metal NVMe.
+
+## Amendment: writable branches (2026-12-27)
+
+**Context.** An agent needs a place to work on real files, of any size and across reboots, without touching the user's copy until the user accepts the result. Staging changes in broker memory does not provide that, and it cannot notice edits made outside the broker.
+
+**Decision.** `crates/rusticfs` can branch one folder. A branch is written like the live tree and costs only what it changes. It can then be merged, refreshed with newer live content, or dropped; a merge can be undone. The crate offers the mechanism. Who may create, review or merge a branch is policy, and stays with the broker under [ADR-0002](ADR-0002-authority-and-delegation.md).
+
+| Property | Rule |
+| --- | --- |
+| Confinement | Only the branched folder is reachable. Symbolic links, `..`, renames and hard links that lead out of it fail. |
+| What a merge compares | Inode records and directory entries of three trees: where the branch started, the branch, and the live tree. It does not matter who edited the live one, or through which service. |
+| Merge and undo | One superblock commit, so everything or nothing, also after a power loss. Any conflict leaves both trees as they were. |
+| Reviewed content | Every change gives the branch a new generation. A merge names the generation that was reviewed and does nothing if the branch has moved on. |
+| Refresh | A file changed on both sides keeps the names the branch gave it, and its data if the branch wrote any. Each such case is reported. Conflicts between folders stop the refresh. |
+| Space | A branch may own a tenth of the volume, and all of them together half. There can be 64, including merged ones kept for undo. |
+
+**On-disk format.** It does not change. The two roots of a branch are entries of the snapshot table with reserved names, `~<branch>.<role>.<folder inode>`. The roles are `base` and `head` while it is open, `base` and `sealed` while it is frozen, and `before` and `after` once merged. RusticOS v5.0 and earlier mount, check and write such a volume, and list those entries as ordinary snapshots. If one of the two is deleted there, the other stays as an ordinary snapshot whose space can be reclaimed.
+
+**Alternatives.** Copying the folder costs time and space for every task and still needs a way to merge. Recording edits in a log makes each read replay them and moves conflict detection to another component. A new on-disk structure would have prevented going back to the previous system slot.
+
+**Validation.** `crates/rusticfs/tests/branches` covers isolation, confinement, limits, merging and undoing. It also compares long random histories with an independent model, and cuts the power at every write of a merge, a refresh and an undo. `fsck` checks the namespace of every branch, since any of them can become the live tree. Nothing in the guest uses branches yet: routing paths to them through the VFS service is separate work.

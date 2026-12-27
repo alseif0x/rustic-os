@@ -3,7 +3,7 @@
 
 use alloc::vec;
 use alloc::vec::Vec;
-use core::cmp::Ordering;
+use core::ops::ControlFlow;
 
 use crate::block::{BLOCK_SIZE, BlockDevice};
 use crate::checksum::crc32c;
@@ -748,60 +748,12 @@ pub fn range_scan<D: BlockDevice>(
     end_key_exclusive: &[u8],
 ) -> Result<Vec<KeyValue>, Error> {
     let mut out = Vec::new();
-    range_scan_rec(
-        dev,
-        root_blk,
-        None,
-        total_blocks,
-        start_key,
-        end_key_exclusive,
-        &mut out,
-    )?;
+    let range = (start_key, end_key_exclusive);
+    let _ = range_visit(dev, root_blk, total_blocks, range, &mut |k, v| {
+        out.push((k.to_vec(), v.to_vec()));
+        Ok(ControlFlow::Continue(()))
+    })?;
     Ok(out)
-}
-
-fn range_scan_rec<D: BlockDevice>(
-    dev: &D,
-    blk: u64,
-    expected_level: Option<u8>,
-    total_blocks: u64,
-    start_key: &[u8],
-    end_key: &[u8],
-    out: &mut Vec<(Vec<u8>, Vec<u8>)>,
-) -> Result<(), Error> {
-    match read_node(dev, blk, expected_level, total_blocks)? {
-        Node::Leaf { entries } => {
-            let start_pos = entries.partition_point(|(k, _)| k.as_slice() < start_key);
-            for (k, v) in &entries[start_pos..] {
-                if k.as_slice() >= end_key {
-                    break;
-                }
-                out.push((k.clone(), v.clone()));
-            }
-        }
-        Node::Internal {
-            level,
-            keys,
-            children,
-        } => {
-            let first_child = keys.partition_point(|k| k.as_slice() <= start_key);
-            for (idx, &child_blk) in children.iter().enumerate().skip(first_child) {
-                if idx > 0 && keys[idx - 1].as_slice() >= end_key {
-                    break;
-                }
-                range_scan_rec(
-                    dev,
-                    child_blk,
-                    Some(level - 1),
-                    total_blocks,
-                    start_key,
-                    end_key,
-                    out,
-                )?;
-            }
-        }
-    }
-    Ok(())
 }
 
 /// Returns `true` if any key exists in `[start_key, end_key_exclusive)`.
@@ -812,30 +764,46 @@ pub fn range_has_any<D: BlockDevice>(
     start_key: &[u8],
     end_key_exclusive: &[u8],
 ) -> Result<bool, Error> {
-    range_has_any_rec(
-        dev,
-        root_blk,
-        None,
-        total_blocks,
-        start_key,
-        end_key_exclusive,
-    )
+    let range = (start_key, end_key_exclusive);
+    let found = range_visit(dev, root_blk, total_blocks, range, &mut |_, _| {
+        Ok(ControlFlow::Break(()))
+    })?;
+    Ok(found.is_break())
 }
 
-fn range_has_any_rec<D: BlockDevice>(
+/// Visits a borrowed entry of a range scan and decides whether the scan goes on.
+pub type EntryVisitor<'v> = dyn FnMut(&[u8], &[u8]) -> Result<ControlFlow<()>, Error> + 'v;
+
+/// Visits entries with keys in `[range.0, range.1)` in sorted key order without collecting them.
+pub fn range_visit<D: BlockDevice>(
+    dev: &D,
+    root_blk: u64,
+    total_blocks: u64,
+    range: (&[u8], &[u8]),
+    visit: &mut EntryVisitor<'_>,
+) -> Result<ControlFlow<()>, Error> {
+    range_visit_rec(dev, root_blk, None, total_blocks, range, visit)
+}
+
+fn range_visit_rec<D: BlockDevice>(
     dev: &D,
     blk: u64,
     expected_level: Option<u8>,
     total_blocks: u64,
-    start_key: &[u8],
-    end_key: &[u8],
-) -> Result<bool, Error> {
+    (start_key, end_key): (&[u8], &[u8]),
+    visit: &mut EntryVisitor<'_>,
+) -> Result<ControlFlow<()>, Error> {
     match read_node(dev, blk, expected_level, total_blocks)? {
         Node::Leaf { entries } => {
-            let pos = entries.partition_point(|(k, _)| k.as_slice() < start_key);
-            Ok(entries
-                .get(pos)
-                .is_some_and(|(k, _)| k.as_slice() < end_key))
+            let start_pos = entries.partition_point(|(k, _)| k.as_slice() < start_key);
+            for (k, v) in &entries[start_pos..] {
+                if k.as_slice() >= end_key {
+                    break;
+                }
+                if visit(k, v)?.is_break() {
+                    return Ok(ControlFlow::Break(()));
+                }
+            }
         }
         Node::Internal {
             level,
@@ -847,20 +815,16 @@ fn range_has_any_rec<D: BlockDevice>(
                 if idx > 0 && keys[idx - 1].as_slice() >= end_key {
                     break;
                 }
-                if range_has_any_rec(
-                    dev,
-                    child_blk,
-                    Some(level - 1),
-                    total_blocks,
-                    start_key,
-                    end_key,
-                )? {
-                    return Ok(true);
+                let range = (start_key, end_key);
+                if range_visit_rec(dev, child_blk, Some(level - 1), total_blocks, range, visit)?
+                    .is_break()
+                {
+                    return Ok(ControlFlow::Break(()));
                 }
             }
-            Ok(false)
         }
     }
+    Ok(ControlFlow::Continue(()))
 }
 
 enum InsertOutcome {
@@ -1450,286 +1414,6 @@ fn borrow_from_left(left: Node, right: Node, sep: Vec<u8>) -> Result<(Node, Node
         }
         _ => Err(Error::Corrupt),
     }
-}
-
-/// A raw key-level difference between two CoW B+Tree roots.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct RawDiff {
-    pub key: Vec<u8>,
-    pub old_val: Option<Vec<u8>>,
-    pub new_val: Option<Vec<u8>>,
-}
-
-struct StackEntry {
-    blk: u64,
-    state: FrameState,
-}
-
-enum FrameState {
-    Unloaded,
-    Internal {
-        children: Vec<u64>,
-        child_idx: usize,
-    },
-    Leaf {
-        entries: Vec<(Vec<u8>, Vec<u8>)>,
-        entry_idx: usize,
-    },
-}
-
-struct DiffCursor {
-    stack: Vec<StackEntry>,
-}
-
-impl DiffCursor {
-    fn new(root_blk: u64) -> Self {
-        Self {
-            stack: vec![StackEntry {
-                blk: root_blk,
-                state: FrameState::Unloaded,
-            }],
-        }
-    }
-
-    fn top_is_unloaded(&self) -> bool {
-        matches!(
-            self.stack.last(),
-            Some(StackEntry {
-                state: FrameState::Unloaded,
-                ..
-            })
-        )
-    }
-
-    /// Lists `(frame_index, block)` for every frame at whose exact beginning this cursor sits
-    /// (ordered from shallowest/largest subtree to deepest).
-    fn start_blocks(&self) -> Vec<(usize, u64)> {
-        let Some(top) = self.stack.last() else {
-            return Vec::new();
-        };
-        let top_at_start = match &top.state {
-            FrameState::Unloaded => true,
-            FrameState::Leaf { entry_idx, .. } => *entry_idx == 0,
-            FrameState::Internal { .. } => false,
-        };
-        if !top_at_start {
-            return Vec::new();
-        }
-
-        let mut rev = Vec::new();
-        let mut idx = self.stack.len() - 1;
-        rev.push((idx, self.stack[idx].blk));
-        while idx > 0 {
-            let parent_idx = idx - 1;
-            match &self.stack[parent_idx].state {
-                FrameState::Internal { child_idx: 0, .. } => {
-                    rev.push((parent_idx, self.stack[parent_idx].blk));
-                    idx = parent_idx;
-                }
-                _ => break,
-            }
-        }
-        rev.reverse();
-        rev
-    }
-
-    fn skip_frame(&mut self, frame_idx: usize) {
-        self.stack.truncate(frame_idx);
-        self.advance_parent();
-    }
-
-    fn advance_parent(&mut self) {
-        while let Some(top) = self.stack.last_mut() {
-            match &mut top.state {
-                FrameState::Internal {
-                    children,
-                    child_idx,
-                } => {
-                    if *child_idx + 1 < children.len() {
-                        *child_idx += 1;
-                        let next_blk = children[*child_idx];
-                        self.stack.push(StackEntry {
-                            blk: next_blk,
-                            state: FrameState::Unloaded,
-                        });
-                        return;
-                    }
-                    self.stack.pop();
-                }
-                _ => {
-                    self.stack.pop();
-                }
-            }
-        }
-    }
-
-    fn expand_top<D: BlockDevice>(&mut self, dev: &D, total_blocks: u64) -> Result<(), Error> {
-        let Some(top_idx) = self.stack.len().checked_sub(1) else {
-            return Ok(());
-        };
-        if !matches!(self.stack[top_idx].state, FrameState::Unloaded) {
-            return Ok(());
-        }
-        let blk = self.stack[top_idx].blk;
-        match read_node(dev, blk, None, total_blocks)? {
-            Node::Leaf { entries } => {
-                if entries.is_empty() {
-                    self.skip_frame(top_idx);
-                } else {
-                    self.stack[top_idx].state = FrameState::Leaf {
-                        entries,
-                        entry_idx: 0,
-                    };
-                }
-            }
-            Node::Internal { children, .. } => {
-                let first_child = children[0];
-                self.stack[top_idx].state = FrameState::Internal {
-                    children,
-                    child_idx: 0,
-                };
-                self.stack.push(StackEntry {
-                    blk: first_child,
-                    state: FrameState::Unloaded,
-                });
-            }
-        }
-        Ok(())
-    }
-
-    fn peek_entry(&self) -> Option<(&[u8], &[u8])> {
-        match self.stack.last()? {
-            StackEntry {
-                state: FrameState::Leaf { entries, entry_idx },
-                ..
-            } => entries
-                .get(*entry_idx)
-                .map(|(k, v)| (k.as_slice(), v.as_slice())),
-            _ => None,
-        }
-    }
-
-    fn advance_entry(&mut self) {
-        let exhausted = match self.stack.last_mut() {
-            Some(StackEntry {
-                state: FrameState::Leaf { entries, entry_idx },
-                ..
-            }) => {
-                *entry_idx += 1;
-                *entry_idx >= entries.len()
-            }
-            _ => true,
-        };
-        if exhausted {
-            self.stack.pop();
-            self.advance_parent();
-        }
-    }
-}
-
-fn find_shared_start(ca: &DiffCursor, cb: &DiffCursor) -> Option<(usize, usize)> {
-    let sa = ca.start_blocks();
-    if sa.is_empty() {
-        return None;
-    }
-    let sb = cb.start_blocks();
-    if sb.is_empty() {
-        return None;
-    }
-    for &(fa, ba) in &sa {
-        for &(fb, bb) in &sb {
-            if ba == bb {
-                return Some((fa, fb));
-            }
-        }
-    }
-    None
-}
-
-/// Compares two CoW B+Tree roots, skipping any shared identical subtrees (`block_a == block_b`)
-/// in O(1) without reading their blocks.
-pub fn diff_trees<D: BlockDevice>(
-    dev: &D,
-    root_a: u64,
-    root_b: u64,
-    total_blocks: u64,
-) -> Result<Vec<RawDiff>, Error> {
-    if root_a == root_b {
-        return Ok(Vec::new());
-    }
-
-    let mut ca = DiffCursor::new(root_a);
-    let mut cb = DiffCursor::new(root_b);
-    let mut diffs = Vec::new();
-
-    loop {
-        if let Some((fa, fb)) = find_shared_start(&ca, &cb) {
-            ca.skip_frame(fa);
-            cb.skip_frame(fb);
-            continue;
-        }
-
-        if ca.top_is_unloaded() || cb.top_is_unloaded() {
-            if ca.top_is_unloaded() {
-                ca.expand_top(dev, total_blocks)?;
-            }
-            if cb.top_is_unloaded() {
-                cb.expand_top(dev, total_blocks)?;
-            }
-            continue;
-        }
-
-        match (ca.peek_entry(), cb.peek_entry()) {
-            (None, None) => break,
-            (Some((ka, va)), None) => {
-                diffs.push(RawDiff {
-                    key: ka.to_vec(),
-                    old_val: Some(va.to_vec()),
-                    new_val: None,
-                });
-                ca.advance_entry();
-            }
-            (None, Some((kb, vb))) => {
-                diffs.push(RawDiff {
-                    key: kb.to_vec(),
-                    old_val: None,
-                    new_val: Some(vb.to_vec()),
-                });
-                cb.advance_entry();
-            }
-            (Some((ka, va)), Some((kb, vb))) => match ka.cmp(kb) {
-                Ordering::Less => {
-                    diffs.push(RawDiff {
-                        key: ka.to_vec(),
-                        old_val: Some(va.to_vec()),
-                        new_val: None,
-                    });
-                    ca.advance_entry();
-                }
-                Ordering::Greater => {
-                    diffs.push(RawDiff {
-                        key: kb.to_vec(),
-                        old_val: None,
-                        new_val: Some(vb.to_vec()),
-                    });
-                    cb.advance_entry();
-                }
-                Ordering::Equal => {
-                    if va != vb {
-                        diffs.push(RawDiff {
-                            key: ka.to_vec(),
-                            old_val: Some(va.to_vec()),
-                            new_val: Some(vb.to_vec()),
-                        });
-                    }
-                    ca.advance_entry();
-                    cb.advance_entry();
-                }
-            },
-        }
-    }
-
-    Ok(diffs)
 }
 
 /// Validates a B+Tree node's structure, key bounds, and returns its decoded node for `fsck`.
