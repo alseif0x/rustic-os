@@ -2,13 +2,22 @@
 
 # Current Work State
 
-Updated 2026-12-26. Replace this checkpoint rather than appending historical logs.
+Updated 2026-12-27. Replace this checkpoint rather than appending historical logs.
 
-## Active Checkpoint — `RusticOS v5.0` ("Aurora Forge") Complete (`M90`–`M94` — Complete Visual & Desktop Shell Redesign + Shared Design System across All 15 Native Apps)
+## Active Checkpoint — `RusticOS v5.0` ("Aurora Forge") + Agent System (`F0`–`F6`)
 
-- **Merged baseline:** `main` through `PR #218` (`5e680f7`), with `M90` (`PR #214`, `e007342`), `M91` (`PR #216`, `0c34183`), `M92` (`PR #217`, `62916b6`), and `M93` (`PR #218`, `5e680f7`) verified 2/2 CI green and squash-merged; official **`RusticOS v5.0`** Release published from tag `v5.0` (71 workspace members, 20 first-party `RBus` services).
-- **Active branch:** `feat/m94-v5-release` (`PR #219`)
-- **Delivered in `v5.0` (`M90`–`M94`):**
+- **Merged baseline:** `main` through `PR #229` (`74f91a4`), encompassing official **`RusticOS v5.0`** (`M90`–`M94`, `PR #219`, `824e6bd`) plus the full Agent System stack (`F0`–`F6a`, PRs `#215`, `#220`–`#230`).
+- **Active branch:** `feat/agents-14-demo-redteam-docs` (`F6b`: reusable QA helpers, `boot.py demo agents [--scripted]`, live `agent` 11-step + reboot & `agent-redteam` 16-attack CI scenarios, `ADR-0007`, and `docs/AGENT-SYSTEM.md`).
+- **Delivered in Agent System (`F0`–`F6`):**
+  1. **`F0` (`PR #215`, `#221`):** Fast-syscall user-frame validation, broker authority/delegation hardening, and Agent Guard ownership enforcement.
+  2. **`F1a`–`F1c` (`PR #220`, `#222`, `#223`):** Persistent `RusticFS` writable CoW folder branches (`/missions/<branch_id>`), 3-way merge, `refresh`, targeted `mission undo`, VFS resolved-path confinement, `/var/agents/missions` reboot persistence, `Stat.generation` versioning, host MCP stdio bridge (`tools/rustic_mcp.py`), and `boot.py gui --agents`.
+  3. **`F2a`–`F2b` (`PR #224`, `#225`):** `crates/agent`, finite-TTL `AgentSession`s (`<= 8h`), fail-closed `/etc/agents/policy` (`rustic-agent-policy-v1`), session-bound ownership, staged stop, default-deny agent egress firewall, host-bound credentials, SHA-256 chained audit log (`audit verify`), and 32-client broker capacity.
+  4. **`F3a`–`F3b` (`PR #226`, `#227`):** Exact-content SHA-256 single-use approval tickets with preconditions & 6-hex short codes, plus compositor-native **Trusted System Prompt** (`InputOrigin::Hardware`, 800 ms anti-clickjacking arming delay, invisible in `ui.windows`, capture blocked).
+  5. **`F4` (`PR #228`):** Isolated mission execution (`run.*` for `wasm`, `js`, and confirmation-gated `elf`) with transparent branch routing, zero console/net/UI/admin authority, supervisor timeout enforcement, and 256 KiB output cap + flood kill.
+  6. **`F5a` (`PR #230`):** Canonical 20-tool catalog (`crates/agent-tools`), dynamic grant-filtered `tools/list`, MCP `2026-07-28` `server/discover`, hardware-confirmed `rustic/pair`, and non-blocking 45s waits.
+  7. **`F6a` (`PR #229`):** Aurora Forge 4-tab **Agents** app (`apps/approvals`: Active, Missions, Approvals, Policy & Audit).
+  8. **`F6b` (`feat/agents-14-demo-redteam-docs`):** Clean `tools/boot_support/{vnc_client,llm_sim}.py` QA helpers, `boot.py demo agents [--scripted]`, dedicated CI `agents` job running live QEMU `agent` (11 steps + real VM reboot) & `agent-redteam` (16 attacks), `ADR-0007`, and `docs/AGENT-SYSTEM.md`.
+- **Delivered in `v5.0` (`M90`–`M94`, `PR #214`, `#216`–`#219`):**
   1. **`M90` (`PR #214`, `e007342`) — Aurora Forge Graphics Engine v5 & Performance:** Pure `#![no_std]` `#![forbid(unsafe_code)]` 2D primitives (`crates/ui/src/{color,draw,gradient,blur,shadow,icons,anim,glyph_atlas,compositor/damage_render}.rs`): SWAR alpha blending, SDF rounded rects, Bayer-dithered gradients & 4 procedural wallpapers, adaptive 2×/4× frosted glass blur, 9-slice drop shadows, 59 analytic SDF vector icons, 8 HiDPI AA cursors, `Q16` tweens/springs, `Regular`/`Medium`/`Bold` typography, `CursorSaveUnder` fast pointer path, `WindowFlags`, and v5 scene wire protocol (`CMD_ROUNDED_RECT=7..=CMD_TEXT_PX=12`, up to `3840×2160` 4K).
   2. **`M91` (`PR #216`, `0c34183`) — Aurora Forge Desktop Shell:** `UI_OP_SET_SHELL_CONFIG=32`/`UI_OP_GET_SHELL_CONFIG=33` across compositor/broker/shell, Adaptive `32dp` Frosted Top Bar (floating → `0px` docked → fullscreen-hidden), `56dp` Floating Glass Dock with Intelligent Dodge + 1-click `44dp` Full Taskbar, original **Proposal A Forge Capsules** (`[—][□][×]` Right default / `[×][—][□]` Left option; zero macOS dots), monochrome vector tray, interactive 8-way resize with dynamic AA cursors, and resolution independence (`1024×768`..`3840×2160`).
   3. **`M92` (`PR #217`, `62916b6`) — Overlays, Snap Assist, Mission Control & Auto-Tiling:** Frosted Control Center (`320dp`), SteamOS-inspired animated Quick Access Drawer (`Super+Q`, 4 tabs + Mini Performance HUD + DND), Mission Control Overview (`Super`, 4 workspace cards with drag-to-workspace + live scaled window thumbnails), Windows-11 Top-Edge Snap Bar / Snap Layouts Picker (`Super+Z`) / Snap Assist / Shared Divider Paired Resize, opt-in Per-Workspace Master-Stack Auto-Tiling (`Super+T`, `8dp` gaps, `[Tiling]` Top Bar pill), Floating Clipboard History (`Super+V`), lockstep `UI_OP_SET_TELEMETRY=34`/`UI_OP_SHELL_CONTROL=35`, adaptive 50 FPS animation loop, and supervisor live telemetry + launch handlers.

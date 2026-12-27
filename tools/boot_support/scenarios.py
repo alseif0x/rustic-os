@@ -1,5 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Reference fixture contract for Tier-2 UEFI boot, memory, block, and shell checks."""
+from .agent_evidence import verified as agent_verified
+from .agent_redteam_evidence import verified as agent_redteam_verified
 from .block_evidence import MODES as BLOCK_MODES, verified as block_verified
 from .desktop_evidence import verified as desktop_verified
 from .hardware_evidence import verified as hardware_verified
@@ -37,10 +39,18 @@ EXPECTED["net"] = "success"
 EXPECTED["nvme"] = "success"
 EXPECTED["desktop"] = "success"
 EXPECTED["hardware"] = "success"
-MODES = tuple(EXPECTED)
+AGENT_EXPECTED = {
+    "agent": "success",
+    "agent-redteam": "success",
+}
+MODES = tuple(EXPECTED) + tuple(AGENT_EXPECTED)
 
 
 def reached(mode, serial):
+    if mode == "agent":
+        return agent_verified(serial, records)
+    if mode == "agent-redteam":
+        return agent_redteam_verified(serial, records)
     if mode == "desktop":
         return desktop_verified(serial, records)
     if mode == "hardware":

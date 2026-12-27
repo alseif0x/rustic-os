@@ -72,6 +72,7 @@ members = [
     "apps/linux-compat",
     "apps/demo3d",
     "apps/sshd",
+    "apps/redteam-probe",
     "tools/xtask",
     "tools/mkfs",
 ]

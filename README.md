@@ -9,9 +9,9 @@
 [![Release: v5.0](https://img.shields.io/badge/release-v5.0%20%28M0%E2%80%93M94%29-E8703A.svg)](https://github.com/alseif0x/rustic-os/releases/tag/v5.0)
 [![Target: x86_64 UEFI](https://img.shields.io/badge/target-x86__64%20UEFI-555.svg)](docs/BARE-METAL-GUIDE.md)
 
-[Architecture v2](docs/ARCHITECTURE-V2.md) · [Roadmap v4.0](docs/ROADMAP-V4.md) · [Roadmap v3.0](docs/ROADMAP-V3.md) · [Bare-Metal Guide](docs/BARE-METAL-GUIDE.md) · [External App SDK](docs/EXTERNAL-SDK.md) · [Get Started](#get-started) · [Contribute](CONTRIBUTING.md)
+[Architecture v2](docs/ARCHITECTURE-V2.md) · [Agent System](docs/AGENT-SYSTEM.md) · [Roadmap v4.0](docs/ROADMAP-V4.md) · [Roadmap v3.0](docs/ROADMAP-V3.md) · [Bare-Metal Guide](docs/BARE-METAL-GUIDE.md) · [External App SDK](docs/EXTERNAL-SDK.md) · [Get Started](#get-started) · [Contribute](CONTRIBUTING.md)
 
-RusticOS is an independent `x86_64` UEFI operating system written in `#![no_std]` Rust (71 workspace members, ~350k Rust LOC) where humans and AI agents operate the exact same first-party capabilities through typed, authority-checked `RBus` interfaces. **Every capability works 100% manually and offline without AI or internet access**; agent delegation is built atop explicit revocable `ADR-0002` capability grants, per-app egress firewalls, on-device quantized `Q8_0` offline inference, and transactional `RusticFS` Copy-on-Write mission sandboxes rather than screen scraping or ambient root privileges.
+RusticOS is an independent `x86_64` UEFI operating system written in `#![no_std]` Rust (72 workspace members, ~350k+ Rust LOC) where humans and AI agents operate the exact same first-party capabilities through typed, authority-checked `RBus` interfaces. **Every capability works 100% manually and offline without AI or internet access**; agent delegation is built atop persistent `RusticFS` CoW folder branches, mandatory finite-TTL agent sessions, fail-closed `/etc/agents/policy` rules, exact-content SHA-256 approvals, hardware-only compositor Trusted System Prompts, isolated mission runs, and tamper-evident chained audit logs.
 
 ## Highlights in RusticOS `v5.0` (`M0`–`M94`)
 
@@ -25,7 +25,7 @@ RusticOS is an independent `x86_64` UEFI operating system written in `#![no_std]
 | **Zero-Copy HiDPI Compositor, A11y & 3D Graphics** | Ring-3 UEFI GOP / VirtIO-GPU compositor with **zero-copy shared-VMO surface presentation** (`UI_OP_PRESENT_SURFACE_ZC`), **HiDPI scaling (`100|150|200%`)**, **multi-monitor scanout table** (`Primary-0` + `Virtual-1`), and first-class **`SemanticTree` Accessibility suite** (WCAG AAA high-contrast, double focus ring, 180×110 magnifier lens, screen-reader log, `Tab`/`Shift+Tab`); proportional TrueType typography (`Regular`/`Medium`/`Bold`), 4 virtual desktops, interactive Ring-3 **3D Demo** (`/bin/demo3d.elf`), and bidirectional PCM audio capture (`audio_capture` capability) |
 | **Modern Web (`Browser v9`) & Networking v2** | Pure `#![no_std]` Dual-Stack IPv4/IPv6 SLAAC + DHCPv4 + SNTPv4 + RFC 8484 DoH + RFC 8446 TLS 1.3 + RFC 9113 HTTP/2 & HPACK + WHATWG SSE streaming; process-per-tab **`RusticBrowser v9`** with QuickJS ES2023 (`W^X`), **`Canvas2D`** (`getContext("2d")`), **CSS layout v9** (`position`, `z-index`, `overflow`, `%`/`rem`/`vw`/`vh`), external `<script src>`, persistent **`setTimeout`/`requestAnimationFrame` event loop**, WebP/PNG/JPEG/SVG, and per-app egress firewall |
 | **Bare-Metal Diagnostics, Native OpenSSH & A/B OTA (`v4.1`)** | Ring-0 16 KiB `klog` ring (`dmesg`, verbose crimson crash tail) & `lspci` PCIe inventory (`KLOG_READ = 61`, `PCI_LIST = 62`) bundled into 1-click `HwDiag` USB reports + Live RAM Mode UX (`Try Live` + Spotlight re-open); pure-Rust `#![forbid(unsafe_code)]` **OpenSSH-compatible `sshd` server** (`crates/ssh` + `/bin/sshd.elf`, `curve25519-sha256`, `ssh-ed25519`, `chacha20-poly1305@openssh.com`, passive TCP under `service:net_listen`, `sshd` CLI & `Settings` toggle); automatic FAT32 ESP mount at `/boot/esp` + **streaming TLS 1.3 Ed25519 A/B OTA updates** (`pkg check-update`, `pkg sys-upgrade`, real `/boot/slot-a|b/kernel.elf` & `limine.conf` flashing, `App Store` OTA tab, and `tools/ota_server.py` LAN dev server) |
-| **Offline-First AI-Native OS (`RBus` + CoW Missions)** | **20 first-party `RBus` services** + external MCP over `virtio-vsock`; **on-device quantized `Q8_0` local AI engine** (`crates/ai-local`, `ai.info`/`ai.infer`/`ai.plan_mission`, zero-float `#![no_std]` MLP) with 100% offline `[Offline Q8]` fallback in `[AI]` Copilot alongside streaming multi-provider SSE (OpenAI, Anthropic, Gemini, Ollama); **CoW Mission Sandboxes** with side-by-side diff & 1-click merge/rollback in `Agent Guard`; standalone **Live `RBus` Inspector** with 1-click PID revocation; and deterministic offline workflows |
+| **Persistent CoW Agent System (`ADR-0007`)** | **Persistent `RusticFS` CoW folder branches** (`/missions/<branch_id>`) with 3-way merge, `refresh`, targeted `mission undo`, and reboot survival in `suspended` state with zero revived grants; finite-TTL `AgentSession`s (`<= 8h`), fail-closed `/etc/agents/policy`, default-deny agent egress, host-bound credentials, exact-content SHA-256 approvals + compositor **Trusted System Prompt** (`InputOrigin::Hardware`, 800 ms arming, capture-blocked), isolated `run.*` (`wasm`/`js`/`elf`, 256 KiB cap), **20-tool canonical grant-filtered MCP catalog** (`2025-11-25` + `2026-07-28` `server/discover`, `tools/rustic_mcp.py`), Aurora Forge **Agents** 4-tab app, SHA-256 `audit verify`, and on-device quantized `Q8_0` offline AI (`crates/ai-local`) |
 
 > See **[docs/ROADMAP-V4.md](docs/ROADMAP-V4.md#honest-v40-verification-matrix)** for the explicit breakdown of capabilities verified live in QEMU/OVMF/nested-KVM vs host unit/wire tests vs physical hardware HCL horizons. Pre-redesign historical work (`v7-single-format`) is preserved permanently in Git tag `archive/pre-redesign-v7` (`b92e91e`).
 
@@ -49,6 +49,14 @@ python3 -m unittest discover -s tools/tests -v
 # Run all 26 live -smp 2 UEFI QEMU boot scenarios & the 7-phase bare-metal graphical installer QA.
 python3 tools/boot.py test --timeout 60
 python3 tools/boot.py vm-install --wizard --timeout 90
+
+# Run the live Agent System 11-step demo + reboot test and 16-attack redteam suite:
+python3 tools/boot.py run --mode agent --timeout 180
+python3 tools/boot.py run --mode agent-redteam --timeout 180
+
+# Try the interactive 512 MiB Agent System demo (or offline scripted 11-step transcript):
+python3 tools/boot.py demo agents
+python3 tools/boot.py demo agents --scripted
 
 # Boot the interactive graphical desktop directly (GTK/SDL/VNC auto-detection):
 python3 tools/boot.py gui
