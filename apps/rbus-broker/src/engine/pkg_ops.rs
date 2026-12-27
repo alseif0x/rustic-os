@@ -17,6 +17,36 @@ use super::net_ops::{TargetIp, parse_target_ip, perform_dual_stack_https, requir
 use super::ota_ops::fetch_https_bytes_streaming;
 use super::*;
 
+/// Explicit opt-in marker on VFS required to permit previously-published development signing keys.
+pub const ALLOW_DEV_PKG_KEYS_PATH: &str = "/etc/pkg/allow-dev-keys";
+
+/// Ed25519 public keys derived from previously-published repository development test seeds.
+/// Real installations MUST refuse these keys by default unless [`ALLOW_DEV_PKG_KEYS_PATH`] exists.
+pub(crate) const KNOWN_DEV_PKG_PUBKEYS: [[u8; 32]; 3] = [
+    // Legacy `net_runner.py` dev fixture seed (`11223344...0e0f001`).
+    [
+        0xb6, 0xc8, 0xa6, 0x74, 0x47, 0x1c, 0x01, 0x33, 0xba, 0xc1, 0x89, 0xa7, 0xd4, 0xd8, 0x2a,
+        0xf4, 0x62, 0xc6, 0x80, 0x5c, 0xc3, 0x7f, 0x7e, 0x8c, 0xd9, 0xd4, 0x55, 0xd2, 0x5b, 0x3c,
+        0x23, 0x43,
+    ],
+    // Legacy `ota_server.py` default dev seed (`"89" * 32`).
+    [
+        0xa1, 0x1d, 0xbe, 0x28, 0xd6, 0xb2, 0xc2, 0xd8, 0x0c, 0x4f, 0x6c, 0xb2, 0xb0, 0xbc, 0xa6,
+        0x7b, 0xaa, 0x2f, 0x8c, 0x9c, 0xeb, 0x81, 0xc0, 0xc9, 0x4a, 0xc4, 0x7e, 0x3c, 0xf0, 0x69,
+        0x70, 0x35,
+    ],
+    // Legacy `build_rcc_rpkg.py` default dev seed (`"73" * 32`).
+    [
+        0xfe, 0xc1, 0x42, 0x86, 0x73, 0xf6, 0xaf, 0xe8, 0x92, 0x64, 0xb3, 0x80, 0x73, 0x44, 0xae,
+        0x8b, 0x26, 0x9d, 0x12, 0x5a, 0x50, 0x38, 0x55, 0x20, 0x26, 0x87, 0xdb, 0x5a, 0x71, 0x28,
+        0x57, 0x9f,
+    ],
+];
+
+fn is_known_dev_pkg_pubkey(pubkey: &[u8; 32]) -> bool {
+    KNOWN_DEV_PKG_PUBKEYS.iter().any(|dev| dev == pubkey)
+}
+
 impl<F: BrokerFs> BrokerEngine<F> {
     pub(super) fn exec_pkg_install(
         &mut self,
@@ -145,7 +175,20 @@ impl<F: BrokerFs> BrokerEngine<F> {
                 "invalid_trusted_pubkey",
             ));
         }
-        Ok(pubkey_bytes.as_chunks::<32>().0.to_vec())
+        let pubkeys = pubkey_bytes.as_chunks::<32>().0.to_vec();
+        if pubkeys.iter().any(is_known_dev_pkg_pubkey) {
+            let allow_dev = matches!(
+                self.fs.stat(ALLOW_DEV_PKG_KEYS_PATH),
+                Ok(st) if st.kind == FileKind::File
+            );
+            if !allow_dev {
+                return Err(ExecFailure::with_detail(
+                    RBusError::Denied,
+                    "dev_signing_key_rejected",
+                ));
+            }
+        }
+        Ok(pubkeys)
     }
 
     #[allow(clippy::too_many_arguments)]

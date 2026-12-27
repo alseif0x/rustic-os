@@ -3,6 +3,7 @@
 `rustic-mkfs pkg-verify` verification, self-signed TLS 1.3 cert/DER export,
 and localhost HTTPS serving of `index.sig` and `sys-update.rpkg`.
 """
+import os
 from pathlib import Path
 import socket
 import ssl
@@ -83,12 +84,31 @@ class OtaServerTests(unittest.TestCase):
             rpkg_path: Path = res["rpkg_path"]
             index_path: Path = res["index_path"]
             pubkey_path: Path = res["pubkey_path"]
+            seed_path: Path | None = res["seed_path"]
 
             self.assertEqual(rpkg_path.name, "sys-update.rpkg")
             self.assertTrue(rpkg_path.is_file())
             self.assertTrue(index_path.is_file())
             self.assertTrue(pubkey_path.is_file())
             self.assertEqual(len(pubkey_path.read_bytes()), 32)
+            self.assertIsNotNone(seed_path)
+            assert seed_path is not None
+            self.assertTrue(seed_path.is_file())
+            self.assertEqual(os.stat(seed_path).st_mode & 0o777, 0o600)
+            self.assertNotEqual(seed_path.read_text(encoding="utf-8").strip(), "89" * 32)
+
+            # Second default build must generate a fresh distinct CSPRNG keypair.
+            res2 = ota_server.build_ota_repo(tmp_root / "repo2", version="4.2.0")
+            self.assertNotEqual(pubkey_path.read_bytes(), res2["pubkey_path"].read_bytes())
+
+            # Explicit `--seed-file` deterministically reproduces the matching pubkey.
+            res_from_file = ota_server.build_ota_repo(
+                tmp_root / "repo3",
+                version="4.2.1",
+                seed_file=seed_path,
+            )
+            self.assertIsNone(res_from_file["seed_path"])
+            self.assertEqual(pubkey_path.read_bytes(), res_from_file["pubkey_path"].read_bytes())
 
             # Explicitly run `rustic-mkfs pkg-verify` and assert exit code 0.
             mkfs = vfs_runner.ensure_mkfs(ROOT, env=rustic_pkg_sdk._cargo_env())
@@ -158,11 +178,13 @@ class OtaServerTests(unittest.TestCase):
                 self.assertEqual(int(hdr_pkg["content-length"]), len(body_pkg))
                 self.assertEqual(body_pkg, rpkg_path.read_bytes())
 
-                # Traversal and missing files must return 404.
+                # Traversal, missing files, and private signing keys must return 404.
                 st_miss, _, _ = _https_get(srv.port, "/repo/missing.rpkg", ca_der)
                 self.assertEqual(st_miss, "HTTP/1.1 404 Not Found")
                 st_trav, _, _ = _https_get(srv.port, "/repo/../tls/ota-server.key", ca_der)
                 self.assertEqual(st_trav, "HTTP/1.1 404 Not Found")
+                st_seed, _, _ = _https_get(srv.port, "/repo/.ota-signing.key", ca_der)
+                self.assertEqual(st_seed, "HTTP/1.1 404 Not Found")
 
                 # Verify copy-paste instructions mention key RusticOS OTA commands.
                 help_text = ota_server.format_rusticos_commands(

@@ -378,7 +378,22 @@ fn parse_acpi_tables(memory: &mut Memory) -> (Option<acpi::Madt>, Vec<acpi::Mcfg
         let _ = arch::iommu::initialize(memory, &parsed_dmar);
     }
     if let Some(parsed_ivrs) = ivrs {
-        arch::iommu::record_ivrs_units(parsed_ivrs.ivhd_units.len() as u64);
+        let _ = arch::iommu::init_amd_vi(memory, &parsed_ivrs);
+        let (amd_status, devtab_pages) = arch::iommu::amd_vi_status();
+        if let Some(mut serial) = Serial::take() {
+            let _ = writeln!(
+                serial,
+                "RUSTIC AMD_VI units={} active_units={} ivrs={} enabled={} levels={} devtab_pages={} flushes={}",
+                amd_status.units,
+                amd_status.active_units,
+                amd_status.ivrs_units,
+                u8::from(amd_status.enabled),
+                amd_status.levels,
+                devtab_pages,
+                amd_status.iotlb_flushes,
+            );
+            serial.flush();
+        }
     }
 
     (madt, mcfg.unwrap_or_default())

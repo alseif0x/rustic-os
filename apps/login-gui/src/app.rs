@@ -101,6 +101,7 @@ pub struct LoginState {
     pub focused_input: u64,
     pub status_line: String,
     pub error_flash: bool,
+    pub initial_setup: bool,
     pub authenticated: bool,
 }
 
@@ -120,6 +121,7 @@ impl LoginState {
             focused_input: NODE_INPUT_PASS,
             status_line: String::from("Enter password to unlock session and /vault"),
             error_flash: false,
+            initial_setup: false,
             authenticated: false,
         }
     }
@@ -273,10 +275,25 @@ fn refresh_session_meta(bus: &mut impl LoginBus, state: &mut LoginState) {
         if let Some(tz) = resp.payload.get("timezone").and_then(Value::as_str) {
             state.timezone = String::from(tz);
         }
+        if let Some(configured) = resp
+            .payload
+            .get("shadow_configured")
+            .and_then(Value::as_bool)
+        {
+            state.initial_setup = !configured;
+        } else if let Some(hp) = resp.payload.get("has_password").and_then(Value::as_bool) {
+            state.initial_setup = !hp;
+        }
     }
     sync_shell_appearance(bus, state);
     state.wall_secs = bus.wall_secs();
-    state.status_line = if state.lang == "es" {
+    state.status_line = if state.initial_setup {
+        if state.lang == "es" {
+            String::from("Configuracion inicial: crea una contrasena de administrador")
+        } else {
+            String::from("Initial Admin Setup: create an administrator password")
+        }
+    } else if state.lang == "es" {
         String::from("Introduce tu contrasena para acceder y desbloquear /vault")
     } else {
         String::from("Enter password to sign in and unlock /vault")
@@ -305,6 +322,51 @@ fn toggle_keymap(bus: &mut impl LoginBus, state: &mut LoginState) {
 }
 
 fn attempt_login(bus: &mut impl LoginBus, state: &mut LoginState) {
+    if state.password.trim().is_empty() {
+        state.authenticated = false;
+        state.error_flash = true;
+        state.password.clear();
+        state.focused_input = NODE_INPUT_PASS;
+        state.status_line = if state.lang == "es" {
+            String::from("Contrasena requerida. No se permite acceso vacio.")
+        } else {
+            String::from("Password required. Empty login is not allowed.")
+        };
+        return;
+    }
+
+    if state.initial_setup {
+        let setup_resp = bus.call(&rbus_req(
+            "session",
+            "set_password",
+            "service:session",
+            vec![
+                (String::from("username"), Value::Str(state.username.clone())),
+                (
+                    String::from("new_password"),
+                    Value::Str(state.password.clone()),
+                ),
+            ],
+        ));
+        match setup_resp {
+            Ok(r) if r.status.is_ok() => {
+                state.initial_setup = false;
+            }
+            _ => {
+                state.authenticated = false;
+                state.error_flash = true;
+                state.password.clear();
+                state.focused_input = NODE_INPUT_PASS;
+                state.status_line = if state.lang == "es" {
+                    String::from("No se pudo crear la contrasena inicial de admin.")
+                } else {
+                    String::from("Failed to initialize administrator password.")
+                };
+                return;
+            }
+        }
+    }
+
     let resp = bus.call(&rbus_req(
         "session",
         "login",
@@ -426,10 +488,14 @@ pub fn execute(bus: &mut impl LoginBus, cfg: &LoginConfig) -> Result<(), &'stati
             }
 
             match (node_id, action) {
-                (NODE_INPUT_USER, "focus" | "click") if state.mode == LoginMode::Login => {
+                (NODE_INPUT_USER, "focus" | "click")
+                    if state.mode == LoginMode::Login || state.initial_setup =>
+                {
                     state.focused_input = NODE_INPUT_USER;
                 }
-                (NODE_INPUT_USER, "set_value") if state.mode == LoginMode::Login => {
+                (NODE_INPUT_USER, "set_value")
+                    if state.mode == LoginMode::Login || state.initial_setup =>
+                {
                     state.focused_input = NODE_INPUT_USER;
                     state.username = String::from(arg);
                 }
@@ -714,5 +780,140 @@ mod tests {
                 (String::from("joe"), String::from("MiClave2026")),
             ]
         );
+    }
+
+    #[test]
+    fn initial_admin_setup_rejects_blank_password_then_sets_password_and_logs_in() {
+        struct SetupBus {
+            events: VecDeque<(u64, &'static str, &'static str)>,
+            shadow_pass: Option<String>,
+            set_password_calls: Vec<(String, String)>,
+            login_calls: Vec<(String, String)>,
+            saw_setup_heading: bool,
+            closes: u64,
+        }
+
+        impl LoginBus for SetupBus {
+            fn call(&mut self, req: &CallRequest) -> Result<CallResponse, RBusError> {
+                match (req.service.as_str(), req.action.as_str()) {
+                    ("ui", "info") => Ok(ok_resp(Value::Map(vec![
+                        (String::from("width"), Value::U64(1280)),
+                        (String::from("height"), Value::U64(800)),
+                    ]))),
+                    ("ui", "open") => Ok(ok_resp(Value::Map(vec![(
+                        String::from("window_id"),
+                        Value::U64(1),
+                    )]))),
+                    ("ui", "set_scene") => {
+                        if let Some(Value::List(nodes)) = req.arg("nodes") {
+                            for n in nodes {
+                                if n.get("name").and_then(Value::as_str) == Some("LoginHeading")
+                                    && let Some(text) = n.get("text").and_then(Value::as_str)
+                                    && text.contains("Initial Admin Setup")
+                                {
+                                    self.saw_setup_heading = true;
+                                }
+                            }
+                        }
+                        Ok(ok_resp(Value::Null))
+                    }
+                    ("ui", "close") => {
+                        self.closes += 1;
+                        Ok(ok_resp(Value::Null))
+                    }
+                    ("session", "status") => Ok(ok_resp(Value::Map(vec![
+                        (String::from("user"), Value::Str(String::from("joe"))),
+                        (String::from("lang"), Value::Str(String::from("en"))),
+                        (
+                            String::from("has_password"),
+                            Value::Bool(self.shadow_pass.is_some()),
+                        ),
+                        (
+                            String::from("shadow_configured"),
+                            Value::Bool(self.shadow_pass.is_some()),
+                        ),
+                    ]))),
+                    ("session", "set_password") => {
+                        let u = req.arg("username").and_then(Value::as_str).unwrap_or("");
+                        let p = req
+                            .arg("new_password")
+                            .and_then(Value::as_str)
+                            .unwrap_or("");
+                        self.set_password_calls
+                            .push((String::from(u), String::from(p)));
+                        if p.trim().is_empty() {
+                            Ok(err_resp(RBusError::Invalid))
+                        } else {
+                            self.shadow_pass = Some(String::from(p));
+                            Ok(ok_resp(Value::Map(vec![(
+                                String::from("updated"),
+                                Value::Bool(true),
+                            )])))
+                        }
+                    }
+                    ("session", "login") => {
+                        let u = req.arg("username").and_then(Value::as_str).unwrap_or("");
+                        let p = req.arg("password").and_then(Value::as_str).unwrap_or("");
+                        self.login_calls.push((String::from(u), String::from(p)));
+                        if self.shadow_pass.as_deref() == Some(p) && !p.is_empty() {
+                            Ok(ok_resp(Value::Map(vec![(
+                                String::from("authenticated"),
+                                Value::Bool(true),
+                            )])))
+                        } else {
+                            Ok(err_resp(RBusError::Denied))
+                        }
+                    }
+                    ("ui", "poll_event") => {
+                        if let Some((nid, act, arg)) = self.events.pop_front() {
+                            Ok(ok_resp(Value::Map(vec![
+                                (String::from("has_event"), Value::Bool(true)),
+                                (String::from("node_id"), Value::U64(nid)),
+                                (String::from("action"), Value::Str(String::from(act))),
+                                (String::from("arg"), Value::Str(String::from(arg))),
+                            ])))
+                        } else {
+                            Ok(ok_resp(Value::Map(vec![(
+                                String::from("has_event"),
+                                Value::Bool(false),
+                            )])))
+                        }
+                    }
+                    _ => Ok(ok_resp(Value::Null)),
+                }
+            }
+            fn sleep_briefly(&mut self) {}
+        }
+
+        let mut bus = SetupBus {
+            events: VecDeque::from(vec![
+                (NODE_BTN_SIGN_IN, "click", ""), // Blank password rejected locally!
+                (NODE_INPUT_PASS, "set_value", "   "), // Whitespace-only password rejected locally!
+                (NODE_INPUT_PASS, "submit", ""),
+                (NODE_INPUT_PASS, "set_value", "FreshAdmin2026!"),
+                (NODE_BTN_SIGN_IN, "click", ""),
+            ]),
+            shadow_pass: None,
+            set_password_calls: Vec::new(),
+            login_calls: Vec::new(),
+            saw_setup_heading: false,
+            closes: 0,
+        };
+        let cfg = LoginConfig {
+            mode: LoginMode::Login,
+            max_idle_polls: 4,
+            ..LoginConfig::default()
+        };
+        execute(&mut bus, &cfg).unwrap();
+        assert!(bus.saw_setup_heading);
+        assert_eq!(
+            bus.set_password_calls,
+            vec![(String::from("joe"), String::from("FreshAdmin2026!"))]
+        );
+        assert_eq!(
+            bus.login_calls,
+            vec![(String::from("joe"), String::from("FreshAdmin2026!"))]
+        );
+        assert_eq!(bus.closes, 1);
     }
 }

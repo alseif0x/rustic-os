@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 """Host verification tests for the M73 Ed25519-signed `rcc-toolchain.rpkg` package."""
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -26,6 +27,10 @@ class RccToolchainPackageTests(unittest.TestCase):
             self.assertTrue(rpkg.is_file())
             self.assertTrue(pub.is_file())
             self.assertGreater(rpkg.stat().st_size, 4096)
+            seed_file = Path(tmp) / ".rcc-toolchain-signing.key"
+            self.assertTrue(seed_file.is_file())
+            self.assertEqual(os.stat(seed_file).st_mode & 0o777, 0o600)
+            self.assertNotEqual(seed_file.read_text(encoding="utf-8").strip(), "73" * 32)
 
             mkfs = vfs_runner.ensure_mkfs(ROOT)
             verified = subprocess.run(

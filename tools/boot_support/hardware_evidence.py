@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Evidence contract for M11 bare-metal hardware drivers (`mode=hardware`)."""
+"""Evidence contract for bare-metal hardware drivers (`mode=hardware`, Intel VT-d & AMD-Vi)."""
 
 
 def verified(serial, records):
@@ -34,6 +34,28 @@ def verified(serial, records):
             and values.get("hda_tones", 0) >= 1
             and values.get("reclaimed") == 1
             and values["free_before"] == values["free_after"] > 0
+        )
+    except (KeyError, ValueError):
+        return False
+
+
+def verified_amd_vi(serial, records):
+    """Require live ACPI IVRS / AMD-Vi (IOMMUv2) hardware DMA translation plus full hardware suite."""
+    if not verified(serial, records):
+        return False
+    try:
+        amd_records = records(serial, "RUSTIC AMD_VI ")
+        if len(amd_records) != 1:
+            return False
+        values = {key: int(value) for key, value in amd_records[0].items()}
+        return (
+            values.get("ivrs", 0) >= 1
+            and values.get("units", 0) >= 1
+            and values.get("active_units", 0) >= 1
+            and values.get("enabled") == 1
+            and values.get("levels") == 4
+            and values.get("devtab_pages", 0) >= 4
+            and values.get("flushes", 0) >= 1
         )
     except (KeyError, ValueError):
         return False

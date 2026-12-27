@@ -230,13 +230,21 @@ pub fn build_scene(state: &LoginState, w: u64, h: u64) -> (Vec<Value>, Vec<Value
 
     // Username / mode heading inside card.
     let heading_y = av_y + av_sz + if compact { 8 } else { 12 };
-    let heading_label = match state.mode {
-        LoginMode::Login => format!(
+    let heading_label = if state.initial_setup {
+        format!(
             "{} · {}",
             state.username,
-            tr(es, "Iniciar sesion", "Sign In")
-        ),
-        LoginMode::Lock => format!("{} · {}", state.username, tr(es, "Bloqueado", "Locked")),
+            tr(es, "Configurar Admin", "Initial Admin Setup")
+        )
+    } else {
+        match state.mode {
+            LoginMode::Login => format!(
+                "{} · {}",
+                state.username,
+                tr(es, "Iniciar sesion", "Sign In")
+            ),
+            LoginMode::Lock => format!("{} · {}", state.username, tr(es, "Bloqueado", "Locked")),
+        }
     };
     let head_fit = fit_line(&heading_label, card_w.saturating_sub(36), 16);
     let head_w = approx_text_w(&head_fit, 16);
@@ -279,14 +287,23 @@ pub fn build_scene(state: &LoginState, w: u64, h: u64) -> (Vec<Value>, Vec<Value
         &state.username,
         &user_disp,
         state.username.is_empty(),
-        state.mode == LoginMode::Login && state.focused_input == NODE_INPUT_USER,
+        (state.mode == LoginMode::Login || state.initial_setup)
+            && state.focused_input == NODE_INPUT_USER,
         (field_x, user_y, field_w, field_h),
         &pal,
     );
 
     // Masked password field with accent focus ring.
     let pass_y = user_y + field_h + if compact { 10 } else { 12 };
-    let pass_placeholder = tr(es, "Introduce tu contrasena...", "Enter your password...");
+    let pass_placeholder = if state.initial_setup {
+        tr(
+            es,
+            "Crea contrasena de admin...",
+            "Create admin password...",
+        )
+    } else {
+        tr(es, "Introduce tu contrasena...", "Enter your password...")
+    };
     let masked = if state.password.is_empty() {
         String::from(pass_placeholder)
     } else {
@@ -311,9 +328,13 @@ pub fn build_scene(state: &LoginState, w: u64, h: u64) -> (Vec<Value>, Vec<Value
     // Copper Primary Sign In / Unlock button.
     let btn_y = pass_y + field_h + if compact { 12 } else { 16 };
     let btn_h = if compact { 34u64 } else { 38u64 };
-    let sign_label = match state.mode {
-        LoginMode::Login => tr(es, "Entrar", "Sign In"),
-        LoginMode::Lock => tr(es, "Desbloquear", "Unlock"),
+    let sign_label = if state.initial_setup {
+        tr(es, "Crear y entrar", "Set Password & Sign In")
+    } else {
+        match state.mode {
+            LoginMode::Login => tr(es, "Entrar", "Sign In"),
+            LoginMode::Lock => tr(es, "Desbloquear", "Unlock"),
+        }
     };
     sb.button(
         NODE_BTN_SIGN_IN,

@@ -27,6 +27,8 @@ pub(crate) mod mock_fs;
 #[cfg(test)]
 mod tests_agent_sessions;
 #[cfg(test)]
+mod tests_auth_signing;
+#[cfg(test)]
 mod tests_authority;
 #[cfg(test)]
 mod tests_core;
@@ -778,7 +780,15 @@ impl<F: BrokerFs> BrokerEngine<F> {
                 audit_seq,
             };
         };
-        let required_action = action_desc.required_action;
+        let base_required_action = action_desc.required_action;
+        let required_action = if req.service == "session"
+            && req.action == "set_password"
+            && self.is_shadow_uninitialized()
+        {
+            rustic_rbus::ActionMask::WRITE
+        } else {
+            base_required_action
+        };
 
         // Enforce ADR-0002 authority BEFORE idempotency replay or filesystem access, and
         // check idempotency replay BEFORE consuming an approved single-use ticket.

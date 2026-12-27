@@ -23,7 +23,10 @@
 
 use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering, fence};
 
-use rustic_kernel::{acpi::Dmar, memory::PAGE_SIZE};
+use rustic_kernel::{
+    acpi::{Dmar, Ivrs},
+    memory::PAGE_SIZE,
+};
 
 use super::memory::Memory;
 
@@ -718,13 +721,26 @@ pub(crate) fn initialize(memory: &mut Memory, dmar: &Dmar) -> IommuStatus {
     status()
 }
 
-/// Records the number of AMD-Vi `IVHD` units discovered in ACPI `IVRS`.
-pub(crate) fn record_ivrs_units(count: u64) {
-    IOMMU_IVRS_UNITS.store(count, Ordering::Release);
+/// Initializes AMD-Vi (IOMMUv2) hardware units from ACPI `IVRS` when Intel VT-d is not
+/// active, always recording the discovered IVHD unit count in telemetry.
+pub(crate) fn init_amd_vi(memory: &mut Memory, ivrs: &Ivrs) -> IommuStatus {
+    IOMMU_IVRS_UNITS.store(ivrs.ivhd_units.len() as u64, Ordering::Release);
+    if IOMMU_ENABLED.load(Ordering::Acquire) {
+        return status();
+    }
+    super::amd_vi::initialize(memory, ivrs)
+}
+
+/// Returns dedicated AMD-Vi status telemetry and its contiguous Device Table page count.
+pub(crate) fn amd_vi_status() -> (IommuStatus, u64) {
+    (super::amd_vi::status(), super::amd_vi::devtab_pages())
 }
 
 /// Returns current Intel VT-d & AMD-Vi IOMMU telemetry.
 pub(crate) fn status() -> IommuStatus {
+    if super::amd_vi::is_enabled() {
+        return super::amd_vi::status();
+    }
     IommuStatus {
         units: IOMMU_UNITS.load(Ordering::Acquire),
         active_units: IOMMU_ACTIVE_UNITS.load(Ordering::Acquire),
@@ -738,9 +754,11 @@ pub(crate) fn status() -> IommuStatus {
 }
 
 /// Maps `[phys_base, phys_base + pages * 4096)` identity-addressed (`R | W`) into
-/// the host Intel VT-d Second-Level Page Table (`DOMAIN_ID = 1`) and flushes IOTLB
-/// across all active DRHD units.
+/// the host IOMMU page table (`DOMAIN_ID = 1`) and flushes IOTLB across all active units.
 pub(crate) fn map_dma_range(memory: &mut Memory, phys_base: u64, pages: u64) -> Result<(), ()> {
+    if super::amd_vi::is_enabled() {
+        return super::amd_vi::map_dma_range(memory, phys_base, pages);
+    }
     if !IOMMU_ENABLED.load(Ordering::Acquire) || pages == 0 {
         return Ok(());
     }
@@ -775,6 +793,10 @@ pub(crate) fn map_dma_range(memory: &mut Memory, phys_base: u64, pages: u64) -> 
 /// (`DOMAIN_ID = 1`), reclaims empty intermediate tables, and flushes IOTLB across
 /// all active DRHD units.
 pub(crate) fn unmap_dma_range(memory: &mut Memory, phys_base: u64, pages: u64) {
+    if super::amd_vi::is_enabled() {
+        super::amd_vi::unmap_dma_range(memory, phys_base, pages);
+        return;
+    }
     if !IOMMU_ENABLED.load(Ordering::Acquire) || pages == 0 {
         return;
     }
@@ -799,6 +821,9 @@ pub(crate) fn bind_owner_device(
     device: u8,
     function: u8,
 ) -> Result<(), ()> {
+    if super::amd_vi::is_enabled() {
+        return super::amd_vi::bind_owner_device(memory, owner, bus, device, function);
+    }
     if !IOMMU_ENABLED.load(Ordering::Acquire) {
         return Ok(());
     }
@@ -853,6 +878,9 @@ pub(crate) fn map_owner_dma_range(
     phys_base: u64,
     pages: u64,
 ) -> Result<(), ()> {
+    if super::amd_vi::is_enabled() {
+        return super::amd_vi::map_owner_dma_range(memory, owner, phys_base, pages);
+    }
     if !IOMMU_ENABLED.load(Ordering::Acquire) || pages == 0 {
         return Ok(());
     }
@@ -906,6 +934,10 @@ pub(crate) fn map_owner_dma_range(
 /// VT-d SLPT, reclaiming empty intermediate tables and freeing `owner`'s SLPT root if
 /// no bound devices or mapped DMA pages remain.
 pub(crate) fn unmap_owner_dma_range(memory: &mut Memory, owner: u64, phys_base: u64, pages: u64) {
+    if super::amd_vi::is_enabled() {
+        super::amd_vi::unmap_owner_dma_range(memory, owner, phys_base, pages);
+        return;
+    }
     if !IOMMU_ENABLED.load(Ordering::Acquire) || pages == 0 {
         return;
     }
@@ -946,6 +978,10 @@ pub(crate) fn unbind_owner_device(
     device: u8,
     function: u8,
 ) {
+    if super::amd_vi::is_enabled() {
+        super::amd_vi::unbind_owner_device(memory, owner, bus, device, function);
+        return;
+    }
     if !IOMMU_ENABLED.load(Ordering::Acquire) {
         return;
     }
@@ -1008,6 +1044,10 @@ pub(crate) fn unbind_owner_device(
 /// defensively unbinding any remaining devices, freeing any remaining SLPT frames, and
 /// releasing `owner`'s private SLPT root frame with zero frame leaks.
 pub(crate) fn release_owner_domain(memory: &mut Memory, owner: u64) {
+    if super::amd_vi::is_enabled() {
+        super::amd_vi::release_owner_domain(memory, owner);
+        return;
+    }
     if !IOMMU_ENABLED.load(Ordering::Acquire) {
         return;
     }
@@ -1078,6 +1118,16 @@ pub(crate) fn assign_device_to_vm_domain(
     vm_domain_id: u64,
     ept_root_phys: u64,
 ) -> Result<(), ()> {
+    if super::amd_vi::is_enabled() {
+        return super::amd_vi::assign_device_to_vm_domain(
+            memory,
+            bus,
+            device,
+            function,
+            vm_domain_id,
+            ept_root_phys,
+        );
+    }
     if !IOMMU_ENABLED.load(Ordering::Acquire) || vm_domain_id <= DOMAIN_ID {
         return Err(());
     }
@@ -1125,6 +1175,10 @@ pub(crate) fn assign_device_to_vm_domain(
 /// Detaches a passthrough PCIe `(bus, device, function)` back to the host default-deny
 /// VT-d domain (`DOMAIN_ID = 1`), reclaiming the per-bus Context Table frame when unused.
 pub(crate) fn detach_device_to_host_domain(memory: &mut Memory, bus: u8, device: u8, function: u8) {
+    if super::amd_vi::is_enabled() {
+        super::amd_vi::detach_device_to_host_domain(memory, bus, device, function);
+        return;
+    }
     if !IOMMU_ENABLED.load(Ordering::Acquire) {
         return;
     }

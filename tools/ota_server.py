@@ -15,6 +15,7 @@ import ipaddress
 import mimetypes
 import os
 from pathlib import Path
+import secrets
 import socket
 import ssl
 import subprocess
@@ -29,8 +30,6 @@ sys.path.insert(0, str(ROOT / "tools"))
 import rustic_pkg_sdk  # noqa: E402
 from boot_support import vfs_runner  # noqa: E402
 
-# Deterministic 64-hex dev Ed25519 signing seed (override with --seed-hex for production).
-DEFAULT_SEED_HEX = "89" * 32
 DEFAULT_OTA_HOSTNAME = "ota.rustic.local"
 DEFAULT_OTA_PORT = 8443
 
@@ -41,6 +40,34 @@ def _validate_seed_hex(seed_hex: str) -> str:
         raise ValueError("seed_hex must be exactly 64 hexadecimal characters")
     int(cleaned, 16)
     return cleaned
+
+
+def _write_private_seed(path: Path, seed_hex: str) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        os.write(fd, f"{seed_hex}\n".encode("ascii"))
+    finally:
+        os.close(fd)
+    os.chmod(path, 0o600)
+    return path
+
+
+def _resolve_signing_seed(
+    seed_hex: str | None,
+    seed_file: Path | str | None,
+    out_dir: Path,
+) -> tuple[str, Path | None]:
+    if seed_hex is not None and seed_file is not None:
+        raise ValueError("specify either --seed-hex or --seed-file, not both")
+    if seed_file is not None:
+        raw = Path(seed_file).resolve().read_text(encoding="utf-8")
+        return _validate_seed_hex(raw), None
+    if seed_hex is not None:
+        return _validate_seed_hex(seed_hex), None
+    fresh = secrets.token_hex(32)
+    seed_path = _write_private_seed(out_dir / ".ota-signing.key", fresh)
+    return fresh, seed_path
 
 
 def _validate_version(version: str) -> str:
@@ -88,7 +115,8 @@ def build_ota_repo(
     version: str,
     *,
     name: str = "sys-update",
-    seed_hex: str = DEFAULT_SEED_HEX,
+    seed_hex: str | None = None,
+    seed_file: Path | str | None = None,
     kernel: Path | str | None = None,
     bins: Sequence[tuple[str, Path | str]] = (),
     extra_files: Sequence[tuple[str, Path | str]] = (),
@@ -98,10 +126,10 @@ def build_ota_repo(
     """Build an Ed25519-signed OTA `.rpkg`, verify it, and sign `index.sig`."""
     rustic_pkg_sdk.validate_app_name(name)
     ver = _validate_version(version)
-    seed = _validate_seed_hex(seed_hex)
 
     out_path = Path(out_dir).resolve()
     out_path.mkdir(parents=True, exist_ok=True)
+    seed, generated_seed_path = _resolve_signing_seed(seed_hex, seed_file, out_path)
     rpkg_path = out_path / f"{name}.rpkg"
     pubkey_path = out_path / "ota-trusted.pub"
     index_path = out_path / "index.sig"
@@ -204,6 +232,7 @@ def build_ota_repo(
         "rpkg_path": rpkg_path,
         "index_path": index_path,
         "pubkey_path": pubkey_path,
+        "seed_path": generated_seed_path,
         "catalog_path": out_path / "catalog.json",
         "name": name,
         "version": ver,
@@ -396,6 +425,7 @@ class OtaHttpsServer:
             or rel.startswith(".")
             or ".." in rel
             or rel.endswith(".key")
+            or rel.endswith(".seed")
         ):
             return None
         candidate = (self.repo_dir / rel).resolve()
@@ -534,8 +564,14 @@ def main(argv: list[str] | None = None) -> int:
     p_build.add_argument("--name", default="sys-update", help="Package name (default: sys-update)")
     p_build.add_argument(
         "--seed-hex",
-        default=DEFAULT_SEED_HEX,
-        help="64-hex Ed25519 signing seed (default: deterministic dev seed)",
+        default=None,
+        help="64-hex Ed25519 signing seed (omit to generate a fresh CSPRNG keypair)",
+    )
+    p_build.add_argument(
+        "--seed-file",
+        type=Path,
+        default=None,
+        help="Path to file containing 64-hex Ed25519 signing seed",
     )
     p_build.add_argument(
         "--kernel",
@@ -595,6 +631,7 @@ def main(argv: list[str] | None = None) -> int:
             args.version,
             name=args.name,
             seed_hex=args.seed_hex,
+            seed_file=args.seed_file,
             kernel=args.kernel,
             bins=bin_specs,
             extra_files=extra_specs,
@@ -605,6 +642,8 @@ def main(argv: list[str] | None = None) -> int:
         print(f"  rpkg   : {res['rpkg_path']} ({res['rpkg_info']['size_bytes']} B)")
         print(f"  index  : {res['index_path']}")
         print(f"  pubkey : {res['pubkey_path']}")
+        if res["seed_path"] is not None:
+            print(f"  seed   : {res['seed_path']} (generated ephemeral CSPRNG key, mode 0600)")
         print(f"  verify : {res['verify_output']}")
         return 0
 
