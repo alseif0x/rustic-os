@@ -2114,8 +2114,12 @@ def execute_desktop_mission(shell, qmp, ports, epoch_secs, fixture_app, bad_serv
     br_conf_diff = shell.run_command("mission diff ai-conflict", deadline)
     if "conflicts=1" not in br_conf_diff:
         raise RuntimeError(f"M19 mission diff missed live human conflict:\n{br_conf_diff}")
-    shell.run_command("mission submit ai-conflict", deadline)
-    br_conf_merge = shell.run_command("mission merge ai-conflict", deadline)
+    sub_conf = shell.run_command("mission submit ai-conflict", deadline)
+    conf_match = re.search(r"digest=([0-9a-f]{64})", sub_conf)
+    if "mission submitted" not in sub_conf or not conf_match:
+        raise RuntimeError(f"M19 mission submit ai-conflict sealing failed:\n{sub_conf}")
+    conf_digest = conf_match.group(1)
+    br_conf_merge = shell.run_command(f"mission merge ai-conflict {conf_digest}", deadline)
     if "conflict" not in br_conf_merge.lower():
         raise RuntimeError(f"M19 mission merge did not refuse conflicted mission:\n{br_conf_merge}")
 

@@ -13,9 +13,13 @@ use alloc::vec::Vec;
 use rustic_sdk::rbus::{CallRequest, RBusError, Value};
 
 use super::GuardBus;
-use super::model::{AuditVerifyStatus, format_stop_stage};
+use super::model::{ApprovalItem, AuditVerifyStatus, format_stop_stage};
 use super::state::GuardState;
 use super::trusted::PendingTrustedKind;
+
+/// Status message emitted whenever an approval attempt is blocked by a truncated payload (`P2 #4`).
+pub(super) const STATUS_APPROVAL_TRUNCATED: &str =
+    "Load full approval content before approving (payload truncated)";
 
 impl GuardState {
     // --- Agent Session Controls ---
@@ -600,18 +604,65 @@ impl GuardState {
 
     // --- Exact-Content Approval Actions ---
 
-    pub(super) fn approve_once(&mut self, id: u64, bus: &mut impl GuardBus) {
+    /// Hard safety gate (`P2 #4`): ensures `approval.show` has been loaded for `id` AND
+    /// strictly refuses to open the Trusted System Prompt while `ticket.truncated` is true.
+    fn ensure_approval_ready_to_approve(
+        &mut self,
+        id: u64,
+        bus: &mut impl GuardBus,
+    ) -> Option<ApprovalItem> {
+        let already_loaded = self
+            .selected_approval_detail
+            .as_ref()
+            .is_some_and(|t| t.id == id && t.detail_loaded);
+        if !already_loaded {
+            if self.selected_approval_id != Some(id) {
+                self.approval_content_scroll = 0;
+            }
+            self.selected_approval_id = Some(id);
+            if !self.load_approval_detail(id, bus) {
+                if self.items.iter().any(|t| t.id == id) {
+                    self.status_line = format!(
+                        "Failed to load approval details for ticket #{id}; approval blocked"
+                    );
+                } else {
+                    self.status_line = format!("Approval ticket #{id} not found");
+                }
+                return None;
+            }
+        }
         let Some(ticket) = self
             .selected_approval_detail
             .as_ref()
-            .filter(|t| t.id == id)
-            .or_else(|| self.items.iter().find(|t| t.id == id))
+            .filter(|t| t.id == id && t.detail_loaded)
             .cloned()
         else {
             self.status_line = format!("Approval ticket #{id} not found");
+            return None;
+        };
+        if ticket.truncated {
+            self.status_line = if ticket.reached_inspection_cap() {
+                format!(
+                    "{STATUS_APPROVAL_TRUNCATED} — exceeds 256 KiB cap ({} B total)",
+                    ticket.content_bytes
+                )
+            } else {
+                String::from(STATUS_APPROVAL_TRUNCATED)
+            };
+            return None;
+        }
+        Some(ticket)
+    }
+
+    pub(super) fn approve_once(&mut self, id: u64, bus: &mut impl GuardBus) {
+        let Some(ticket) = self.ensure_approval_ready_to_approve(id, bus) else {
             return;
         };
-        let short_code = self.short_code_for_ticket(id);
+        let short_code = if ticket.short_code.is_empty() {
+            self.short_code_for_ticket(id)
+        } else {
+            ticket.short_code.clone()
+        };
         let spec = self.build_approval_trusted_spec(&ticket, None);
         self.begin_trusted_prompt(
             spec,
@@ -657,21 +708,18 @@ impl GuardState {
     }
 
     pub(super) fn approve_for_mission(&mut self, id: u64, bus: &mut impl GuardBus) {
-        let Some(ticket) = self
-            .selected_approval_detail
-            .as_ref()
-            .filter(|t| t.id == id)
-            .or_else(|| self.items.iter().find(|t| t.id == id))
-            .cloned()
-        else {
-            self.status_line = format!("Approval ticket #{id} not found");
+        let Some(ticket) = self.ensure_approval_ready_to_approve(id, bus) else {
             return;
         };
         let Some(mid) = self.resolve_mission_for_approval(&ticket) else {
             self.status_line = format!("No active mission available for ticket #{id}");
             return;
         };
-        let short_code = ticket.short_code.clone();
+        let short_code = if ticket.short_code.is_empty() {
+            self.short_code_for_ticket(id)
+        } else {
+            ticket.short_code.clone()
+        };
         let spec = self.build_approval_trusted_spec(&ticket, Some(mid));
         self.begin_trusted_prompt(
             spec,
