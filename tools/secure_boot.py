@@ -408,6 +408,54 @@ def build_boot_manifest(
     return manifest
 
 
+def strip_efi_signatures(efi_path: Path, *, max_passes: int = 16) -> int:
+    """Strip all existing PE/COFF Authenticode signatures from `efi_path` using `sbattach --remove`.
+
+    Returns the number of signatures removed (0 if the binary was unsigned).
+    """
+    sbattach = _require_tool("sbattach")
+    target = Path(efi_path).resolve()
+    removed = 0
+    for _ in range(max_passes):
+        proc = subprocess.run(
+            [sbattach, "--remove", str(target)],
+            stdin=subprocess.DEVNULL,
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+        if proc.returncode == 0:
+            removed += 1
+            continue
+        combined = f"{proc.stdout}\n{proc.stderr}".lower()
+        if "no signature" in combined:
+            return removed
+        raise RuntimeError(
+            f"sbattach --remove failed on {target} (rc={proc.returncode}): {proc.stderr.strip()}"
+        )
+    raise RuntimeError(f"exceeded {max_passes} signature strip passes on {target}")
+
+
+def _atomic_write_bytes(dest: Path, data: bytes) -> None:
+    """Atomically replace `dest` via a sibling temporary file + fsync + `os.replace`."""
+    dest = Path(dest).resolve()
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{dest.name}.", suffix=".tmp", dir=str(dest.parent))
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_path, dest)
+    except Exception:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
 def seal_and_sign_esp(
     key_path: Path,
     cert_path: Path,
@@ -417,13 +465,16 @@ def seal_and_sign_esp(
     efi_rel_paths: tuple[str, ...] = ("EFI/BOOT/BOOTX64.EFI",),
     out_manifest: Path | None = None,
 ) -> dict:
-    """End-to-end Secure Boot ESP sealing pipeline:
+    """End-to-end atomic Secure Boot ESP sealing & re-sealing pipeline:
 
-    1. Seals `limine.conf` in-place by appending `#<blake2b-512>` to every `path:` and `module_path:`.
-    2. Computes the BLAKE2b-512 digest of the sealed `limine.conf`.
-    3. Enrolls that config digest directly into each Limine `BOOTX64.EFI` (`++CONFIG_B2SUM_SIGNATURE++`).
-    4. Authenticode-signs each enrolled `BOOTX64.EFI` with `sbsign` and verifies with `sbverify`.
-    5. Optionally emits a `rustic-boot-manifest-v2` JSON manifest.
+    1. Computes the sealed `limine.conf` (`#<blake2b-512>` on every `path:` and `module_path:`) in memory.
+    2. Stages every target `BOOTX64.EFI` inside a temporary directory: strips any prior Authenticode
+       signatures (`sbattach --remove`), enrolls the new `limine.conf` BLAKE2b-512 digest, signs with
+       `sbsign`, and verifies both `sbverify` and enrolled digest readback.
+    3. ONLY after 100% of binaries succeed verification, atomically replaces the ESP `BOOTX64.EFI`
+       file(s) and `limine.conf` via sibling temp files + `os.replace`. If any step fails (e.g., bad
+       key/cert), ZERO bytes on the ESP are modified.
+    4. Optionally emits a `rustic-boot-manifest-v2` JSON manifest.
     """
     esp_resolved = Path(esp_root).resolve()
     conf_path = (esp_resolved / conf_rel_path).resolve()
@@ -432,44 +483,58 @@ def seal_and_sign_esp(
 
     original_conf = conf_path.read_text(encoding="utf-8")
     sealed_conf, sealed_assets = seal_limine_config(original_conf, esp_resolved)
-    conf_path.write_text(sealed_conf, encoding="utf-8")
-    config_blake2b = blake2b512_file(conf_path)
+    sealed_conf_bytes = sealed_conf.encode("utf-8")
+    config_blake2b = blake2b512_bytes(sealed_conf_bytes)
 
-    # Keep any secondary copy of limine.conf (e.g. boot/limine/limine.conf) bit-identical if present.
     secondary_conf = esp_resolved / "boot/limine/limine.conf"
-    if secondary_conf.is_file() and secondary_conf.resolve() != conf_path:
-        secondary_conf.write_text(sealed_conf, encoding="utf-8")
+    has_secondary_conf = secondary_conf.is_file() and secondary_conf.resolve() != conf_path
 
-    signed_efis = []
-    manifest_files: list[Path] = [conf_path]
-    for uri in sorted(sealed_assets):
-        rel = uri[len("boot():/") :].lstrip("/")
-        manifest_files.append((esp_resolved / rel).resolve())
-
+    # Stage & verify EVERY EFI binary completely inside a temporary directory before touching the ESP.
+    staged_efis: list[tuple[str, Path, bytes, int]] = []
     with tempfile.TemporaryDirectory(prefix="rustic-sb-enroll-") as tmp:
         tmp_dir = Path(tmp)
         for idx, rel_efi in enumerate(efi_rel_paths):
             efi_path = (esp_resolved / rel_efi).resolve()
             if not efi_path.is_relative_to(esp_resolved) or not efi_path.is_file():
                 raise FileNotFoundError(f"EFI binary missing inside ESP: {efi_path}")
+            work_efi = tmp_dir / f"work-{idx}.efi"
             enrolled_tmp = tmp_dir / f"enrolled-{idx}.efi"
             signed_tmp = tmp_dir / f"signed-{idx}.efi"
-            enroll_limine_config(efi_path, enrolled_tmp, config_blake2b)
-            sign_res = sign_efi(key_path, cert_path, enrolled_tmp, signed_tmp)
-            shutil.copyfile(signed_tmp, efi_path)
-            if read_enrolled_config_hash(efi_path) != config_blake2b:
+            shutil.copyfile(efi_path, work_efi)
+            stripped_count = strip_efi_signatures(work_efi)
+            enroll_limine_config(work_efi, enrolled_tmp, config_blake2b)
+            sign_efi(key_path, cert_path, enrolled_tmp, signed_tmp)
+            if read_enrolled_config_hash(signed_tmp) != config_blake2b:
                 raise RuntimeError(f"enrolled config digest lost after sbsign on {efi_path}")
-            if not verify_efi(cert_path, efi_path):
-                raise RuntimeError(f"sbverify failed on installed signed {efi_path}")
-            signed_efis.append(
-                {
-                    "path": rel_efi,
-                    "signed_sha256": sha256_file(efi_path),
-                    "enrolled_config_blake2b": config_blake2b,
-                    "verified": sign_res["verified"],
-                }
-            )
-            manifest_files.append(efi_path)
+            if not verify_efi(cert_path, signed_tmp):
+                raise RuntimeError(f"sbverify failed on staged signed {efi_path}")
+            staged_efis.append((rel_efi, efi_path, signed_tmp.read_bytes(), stripped_count))
+
+    # All EFI binaries are stripped, enrolled, signed, and verified. Now atomically commit to the ESP.
+    signed_efis = []
+    manifest_files: list[Path] = [conf_path]
+    for uri in sorted(sealed_assets):
+        rel = uri[len("boot():/") :].lstrip("/")
+        manifest_files.append((esp_resolved / rel).resolve())
+
+    _atomic_write_bytes(conf_path, sealed_conf_bytes)
+    if has_secondary_conf:
+        _atomic_write_bytes(secondary_conf, sealed_conf_bytes)
+
+    for rel_efi, efi_path, signed_bytes, stripped_count in staged_efis:
+        _atomic_write_bytes(efi_path, signed_bytes)
+        if not verify_efi(cert_path, efi_path):
+            raise RuntimeError(f"sbverify failed on installed signed {efi_path}")
+        signed_efis.append(
+            {
+                "path": rel_efi,
+                "signed_sha256": sha256_file(efi_path),
+                "enrolled_config_blake2b": config_blake2b,
+                "previous_signatures_stripped": stripped_count,
+                "verified": True,
+            }
+        )
+        manifest_files.append(efi_path)
 
     res: dict = {
         "schema": "rustic-secure-boot-esp-v1",
@@ -651,7 +716,9 @@ def verify_ovmf_secure_boot_chain(
     if b"RUSTIC START" not in kernel_bytes:
         raise ValueError(f"kernel image {kernel_elf} does not contain expected `RUSTIC START` marker")
     tampered_kernel_bytes = kernel_bytes.replace(b"RUSTIC START", b"TAMPER START", 1)
+    updated_kernel_bytes = kernel_bytes.replace(b"RUSTIC START", b"RUSTIC V2UPD", 1)
     assert tampered_kernel_bytes != kernel_bytes
+    assert updated_kernel_bytes != kernel_bytes
 
     with tempfile.TemporaryDirectory(prefix="rustic-sb-e2e-") as tmp:
         root = Path(tmp)
@@ -733,24 +800,66 @@ def verify_ovmf_secure_boot_chain(
             and ("PANIC:" in out_tamper_conf or "mismatch" in out_tamper_conf.lower() or "checksum" in out_tamper_conf.lower())
         )
 
+        # Case 5: Re-seal already-sealed ESP after a real kernel update (`RUSTIC V2UPD`) MUST succeed & boot!
+        esp_resealed = root / "esp-resealed"
+        shutil.copytree(esp_signed, esp_resealed)
+        (esp_resealed / "kernel.elf").write_bytes(updated_kernel_bytes)
+        reseal_info = seal_and_sign_esp(signing_key, cert_path, esp_resealed)
+        img_resealed = root / "resealed.img"
+        _build_fat32_esp_image(esp_resealed, img_resealed)
+        out_resealed = _boot_ovmf_secure_boot(
+            img_resealed,
+            ovmf_code,
+            ovmf_vars,
+            stop_markers=("RUSTIC V2UPD", "RUSTIC START", "PANIC:", "Access Denied"),
+            timeout_s=timeout_s,
+        )
+        resealed_kernel_boots = (
+            "RUSTIC V2UPD" in out_resealed
+            and reseal_info["config_blake2b"] != seal_info["config_blake2b"]
+            and reseal_info["signed_efis"][0]["previous_signatures_stripped"] == 1
+        )
+
+        # Case 6: Failed re-seal (wrong/missing key) MUST leave ESP untouched and still bootable!
+        before_conf_bytes = (esp_resealed / "limine.conf").read_bytes()
+        before_efi_bytes = (esp_resealed / "EFI/BOOT/BOOTX64.EFI").read_bytes()
+        (esp_resealed / "kernel.elf").write_bytes(kernel_bytes)
+        failed_reseal_raised = False
+        try:
+            seal_and_sign_esp(root / "nonexistent.key", cert_path, esp_resealed)
+        except Exception:
+            failed_reseal_raised = True
+        failed_reseal_preserved_esp = (
+            failed_reseal_raised
+            and (esp_resealed / "limine.conf").read_bytes() == before_conf_bytes
+            and (esp_resealed / "EFI/BOOT/BOOTX64.EFI").read_bytes() == before_efi_bytes
+            and verify_efi(cert_path, esp_resealed / "EFI/BOOT/BOOTX64.EFI")
+        )
+
     all_ok = (
         unsigned_rejected
         and signed_booted
         and tampered_kernel_rejected
         and tampered_config_rejected
+        and resealed_kernel_boots
+        and failed_reseal_preserved_esp
     )
     return {
         "ok": all_ok,
         "config_blake2b": seal_info["config_blake2b"],
+        "resealed_config_blake2b": reseal_info["config_blake2b"],
         "unsigned_efi_rejected": unsigned_rejected,
         "signed_authentic_kernel_boots": signed_booted,
         "tampered_kernel_rejected": tampered_kernel_rejected,
         "tampered_config_rejected": tampered_config_rejected,
+        "resealed_kernel_boots": resealed_kernel_boots,
+        "failed_reseal_preserved_esp": failed_reseal_preserved_esp,
         "serial_excerpts": {
             "unsigned": out_unsigned[:400],
             "signed": out_signed[:400],
             "tampered_kernel": out_tamper_kernel[:400],
             "tampered_config": out_tamper_conf[:400],
+            "resealed": out_resealed[:400],
         },
     }
 

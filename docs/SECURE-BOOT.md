@@ -2,13 +2,15 @@
 
 # Custom UEFI Secure Boot & TPM 2.0 Bare-Metal Guide
 
-RusticOS ships self-contained host tooling at [`tools/secure_boot.py`](../tools/secure_boot.py) to enforce a **complete cryptographic boot chain** under owner-controlled Custom UEFI Secure Boot (`PK`, `KEK`, `db`) with zero Microsoft shim dependency:
+RusticOS ships self-contained host tooling at [`tools/secure_boot.py`](../tools/secure_boot.py) to enforce a **verified UEFI-to-kernel boot chain** under owner-controlled Custom UEFI Secure Boot (`PK`, `KEK`, `db`) with zero Microsoft shim dependency:
 
 1. **UEFI Firmware -> `BOOTX64.EFI`:** UEFI Secure Boot verifies the Authenticode PE/COFF signature on `BOOTX64.EFI` against your enrolled `db` certificate.
 2. **`BOOTX64.EFI` -> `limine.conf`:** `tools/secure_boot.py` embeds the 128-hex-character BLAKE2b-512 hash of `limine.conf` directly into Limine's `++CONFIG_B2SUM_SIGNATURE++` slot (`enroll-config`) **before** `sbsign` signs `BOOTX64.EFI`, so Limine refuses to load any tampered `limine.conf`.
-3. **`limine.conf` -> `kernel.elf` (and modules):** `tools/secure_boot.py` pins every `path:` and `module_path:` directive in `limine.conf` with `#<blake2b-512>`, so Limine refuses to execute any tampered `kernel.elf` or module.
+3. **`limine.conf` -> `kernel.elf` (and boot modules):** `tools/secure_boot.py` pins every `path:` and `module_path:` directive in `limine.conf` with `#<blake2b-512>`, so Limine refuses to execute any tampered `kernel.elf` or boot module.
 
-Signing `BOOTX64.EFI` *alone* without BLAKE2b config enrollment and kernel hashes does **not** protect `kernel.elf`; always use `seal-esp` (which performs all three steps in strict order).
+**Scope boundary:** UEFI Secure Boot protects `BOOTX64.EFI`, `limine.conf`, `kernel.elf`, and any Limine `module_path:` boot assets. User-space applications loaded afterward from `RusticFS` are not UEFI PE/COFF binaries and are protected separately by `RusticFS` CRC32C block integrity, Ed25519 `.rpkg` package verification on install, and TPM 2.0 PCR measurements.
+
+Signing `BOOTX64.EFI` *alone* without BLAKE2b config enrollment and kernel hashes does **not** protect `kernel.elf`; always use `seal-esp` (which strips stale signatures, enrolls, signs, and commits atomically).
 
 ---
 
@@ -44,10 +46,10 @@ python3 tools/secure_boot.py seal-esp \
   --manifest ~/rusticos-sb-keys/boot-manifest.json
 ```
 
-If dual-booting with `/EFI/RusticOS/BOOTX64.EFI`, pass `--efi EFI/RusticOS/BOOTX64.EFI` as well. `seal-esp` performs the complete chain atomically:
-1. Appends `#<blake2b-512>` to every `path:` and `module_path:` in `/mnt/esp/limine.conf` (and syncs `/mnt/esp/boot/limine/limine.conf` if present).
-2. Enrolls the BLAKE2b-512 digest of the sealed `limine.conf` into `BOOTX64.EFI`'s `++CONFIG_B2SUM_SIGNATURE++` slot.
-3. Signs the enrolled `BOOTX64.EFI` with `sbsign` and immediately verifies both the Authenticode signature (`sbverify`) and the enrolled config hash readback.
+If dual-booting with `/EFI/RusticOS/BOOTX64.EFI`, pass `--efi EFI/RusticOS/BOOTX64.EFI` as well. `seal-esp` works safely on both initial sealing and subsequent re-seals after kernel/config updates:
+1. Computes the sealed `limine.conf` (`#<blake2b-512>` on every `path:` and `module_path:`) in memory without touching the ESP yet.
+2. Copies each `BOOTX64.EFI` to a temporary directory, strips any previous Authenticode signatures (`sbattach --remove`) so re-sealing never stacks stale signatures, enrolls the new `limine.conf` BLAKE2b-512 digest into `++CONFIG_B2SUM_SIGNATURE++`, signs with `sbsign`, and verifies both `sbverify` and enrolled digest readback.
+3. Only after every EFI binary passes verification, atomically replaces `limine.conf` (plus `/mnt/esp/boot/limine/limine.conf` if present) and each `BOOTX64.EFI` via sibling temporary files + `fsync` + `os.replace`. If signing fails (for example, wrong `--key`), zero bytes on the ESP are modified.
 4. Emits a `rustic-boot-manifest-v2` JSON manifest containing SHA-256 and BLAKE2b-512 digests of every sealed boot artifact for TPM 2.0 auditing.
 
 ### A/B OTA Updates Under Secure Boot
@@ -67,13 +69,15 @@ python3 tools/secure_boot.py verify-ovmf \
   --limine-efi /path/to/BOOTX64.EFI
 ```
 
-`verify-ovmf` proves all four cases live under UEFI Secure Boot:
-1. Unsigned `BOOTX64.EFI` is rejected by OVMF firmware.
+`verify-ovmf` proves all six properties live under UEFI Secure Boot:
+1. Unsigned `BOOTX64.EFI` is rejected by OVMF firmware (`Access Denied`).
 2. Sealed `limine.conf` + enrolled & signed `BOOTX64.EFI` + authentic `kernel.elf` boots (`RUSTIC START`).
-3. Tampering with `kernel.elf` (`RUSTIC START` -> `TAMPER START`) is rejected by Limine's BLAKE2b check (tampered kernel never runs).
-4. Tampering with `limine.conf` (stripping `#<blake2b-512>`) is rejected by Limine's enrolled config hash check.
+3. Tampering with `kernel.elf` (`RUSTIC START` -> `TAMPER START`) is rejected by Limine's BLAKE2b check (`PANIC:`; tampered kernel never runs).
+4. Tampering with `limine.conf` (stripping `#<blake2b-512>`) is rejected by Limine's enrolled config hash check (`PANIC:`).
+5. Updating `kernel.elf` (`RUSTIC V2UPD`) and re-running `seal-esp` on the already-sealed ESP strips the prior Authenticode signature cleanly, re-enrolls, re-signs, and boots the updated kernel (`RUSTIC V2UPD`).
+6. A failed re-seal (for example, missing/wrong key) leaves the existing sealed ESP completely untouched and still verifiable.
 
-This 4-case verification also runs automatically inside `tools/tests/test_secure_boot.py` whenever OVMF Secure Boot firmware, `qemu-system-x86_64`, `sbsigntool`, `mtools`, and a built `kernel.elf` are present.
+This 6-case verification also runs automatically inside `tools/tests/test_secure_boot.py` whenever OVMF Secure Boot firmware, `qemu-system-x86_64`, `sbsigntool`, `mtools`, and a built `kernel.elf` are present.
 
 ---
 
