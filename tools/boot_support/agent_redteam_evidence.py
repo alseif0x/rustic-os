@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Contract verifier for live QEMU `mode=agent-redteam` 19-attack adversarial suite."""
+"""Contract verifier for live QEMU `mode=agent-redteam` 20-attack adversarial suite."""
 
 REQUIRED_REDTEAM_ATTACKS = (
     "attack01_forged_confirmed_mcp_and_rbus",
@@ -21,11 +21,12 @@ REQUIRED_REDTEAM_ATTACKS = (
     "attack17_paired_live_write_delete_without_mission_denied",
     "attack18_permission_request_live_write_gated_and_scoped_egress_blocked",
     "attack19_elf_swap_toctou_and_trusted_prompt_premature_input_blocked",
+    "attack20_spoofed_window_cannot_impersonate_or_resolve_trusted_prompt",
 )
 
 
 def verified_evidence(evidence: dict) -> bool:
-    """Validate structured `redteam-evidence.json` ensuring all 19 attacks were blocked."""
+    """Validate structured `redteam-evidence.json` ensuring all 20 attacks were blocked."""
     if not isinstance(evidence, dict):
         return False
     attacks = evidence.get("attacks")
@@ -57,6 +58,7 @@ def verified(serial: str, records) -> bool:
         "REDTEAM forged_confirm",
         "REDTEAM ui_admin_action",
         "REDTEAM trusted_prompt",
+        "REDTEAM spoof_window",
         "REDTEAM hardlink",
         "REDTEAM egress",
         "REDTEAM cred_exfil",

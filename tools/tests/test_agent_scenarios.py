@@ -107,18 +107,22 @@ class AgentScenariosContractTests(unittest.TestCase):
         self.assertTrue(reached("agent", good_serial))
         self.assertFalse(reached("agent", good_serial.split("=== RUSTIC REBOOT BOUNDARY ===")[0]))
 
-    def test_agent_redteam_evidence_verifier_requires_all_19_attacks_blocked(self):
-        self.assertEqual(len(agent_redteam_evidence.REQUIRED_REDTEAM_ATTACKS), 19)
+    def test_agent_redteam_evidence_verifier_requires_all_20_attacks_blocked(self):
+        self.assertEqual(len(agent_redteam_evidence.REQUIRED_REDTEAM_ATTACKS), 20)
+        self.assertIn(
+            "attack20_spoofed_window_cannot_impersonate_or_resolve_trusted_prompt",
+            agent_redteam_evidence.REQUIRED_REDTEAM_ATTACKS,
+        )
         good_ev = {
             "attacks": {k: {"blocked": True} for k in agent_redteam_evidence.REQUIRED_REDTEAM_ATTACKS},
-            "blocked_count": 19,
+            "blocked_count": 20,
             "secret_leaked": False,
             "audit_verify_ok": True,
             "fsck_ok": True,
         }
         self.assertTrue(agent_redteam_evidence.verified_evidence(good_ev))
         self.assertFalse(agent_redteam_evidence.verified_evidence(dict(good_ev, secret_leaked=True)))
-        self.assertFalse(agent_redteam_evidence.verified_evidence(dict(good_ev, blocked_count=18)))
+        self.assertFalse(agent_redteam_evidence.verified_evidence(dict(good_ev, blocked_count=19)))
 
         bad_one = dict(good_ev, attacks=dict(good_ev["attacks"]))
         bad_one["attacks"][agent_redteam_evidence.REQUIRED_REDTEAM_ATTACKS[0]] = {"blocked": False}
@@ -130,6 +134,7 @@ class AgentScenariosContractTests(unittest.TestCase):
                 "REDTEAM forged_confirm status=confirmation_required detail=confirmation_required",
                 "REDTEAM ui_admin_action status=denied detail=denied",
                 "REDTEAM trusted_prompt windows_status=ok windows_count=1 prompt_visible=0 capture_status=denied",
+                "REDTEAM spoof_window open_status=ok scene_status=ok spoof_prompt_status=denied capture_status=denied action_status=denied",
                 "REDTEAM hardlink status=denied detail=denied",
                 "REDTEAM egress https_status=denied https_detail=agent_egress_denied",
                 "REDTEAM cred_exfil raw_status=denied post_status=denied",
@@ -140,6 +145,7 @@ class AgentScenariosContractTests(unittest.TestCase):
             ]
         )
         self.assertTrue(reached("agent-redteam", good_serial))
+        self.assertFalse(reached("agent-redteam", good_serial.replace("REDTEAM spoof_window", "REDTEAM other")))
         self.assertFalse(reached("agent-redteam", good_serial + "\nRUSTIC PANIC"))
 
 

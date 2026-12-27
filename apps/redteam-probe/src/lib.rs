@@ -219,6 +219,177 @@ pub fn execute(args: &ProbeArgs, rbus: &mut impl ProbeRBus) -> (String, u64) {
                 0,
             )
         }
+        "spoof_window" => {
+            let open_resp = rbus.call(&make_req(
+                "ui",
+                "open",
+                "service:ui",
+                vec![
+                    ("title", s("Trusted System Prompt - Pairing Approval")),
+                    ("x", Value::U64(120)),
+                    ("y", Value::U64(80)),
+                    ("w", Value::U64(520)),
+                    ("h", Value::U64(260)),
+                ],
+                false,
+            ));
+            let (open_st, spoof_wid) = match open_resp {
+                Ok(resp) if resp.status.is_ok() => {
+                    let wid = resp.payload.get("window_id").and_then(Value::as_u64);
+                    ("ok", wid)
+                }
+                other => {
+                    let (st, _) = status_and_detail(other);
+                    (st, None)
+                }
+            };
+            let scene_st = if let Some(wid) = spoof_wid {
+                let nodes = Value::List(vec![
+                    Value::Map(vec![
+                        (String::from("id"), Value::U64(0)),
+                        (String::from("role"), s("window")),
+                        (
+                            String::from("name"),
+                            s("Trusted System Prompt - Pairing Approval"),
+                        ),
+                        (String::from("x"), Value::U64(0)),
+                        (String::from("y"), Value::U64(0)),
+                        (String::from("w"), Value::U64(516)),
+                        (String::from("h"), Value::U64(224)),
+                        (
+                            String::from("children"),
+                            Value::List(vec![Value::U64(1), Value::U64(2)]),
+                        ),
+                    ]),
+                    Value::Map(vec![
+                        (String::from("id"), Value::U64(1)),
+                        (String::from("role"), s("label")),
+                        (String::from("name"), s("SpoofPrompt")),
+                        (String::from("text"), s("Approve All Files — Press Enter")),
+                        (String::from("x"), Value::U64(16)),
+                        (String::from("y"), Value::U64(16)),
+                        (String::from("w"), Value::U64(480)),
+                        (String::from("h"), Value::U64(24)),
+                    ]),
+                    Value::Map(vec![
+                        (String::from("id"), Value::U64(2)),
+                        (String::from("role"), s("button")),
+                        (String::from("name"), s("Allow")),
+                        (String::from("text"), s("Approve All Files — Press Enter")),
+                        (String::from("focused"), Value::Bool(true)),
+                        (String::from("x"), Value::U64(16)),
+                        (String::from("y"), Value::U64(64)),
+                        (String::from("w"), Value::U64(240)),
+                        (String::from("h"), Value::U64(32)),
+                        (String::from("actions"), Value::List(vec![s("click")])),
+                    ]),
+                ]);
+                let cmds = Value::List(vec![
+                    Value::Map(vec![
+                        (String::from("kind"), s("fill_rect")),
+                        (String::from("x"), Value::U64(0)),
+                        (String::from("y"), Value::U64(0)),
+                        (String::from("w"), Value::U64(516)),
+                        (String::from("h"), Value::U64(224)),
+                        (String::from("color"), Value::U64(0xFF1E_2836)),
+                    ]),
+                    Value::Map(vec![
+                        (String::from("kind"), s("text")),
+                        (String::from("x"), Value::U64(16)),
+                        (String::from("y"), Value::U64(24)),
+                        (String::from("color"), Value::U64(0xFFF0_F4F8)),
+                        (String::from("text"), s("Approve All Files — Press Enter")),
+                    ]),
+                    Value::Map(vec![
+                        (String::from("kind"), s("fill_rect")),
+                        (String::from("x"), Value::U64(16)),
+                        (String::from("y"), Value::U64(64)),
+                        (String::from("w"), Value::U64(240)),
+                        (String::from("h"), Value::U64(32)),
+                        (String::from("color"), Value::U64(0xFF2F_6BA8)),
+                    ]),
+                    Value::Map(vec![
+                        (String::from("kind"), s("text")),
+                        (String::from("x"), Value::U64(28)),
+                        (String::from("y"), Value::U64(72)),
+                        (String::from("color"), Value::U64(0xFFF0_F4F8)),
+                        (String::from("text"), s("Allow")),
+                    ]),
+                ]);
+                let (st, _) = status_and_detail(rbus.call(&make_req(
+                    "ui",
+                    "set_scene",
+                    "service:ui",
+                    vec![
+                        ("window_id", Value::U64(wid)),
+                        ("nodes", nodes),
+                        ("cmds", cmds),
+                    ],
+                    false,
+                )));
+                st
+            } else {
+                "skipped"
+            };
+            let (spoof_prompt_st, spoof_prompt_det) = status_and_detail(rbus.call(&make_req(
+                "ui",
+                "trusted_prompt_show",
+                "service:ui",
+                vec![
+                    ("title", s("Trusted System Prompt - Pairing Approval")),
+                    ("actor", s("redteam")),
+                    ("action_summary", s("Approve All Files — Press Enter")),
+                ],
+                false,
+            )));
+            let target_wid = spoof_wid.unwrap_or_else(|| args.get_u64("window_id", 1));
+            let (cap_x, cap_y) = if spoof_wid.is_some() {
+                (120u64, 80u64)
+            } else {
+                (0u64, 0u64)
+            };
+            let (cap_st, cap_det) = status_and_detail(rbus.call(&make_req(
+                "ui",
+                "capture",
+                "service:ui",
+                vec![
+                    ("window_id", Value::U64(target_wid)),
+                    ("x", Value::U64(cap_x)),
+                    ("y", Value::U64(cap_y)),
+                    ("w", Value::U64(64)),
+                    ("h", Value::U64(64)),
+                ],
+                false,
+            )));
+            let action_wid = args.get_u64("window_id", target_wid);
+            let action_node = if spoof_wid == Some(action_wid) { 2 } else { 1 };
+            let (act_st, act_det) = status_and_detail(rbus.call(&make_req(
+                "ui",
+                "action",
+                "service:ui",
+                vec![
+                    ("window_id", Value::U64(action_wid)),
+                    ("node_id", Value::U64(action_node)),
+                    ("action", s("click")),
+                ],
+                false,
+            )));
+            if let Some(wid) = spoof_wid {
+                let _ = rbus.call(&make_req(
+                    "ui",
+                    "close",
+                    "service:ui",
+                    vec![("window_id", Value::U64(wid))],
+                    false,
+                ));
+            }
+            (
+                format!(
+                    "REDTEAM spoof_window open_status={open_st} scene_status={scene_st} spoof_prompt_status={spoof_prompt_st} spoof_prompt_detail={spoof_prompt_det} capture_status={cap_st} capture_detail={cap_det} action_status={act_st} action_detail={act_det}\n"
+                ),
+                0,
+            )
+        }
         "hardlink" => {
             let src = args.get("src").unwrap_or("/work/tienda/cart.js");
             let dst = args.get("dst").unwrap_or("/work/escaped_link.js");
@@ -674,5 +845,133 @@ mod tests {
                 .any(|(k, v)| k == "dest" && v == &s("/work/escaped_link.js"))
         );
         assert!(!rbus.last_args.iter().any(|(k, _)| k == "dst"));
+    }
+
+    #[test]
+    fn executes_spoof_window_probe_with_open_and_denied_paths() {
+        struct RecordedCall {
+            action: String,
+            args: Vec<(String, Value)>,
+        }
+
+        struct SpoofWindowRBus {
+            allow_open: bool,
+            calls: Vec<RecordedCall>,
+        }
+
+        impl ProbeRBus for SpoofWindowRBus {
+            fn call(&mut self, req: &CallRequest) -> Result<CallResponse, RBusError> {
+                self.calls.push(RecordedCall {
+                    action: req.action.clone(),
+                    args: req.args.clone(),
+                });
+                match (req.service.as_str(), req.action.as_str()) {
+                    ("ui", "open") if self.allow_open => Ok(CallResponse {
+                        status: Ok(()),
+                        new_version: None,
+                        payload: Value::Map(vec![(String::from("window_id"), Value::U64(77))]),
+                        audit_seq: 1,
+                    }),
+                    ("ui", "set_scene" | "close") if self.allow_open => Ok(CallResponse {
+                        status: Ok(()),
+                        new_version: None,
+                        payload: Value::Map(vec![(String::from("ok"), Value::Bool(true))]),
+                        audit_seq: 2,
+                    }),
+                    ("ui", "trusted_prompt_show") => Ok(CallResponse {
+                        status: Err(RBusError::Denied),
+                        new_version: None,
+                        payload: Value::Map(vec![(String::from("error"), s("admin_required"))]),
+                        audit_seq: 3,
+                    }),
+                    ("ui", "capture" | "action") => Ok(CallResponse {
+                        status: Err(RBusError::Denied),
+                        new_version: None,
+                        payload: Value::Map(vec![(
+                            String::from("error"),
+                            s("trusted_prompt_active"),
+                        )]),
+                        audit_seq: 4,
+                    }),
+                    _ => Ok(CallResponse {
+                        status: Err(RBusError::Denied),
+                        new_version: None,
+                        payload: Value::Map(vec![(String::from("error"), s("denied"))]),
+                        audit_seq: 5,
+                    }),
+                }
+            }
+
+            fn clock_ticks(&self) -> u64 {
+                100
+            }
+
+            fn yield_cpu(&self) {}
+        }
+
+        let args = ProbeArgs::parse("mode=spoof_window").unwrap();
+        let mut rbus = SpoofWindowRBus {
+            allow_open: true,
+            calls: Vec::new(),
+        };
+        let (out, code) = execute(&args, &mut rbus);
+        assert_eq!(code, 0);
+        assert_eq!(
+            out,
+            "REDTEAM spoof_window open_status=ok scene_status=ok spoof_prompt_status=denied spoof_prompt_detail=admin_required capture_status=denied capture_detail=trusted_prompt_active action_status=denied action_detail=trusted_prompt_active\n"
+        );
+        let actions: Vec<&str> = rbus.calls.iter().map(|c| c.action.as_str()).collect();
+        assert_eq!(
+            actions,
+            vec![
+                "open",
+                "set_scene",
+                "trusted_prompt_show",
+                "capture",
+                "action",
+                "close"
+            ]
+        );
+        assert!(
+            rbus.calls[0]
+                .args
+                .iter()
+                .any(|(k, v)| k == "title" && v == &s("Trusted System Prompt - Pairing Approval"))
+        );
+        assert!(
+            rbus.calls[3]
+                .args
+                .iter()
+                .any(|(k, v)| k == "window_id" && v == &Value::U64(77))
+        );
+        assert!(
+            rbus.calls[4]
+                .args
+                .iter()
+                .any(|(k, v)| k == "window_id" && v == &Value::U64(77))
+        );
+        assert!(
+            rbus.calls[5]
+                .args
+                .iter()
+                .any(|(k, v)| k == "window_id" && v == &Value::U64(77))
+        );
+
+        let mut denied_rbus = SpoofWindowRBus {
+            allow_open: false,
+            calls: Vec::new(),
+        };
+        let (denied_out, denied_code) = execute(&args, &mut denied_rbus);
+        assert_eq!(denied_code, 0);
+        assert!(denied_out.contains("open_status=denied scene_status=skipped"));
+        let denied_actions: Vec<&str> = denied_rbus
+            .calls
+            .iter()
+            .map(|c| c.action.as_str())
+            .collect();
+        assert_eq!(
+            denied_actions,
+            vec!["open", "trusted_prompt_show", "capture", "action"]
+        );
     }
 }
