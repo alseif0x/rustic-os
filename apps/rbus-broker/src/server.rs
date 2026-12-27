@@ -10,6 +10,9 @@ use rustic_rbus::{
 
 use crate::engine::{BrokerEngine, BrokerFs, CallerContext, MAX_AUDIT_TAIL_LIMIT};
 
+/// Maximum simultaneous IPC clients served by `rbus-broker` (aligned with kernel `WAIT_SET`).
+pub const MAX_CLIENTS: usize = rustic_sdk::abi::runtime::MAX_WAIT_HANDLES;
+
 fn vmo_range(vmo_len: usize, offset: u64, len: u64) -> Result<Range<usize>, RBusError> {
     let start = usize::try_from(offset).map_err(|_| RBusError::Invalid)?;
     let count = usize::try_from(len).map_err(|_| RBusError::Invalid)?;
@@ -202,7 +205,7 @@ mod guest {
         vmo::{Vmo, VmoMapping},
     };
 
-    const MAX_CLIENTS: usize = rt_abi::MAX_WAIT_HANDLES;
+    use super::MAX_CLIENTS;
     const POLL_TIMEOUT_TICKS: u64 = 50;
     const SEND_TIMEOUT_TICKS: u64 = 200;
 
@@ -1265,5 +1268,11 @@ mod tests {
             assert_eq!(resp.status, expected, "now={now} claimed={claimed}");
             assert_eq!(engine.audit_log().entries().last().unwrap().tick, now);
         }
+    }
+
+    #[test]
+    fn broker_client_capacity_supports_32_wait_handles() {
+        assert_eq!(MAX_CLIENTS, 32);
+        assert_eq!(rustic_sdk::abi::runtime::MAX_WAIT_HANDLES, 32);
     }
 }

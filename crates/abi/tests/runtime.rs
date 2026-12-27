@@ -36,6 +36,7 @@ fn control_shapes_reject_unknown_operations_and_reserved_words() {
         }
         assert_eq!(decode(&encode(w)), Ok(w));
     }
+    assert_eq!(MAX_WAIT_HANDLES, 32);
     assert_eq!(SUPERVISOR, 0);
     assert_eq!(SHELL, 1);
     assert_eq!(VIRTIO_BLK_DRV, 2);

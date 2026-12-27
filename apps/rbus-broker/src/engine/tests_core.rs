@@ -96,10 +96,14 @@ fn default_schema_exposes_all_first_party_services_and_actions() {
 
     let audit = reg.describe("audit").unwrap();
     let audit_actions: Vec<&str> = audit.actions.iter().map(|a| a.name.as_str()).collect();
-    assert_eq!(audit_actions, vec!["tail", "grants", "revoke_pid"]);
+    assert_eq!(
+        audit_actions,
+        vec!["tail", "grants", "revoke_pid", "verify"]
+    );
     assert_eq!(audit.actions[0].required_action, ActionMask::AUDIT_READ);
     assert_eq!(audit.actions[1].required_action, ActionMask::ADMIN);
     assert_eq!(audit.actions[2].required_action, ActionMask::ADMIN);
+    assert_eq!(audit.actions[3].required_action, ActionMask::AUDIT_READ);
 
     let pkg = reg.describe("pkg").unwrap();
     let pkg_actions: Vec<&str> = pkg.actions.iter().map(|a| a.name.as_str()).collect();

@@ -168,6 +168,20 @@ pub trait NetBackend {
         path: &str,
         body: &[u8],
     ) -> Result<HttpsResult, NetCallError>;
+    #[allow(clippy::too_many_arguments)]
+    fn https_request_with_headers(
+        &mut self,
+        method: HttpMethod,
+        host: &str,
+        ip: Option<[u8; 4]>,
+        port: u16,
+        path: &str,
+        headers: &str,
+        body: &[u8],
+    ) -> Result<HttpsResult, NetCallError> {
+        let _ = headers;
+        self.https_request(method, host, ip, port, path, body)
+    }
     fn ntp_query(
         &mut self,
         _server_ip: [u8; 4],
@@ -348,6 +362,7 @@ const PROTO_HTTPS: u64 = 3;
 const METHOD_GET: u8 = 1;
 const METHOD_POST: u8 = 2;
 const HTTPS_FLAG_HAS_IP: u8 = 1;
+const HTTPS_FLAG_HAS_HEADERS: u8 = 2;
 
 /// Maps a `net-srv` wire error status code into an [`RBusError`] + stable detail string.
 pub const fn map_net_status(status: u64) -> NetCallError {
@@ -437,11 +452,26 @@ pub fn encode_https_stream_payload(
 
 /// Packs `(port, method, has_ip)` into the `OP_HTTPS_REQUEST` metadata word.
 pub const fn pack_https_meta(port: u16, method: HttpMethod, has_ip: bool) -> u64 {
+    pack_https_meta_flags(port, method, has_ip, false)
+}
+
+/// Packs `(port, method, has_ip, has_headers)` into the `OP_HTTPS_REQUEST` metadata word.
+pub const fn pack_https_meta_flags(
+    port: u16,
+    method: HttpMethod,
+    has_ip: bool,
+    has_headers: bool,
+) -> u64 {
     let m = match method {
         HttpMethod::Get => METHOD_GET,
         HttpMethod::Post => METHOD_POST,
     };
-    let flags = if has_ip { HTTPS_FLAG_HAS_IP } else { 0 };
+    let flags = (if has_ip { HTTPS_FLAG_HAS_IP } else { 0 })
+        | (if has_headers {
+            HTTPS_FLAG_HAS_HEADERS
+        } else {
+            0
+        });
     (port as u64) | ((m as u64) << 16) | ((flags as u64) << 24)
 }
 
@@ -842,7 +872,25 @@ mod guest {
             path: &str,
             body: &[u8],
         ) -> Result<HttpsResult, NetCallError> {
-            let encoded = encode_https_payload(host, path, body)?;
+            self.https_request_with_headers(method, host, ip, port, path, "", body)
+        }
+
+        fn https_request_with_headers(
+            &mut self,
+            method: HttpMethod,
+            host: &str,
+            ip: Option<[u8; 4]>,
+            port: u16,
+            path: &str,
+            headers: &str,
+            body: &[u8],
+        ) -> Result<HttpsResult, NetCallError> {
+            let has_headers = !headers.is_empty();
+            let encoded = if has_headers {
+                encode_https_stream_payload(host, path, headers, body)?
+            } else {
+                encode_https_payload(host, path, body)?
+            };
             let (off, len) = self.write_in(&encoded)?;
             let reply = self.rpc(
                 [
@@ -852,7 +900,7 @@ mod guest {
                     OUT_OFF as u64,
                     OUT_CAP as u64,
                     ip.map_or(0, pack_ipv4),
-                    pack_https_meta(port, method, ip.is_some()),
+                    pack_https_meta_flags(port, method, ip.is_some(), has_headers),
                     0,
                 ],
                 RPC_TIMEOUT_TICKS,

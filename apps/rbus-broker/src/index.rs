@@ -61,7 +61,10 @@ pub fn is_indexable_path(path: &str) -> bool {
     if path == "/vault" || path.starts_with("/vault/") {
         return false;
     }
-    if path == "/var/vault.rfsenc" || path == "/var/audit.log" {
+    if path == "/var/vault.rfsenc"
+        || path == "/var/audit.log"
+        || path.starts_with("/var/log/rbus-audit")
+    {
         return false;
     }
     if path.starts_with("/bin/") || path.starts_with("/etc/pkg/") || path.starts_with("/etc/ssl/") {

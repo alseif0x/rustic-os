@@ -195,6 +195,15 @@ impl AuditLog {
         self.next_seq.saturating_sub(1)
     }
 
+    /// Advances `next_seq` so future records continue strictly after `last_seq`
+    /// when resuming a persisted audit chain across broker restarts or rollbacks.
+    pub fn resume_after(&mut self, last_seq: u64) {
+        let target = last_seq.saturating_add(1);
+        if target > self.next_seq {
+            self.next_seq = target;
+        }
+    }
+
     /// Encodes the last `max_entries` audit records for VMO transport or persistence.
     pub fn encode_tail(&self, max_entries: usize) -> Result<Vec<u8>, RBusError> {
         encode_entries(self.tail(max_entries))

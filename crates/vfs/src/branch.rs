@@ -149,8 +149,12 @@ impl Vfs {
     /// Requires root capability (`prefix == "/"`) with `SNAPSHOT | ADMIN`.
     pub fn branch_seal(&mut self, client: ClientId, id: BranchId) -> Result<u64, VfsError> {
         self.require_root_branch_cap(client, BRANCH_ADMIN_RIGHTS)?;
-        let root = self.root_backend_mut().ok_or(VfsError::NotFound)?;
-        root.branch_seal(id)
+        let sealed_gen = self
+            .root_backend_mut()
+            .ok_or(VfsError::NotFound)?
+            .branch_seal(id)?;
+        self.bump_mutation_epoch();
+        Ok(sealed_gen)
     }
 
     /// Unfreezes sealed branch `id` so it can accept writes again.
@@ -158,8 +162,11 @@ impl Vfs {
     /// Requires root capability (`prefix == "/"`) with `SNAPSHOT | ADMIN`.
     pub fn branch_unseal(&mut self, client: ClientId, id: BranchId) -> Result<(), VfsError> {
         self.require_root_branch_cap(client, BRANCH_ADMIN_RIGHTS)?;
-        let root = self.root_backend_mut().ok_or(VfsError::NotFound)?;
-        root.branch_unseal(id)
+        self.root_backend_mut()
+            .ok_or(VfsError::NotFound)?
+            .branch_unseal(id)?;
+        self.bump_mutation_epoch();
+        Ok(())
     }
 
     /// Atomically merges branch `id` into the live root tree if its generation matches
@@ -174,8 +181,12 @@ impl Vfs {
         tick: u64,
     ) -> Result<MergeOutcome, VfsError> {
         self.require_root_branch_cap(client, BRANCH_ADMIN_RIGHTS)?;
-        let root = self.root_backend_mut().ok_or(VfsError::NotFound)?;
-        root.branch_merge(id, expected_generation, tick)
+        let outcome = self
+            .root_backend_mut()
+            .ok_or(VfsError::NotFound)?
+            .branch_merge(id, expected_generation, tick)?;
+        self.bump_mutation_epoch();
+        Ok(outcome)
     }
 
     /// Rebuilds open branch `id` on top of the current live root tree.
@@ -188,8 +199,12 @@ impl Vfs {
         tick: u64,
     ) -> Result<MergeOutcome, VfsError> {
         self.require_root_branch_cap(client, BRANCH_ADMIN_RIGHTS)?;
-        let root = self.root_backend_mut().ok_or(VfsError::NotFound)?;
-        root.branch_refresh(id, tick)
+        let outcome = self
+            .root_backend_mut()
+            .ok_or(VfsError::NotFound)?
+            .branch_refresh(id, tick)?;
+        self.bump_mutation_epoch();
+        Ok(outcome)
     }
 
     /// Atomically reverts a previously merged branch `id` from the live root tree.
@@ -202,8 +217,12 @@ impl Vfs {
         tick: u64,
     ) -> Result<MergeOutcome, VfsError> {
         self.require_root_branch_cap(client, BRANCH_ADMIN_RIGHTS)?;
-        let root = self.root_backend_mut().ok_or(VfsError::NotFound)?;
-        root.branch_undo(id, tick)
+        let outcome = self
+            .root_backend_mut()
+            .ok_or(VfsError::NotFound)?
+            .branch_undo(id, tick)?;
+        self.bump_mutation_epoch();
+        Ok(outcome)
     }
 
     /// Drops branch `id` and reclaims its unshared blocks without altering the live tree.
@@ -211,8 +230,11 @@ impl Vfs {
     /// Requires root capability (`prefix == "/"`) with `SNAPSHOT | ADMIN`.
     pub fn branch_drop(&mut self, client: ClientId, id: BranchId) -> Result<(), VfsError> {
         self.require_root_branch_cap(client, BRANCH_ADMIN_RIGHTS)?;
-        let root = self.root_backend_mut().ok_or(VfsError::NotFound)?;
-        root.branch_drop(id)
+        self.root_backend_mut()
+            .ok_or(VfsError::NotFound)?
+            .branch_drop(id)?;
+        self.bump_mutation_epoch();
+        Ok(())
     }
 
     fn require_root_branch_cap(

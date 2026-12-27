@@ -66,6 +66,18 @@ pub(crate) fn register_m22_schemas(registry: &mut SchemaRegistry) {
                         false,
                         "Optional 'user' (default) or 'system'",
                     ),
+                    p(
+                        "allowed_hosts",
+                        ParamType::Str,
+                        false,
+                        "Optional host list/CSV binding this credential for broker-only header injection",
+                    ),
+                    p(
+                        "header_format",
+                        ParamType::Str,
+                        false,
+                        "Optional auth header format (e.g. 'Authorization: Bearer <secret>' or 'x-api-key: <secret>')",
+                    ),
                 ],
             },
             ActionDesc {

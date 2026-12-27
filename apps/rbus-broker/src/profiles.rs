@@ -7,23 +7,21 @@
 //! - Isolated encrypted credential vault namespace (`/vault/users/<user>/keyring.dat`),
 //!   preventing cross-user secret reads across accounts (`alice` vs `bob` vs `admin`).
 
-use alloc::collections::BTreeMap;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 
 use rustic_rbus::{CallRequest, RBusError, Value};
-use rustic_sdk::vfs::VfsError;
 
+use crate::credential_inject::{
+    KeyringEntry, parse_optional_binding_args, raw_read_denied_for_entry,
+};
 use crate::engine::{
-    BrokerEngine, BrokerFs, ExecFailure, ExecSuccess, map_vfs_error, optional_str_arg,
-    require_str_arg,
+    BrokerEngine, BrokerFs, CallerContext, ExecFailure, ExecSuccess, map_vfs_error,
+    optional_str_arg, require_str_arg,
 };
-use crate::keyring::{
-    KEYRING_VAULT_PATH, MAX_KEYRING_SECRETS, encode_keyring_data, parse_keyring_data, valid_ident,
-    valid_secret_value,
-};
+use crate::keyring::{MAX_KEYRING_SECRETS, valid_ident, valid_secret_value};
 
 /// Profile keys mirrored per user into `/home/<user>/profile.cfg` and `/vault/profiles/<user>.cfg`.
 const USER_PROFILE_KEYS: &[&str] = &["theme", "keymap", "timezone", "volume"];
@@ -175,65 +173,7 @@ impl<F: BrokerFs> BrokerEngine<F> {
         true
     }
 
-    /// Loads the active user's isolated encrypted keyring (`/vault/users/<user>/keyring.dat`),
-    /// or the system keyring when `scope == Some("system")`.
-    pub(crate) fn load_scoped_keyring(
-        &mut self,
-        scope: Option<&str>,
-    ) -> Result<BTreeMap<(String, String), String>, ExecFailure> {
-        if scope == Some("system") {
-            return match self.fs.read_file(KEYRING_VAULT_PATH) {
-                Ok(bytes) => Ok(parse_keyring_data(&bytes)),
-                Err(VfsError::NotFound) => Ok(BTreeMap::new()),
-                Err(err) => Err(ExecFailure::from_err(map_vfs_error(err))),
-            };
-        }
-        let user = self.active_user_name();
-        let path = user_keyring_path(&user);
-        match self.fs.read_file(&path) {
-            Ok(bytes) => Ok(parse_keyring_data(&bytes)),
-            Err(VfsError::NotFound) => {
-                // Backward-compatible read fallback ONLY for the default account if migrating
-                // an existing pre-M64 `/vault/keyring.dat` image.
-                if scope != Some("user") && user == self.configured_default_user() {
-                    match self.fs.read_file(KEYRING_VAULT_PATH) {
-                        Ok(bytes) => Ok(parse_keyring_data(&bytes)),
-                        Err(VfsError::NotFound) => Ok(BTreeMap::new()),
-                        Err(err) => Err(ExecFailure::from_err(map_vfs_error(err))),
-                    }
-                } else {
-                    Ok(BTreeMap::new())
-                }
-            }
-            Err(err) => Err(ExecFailure::from_err(map_vfs_error(err))),
-        }
-    }
-
-    /// Persists the active user's isolated encrypted keyring (`/vault/users/<user>/keyring.dat`),
-    /// or `/vault/keyring.dat` when `scope == Some("system")`.
-    pub(crate) fn save_scoped_keyring(
-        &mut self,
-        scope: Option<&str>,
-        map: &BTreeMap<(String, String), String>,
-    ) -> Result<String, ExecFailure> {
-        let encoded = encode_keyring_data(map);
-        if scope == Some("system") {
-            self.fs
-                .write_file(KEYRING_VAULT_PATH, &encoded, false)
-                .map_err(|e| ExecFailure::from_err(map_vfs_error(e)))?;
-            return Ok(String::from("system"));
-        }
-        let user = self.active_user_name();
-        let _ = self.fs.mkdir("/vault/users");
-        let _ = self.fs.mkdir(&format!("/vault/users/{user}"));
-        let path = user_keyring_path(&user);
-        self.fs
-            .write_file(&path, &encoded, false)
-            .map_err(|e| ExecFailure::from_err(map_vfs_error(e)))?;
-        Ok(user)
-    }
-
-    fn ensure_keyring_unlocked(&mut self) -> Result<(), ExecFailure> {
+    pub(crate) fn ensure_keyring_unlocked(&mut self) -> Result<(), ExecFailure> {
         if self.session_locked {
             return Err(ExecFailure::with_detail(
                 RBusError::Denied,
@@ -252,6 +192,7 @@ impl<F: BrokerFs> BrokerEngine<F> {
 
     pub(crate) fn exec_keyring_set(
         &mut self,
+        caller: CallerContext,
         req: &CallRequest,
     ) -> Result<ExecSuccess, ExecFailure> {
         self.ensure_keyring_unlocked()?;
@@ -265,24 +206,58 @@ impl<F: BrokerFs> BrokerEngine<F> {
                 "invalid_keyring_entry",
             ));
         }
-        let mut map = self.load_scoped_keyring(scope)?;
+        let binding = parse_optional_binding_args(req)?;
+        let is_agent = self.active_agent_session_id(caller.subject).is_some();
+        let mut map = self.load_scoped_keyring_entries(scope)?;
         let entry_key = (String::from(app), String::from(key));
+        let existing_bound = map.get(&entry_key).is_some_and(|e| e.binding.is_some());
+        if (binding.is_some() || existing_bound) && (!caller.is_admin || is_agent) {
+            return Err(ExecFailure::with_detail(
+                RBusError::Denied,
+                "admin_required",
+            ));
+        }
         if !map.contains_key(&entry_key) && map.len() >= MAX_KEYRING_SECRETS {
             return Err(ExecFailure::with_detail(RBusError::Full, "keyring_full"));
         }
-        map.insert(entry_key, String::from(value));
-        let owner = self.save_scoped_keyring(scope, &map)?;
-        let payload = Value::Map(vec![
+        let is_host_bound = binding.is_some();
+        let bound_hosts = binding
+            .as_ref()
+            .map(|b| {
+                b.allowed_hosts
+                    .iter()
+                    .cloned()
+                    .map(Value::Str)
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        let header_fmt = binding
+            .as_ref()
+            .map(|b| b.format_template())
+            .unwrap_or_default();
+        let entry = match binding {
+            Some(b) => KeyringEntry::host_bound(String::from(value), b),
+            None => KeyringEntry::plain(String::from(value)),
+        };
+        map.insert(entry_key, entry);
+        let owner = self.save_scoped_keyring_entries(scope, &map)?;
+        let mut fields = vec![
             (String::from("app"), Value::Str(String::from(app))),
             (String::from("key"), Value::Str(String::from(key))),
             (String::from("owner"), Value::Str(owner)),
             (String::from("count"), Value::U64(map.len() as u64)),
-        ]);
-        Ok((None, payload, format!("keyring:{app}/{key}")))
+            (String::from("host_bound"), Value::Bool(is_host_bound)),
+        ];
+        if is_host_bound {
+            fields.push((String::from("allowed_hosts"), Value::List(bound_hosts)));
+            fields.push((String::from("header_format"), Value::Str(header_fmt)));
+        }
+        Ok((None, Value::Map(fields), format!("keyring:{app}/{key}")))
     }
 
     pub(crate) fn exec_keyring_get(
         &mut self,
+        caller: CallerContext,
         req: &CallRequest,
     ) -> Result<ExecSuccess, ExecFailure> {
         self.ensure_keyring_unlocked()?;
@@ -295,17 +270,24 @@ impl<F: BrokerFs> BrokerEngine<F> {
                 "invalid_keyring_key",
             ));
         }
-        let map = self.load_scoped_keyring(scope)?;
-        let Some(val) = map.get(&(String::from(app), String::from(key))) else {
+        let map = self.load_scoped_keyring_entries(scope)?;
+        let Some(entry) = map.get(&(String::from(app), String::from(key))) else {
             return Err(ExecFailure::with_detail(
                 RBusError::NotFound,
                 "secret_not_found",
             ));
         };
+        let is_agent = self.active_agent_session_id(caller.subject).is_some();
+        if raw_read_denied_for_entry(caller, is_agent, entry) {
+            return Err(ExecFailure::with_detail(
+                RBusError::Denied,
+                "credential_raw_read_denied",
+            ));
+        }
         let payload = Value::Map(vec![
             (String::from("app"), Value::Str(String::from(app))),
             (String::from("key"), Value::Str(String::from(key))),
-            (String::from("value"), Value::Str(val.clone())),
+            (String::from("value"), Value::Str(entry.value.clone())),
         ]);
         Ok((None, payload, format!("keyring:{app}/{key}")))
     }
@@ -317,22 +299,42 @@ impl<F: BrokerFs> BrokerEngine<F> {
         self.ensure_keyring_unlocked()?;
         let filter = optional_str_arg(req, "app")?;
         let scope = optional_str_arg(req, "scope")?;
-        let map = self.load_scoped_keyring(scope)?;
+        let map = self.load_scoped_keyring_entries(scope)?;
         let keys: Vec<Value> = map
             .keys()
             .filter(|(a, _)| filter.is_none_or(|f| a == f))
             .map(|(a, k)| Value::Str(format!("{a}/{k}")))
             .collect();
+        let bindings: Vec<Value> = map
+            .iter()
+            .filter(|((a, _), e)| e.binding.is_some() && filter.is_none_or(|f| a == f))
+            .filter_map(|((a, k), e)| {
+                let b = e.binding.as_ref()?;
+                Some(Value::Map(vec![
+                    (String::from("name"), Value::Str(format!("{a}/{k}"))),
+                    (
+                        String::from("allowed_hosts"),
+                        Value::List(b.allowed_hosts.iter().cloned().map(Value::Str).collect()),
+                    ),
+                    (
+                        String::from("header_format"),
+                        Value::Str(b.format_template()),
+                    ),
+                ]))
+            })
+            .collect();
         let count = keys.len() as u64;
         let payload = Value::Map(vec![
             (String::from("count"), Value::U64(count)),
             (String::from("keys"), Value::List(keys)),
+            (String::from("credentials"), Value::List(bindings)),
         ]);
         Ok((None, payload, String::from("service:keyring")))
     }
 
     pub(crate) fn exec_keyring_delete(
         &mut self,
+        caller: CallerContext,
         req: &CallRequest,
     ) -> Result<ExecSuccess, ExecFailure> {
         self.ensure_keyring_unlocked()?;
@@ -345,17 +347,23 @@ impl<F: BrokerFs> BrokerEngine<F> {
                 "invalid_keyring_key",
             ));
         }
-        let mut map = self.load_scoped_keyring(scope)?;
-        if map
-            .remove(&(String::from(app), String::from(key)))
-            .is_none()
-        {
+        let mut map = self.load_scoped_keyring_entries(scope)?;
+        let entry_key = (String::from(app), String::from(key));
+        let Some(existing) = map.get(&entry_key) else {
             return Err(ExecFailure::with_detail(
                 RBusError::NotFound,
                 "secret_not_found",
             ));
+        };
+        let is_agent = self.active_agent_session_id(caller.subject).is_some();
+        if existing.binding.is_some() && (!caller.is_admin || is_agent) {
+            return Err(ExecFailure::with_detail(
+                RBusError::Denied,
+                "admin_required",
+            ));
         }
-        let _ = self.save_scoped_keyring(scope, &map)?;
+        map.remove(&entry_key);
+        let _ = self.save_scoped_keyring_entries(scope, &map)?;
         let payload = Value::Map(vec![
             (String::from("deleted"), Value::Bool(true)),
             (String::from("count"), Value::U64(map.len() as u64)),
@@ -371,7 +379,7 @@ impl<F: BrokerFs> BrokerEngine<F> {
         let encrypted_mirror =
             vault_unlocked && self.fs.read_file(&vault_profile_path(&user)).is_ok();
         let keyring_entries = if vault_unlocked {
-            self.load_scoped_keyring(Some("user"))
+            self.load_scoped_keyring_entries(Some("user"))
                 .map(|m| m.len() as u64)
                 .unwrap_or(0)
         } else {

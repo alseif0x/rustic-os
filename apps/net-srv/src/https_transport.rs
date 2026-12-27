@@ -38,6 +38,7 @@ impl<N: NicTransport, R: RngTransport, C: ClockSource> NetService<N, R, C> {
         initial_ip: Option<[u8; 4]>,
         initial_port: u16,
         initial_path: &str,
+        initial_headers: &[(String, String)],
         initial_body: &[u8],
         now_unix_secs: i64,
     ) -> Result<HttpsOutcome, u64> {
@@ -47,6 +48,7 @@ impl<N: NicTransport, R: RngTransport, C: ClockSource> NetService<N, R, C> {
         let mut port = initial_port;
         let mut path = String::from(initial_path);
         let mut body = initial_body.to_vec();
+        let mut active_headers: Vec<(String, String)> = initial_headers.to_vec();
 
         for hop in 0..=MAX_REDIRECTS {
             let target_ip = self.select_target_ip(&host, explicit_ip);
@@ -54,6 +56,10 @@ impl<N: NicTransport, R: RngTransport, C: ClockSource> NetService<N, R, C> {
                 .check(Some(&host), Some(target_ip), Protocol::Https, port)
                 .map_err(|_| STATUS_EGRESS_DENIED)?;
 
+            let hdr_refs: Vec<(&str, &str)> = active_headers
+                .iter()
+                .map(|(k, v)| (k.as_str(), v.as_str()))
+                .collect();
             let outcome = self.https_once_target(
                 method,
                 &host,
@@ -61,7 +67,7 @@ impl<N: NicTransport, R: RngTransport, C: ClockSource> NetService<N, R, C> {
                 port,
                 &path,
                 &body,
-                &[],
+                &hdr_refs,
                 now_unix_secs,
                 true,
             )?;
@@ -96,7 +102,11 @@ impl<N: NicTransport, R: RngTransport, C: ClockSource> NetService<N, R, C> {
                 method = HttpMethod::Get;
                 body.clear();
             }
-            let same_host = parsed.host == host;
+            let same_host = parsed.host.eq_ignore_ascii_case(&host);
+            if !same_host || parsed.port != port {
+                // Never forward broker-injected credentials or extra headers across origins.
+                active_headers.clear();
+            }
             host = parsed.host;
             explicit_ip = parsed.ip.or(if same_host { Some(target_ip) } else { None });
             port = parsed.port;

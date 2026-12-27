@@ -64,6 +64,8 @@ pub const METHOD_POST: u8 = 2;
 
 /// Flag bit inside `OP_HTTPS_REQUEST` metadata word indicating an explicit target IPv4 address.
 pub const HTTPS_FLAG_HAS_IP: u8 = 1;
+/// Flag bit inside `OP_HTTPS_REQUEST` metadata word indicating extra HTTP headers in the VMO payload.
+pub const HTTPS_FLAG_HAS_HEADERS: u8 = 2;
 
 /// Maximum UTF-8 hostname byte length accepted on the wire.
 pub const MAX_HOST_BYTES: usize = 255;
@@ -167,16 +169,41 @@ pub const fn proto_from_u64(raw: u64) -> Option<Protocol> {
 
 /// Packs `(port, method, has_explicit_ip)` into the `OP_HTTPS_REQUEST` metadata word.
 pub const fn pack_https_meta(port: u16, method: HttpMethod, has_ip: bool) -> u64 {
+    pack_https_meta_flags(port, method, has_ip, false)
+}
+
+/// Packs `(port, method, has_explicit_ip, has_headers)` into the `OP_HTTPS_REQUEST` metadata word.
+pub const fn pack_https_meta_flags(
+    port: u16,
+    method: HttpMethod,
+    has_ip: bool,
+    has_headers: bool,
+) -> u64 {
     let m = match method {
         HttpMethod::Get => METHOD_GET,
         HttpMethod::Post => METHOD_POST,
     };
-    let flags = if has_ip { HTTPS_FLAG_HAS_IP } else { 0 };
+    let flags = (if has_ip { HTTPS_FLAG_HAS_IP } else { 0 })
+        | (if has_headers {
+            HTTPS_FLAG_HAS_HEADERS
+        } else {
+            0
+        });
     (port as u64) | ((m as u64) << 16) | ((flags as u64) << 24)
 }
 
 /// Unpacks `(port, method, has_explicit_ip)` from the `OP_HTTPS_REQUEST` metadata word.
 pub const fn unpack_https_meta(meta: u64) -> Result<(u16, HttpMethod, bool), WireError> {
+    match unpack_https_meta_flags(meta) {
+        Ok((port, method, has_ip, false)) => Ok((port, method, has_ip)),
+        _ => Err(WireError::Invalid),
+    }
+}
+
+/// Unpacks `(port, method, has_explicit_ip, has_headers)` from the `OP_HTTPS_REQUEST` metadata word.
+pub const fn unpack_https_meta_flags(
+    meta: u64,
+) -> Result<(u16, HttpMethod, bool, bool), WireError> {
     if (meta >> 32) != 0 {
         return Err(WireError::Invalid);
     }
@@ -190,10 +217,15 @@ pub const fn unpack_https_meta(meta: u64) -> Result<(u16, HttpMethod, bool), Wir
         _ => return Err(WireError::Invalid),
     };
     let flags = ((meta >> 24) & 0xFF) as u8;
-    if (flags & !HTTPS_FLAG_HAS_IP) != 0 {
+    if (flags & !(HTTPS_FLAG_HAS_IP | HTTPS_FLAG_HAS_HEADERS)) != 0 {
         return Err(WireError::Invalid);
     }
-    Ok((port, method, (flags & HTTPS_FLAG_HAS_IP) != 0))
+    Ok((
+        port,
+        method,
+        (flags & HTTPS_FLAG_HAS_IP) != 0,
+        (flags & HTTPS_FLAG_HAS_HEADERS) != 0,
+    ))
 }
 
 /// Maximum extra HTTP header block byte length accepted on the streaming wire (4 KiB).
@@ -441,6 +473,7 @@ pub enum Request {
         ip: Option<[u8; 4]>,
         port: u16,
         method: HttpMethod,
+        has_headers: bool,
         now_unix_secs: u64,
     },
     Info,
@@ -560,6 +593,7 @@ impl Request {
                 ip,
                 port,
                 method,
+                has_headers,
                 now_unix_secs,
             } => [
                 OP_HTTPS_REQUEST,
@@ -568,7 +602,7 @@ impl Request {
                 out_offset,
                 out_cap,
                 ip.map_or(0, pack_ipv4),
-                pack_https_meta(port, method, ip.is_some()),
+                pack_https_meta_flags(port, method, ip.is_some(), has_headers),
                 now_unix_secs,
             ],
             Self::Info => [OP_INFO, 0, 0, 0, 0, 0, 0, 0],
@@ -786,7 +820,7 @@ impl Request {
                 if words[2] == 0 || words[4] == 0 {
                     return Err(WireError::Invalid);
                 }
-                let (port, method, has_ip) = unpack_https_meta(words[6])?;
+                let (port, method, has_ip, has_headers) = unpack_https_meta_flags(words[6])?;
                 let ip = if has_ip {
                     Some(unpack_ipv4(words[5]).ok_or(WireError::Invalid)?)
                 } else {
@@ -804,6 +838,7 @@ impl Request {
                         ip,
                         port,
                         method,
+                        has_headers,
                         now_unix_secs: words[7],
                     },
                     8,
@@ -1338,6 +1373,7 @@ mod tests {
                 ip: Some([10, 0, 2, 2]),
                 port: 8443,
                 method: HttpMethod::Post,
+                has_headers: false,
                 now_unix_secs: 1_780_272_000,
             },
             Request::HttpsRequest {
@@ -1348,6 +1384,7 @@ mod tests {
                 ip: None,
                 port: 443,
                 method: HttpMethod::Get,
+                has_headers: true,
                 now_unix_secs: 0,
             },
             Request::Info,

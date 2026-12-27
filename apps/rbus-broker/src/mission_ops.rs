@@ -271,6 +271,7 @@ impl<F: BrokerFs> BrokerEngine<F> {
                 revoked += 1;
             }
         }
+        self.app_firewall.clear_mission_egress(mission.id);
         if mission.egress_applied {
             let _ = self
                 .app_firewall

@@ -368,6 +368,7 @@ impl<F: BrokerFs> BrokerEngine<F> {
     ) -> Result<ExecSuccess, ExecFailure> {
         let norm = normalize_workspace_path(raw_path).map_err(ExecFailure::from_err)?;
         let name = require_str_arg(req, "name")?;
+        self.audit_chain.flush_anchor(&mut self.fs);
         let (id, generation) = self
             .fs
             .snap_create(&norm, name)
@@ -436,23 +437,31 @@ impl<F: BrokerFs> BrokerEngine<F> {
 
     pub(super) fn exec_snap_rollback(
         &mut self,
+        caller: CallerContext,
         raw_path: &str,
         req: &CallRequest,
         tick: u64,
     ) -> Result<ExecSuccess, ExecFailure> {
         let norm = normalize_workspace_path(raw_path).map_err(ExecFailure::from_err)?;
         let name = require_str_arg(req, "name")?;
+        self.audit_chain.flush_anchor(&mut self.fs);
         self.fs
             .snap_rollback(&norm, name)
             .map_err(|err| ExecFailure::from_err(map_vfs_error(err)))?;
+        self.audit_chain.invalidate_anchor_cache();
         self.idempotency.clear();
         self.index.clear();
+        let audit_rollback = self.reconcile_audit_after_rollback(name, caller.subject, tick);
         let reconcile =
             self.missions
                 .load_and_reconcile(&mut self.fs, ReconcileTrigger::SnapRollback, tick);
         let payload = Value::Map(vec![
             (String::from("name"), Value::Str(String::from(name))),
             (String::from("rolled_back"), Value::Bool(true)),
+            (
+                String::from("audit_rollback_detected"),
+                Value::Bool(audit_rollback),
+            ),
             (
                 String::from("reconcile_mismatches"),
                 Value::U64(reconcile.mismatches.len() as u64),

@@ -465,6 +465,7 @@ impl<N: NicTransport, R: RngTransport, C: ClockSource> NetService<N, R, C> {
                 ip,
                 port,
                 method,
+                has_headers,
                 now_unix_secs,
             } => {
                 let Some(buf) = vmo else {
@@ -480,9 +481,18 @@ impl<N: NicTransport, R: RngTransport, C: ClockSource> NetService<N, R, C> {
                         Ok(range) => range,
                         Err(status) => return Reply::error(status),
                     };
-                let payload = match decode_https_payload(&buf[req_start..req_start + req_count]) {
-                    Ok(p) => p,
-                    Err(status) => return Reply::error(status),
+                let (host, path, headers, body) = if has_headers {
+                    match crate::wire::decode_https_stream_payload(
+                        &buf[req_start..req_start + req_count],
+                    ) {
+                        Ok(p) => (p.host, p.path, p.headers, p.body),
+                        Err(status) => return Reply::error(status),
+                    }
+                } else {
+                    match decode_https_payload(&buf[req_start..req_start + req_count]) {
+                        Ok(p) => (p.host, p.path, Vec::new(), p.body),
+                        Err(status) => return Reply::error(status),
+                    }
                 };
                 let effective_now = if now_unix_secs != 0 {
                     i64::try_from(now_unix_secs).unwrap_or(i64::MAX)
@@ -494,11 +504,12 @@ impl<N: NicTransport, R: RngTransport, C: ClockSource> NetService<N, R, C> {
 
                 match self.https_exchange(
                     method,
-                    &payload.host,
+                    &host,
                     ip,
                     port,
-                    &payload.path,
-                    &payload.body,
+                    &path,
+                    &headers,
+                    &body,
                     effective_now,
                 ) {
                     Ok(outcome) => {
@@ -1924,6 +1935,7 @@ mod tests {
                 ip: Some([10, 0, 2, 2]),
                 port: 8443,
                 method: HttpMethod::Get,
+                has_headers: false,
                 now_unix_secs: 1_780_272_000,
             },
             Some(&mut vmo),

@@ -10,6 +10,8 @@ use rustic_kernel::process::{
     threads::{StackPool, StackSlot},
 };
 
+// Keep `Pending::Any` inline and `Copy` so `WAIT_SET` never heap-allocates on the hot syscall path.
+#[allow(clippy::large_enum_variant)]
 #[derive(Clone, Copy)]
 pub(super) enum Pending {
     Ipc(u64),
