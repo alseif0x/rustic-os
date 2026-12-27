@@ -4,7 +4,56 @@
 use alloc::{format, string::String, vec, vec::Vec};
 use rustic_sdk::rbus::{CallRequest, CallResponse, RBusError, Value};
 
+use crate::commands::SupervisorClient;
+use crate::fs_cmds::ShellVfs;
 use crate::rbus_cmds::ShellRBus;
+
+/// Executes `install-os <password>`, staging an ephemeral `/tmp/install-plan.cfg` and
+/// removing it immediately once `/bin/installer.elf` exits.
+pub fn cmd_install_os(
+    args: &[String],
+    is_single: bool,
+    sup: &mut impl SupervisorClient,
+    vfs: &mut impl ShellVfs,
+    out: &mut Vec<u8>,
+    program_name: fn(u64) -> &'static str,
+) -> Result<(), String> {
+    if args.len() != 1 {
+        return Err(String::from("usage: install-os <password>"));
+    }
+    if !is_single {
+        return Err(String::from("install-os: cannot run inside a pipeline"));
+    }
+    let password = args[0].as_str();
+    if password.trim().is_empty() || password.bytes().any(|b| matches!(b, b'\r' | b'\n' | 0)) {
+        return Err(String::from(
+            "error: install-os requires a non-empty password without newlines",
+        ));
+    }
+    if !vfs.available() {
+        return Err(String::from("error: install-os requires VFS"));
+    }
+    let plan = format!("vault_pass={password}\n");
+    vfs.write_all("/tmp/install-plan.cfg", plan.as_bytes(), false)
+        .map_err(|_| String::from("error: failed to stage /tmp/install-plan.cfg"))?;
+    let install_res = sup.install_os();
+    let _ = vfs.unlink("/tmp/install-plan.cfg");
+    let reply = install_res.map_err(|_| {
+        String::from(
+            "error: install-os failed (no unmounted target disk or /bin/installer.elf missing)",
+        )
+    })?;
+    let exit_kind = reply[1];
+    let exit_code = reply[2];
+    let driver = program_name(reply[3]);
+    let sectors = reply[4];
+    let mib = (sectors * 512) / (1024 * 1024);
+    let line = format!(
+        "install-os: driver={driver} sectors={sectors} ({mib} MiB) exit_kind={exit_kind} exit_code={exit_code}\n"
+    );
+    out.extend_from_slice(line.as_bytes());
+    Ok(())
+}
 
 fn require_rbus(rbus: &impl ShellRBus) -> Result<(), String> {
     if rbus.available() {

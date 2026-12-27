@@ -403,6 +403,9 @@ pub fn install_dualboot<T: RawBlockTarget, S: LiveSource, P: ProgressSink>(
     plan: &InstallPlan,
     progress: &mut P,
 ) -> Result<InstallReport, InstallError> {
+    if !plan.has_valid_password() {
+        return Err(InstallError::PasswordRequired);
+    }
     let total_sectors = target.total_sectors();
     let existing = read_existing_gpt(target)?;
     let db_plan = plan_dualboot_layout(total_sectors, &existing)?;
@@ -644,6 +647,7 @@ mod tests {
             install_mode: String::from("dualboot"),
             hostname: String::from("dual-pc"),
             username: String::from("joe"),
+            vault_passphrase: String::from("DualBootPass2026!"),
             ..InstallPlan::default()
         };
 
@@ -712,6 +716,7 @@ mod tests {
         let mut log = VecSink(Vec::new());
         let plan = InstallPlan {
             install_mode: String::from("dualboot"),
+            vault_passphrase: String::from("DualBootPass2026!"),
             ..InstallPlan::default()
         };
 
@@ -777,11 +782,21 @@ mod tests {
         let mut log = VecSink(Vec::new());
         let plan = InstallPlan {
             install_mode: String::from("dualboot"),
+            vault_passphrase: String::from("DualBootPass2026!"),
             ..InstallPlan::default()
         };
         assert_eq!(
             install_rusticos_with_plan(&mut disk, &mut src, &plan, &mut log),
             Err(InstallError::DualBootNoFreeSpace)
+        );
+        // Empty password is rejected before even inspecting free space.
+        let empty_plan = InstallPlan {
+            install_mode: String::from("dualboot"),
+            ..InstallPlan::default()
+        };
+        assert_eq!(
+            install_rusticos_with_plan(&mut disk, &mut src, &empty_plan, &mut log),
+            Err(InstallError::PasswordRequired)
         );
     }
 }

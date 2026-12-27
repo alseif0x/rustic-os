@@ -398,6 +398,16 @@ impl<F: BrokerFs> BrokerEngine<F> {
         Ok((None, payload, String::from("service:sys")))
     }
 
+    fn install_plan_has_valid_password(plan: &str) -> bool {
+        let mut pass = "";
+        for line in plan.lines() {
+            if let Some(val) = line.strip_prefix("vault_pass=") {
+                pass = val;
+            }
+        }
+        !pass.trim().is_empty()
+    }
+
     pub(crate) fn exec_sys_install_start(
         &mut self,
         req: &CallRequest,
@@ -407,6 +417,12 @@ impl<F: BrokerFs> BrokerEngine<F> {
             return Err(ExecFailure::with_detail(
                 RBusError::Invalid,
                 "invalid_install_plan",
+            ));
+        }
+        if !Self::install_plan_has_valid_password(plan) {
+            return Err(ExecFailure::with_detail(
+                RBusError::Invalid,
+                "empty_password_denied",
             ));
         }
         if matches!(self.sys.install_state.as_str(), "running" | "done") {
@@ -1162,7 +1178,14 @@ mod tests {
         );
 
         // Invalid plans (empty, missing '=', NUL byte) and invalid power actions rejected.
-        for bad_plan in ["", "no_equals_here", "disk_driver=ahci\0bad"] {
+        for bad_plan in [
+            "",
+            "no_equals_here",
+            "disk_driver=ahci\0bad",
+            "disk_driver=nvme\n",
+            "disk_driver=nvme\nvault_pass=\n",
+            "disk_driver=nvme\nvault_pass=   \t \n",
+        ] {
             assert_eq!(
                 engine
                     .handle_call(

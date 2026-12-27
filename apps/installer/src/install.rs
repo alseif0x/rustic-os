@@ -373,6 +373,7 @@ pub struct LiveEntry {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum InstallError {
     DiskTooSmall,
+    PasswordRequired,
     MissingBootPayload(&'static str),
     SourceRead,
     GptWrite,
@@ -816,29 +817,28 @@ pub(crate) fn format_and_populate_rootfs<T: RawBlockTarget, S: LiveSource>(
     )?;
     copied_files += 1;
 
-    let mut vault_initialized = false;
-    let mut shadow_initialized = false;
-    if plan.has_valid_password() {
-        let vault_ciphertext = build_encrypted_vault_image(&plan.vault_passphrase, &plan.hostname)?;
-        rfs_write_file(&mut rfs, "/var/vault.rfsenc", &vault_ciphertext, &mut tick)?;
-        copied_files += 1;
-        vault_initialized = true;
-
-        // Derive an independent per-account CSPRNG-salted HKDF-SHA256 hash for `/etc/shadow.cfg`
-        // (never storing plaintext credentials anywhere on disk).
-        let shadow_seed = generate_installer_entropy(b"RSHDW002", &plan.username);
-        let entry = ShadowEntry::create(&plan.username, &plan.vault_passphrase, &shadow_seed)
-            .ok_or(InstallError::CopyFailed)?;
-        let shadow_cfg = encode_shadow_file(&[entry]);
-        rfs_write_file(
-            &mut rfs,
-            "/etc/shadow.cfg",
-            shadow_cfg.as_bytes(),
-            &mut tick,
-        )?;
-        copied_files += 1;
-        shadow_initialized = true;
+    if !plan.has_valid_password() {
+        return Err(InstallError::PasswordRequired);
     }
+    let vault_ciphertext = build_encrypted_vault_image(&plan.vault_passphrase, &plan.hostname)?;
+    rfs_write_file(&mut rfs, "/var/vault.rfsenc", &vault_ciphertext, &mut tick)?;
+    copied_files += 1;
+    let vault_initialized = true;
+
+    // Derive an independent per-account CSPRNG-salted HKDF-SHA256 hash for `/etc/shadow.cfg`
+    // (never storing plaintext credentials anywhere on disk).
+    let shadow_seed = generate_installer_entropy(b"RSHDW002", &plan.username);
+    let entry = ShadowEntry::create(&plan.username, &plan.vault_passphrase, &shadow_seed)
+        .ok_or(InstallError::CopyFailed)?;
+    let shadow_cfg = encode_shadow_file(&[entry]);
+    rfs_write_file(
+        &mut rfs,
+        "/etc/shadow.cfg",
+        shadow_cfg.as_bytes(),
+        &mut tick,
+    )?;
+    copied_files += 1;
+    let shadow_initialized = true;
 
     let marker = format!(
         "installed=1\n\
@@ -1006,6 +1006,9 @@ pub fn install_rusticos_with_plan<T: RawBlockTarget, S: LiveSource, P: ProgressS
     plan: &InstallPlan,
     progress: &mut P,
 ) -> Result<InstallReport, InstallError> {
+    if !plan.has_valid_password() {
+        return Err(InstallError::PasswordRequired);
+    }
     if plan.install_mode == "dualboot" {
         return crate::dualboot::install_dualboot(target, source, plan, progress);
     }
@@ -1184,26 +1187,60 @@ mod tests {
         let mut disk = CachedTargetDisk::new(raw);
         let mut src = MockLiveSource::sample();
         let mut log = VecLog(Vec::new());
+        let plan = InstallPlan {
+            vault_passphrase: String::from("DefaultTestPass2026!"),
+            ..InstallPlan::default()
+        };
 
-        let report = install_rusticos(&mut disk, &mut src, &mut log).unwrap();
+        let report = install_rusticos_with_plan(&mut disk, &mut src, &plan, &mut log).unwrap();
         assert_eq!(report.esp_files, 5); // BOOTX64, limine.conf, slot-a, slot-b, RUSTIC.txt
         assert_eq!(report.kernel_bytes, 16_384);
-        assert_eq!(report.rootfs_files, 12); // 2 bins + boot-ab + welcome + home/README + settings + hostname + user + tz + net + installed + autostart
-        assert!(!report.vault_initialized);
+        assert_eq!(report.rootfs_files, 14); // 2 bins + boot-ab + welcome + home/README + settings + hostname + user + tz + net + vault + shadow + installed + autostart
+        assert!(report.vault_initialized);
         assert!(log.0.iter().any(|l| l.contains("RUSTIC INSTALL ok=1")));
 
-        // Verify live.txt was NOT copied to the installed rootfs, while installed.txt, autostart.cfg & /home/user exist.
+        // Verify live.txt was NOT copied to the installed rootfs, while shadow.cfg, installed.txt, autostart.cfg & /home/user exist.
         let root_view = disk
             .block_partition(report.layout.rootfs_first_lba, report.layout.rootfs_blocks)
             .unwrap();
         let rfs = RusticFs::mount(root_view).unwrap();
         assert!(rfs.stat("/etc/sys/live.txt").is_err());
-        assert!(rfs.stat("/etc/shadow.cfg").is_err());
+        assert!(rfs.stat("/etc/shadow.cfg").is_ok());
         assert!(rfs.stat("/etc/sys/installed.txt").is_ok());
         assert!(rfs.stat("/etc/sys/autostart.cfg").is_ok());
         assert!(rfs.stat("/home/user/README.txt").is_ok());
         assert!(rfs.stat("/home/user/Downloads").is_ok());
         assert_eq!(rfs.stat("/bin/desktop-term.elf").unwrap().size, 4096);
+    }
+
+    #[test]
+    fn rejects_empty_and_whitespace_password_without_touching_disk() {
+        let total_sectors = 327_680u64;
+        for blank in ["", "   \t "] {
+            let raw = MemoryTargetDisk::new(total_sectors);
+            let mut disk = CachedTargetDisk::new(raw);
+            let mut src = MockLiveSource::sample();
+            let mut log = VecLog(Vec::new());
+            let plan = InstallPlan {
+                vault_passphrase: String::from(blank),
+                ..InstallPlan::default()
+            };
+            assert_eq!(
+                install_rusticos_with_plan(&mut disk, &mut src, &plan, &mut log),
+                Err(InstallError::PasswordRequired)
+            );
+            let mut mbr = [0xAAu8; SECTOR_BYTES];
+            disk.read_sector(0, &mut mbr).unwrap();
+            assert_eq!(mbr, [0u8; SECTOR_BYTES]);
+        }
+        // Default empty plan via `install_rusticos` also fails closed.
+        let mut disk = CachedTargetDisk::new(MemoryTargetDisk::new(total_sectors));
+        let mut src = MockLiveSource::sample();
+        let mut log = VecLog(Vec::new());
+        assert_eq!(
+            install_rusticos(&mut disk, &mut src, &mut log),
+            Err(InstallError::PasswordRequired)
+        );
     }
 
     #[test]

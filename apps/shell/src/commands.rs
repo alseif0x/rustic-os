@@ -425,24 +425,7 @@ fn execute_stage(
             Ok(true)
         }
         "install-os" => {
-            if !args.is_empty() {
-                return Err(String::from("usage: install-os"));
-            }
-            if !is_single {
-                return Err(String::from("install-os: cannot run inside a pipeline"));
-            }
-            let reply = sup
-                .install_os()
-                .map_err(|_| String::from("error: install-os failed (no unmounted target disk or /bin/installer.elf missing)"))?;
-            let exit_kind = reply[1];
-            let exit_code = reply[2];
-            let driver = program_name(reply[3]);
-            let sectors = reply[4];
-            let mib = (sectors * 512) / (1024 * 1024);
-            let line = format!(
-                "install-os: driver={driver} sectors={sectors} ({mib} MiB) exit_kind={exit_kind} exit_code={exit_code}\n"
-            );
-            out.extend_from_slice(line.as_bytes());
+            m22_cmds::cmd_install_os(args, is_single, sup, vfs, out, program_name)?;
             Ok(false)
         }
         "history" => {

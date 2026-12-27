@@ -714,7 +714,7 @@ fn sys_write_cannot_launch_power_install_timezone_or_eject() {
             "sys",
             "install_start",
             "service:sys",
-            &[("plan", s("disk_driver=nvme\n"))],
+            &[("plan", s("disk_driver=nvme\nvault_pass=DelegationPass!1\n"))],
         ),
         call(
             "sys",
