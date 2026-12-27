@@ -1112,7 +1112,7 @@ pub(crate) fn write_help(out: &mut Vec<u8>) {
         "  useradd / userdel / sudo     Manage admin/standard users and elevated commands\n",
         "  eject [/mnt/usb]             Flush and safely unmount removable USB drive\n",
         "  session <status|login|logout|lock|unlock|users>  Manage desktop session auth\n",
-        "  install-os                   Install RusticOS (UEFI GPT + FAT32 + RusticFS) to blank disk\n",
+        "  install-os <password>        Install RusticOS (UEFI GPT + FAT32 + RusticFS) with password\n",
         "  power [status|mode <...>|sleep]  ACPI power/AML telemetry, HWP mode, S3 probe\n",
         "  poweroff / reboot            Clean ACPI S5 power off or hardware reboot\n",
         "  tpm [status|seal-check]      TPM 2.0 CRB/TIS status and PCR0 vault seal check\n",

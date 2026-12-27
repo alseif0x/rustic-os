@@ -861,33 +861,34 @@ pub(super) fn run_autostart(
     desktop_session: &mut DesktopSessionState,
 ) {
     restore_persisted_system_settings(vfs, rbus);
-    let Ok(raw) = vfs.client.read_to_vec("/etc/sys/autostart.cfg") else {
-        update_taskbar_status(rbus, desktop_session, true);
-        return;
-    };
-    let Ok(text) = core::str::from_utf8(&raw) else {
-        update_taskbar_status(rbus, desktop_session, true);
-        return;
-    };
-
-    let mut require_login = false;
+    let is_installed = vfs.client.stat("/etc/sys/installed.txt").is_ok();
+    let mut require_login = is_installed;
     let mut apps = Vec::new();
     let mut notify: Option<String> = None;
-    for line in text.lines().map(str::trim) {
-        if line == "login=1" {
-            require_login = true;
-        } else if let Some(apps_csv) = line.strip_prefix("apps=") {
-            for app in apps_csv.split(',').map(str::trim).filter(|s| !s.is_empty()) {
-                apps.push(String::from(app));
+    if let Ok(raw) = vfs.client.read_to_vec("/etc/sys/autostart.cfg")
+        && let Ok(text) = core::str::from_utf8(&raw)
+    {
+        for line in text.lines().map(str::trim) {
+            if line == "login=1" {
+                require_login = true;
+            } else if let Some(apps_csv) = line.strip_prefix("apps=") {
+                for app in apps_csv.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                    apps.push(String::from(app));
+                }
+            } else if let Some(msg) = line.strip_prefix("notify=")
+                && !msg.is_empty()
+            {
+                notify = Some(String::from(msg));
             }
-        } else if let Some(msg) = line.strip_prefix("notify=")
-            && !msg.is_empty()
-        {
-            notify = Some(String::from(msg));
         }
+    } else if !require_login {
+        update_taskbar_status(rbus, desktop_session, true);
+        return;
     }
 
-    if require_login && vfs.client.stat("/etc/shadow.cfg").is_ok() {
+    // Fail closed: always require `login-gui` whenever `login=1` or an installed system is
+    // detected, even if `/etc/shadow.cfg` is missing (Initial Admin Setup) or corrupt.
+    if require_login {
         let lock_req = CallRequest {
             service: String::from("session"),
             action: String::from("lock"),

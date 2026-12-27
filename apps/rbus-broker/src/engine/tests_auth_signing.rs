@@ -305,6 +305,141 @@ fn shadow_login_denies_empty_passwords_and_unconfigured_shadow_and_uses_csprng_s
 }
 
 #[test]
+fn corrupt_empty_and_non_utf8_shadow_fail_closed_and_block_admin_bootstrap() {
+    let valid_entry = rustic_crypto::ShadowEntry::create("joe", "RealPass123!", &[0x42; 32])
+        .expect("valid shadow entry");
+    let partial_corrupt = alloc::format!(
+        "{}corrupt-trailing-line-without-fields\n",
+        rustic_crypto::encode_shadow_file(&[valid_entry])
+    );
+
+    let cases: [(&str, &[u8]); 4] = [
+        ("corrupt_text", b"not-a-valid-shadow-line\n"),
+        ("empty_file", b""),
+        ("non_utf8", &[0xFF, 0xFE, 0x00, 0x80]),
+        ("partial_corrupt", partial_corrupt.as_bytes()),
+    ];
+
+    for (label, bytes) in cases {
+        let mut fs = MockFs::new();
+        fs.seed_file("/etc/user.cfg", b"username=joe\n");
+        fs.seed_file(SHADOW_CFG_PATH, bytes);
+        let mut engine = BrokerEngine::new(fs);
+
+        let writer = CallerContext {
+            subject: SubjectId::new(BOOT_GEN, 41),
+            is_admin: false,
+        };
+        engine
+            .handle_grant_issue(
+                ADMIN,
+                GrantIssuePayload {
+                    subject: writer.subject,
+                    scope: ResourceScope::Service(String::from("session")),
+                    actions: ActionMask::READ | ActionMask::WRITE,
+                    autonomy: AutonomyMode::Delegated,
+                    confirmation: ConfirmationPolicy::None,
+                    expires_tick: None,
+                    snapshot_name: None,
+                },
+                1,
+            )
+            .unwrap();
+
+        // Non-admin with session:WRITE MUST NOT bootstrap a new admin when shadow exists & is corrupt!
+        let hijack = engine.handle_call(
+            writer,
+            &sreq(
+                "set_password",
+                vec![
+                    (
+                        String::from("username"),
+                        Value::Str(String::from("mallory")),
+                    ),
+                    (
+                        String::from("new_password"),
+                        Value::Str(String::from("MalloryAdmin!1")),
+                    ),
+                ],
+            ),
+            2,
+        );
+        assert_eq!(
+            hijack.status,
+            Err(RBusError::Denied),
+            "{label}: session:WRITE caller must be denied set_password on corrupt shadow"
+        );
+
+        // Even ADMIN `set_password`, `create_user`, `delete_user`, `verify_admin`, and `login` fail closed.
+        let admin_set = engine.handle_call(
+            ADMIN,
+            &sreq(
+                "set_password",
+                vec![
+                    (String::from("username"), Value::Str(String::from("joe"))),
+                    (
+                        String::from("new_password"),
+                        Value::Str(String::from("ResetPass!1")),
+                    ),
+                ],
+            ),
+            3,
+        );
+        assert_eq!(admin_set.status, Err(RBusError::Denied), "{label}");
+        assert_eq!(detail(&admin_set), Some("shadow_corrupt"), "{label}");
+
+        let login = engine.handle_call(
+            writer,
+            &sreq(
+                "login",
+                vec![
+                    (String::from("username"), Value::Str(String::from("joe"))),
+                    (
+                        String::from("password"),
+                        Value::Str(String::from("RealPass123!")),
+                    ),
+                ],
+            ),
+            4,
+        );
+        assert_eq!(login.status, Err(RBusError::Denied), "{label}");
+        assert_eq!(detail(&login), Some("shadow_corrupt"), "{label}");
+
+        let verify = engine.handle_call(
+            writer,
+            &sreq(
+                "verify_admin",
+                vec![(
+                    String::from("password"),
+                    Value::Str(String::from("RealPass123!")),
+                )],
+            ),
+            5,
+        );
+        assert_eq!(verify.status, Err(RBusError::Denied), "{label}");
+        assert_eq!(detail(&verify), Some("shadow_corrupt"), "{label}");
+
+        let st = engine.handle_call(writer, &sreq("status", Vec::new()), 6);
+        assert_eq!(st.status, Ok(()), "{label}");
+        assert_eq!(
+            st.payload.get("shadow_configured").and_then(Value::as_bool),
+            Some(true),
+            "{label}"
+        );
+        assert_eq!(
+            st.payload.get("shadow_corrupt").and_then(Value::as_bool),
+            Some(true),
+            "{label}"
+        );
+        assert_eq!(
+            st.payload.get("is_admin").and_then(Value::as_bool),
+            Some(false),
+            "{label}"
+        );
+    }
+}
+
+#[test]
 fn pkg_rejects_known_dev_signing_keys_by_default_and_allows_only_with_explicit_marker() {
     let dev_seeds: [[u8; 32]; 3] = [
         [

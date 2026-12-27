@@ -197,7 +197,7 @@ def install_from_iso_in_vm(
                 raise RuntimeError(f"expected ramdisk-drv in Live ISO session:\n{ps_live}")
 
             print("[Phase 2] Running `install-os` inside RusticOS Live VM...", flush=True)
-            install_out = shell.run_command("install-os", deadline)
+            install_out = shell.run_command("install-os RusticInstallPass2026!", deadline)
             print(install_out.strip(), flush=True)
             if "RUSTIC INSTALL ok=1" not in install_out or "exit_code=0" not in install_out:
                 raise RuntimeError(f"in-guest installation failed:\n{install_out}")
