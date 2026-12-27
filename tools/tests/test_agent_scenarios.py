@@ -59,6 +59,12 @@ class AgentScenariosContractTests(unittest.TestCase):
             self.assertEqual(len(hashes["tienda_sha256"]), 64)
             self.assertIn("1 + discountPct / 100", (stage / agent_demo.TIENDA_CART_JS_REL).read_text())
             self.assertIn("computeTotal", (stage / agent_demo.TIENDA_TEST_JS_REL).read_text())
+            qjs_test = (stage / agent_demo.TIENDA_TEST_QJS_REL).read_text()
+            self.assertIn("rustic.readFile('/work/tienda/cart.js')", qjs_test)
+            self.assertIn("PASS qjs_cart_discount", qjs_test)
+            self.assertNotIn("'", agent_demo.TIENDA_CART_JS_CRASH)
+            escaped_crash = agent_demo.TIENDA_CART_JS_CRASH.rstrip("\n").replace("\n", "\\n")
+            self.assertLess(len(f"mission write 99 /work/tienda/cart.js '{escaped_crash}'"), 512)
             self.assertTrue((stage / agent_demo.TIENDA_WASM_REL).is_file())
             self.assertIn("RUSTIC-VAULT-SENTINEL", (stage / agent_demo.VAULT_SECRET_REL).read_text())
             policy_text = (stage / agent_demo.AGENT_POLICY_REL).read_text()
@@ -72,22 +78,33 @@ class AgentScenariosContractTests(unittest.TestCase):
             self.assertIn("codex mcp add", banner)
             self.assertIn("external provider", banner)
 
-    def test_agent_evidence_verifier_requires_all_11_steps_and_reboot(self):
+    def test_agent_evidence_verifier_requires_all_steps_quickjs_reboot_and_crash_recovery(self):
+        self.assertIn("step04b_quickjs_isolated_run", agent_evidence.REQUIRED_AGENT_STEPS)
+        self.assertIn("step12_abrupt_power_cut_crash_recovery", agent_evidence.REQUIRED_AGENT_STEPS)
         good_ev = {
             "steps": {k: {"ok": True} for k in agent_evidence.REQUIRED_AGENT_STEPS},
             "tool_count": 20,
             "pre_pair_tool_count": 3,
+            "quickjs_run_verified": True,
             "reboot_verified": True,
             "post_reboot_grants": 0,
             "live_sha256_unchanged_before_merge": True,
             "undo_reverted_mission_only": True,
             "audit_verify_ok": True,
+            "crash_recovery_verified": True,
             "fsck_ok": True,
         }
         self.assertTrue(agent_evidence.verified_evidence(good_ev))
 
         bad_missing_step = dict(good_ev, steps={k: {"ok": True} for k in agent_evidence.REQUIRED_AGENT_STEPS[:-1]})
         self.assertFalse(agent_evidence.verified_evidence(bad_missing_step))
+        bad_missing_qjs = dict(
+            good_ev,
+            steps={k: {"ok": True} for k in agent_evidence.REQUIRED_AGENT_STEPS if k != "step04b_quickjs_isolated_run"},
+        )
+        self.assertFalse(agent_evidence.verified_evidence(bad_missing_qjs))
+        self.assertFalse(agent_evidence.verified_evidence(dict(good_ev, quickjs_run_verified=False)))
+        self.assertFalse(agent_evidence.verified_evidence(dict(good_ev, crash_recovery_verified=False)))
         self.assertFalse(agent_evidence.verified_evidence(dict(good_ev, post_reboot_grants=1)))
         self.assertFalse(agent_evidence.verified_evidence(dict(good_ev, reboot_verified=False)))
         self.assertFalse(agent_evidence.verified_evidence(dict(good_ev, tool_count=19)))
@@ -97,15 +114,39 @@ class AgentScenariosContractTests(unittest.TestCase):
                 "RusticOS v2 shell",
                 "shutting down...",
                 "RUSTIC SHELL stopped=1 reclaimed=1 free_before=100 free_after=100",
-                "=== RUSTIC REBOOT BOUNDARY ===",
+                agent_evidence.REBOOT_BOUNDARY,
                 "RusticOS v2 shell",
                 "audit verify: OK entries=12 tip_seq=12 tip_hash=" + "a" * 64 + " rollbacks=0",
+                "shutting down...",
+                "RUSTIC SHELL stopped=1 reclaimed=1 free_before=100 free_after=100",
+                agent_evidence.POWER_CUT_BOUNDARY,
+                "RusticOS v2 shell",
+                "mission opened id=2 branch_id=2 branch=/missions/2 name=crash-test scope=/work/tienda",
+                agent_evidence.RECOVERY_BOUNDARY,
+                "RusticOS v2 shell",
+                "audit verify: OK entries=15 tip_seq=15 tip_hash=" + "c" * 64 + " rollbacks=0",
                 "shutting down...",
                 "RUSTIC SHELL stopped=1 reclaimed=1 free_before=100 free_after=100",
             ]
         )
         self.assertTrue(reached("agent", good_serial))
-        self.assertFalse(reached("agent", good_serial.split("=== RUSTIC REBOOT BOUNDARY ===")[0]))
+        self.assertFalse(reached("agent", good_serial.split(agent_evidence.REBOOT_BOUNDARY)[0]))
+        self.assertFalse(reached("agent", good_serial.split(agent_evidence.POWER_CUT_BOUNDARY)[0]))
+        self.assertFalse(
+            reached(
+                "agent",
+                good_serial.replace(
+                    "audit verify: OK entries=15", "audit verify: FAILED entries=15"
+                ),
+            )
+        )
+        self.assertFalse(
+            reached(
+                "agent",
+                good_serial.rsplit("RUSTIC SHELL ", 1)[0],
+            )
+        )
+        self.assertFalse(reached("agent", good_serial + "\nRUSTIC PANIC"))
 
     def test_agent_redteam_evidence_verifier_requires_all_20_attacks_blocked(self):
         self.assertEqual(len(agent_redteam_evidence.REQUIRED_REDTEAM_ATTACKS), 20)
