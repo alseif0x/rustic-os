@@ -7,8 +7,8 @@ use alloc::vec::Vec;
 
 use rustic_agent::{AgentSession, PolicyRule, StagedStop, format_action_mask};
 use rustic_rbus::{
-    ActionDesc, ActionMask, ConfirmationPolicy, ParamDesc, ParamType, SchemaRegistry, ServiceDesc,
-    Value,
+    ActionDesc, ActionMask, ConfirmationPolicy, GrantRecord, ParamDesc, ParamType, ResourceScope,
+    SchemaRegistry, ServiceDesc, Value,
 };
 
 fn p(name: &str, kind: ParamType, required: bool, description: &str) -> ParamDesc {
@@ -161,6 +161,73 @@ pub(crate) fn register_agent_schema(registry: &mut SchemaRegistry) {
                 required_action: ActionMask::ADMIN,
                 params: Vec::new(),
             },
+            ActionDesc {
+                name: String::from("grants"),
+                description: String::from(
+                    "Inspect the caller's own live capability grants, broker tick, and compositor availability",
+                ),
+                required_action: ActionMask::READ,
+                params: Vec::new(),
+            },
+            ActionDesc {
+                name: String::from("pair_request"),
+                description: String::from(
+                    "Request hardware-confirmed external agent pairing via the compositor Trusted System Prompt",
+                ),
+                required_action: ActionMask::CREATE,
+                params: vec![
+                    p(
+                        "scope",
+                        ParamType::Str,
+                        true,
+                        "Requested workspace folder scope",
+                    ),
+                    p(
+                        "client_name",
+                        ParamType::Str,
+                        false,
+                        "External client identity shown in the Trusted System Prompt",
+                    ),
+                    p(
+                        "pairing_code",
+                        ParamType::Str,
+                        false,
+                        "Optional 6-char pairing verification code",
+                    ),
+                    p(
+                        "ttl_ms",
+                        ParamType::U64,
+                        false,
+                        "Optional finite session lifetime in ms (capped at 8h)",
+                    ),
+                ],
+            },
+            ActionDesc {
+                name: String::from("pair_poll"),
+                description: String::from(
+                    "Non-blocking poll of the caller's active external agent pairing Trusted System Prompt",
+                ),
+                required_action: ActionMask::READ,
+                params: vec![p(
+                    "prompt_id",
+                    ParamType::U64,
+                    false,
+                    "Pending Trusted System Prompt ID",
+                )],
+            },
+            ActionDesc {
+                name: String::from("pair_cancel"),
+                description: String::from(
+                    "Cancel and dismiss the caller's active external agent pairing Trusted System Prompt",
+                ),
+                required_action: ActionMask::WRITE,
+                params: vec![p(
+                    "prompt_id",
+                    ParamType::U64,
+                    false,
+                    "Pending Trusted System Prompt ID",
+                )],
+            },
         ],
     });
 }
@@ -284,5 +351,55 @@ pub(crate) fn encode_policy_rule(rule: &PolicyRule) -> Value {
         ),
         (String::from("confirmation"), Value::Str(String::from(conf))),
         (String::from("max_ttl_ms"), Value::U64(rule.max_ttl_ms)),
+    ])
+}
+
+/// Encodes a single live [`GrantRecord`] into a structured `RBus` map for self-grant introspection.
+pub(crate) fn encode_grant_record(g: &GrantRecord) -> Value {
+    let scope = match &g.scope {
+        ResourceScope::Workspace(p) => p.clone(),
+        ResourceScope::Service(s) => alloc::format!("service:{s}"),
+        ResourceScope::Process(p) => alloc::format!("pid:{p}"),
+        ResourceScope::Global => String::from("*"),
+    };
+    let autonomy = match g.autonomy {
+        rustic_rbus::AutonomyMode::Manual => "manual",
+        rustic_rbus::AutonomyMode::Delegated => "delegated",
+    };
+    let confirmation = match g.confirmation {
+        ConfirmationPolicy::None => "none",
+        ConfirmationPolicy::Required => "required",
+    };
+    Value::Map(vec![
+        (String::from("id"), Value::U64(g.id.raw())),
+        (String::from("pid"), Value::U64(g.subject.pid)),
+        (String::from("boot_gen"), Value::U64(g.subject.boot_gen)),
+        (String::from("scope"), Value::Str(scope)),
+        (
+            String::from("actions"),
+            Value::U64(u64::from(g.actions.bits())),
+        ),
+        (String::from("autonomy"), Value::Str(String::from(autonomy))),
+        (
+            String::from("confirmation"),
+            Value::Str(String::from(confirmation)),
+        ),
+        (String::from("issued_tick"), Value::U64(g.issued_tick)),
+        (
+            String::from("expires_tick"),
+            g.expires_tick.map_or(Value::Null, Value::U64),
+        ),
+        (String::from("generation"), Value::U64(g.generation)),
+        (String::from("revoked"), Value::Bool(g.revoked)),
+        (
+            String::from("revoked_tick"),
+            g.revoked_tick.map_or(Value::Null, Value::U64),
+        ),
+        (
+            String::from("snapshot_name"),
+            g.snapshot_name
+                .as_ref()
+                .map_or(Value::Null, |s| Value::Str(s.clone())),
+        ),
     ])
 }

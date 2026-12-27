@@ -189,7 +189,14 @@ impl<F: BrokerFs> BrokerEngine<F> {
             });
         }
 
-        if !caller.is_admin && req.service == "approval" && req.action == "wait" {
+        if !caller.is_admin
+            && ((req.service == "approval" && matches!(req.action.as_str(), "wait" | "request"))
+                || (req.service == "agent"
+                    && matches!(
+                        req.action.as_str(),
+                        "grants" | "pair_request" | "pair_poll" | "pair_cancel"
+                    )))
+        {
             let idempotent_replay = req
                 .idempotency_key
                 .zip(call_hash)

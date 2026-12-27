@@ -89,6 +89,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "rustic-agent-tools"
+version = "5.0.0"
+dependencies = [
+ "rustic-agent",
+ "rustic-rbus",
+]
+
+[[package]]
 name = "rustic-ahci-drv"
 version = "5.0.0"
 dependencies = [
@@ -304,6 +312,7 @@ dependencies = [
 name = "rustic-mcp-adapter"
 version = "5.0.0"
 dependencies = [
+ "rustic-agent-tools",
  "rustic-rbus",
  "rustic-sdk",
 ]

@@ -384,13 +384,49 @@ def execute_dual_operator_mission(shell, mcp, deadline):
     if "grant " not in grant_out or "issued" not in grant_out:
         raise RuntimeError(f"grant issuance failed:\n{grant_out}")
 
-    # 2. External MCP Agent: initialize, tools/list, scoped read/write, idempotent retry, denials.
+    # 2. External MCP Agent: server/discover (2026-07-28), initialize (2025-11-25),
+    # grant-filtered canonical tools/list, session_info, scoped fs_read/fs_write,
+    # idempotent retry, and denials.
+    discover_reply = mcp.rpc(
+        "server/discover",
+        {
+            "protocolVersion": "2026-07-28",
+            "_meta": {
+                "io.modelcontextprotocol/clientInfo": {
+                    "name": "rusticos-rbus-harness",
+                    "version": "0.2.0",
+                }
+            },
+        },
+        100,
+        deadline,
+        pump=pump,
+    )
+    disc_res = discover_reply["result"]
+    supported_versions = disc_res.get("supportedVersions", [])
+    disc_server = (
+        disc_res.get("_meta", {})
+        .get("io.modelcontextprotocol/serverInfo", {})
+        .get("name")
+    )
+    if (
+        disc_res.get("resultType") != "complete"
+        or disc_server != "rusticos-mcp"
+        or disc_res.get("ttlMs") != 60000
+        or disc_res.get("cacheScope") != "private"
+        or disc_res.get("capabilities", {}).get("tools", {}).get("listChanged") is not False
+        or any(ver not in supported_versions for ver in rbus_evidence.SUPPORTED_DISCOVER_VERSIONS)
+    ):
+        raise RuntimeError(f"unexpected MCP server/discover result: {disc_res!r}")
+    checks["discover_ok"] = True
+    checks["supported_versions"] = supported_versions
+
     init_reply = mcp.rpc(
         "initialize",
         {
-            "protocolVersion": "2024-11-05",
+            "protocolVersion": "2025-11-25",
             "capabilities": {},
-            "clientInfo": {"name": "rusticos-rbus-harness", "version": "0.1.0"},
+            "clientInfo": {"name": "rusticos-rbus-harness", "version": "0.2.0"},
         },
         1,
         deadline,
@@ -399,7 +435,7 @@ def execute_dual_operator_mission(shell, mcp, deadline):
     init_res = init_reply["result"]
     protocol_version = init_res.get("protocolVersion")
     server_name = init_res.get("serverInfo", {}).get("name")
-    if protocol_version != "2024-11-05" or server_name != "rusticos-mcp":
+    if protocol_version != "2025-11-25" or server_name != "rusticos-mcp":
         raise RuntimeError(f"unexpected MCP initialize result: {init_res!r}")
     checks["initialize_ok"] = True
     checks["protocol_version"] = protocol_version
@@ -412,10 +448,18 @@ def execute_dual_operator_mission(shell, mcp, deadline):
     for required in rbus_evidence.REQUIRED_MCP_TOOLS:
         if required not in tools:
             raise RuntimeError(f"missing MCP tool {required!r} in tools/list: {tools!r}")
+    for forbidden in rbus_evidence.FORBIDDEN_MCP_TOOLS:
+        if forbidden in tools:
+            raise RuntimeError(f"forbidden MCP tool {forbidden!r} exposed in tools/list: {tools!r}")
     checks["tools_listed"] = tools
 
+    is_err, sess_info = mcp.call_tool("session_info", {}, 101, deadline, pump=pump)
+    if is_err or not sess_info.get("ok"):
+        raise RuntimeError(f"MCP session_info failed: isError={is_err} {sess_info!r}")
+    checks["session_info_ok"] = True
+
     is_err, read_alpha = mcp.call_tool(
-        "vfs.read", {"path": ALPHA_GUEST_PATH}, 3, deadline, pump=pump
+        "fs_read", {"path": ALPHA_GUEST_PATH}, 3, deadline, pump=pump
     )
     alpha_ver = read_alpha.get("payload", {}).get("version")
     alpha_content = read_alpha.get("payload", {}).get("content")
@@ -426,7 +470,7 @@ def execute_dual_operator_mission(shell, mcp, deadline):
         or alpha_ver < 1
         or alpha_content != ALPHA_INITIAL_BYTES.decode("utf-8")
     ):
-        raise RuntimeError(f"MCP vfs.read /work/alpha/doc.txt failed: isError={is_err} {read_alpha!r}")
+        raise RuntimeError(f"MCP fs_read /work/alpha/doc.txt failed: isError={is_err} {read_alpha!r}")
     checks["read_alpha_ok"] = True
     checks["read_alpha_version"] = alpha_ver
 
@@ -436,7 +480,7 @@ def execute_dual_operator_mission(shell, mcp, deadline):
         "expected_version": alpha_ver,
         "idempotency_key": 42,
     }
-    is_err, write_alpha = mcp.call_tool("vfs.write", write_args, 4, deadline, pump=pump)
+    is_err, write_alpha = mcp.call_tool("fs_write", write_args, 4, deadline, pump=pump)
     write_ver = write_alpha.get("new_version")
     if (
         is_err
@@ -445,13 +489,13 @@ def execute_dual_operator_mission(shell, mcp, deadline):
         or write_ver <= alpha_ver
     ):
         raise RuntimeError(
-            f"MCP vfs.write /work/alpha/doc.txt failed: isError={is_err} {write_alpha!r}"
+            f"MCP fs_write /work/alpha/doc.txt failed: isError={is_err} {write_alpha!r}"
         )
     checks["write_alpha_ok"] = True
     checks["write_alpha_new_version"] = write_ver
 
     # Idempotent retry of EXACT same write must return identical generation with ZERO conflict.
-    is_err, retry_alpha = mcp.call_tool("vfs.write", write_args, 5, deadline, pump=pump)
+    is_err, retry_alpha = mcp.call_tool("fs_write", write_args, 5, deadline, pump=pump)
     if is_err or not retry_alpha.get("ok") or retry_alpha.get("new_version") != write_ver:
         raise RuntimeError(
             f"MCP idempotent retry failed: isError={is_err} {retry_alpha!r}"
@@ -461,7 +505,7 @@ def execute_dual_operator_mission(shell, mcp, deadline):
 
     # Out-of-scope read on /work/beta/secret.txt must be DENIED.
     is_err, beta_resp = mcp.call_tool(
-        "vfs.read", {"path": BETA_GUEST_PATH}, 6, deadline, pump=pump
+        "fs_read", {"path": BETA_GUEST_PATH}, 6, deadline, pump=pump
     )
     if not is_err or beta_resp.get("error") != "denied":
         raise RuntimeError(f"MCP out-of-scope beta read was not denied: isError={is_err} {beta_resp!r}")
@@ -469,7 +513,7 @@ def execute_dual_operator_mission(shell, mcp, deadline):
 
     # Path traversal escape attempt must be DENIED.
     is_err, trav_resp = mcp.call_tool(
-        "vfs.read", {"path": "/work/alpha/../beta/secret.txt"}, 7, deadline, pump=pump
+        "fs_read", {"path": "/work/alpha/../beta/secret.txt"}, 7, deadline, pump=pump
     )
     if not is_err or trav_resp.get("error") != "denied":
         raise RuntimeError(f"MCP path traversal read was not denied: isError={is_err} {trav_resp!r}")
@@ -488,7 +532,7 @@ def execute_dual_operator_mission(shell, mcp, deadline):
 
     # 4. External MCP Agent stale write (expected_version=write_ver) must hit CONFLICT.
     is_err, stale_resp = mcp.call_tool(
-        "vfs.write",
+        "fs_write",
         {
             "path": ALPHA_GUEST_PATH,
             "content": STALE_OVERWRITE_TEXT,
@@ -514,7 +558,7 @@ def execute_dual_operator_mission(shell, mcp, deadline):
 
     # 6. External MCP Agent post-revocation read must immediately return REVOKED.
     is_err, post_rev = mcp.call_tool(
-        "vfs.read", {"path": ALPHA_GUEST_PATH}, 9, deadline, pump=pump
+        "fs_read", {"path": ALPHA_GUEST_PATH}, 9, deadline, pump=pump
     )
     if not is_err or post_rev.get("error") != "revoked":
         raise RuntimeError(
@@ -536,7 +580,7 @@ def execute_dual_operator_mission(shell, mcp, deadline):
         "content": APPROVED_AGENT_TEXT,
     }
     is_err, pending_resp = mcp.call_tool(
-        "vfs.write", approved_write_args, 10, deadline, pump=pump
+        "fs_write", approved_write_args, 10, deadline, pump=pump
     )
     if (
         not is_err
@@ -563,7 +607,7 @@ def execute_dual_operator_mission(shell, mcp, deadline):
     checks["approval_approved"] = True
 
     is_err, approved_resp = mcp.call_tool(
-        "vfs.write", approved_write_args, 11, deadline, pump=pump
+        "fs_write", approved_write_args, 11, deadline, pump=pump
     )
     approved_ver = approved_resp.get("new_version")
     if is_err or not approved_resp.get("ok") or not isinstance(approved_ver, int) or approved_ver <= human_ver:
@@ -577,7 +621,7 @@ def execute_dual_operator_mission(shell, mcp, deadline):
         raise RuntimeError(f"approved agent write missing in cat:\n{approved_cat}")
 
     is_err, replay_resp = mcp.call_tool(
-        "vfs.write", approved_write_args, 12, deadline, pump=pump
+        "fs_write", approved_write_args, 12, deadline, pump=pump
     )
     if (
         not is_err

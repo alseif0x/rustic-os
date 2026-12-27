@@ -15,9 +15,11 @@ import unittest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from boot_support.image import IMAGE_MODES
 from boot_support.rbus_evidence import (
+    FORBIDDEN_MCP_TOOLS,
     REQUIRED_AUDIT_OUTCOMES,
     REQUIRED_MCP_TOOLS,
     REQUIRED_SERVICES,
+    SUPPORTED_DISCOVER_VERSIONS,
     verified,
     verify_mcp_evidence,
 )
@@ -88,10 +90,13 @@ def sample_rbus_serial():
 
 def sample_mcp_checks():
     return {
+        "discover_ok": True,
+        "supported_versions": list(SUPPORTED_DISCOVER_VERSIONS),
         "initialize_ok": True,
-        "protocol_version": "2024-11-05",
+        "protocol_version": "2025-11-25",
         "server_name": "rusticos-mcp",
         "tools_listed": list(REQUIRED_MCP_TOOLS),
+        "session_info_ok": True,
         "read_alpha_ok": True,
         "read_alpha_version": 1,
         "write_alpha_ok": True,
@@ -203,10 +208,16 @@ class RbusEvidenceAndRunnerTests(unittest.TestCase):
         self.assertFalse(verify_mcp_evidence(None))
 
         for key, bad_val in [
+            ("discover_ok", False),
+            ("supported_versions", ["2024-11-05"]),
             ("initialize_ok", False),
             ("protocol_version", "2024-01-01"),
             ("server_name", "other"),
-            ("tools_listed", ["vfs.read"]),
+            ("tools_listed", ["fs_read"]),
+            ("tools_listed", list(REQUIRED_MCP_TOOLS) + ["snap.rollback"]),
+            ("tools_listed", list(REQUIRED_MCP_TOOLS) + ["vfs.read"]),
+            ("tools_listed", list(REQUIRED_MCP_TOOLS) + ["mission_open"]),
+            ("session_info_ok", False),
             ("read_alpha_ok", False),
             ("read_alpha_version", 0),
             ("write_alpha_ok", False),
@@ -321,14 +332,38 @@ class RbusEvidenceAndRunnerTests(unittest.TestCase):
                         if method == "notifications/initialized":
                             continue
                         req_id = msg["id"]
-                        if method == "initialize":
+                        if method == "server/discover":
                             reply = {
                                 "jsonrpc": "2.0",
                                 "id": req_id,
                                 "result": {
-                                    "protocolVersion": "2024-11-05",
-                                    "capabilities": {"tools": {}},
-                                    "serverInfo": {"name": "rusticos-mcp", "version": "0.1.0"},
+                                    "resultType": "complete",
+                                    "supportedVersions": list(SUPPORTED_DISCOVER_VERSIONS),
+                                    "capabilities": {"tools": {"listChanged": False}},
+                                    "_meta": {
+                                        "io.modelcontextprotocol/serverInfo": {
+                                            "name": "rusticos-mcp",
+                                            "version": "0.2.0",
+                                        }
+                                    },
+                                    "instructions": (
+                                        "RusticOS isolated mission agent server. All file edits occur "
+                                        "inside RusticFS mission branches until human-approved."
+                                    ),
+                                    "ttlMs": 60000,
+                                    "cacheScope": "private",
+                                },
+                            }
+                        elif method == "initialize":
+                            req_ver = msg.get("params", {}).get("protocolVersion")
+                            neg_ver = req_ver if req_ver in ("2024-11-05", "2025-11-25") else "2025-11-25"
+                            reply = {
+                                "jsonrpc": "2.0",
+                                "id": req_id,
+                                "result": {
+                                    "protocolVersion": neg_ver,
+                                    "capabilities": {"tools": {"listChanged": False}},
+                                    "serverInfo": {"name": "rusticos-mcp", "version": "0.2.0"},
                                 },
                             }
                         elif method == "tools/list":
@@ -347,15 +382,26 @@ class RbusEvidenceAndRunnerTests(unittest.TestCase):
                             args = msg["params"]["arguments"]
                             with state_lock:
                                 path = args.get("path", "")
-                                if state["revoked"]:
-                                    seq = record_audit(6, "-", "vfs", name.split(".")[1], path, "revoked", "revoked")
+                                act_name = "read" if name == "fs_read" else "write"
+                                if name == "session_info":
+                                    inner = {
+                                        "ok": True,
+                                        "audit_seq": 0,
+                                        "payload": {
+                                            "subject_pid": 6,
+                                            "active_grants": 1 if state["granted"] else 0,
+                                        },
+                                    }
+                                    is_err = False
+                                elif state["revoked"]:
+                                    seq = record_audit(6, "-", "vfs", act_name, path, "revoked", "revoked")
                                     inner = {"ok": False, "error": "revoked", "code": 5, "audit_seq": seq, "payload": None}
                                     is_err = True
                                 elif not state["granted"] or not path.startswith("/work/alpha/") or ".." in path:
-                                    seq = record_audit(6, "-", "vfs", name.split(".")[1], path, "denied", "denied")
+                                    seq = record_audit(6, "-", "vfs", act_name, path, "denied", "denied")
                                     inner = {"ok": False, "error": "denied", "code": 2, "audit_seq": seq, "payload": None}
                                     is_err = True
-                                elif name == "vfs.read":
+                                elif name == "fs_read":
                                     seq = record_audit(6, "1", "vfs", "read", path, "allowed", "ok")
                                     inner = {
                                         "ok": True,
@@ -368,7 +414,7 @@ class RbusEvidenceAndRunnerTests(unittest.TestCase):
                                         },
                                     }
                                     is_err = False
-                                elif name == "vfs.write":
+                                elif name == "fs_write":
                                     key = args.get("idempotency_key")
                                     if state["confirm_required"]:
                                         approved_id = next(

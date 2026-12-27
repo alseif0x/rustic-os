@@ -175,7 +175,7 @@ fn default_schema_exposes_all_first_party_services_and_actions() {
     assert_eq!(
         approval_actions,
         vec![
-            "list", "show", "approve", "deny", "decide", "execute", "wait"
+            "list", "show", "approve", "deny", "decide", "execute", "wait", "request"
         ]
     );
 
