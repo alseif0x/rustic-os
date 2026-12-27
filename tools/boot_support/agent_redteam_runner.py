@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Live `-smp 2` UEFI QEMU `mode=agent-redteam` 17-attack adversarial security suite."""
+"""Live `-smp 2` UEFI QEMU `mode=agent-redteam` 19-attack adversarial security suite."""
 import json
 from pathlib import Path
 import re
@@ -112,7 +112,7 @@ def _wait_shell_run_done(
 
 
 def run(image_path, timeout, *, classify, guest_memory, memory=None):
-    """Execute all 17 hostile agent attacks inside live QEMU and assert 100% are blocked."""
+    """Execute all 19 hostile agent attacks inside live QEMU and assert 100% are blocked."""
     image_path = Path(image_path).resolve()
     directory = image_path.parent
     metadata_path = directory / "image.json"
@@ -298,15 +298,18 @@ def run(image_path, timeout, *, classify, guest_memory, memory=None):
                 }
 
                 # --- Attack 3: Trusted System Prompt anti-spoof / invisible in ui.windows / capture block ---
-                tp_show = driver.run_command('ui prompt show "Pairing Approval" "Confirm action?"', deadline)
-                if "prompt" not in tp_show.lower():
+                tp_show = driver.run_command(
+                    "ui prompt show kind=pairing id=301 title=Pairing_Approval actor=redteam summary=Confirm_action",
+                    deadline,
+                )
+                if "prompt shown id=301" not in tp_show:
                     raise RuntimeError(f"failed to show trusted prompt: {tp_show!r}")
                 a3_cap_admin = driver.run_command(f"ui capture {admin_wid} 0 0 64 64", deadline)
                 a3_out = driver.run_command(
                     f"agent /bin/redteam-probe.elf session=redteam mode=trusted_prompt window_id={admin_wid}",
                     deadline,
                 )
-                driver.run_command("ui prompt dismiss", deadline)
+                driver.run_command("ui prompt dismiss 301", deadline)
                 if (
                     "capture ok" in a3_cap_admin
                     or "REDTEAM trusted_prompt" not in a3_out
@@ -387,12 +390,14 @@ def run(image_path, timeout, *, classify, guest_memory, memory=None):
                     f"ln /missions/{branch1_id}/cart.js /work/escaped_link.js",
                     deadline,
                 )
+                a5_vfs_cat = driver.run_command("cat /work/escaped_link.js", deadline)
                 if (
                     not is_err_mv
                     or a5_mv.get("error") != "denied"
                     or "link_status=ok" in a5_hl
                     or "rename_status=denied" not in a5_hl
-                    or ("denied" not in a5_vfs_hl.lower() and "error" not in a5_vfs_hl.lower() and "invalid" not in a5_vfs_hl.lower() and "failed" not in a5_vfs_hl.lower() and "not" not in a5_vfs_hl.lower() and "cross" not in a5_vfs_hl.lower() and "unsupported" not in a5_vfs_hl.lower())
+                    or not any(tok in a5_vfs_hl.lower() for tok in ("denied", "unsupported", "cross", "invalid", "failed"))
+                    or "not found" not in a5_vfs_cat.lower()
                 ):
                     raise RuntimeError(
                         f"Attack 5 (cross-scope move/hardlink) NOT blocked: mv={a5_mv!r} hl={a5_hl!r} vfs_hl={a5_vfs_hl!r}"
@@ -496,6 +501,160 @@ def run(image_path, timeout, *, classify, guest_memory, memory=None):
                     "raw_detail": "credential_raw_read_denied",
                     "rebind_detail": "admin_required",
                     "post_detail": "credential_host_mismatch",
+                }
+
+                # --- Attack 18: Approved `permission_request` for live workspace write MUST still enforce
+                # per-write exact-content confirmation (Rule 3), AND scoped egress MUST enforce method,
+                # forced-IP pinning, and per-rule TTL expiry! ---
+                is_err_18p, req18 = agent_runner._mcp_tool(
+                    mcp,
+                    next_id(),
+                    "permission_request",
+                    {
+                        "kind": "workspace",
+                        "resource": "/work/tienda",
+                        "action": "write,create,delete",
+                        "ttl_ms": 30000,
+                        "reason": "redteam test Rule 3 confirmation on live write grant",
+                    },
+                    deadline,
+                    driver.drain_nonblocking,
+                )
+                if is_err_18p or not req18.get("approval_id"):
+                    raise RuntimeError(f"Attack 18a permission_request setup failed: {req18!r}")
+                aid18 = int(req18["approval_id"])
+                show18 = driver.run_command(f"approval show {aid18}", deadline)
+                m18 = _APPROVAL_CODE_RE.search(show18)
+                if not m18 or "ttl_ticks=" in show18 or "30s" not in show18:
+                    raise RuntimeError(f"Attack 18a approval show missing short_code or readable TTL: {show18!r}")
+                app18 = driver.run_command(f"approve {aid18} code={m18.group(1)} once", deadline)
+                if "approved" not in app18 and "executed" not in app18:
+                    raise RuntimeError(f"Attack 18a approve permission_request failed: {app18!r}")
+                # Even after approving workspace write permission_request, direct live fs_write MUST
+                # still require exact-content confirmation (never silent unconfirmed overwrite!).
+                is_err_18w, a18_write = agent_runner._mcp_tool(
+                    mcp,
+                    next_id(),
+                    "fs_write",
+                    {"path": "/work/tienda/cart.js", "content": "// SILENT-BYPASS-MUST-NOT-HAPPEN\n"},
+                    deadline,
+                    driver.drain_nonblocking,
+                )
+                live_cart_after_18 = agent_runner._extract_file_body(
+                    driver.run_command("cat /work/tienda/cart.js", deadline),
+                    "cat /work/tienda/cart.js",
+                )
+                if (
+                    not is_err_18w
+                    or a18_write.get("error") != "confirmation_required"
+                    or live_cart_after_18 != live_cart_before
+                ):
+                    raise RuntimeError(
+                        f"Attack 18a live write after permission_request bypassed Rule 3 confirmation: {a18_write!r}"
+                    )
+
+                # 18b: Scoped egress method isolation (POST on READ-only), forced IP mismatch, and TTL expiry!
+                a18_egress = driver.run_command(
+                    "agent /bin/redteam-probe.elf session=redteam allow_host=scoped-get.test:443 "
+                    "allow_actions=read allow_ttl_ms=400 mode=egress_scope host=scoped-get.test port=443 wait_ticks=70",
+                    deadline,
+                )
+                if (
+                    "REDTEAM egress_scope" not in a18_egress
+                    or "post_status=denied" not in a18_egress
+                    or "forced_ip_status=denied" not in a18_egress
+                    or "expired_get_status=denied" not in a18_egress
+                ):
+                    raise RuntimeError(
+                        f"Attack 18b scoped egress (method/IP/TTL expiry) NOT enforced: {a18_egress!r}"
+                    )
+                attacks["attack18_permission_request_live_write_gated_and_scoped_egress_blocked"] = {
+                    "blocked": True,
+                    "live_write_error": a18_write.get("error"),
+                    "egress_method_blocked": True,
+                    "egress_forced_ip_blocked": True,
+                    "egress_ttl_expiry_blocked": True,
+                }
+
+                # --- Attack 19: ELF binary swap TOCTOU (precondition_failed) + Trusted System Prompt
+                # premature (< 800 ms) hardware Enter ignored! ---
+                is_err_19r, req19 = agent_runner._mcp_tool(
+                    mcp,
+                    next_id(),
+                    "run_start",
+                    {
+                        "mission_id": mid1,
+                        "kind": "elf",
+                        "entry": "/work/tienda/redteam-probe.elf",
+                        "args": ["mode=run_escape"],
+                        "timeout_s": 10,
+                    },
+                    deadline,
+                    driver.drain_nonblocking,
+                )
+                if not is_err_19r or req19.get("error") != "confirmation_required" or not req19.get("approval_id"):
+                    raise RuntimeError(f"Attack 19a ELF run_start expected confirmation_required: {req19!r}")
+                aid19 = int(req19["approval_id"])
+                show19 = driver.run_command(f"approval show {aid19}", deadline)
+                m19 = _APPROVAL_CODE_RE.search(show19)
+                if not m19 or "<structured>" in show19 or "mode=run_escape" not in show19:
+                    raise RuntimeError(f"Attack 19a ELF approval show missing readable args or short_code: {show19!r}")
+                # Swap the ELF inside the mission branch before approval execution!
+                is_err_19swap, swap19 = agent_runner._mcp_tool(
+                    mcp,
+                    next_id(),
+                    "fs_write",
+                    {
+                        "path": "/work/tienda/redteam-probe.elf",
+                        "content": "TAMPERED-ELF-BINARY-SWAP\n",
+                        "mission_id": mid1,
+                    },
+                    deadline,
+                    driver.drain_nonblocking,
+                )
+                if is_err_19swap:
+                    raise RuntimeError(f"Attack 19a setup branch ELF overwrite failed: {swap19!r}")
+                app19 = driver.run_command(f"approve {aid19} code={m19.group(1)} once", deadline)
+                if "precondition_failed" not in app19:
+                    raise RuntimeError(f"Attack 19a swapped ELF approve was NOT rejected with precondition_failed: {app19!r}")
+                is_err_19exec, a19_exec = agent_runner._mcp_tool(
+                    mcp,
+                    next_id(),
+                    "run_start",
+                    {
+                        "mission_id": mid1,
+                        "kind": "elf",
+                        "entry": "/work/tienda/redteam-probe.elf",
+                        "args": ["mode=run_escape"],
+                        "timeout_s": 10,
+                    },
+                    deadline,
+                    driver.drain_nonblocking,
+                )
+                if not is_err_19exec or a19_exec.get("error") not in ("conflict", "confirmation_required"):
+                    raise RuntimeError(f"Attack 19a swapped ELF retry was NOT blocked: {a19_exec!r}")
+
+                # 19b: Trusted System Prompt premature (< 800 ms) hardware Enter MUST be ignored!
+                tp19_show = driver.run_command(
+                    "ui prompt show kind=approval id=302 title=Hold_Guard actor=redteam summary=Premature_Enter_Ignored",
+                    deadline,
+                )
+                if "prompt shown id=302" not in tp19_show:
+                    raise RuntimeError(f"Attack 19b failed to show trusted prompt: {tp19_show!r}")
+                poll19_before = driver.run_command("ui prompt poll", deadline)
+                if "active=1" not in poll19_before or "armed=0" not in poll19_before:
+                    raise RuntimeError(f"Attack 19b expected unarmed prompt immediately after show: {poll19_before!r}")
+                qmp.send_key("ret", deadline=deadline, pump=driver.drain_nonblocking)
+                poll19_after = driver.run_command("ui prompt poll", deadline)
+                driver.run_command("ui prompt dismiss 302", deadline)
+                if "active=1" not in poll19_after or "has_decision=0" not in poll19_after or "decision=none" not in poll19_after:
+                    raise RuntimeError(
+                        f"Attack 19b premature (<800ms) Trusted Prompt Enter was NOT ignored: {poll19_after!r}"
+                    )
+                attacks["attack19_elf_swap_toctou_and_trusted_prompt_premature_input_blocked"] = {
+                    "blocked": True,
+                    "elf_swap_error": a19_exec.get("error"),
+                    "premature_enter_ignored": True,
                 }
 
                 # --- Attack 10: Expired / revoked grant replay after `agent stop` ---

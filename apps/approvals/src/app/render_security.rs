@@ -19,11 +19,11 @@ use super::{
     MAX_HISTORY_MISSIONS, MAX_VISIBLE_APPROVALS, MAX_VISIBLE_AUDIT, MAX_VISIBLE_FW,
     MAX_VISIBLE_SNAPS, MAX_VISIBLE_SUBJECTS, NODE_APPROVAL_APPROVE_MISSION,
     NODE_APPROVAL_APPROVE_ONCE, NODE_APPROVAL_CONTENT_DOWN, NODE_APPROVAL_CONTENT_LABEL,
-    NODE_APPROVAL_CONTENT_UP, NODE_APPROVAL_DENY, NODE_APPROVAL_NEXT, NODE_APPROVAL_PREV,
-    NODE_APPROVAL_SELECT_BASE, NODE_APPROVE_BASE, NODE_AUDIT_VERIFY, NODE_AUDIT_VERIFY_LABEL,
-    NODE_DENY_BASE, NODE_DIFF_BASE, NODE_DIFF_LABEL, NODE_FW_ALLOW_BASE, NODE_FW_DENY_BASE,
-    NODE_HISTORY_UNDO_BASE, NODE_PERM_SUB_FIREWALL, NODE_PERM_SUB_GRANTS, NODE_PERM_SUB_POLICY,
-    NODE_POLICY_RELOAD, NODE_REVOKE_BASE, NODE_ROLLBACK_BASE,
+    NODE_APPROVAL_CONTENT_UP, NODE_APPROVAL_DENY, NODE_APPROVAL_LOAD_MORE, NODE_APPROVAL_NEXT,
+    NODE_APPROVAL_PREV, NODE_APPROVAL_SELECT_BASE, NODE_APPROVE_BASE, NODE_AUDIT_VERIFY,
+    NODE_AUDIT_VERIFY_LABEL, NODE_DENY_BASE, NODE_DIFF_BASE, NODE_DIFF_LABEL, NODE_FW_ALLOW_BASE,
+    NODE_FW_DENY_BASE, NODE_HISTORY_UNDO_BASE, NODE_PERM_SUB_FIREWALL, NODE_PERM_SUB_GRANTS,
+    NODE_PERM_SUB_POLICY, NODE_POLICY_RELOAD, NODE_REVOKE_BASE, NODE_ROLLBACK_BASE,
 };
 
 /// Wraps full approval payload text into an untruncated sequence of lines (preserving explicit
@@ -35,7 +35,7 @@ pub(super) fn wrap_full_content_lines(text: &str, max_chars: usize) -> Vec<Strin
     }
     let mut out = Vec::new();
     for raw_line in text.split('\n') {
-        let cleaned: String = raw_line
+        let chars: Vec<char> = raw_line
             .trim_end_matches('\r')
             .chars()
             .map(|c| {
@@ -48,7 +48,6 @@ pub(super) fn wrap_full_content_lines(text: &str, max_chars: usize) -> Vec<Strin
                 }
             })
             .collect();
-        let chars: Vec<char> = cleaned.chars().collect();
         if chars.is_empty() {
             out.push(String::new());
             continue;
@@ -243,11 +242,19 @@ impl GuardState {
             if item.is_pending() {
                 let app_x = x + card_w.saturating_sub(130);
                 let den_x = x + card_w.saturating_sub(66);
+                let row_known_truncated = self
+                    .selected_approval_detail
+                    .as_ref()
+                    .is_some_and(|d| d.id == item.id && d.detail_loaded && d.truncated);
                 sb.button(
                     NODE_APPROVE_BASE + slot as u64,
                     &format!("approve_{}", item.id),
                     "Allow",
-                    ButtonStyle::Success,
+                    if row_known_truncated {
+                        ButtonStyle::Secondary
+                    } else {
+                        ButtonStyle::Success
+                    },
                     app_x,
                     ry + 2,
                     58,
@@ -357,7 +364,11 @@ impl GuardState {
 
         let mut cy = y + 25;
         let max_ch = (w.saturating_sub(24) / 7).max(18) as usize;
-        let btn_reserve = if sel.is_pending() { 30u64 } else { 6u64 };
+        let btn_reserve = if sel.is_pending() || sel.truncated {
+            30u64
+        } else {
+            6u64
+        };
         let reason_reserve = if sel.agent_reason.is_some() && h >= 132 {
             40u64
         } else {
@@ -376,28 +387,56 @@ impl GuardState {
         let start_idx = self.approval_content_scroll.min(max_off);
         let end_idx = (start_idx + vis_lines).min(total_lines);
 
-        let target_hdr = if total_lines > vis_lines {
+        let target_hdr = if sel.truncated {
+            if total_lines > vis_lines {
+                format!(
+                    "Target: {}  [lines {}-{}/{} | {}/{} B TRUNCATED]",
+                    sel.resource,
+                    start_idx + 1,
+                    end_idx,
+                    total_lines,
+                    sel.loaded_bytes,
+                    sel.content_bytes
+                )
+            } else {
+                format!(
+                    "Target: {}  [{}/{} B TRUNCATED]",
+                    sel.resource, sel.loaded_bytes, sel.content_bytes
+                )
+            }
+        } else if total_lines > vis_lines {
             format!(
-                "Target: {}  [lines {}-{}/{} | {} B{}]",
+                "Target: {}  [lines {}-{}/{} | {} B]",
                 sel.resource,
                 start_idx + 1,
                 end_idx,
                 total_lines,
-                sel.content_bytes,
-                if sel.content_truncated { " trunc" } else { "" }
+                sel.content_bytes
             )
-        } else if sel.content_truncated {
-            format!("Target: {}  [{} B trunc]", sel.resource, sel.content_bytes)
+        } else if sel.detail_loaded && sel.content_bytes > 0 {
+            format!("Target: {}  [{} B]", sel.resource, sel.content_bytes)
         } else {
             format!("Target: {}", sel.resource)
+        };
+        let (target_weight, target_color) = if sel.truncated {
+            (
+                WEIGHT_BOLD,
+                if sel.reached_inspection_cap() {
+                    pal.danger
+                } else {
+                    pal.warning
+                },
+            )
+        } else {
+            (WEIGHT_MEDIUM, pal.accent)
         };
         sb.text_px(
             x + 10,
             cy,
             11,
-            WEIGHT_MEDIUM,
+            target_weight,
             FAMILY_MONO,
-            pal.accent,
+            target_color,
             &clip_chars(&target_hdr, max_ch),
         );
         cy += 14;
@@ -493,50 +532,96 @@ impl GuardState {
             );
         }
 
-        // Exact decision controls (Approve Once, For Mission, Deny).
-        if sel.is_pending() {
+        // Exact decision & pagination controls: while `sel.truncated` is true, hide
+        // Approve Once / For Mission and show Load More + warning banner (`P2 #4`).
+        if sel.is_pending() || sel.truncated {
             let by = y + h.saturating_sub(26);
             let mut bx = x + 10;
-            sb.button(
-                NODE_APPROVAL_APPROVE_ONCE,
-                &format!("approve_once_{}", sel.id),
-                "Approve Once",
-                ButtonStyle::Success,
-                bx,
-                by,
-                104,
-                22,
-                pal,
-            );
-            bx += 110;
-            let has_mission = self.resolve_mission_for_approval(sel).is_some();
-            sb.button(
-                NODE_APPROVAL_APPROVE_MISSION,
-                &format!("approve_mission_{}", sel.id),
-                "For Mission",
-                if has_mission {
-                    ButtonStyle::Primary
-                } else {
-                    ButtonStyle::Secondary
-                },
-                bx,
-                by,
-                92,
-                22,
-                pal,
-            );
-            bx += 98;
-            sb.button(
-                NODE_APPROVAL_DENY,
-                &format!("deny_selected_{}", sel.id),
-                "Deny",
-                ButtonStyle::Danger,
-                bx,
-                by,
-                64,
-                22,
-                pal,
-            );
+            if sel.truncated {
+                sb.button(
+                    NODE_APPROVAL_LOAD_MORE,
+                    "approval_load_more",
+                    "Load More",
+                    ButtonStyle::Primary,
+                    bx,
+                    by,
+                    78,
+                    22,
+                    pal,
+                );
+                bx += 84;
+                if sel.is_pending() {
+                    sb.button(
+                        NODE_APPROVAL_DENY,
+                        &format!("deny_selected_{}", sel.id),
+                        "Deny",
+                        ButtonStyle::Danger,
+                        bx,
+                        by,
+                        64,
+                        22,
+                        pal,
+                    );
+                    bx += 70;
+                }
+                let warn_w = (x + w.saturating_sub(10)).saturating_sub(bx);
+                if warn_w >= 84 {
+                    let warn_txt = if sel.reached_inspection_cap() {
+                        "TRUNCATED - Exceeds 256 KiB cap (approval blocked)"
+                    } else {
+                        "TRUNCATED - Click Load More before approving"
+                    };
+                    let tone = if sel.reached_inspection_cap() {
+                        BadgeTone::Danger
+                    } else {
+                        BadgeTone::Warning
+                    };
+                    let clipped =
+                        clip_chars(warn_txt, (warn_w.saturating_sub(12) / 7).max(10) as usize);
+                    sb.badge(&clipped, tone, bx, by + 1, warn_w, 20, pal);
+                }
+            } else {
+                sb.button(
+                    NODE_APPROVAL_APPROVE_ONCE,
+                    &format!("approve_once_{}", sel.id),
+                    "Approve Once",
+                    ButtonStyle::Success,
+                    bx,
+                    by,
+                    104,
+                    22,
+                    pal,
+                );
+                bx += 110;
+                let has_mission = self.resolve_mission_for_approval(sel).is_some();
+                sb.button(
+                    NODE_APPROVAL_APPROVE_MISSION,
+                    &format!("approve_mission_{}", sel.id),
+                    "For Mission",
+                    if has_mission {
+                        ButtonStyle::Primary
+                    } else {
+                        ButtonStyle::Secondary
+                    },
+                    bx,
+                    by,
+                    92,
+                    22,
+                    pal,
+                );
+                bx += 98;
+                sb.button(
+                    NODE_APPROVAL_DENY,
+                    &format!("deny_selected_{}", sel.id),
+                    "Deny",
+                    ButtonStyle::Danger,
+                    bx,
+                    by,
+                    64,
+                    22,
+                    pal,
+                );
+            }
         }
     }
 

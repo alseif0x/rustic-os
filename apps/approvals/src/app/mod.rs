@@ -107,6 +107,7 @@ pub(super) const NODE_APPROVAL_DENY: u64 = 404;
 pub(super) const NODE_APPROVAL_CONTENT_UP: u64 = 405;
 pub(super) const NODE_APPROVAL_CONTENT_DOWN: u64 = 406;
 pub(super) const NODE_APPROVAL_CONTENT_LABEL: u64 = 407;
+pub(super) const NODE_APPROVAL_LOAD_MORE: u64 = 408;
 pub(super) const NODE_PERM_SUB_GRANTS: u64 = 410;
 pub(super) const NODE_PERM_SUB_POLICY: u64 = 411;
 pub(super) const NODE_PERM_SUB_FIREWALL: u64 = 412;
@@ -721,6 +722,11 @@ fn handle_click(
         }
         NODE_APPROVAL_CONTENT_UP => state.scroll_approval_content(-1),
         NODE_APPROVAL_CONTENT_DOWN => state.scroll_approval_content(1),
+        NODE_APPROVAL_LOAD_MORE => {
+            if let Some(id) = state.selected_approval().map(|a| a.id) {
+                let _ = state.load_more_approval_content(id, bus);
+            }
+        }
         NODE_PERM_SUB_GRANTS => state.perm_subview = PermSubview::Grants,
         NODE_PERM_SUB_POLICY => {
             state.perm_subview = PermSubview::Policy;

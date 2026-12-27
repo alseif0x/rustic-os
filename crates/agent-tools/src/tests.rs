@@ -723,12 +723,12 @@ fn translates_all_remaining_canonical_tools_and_decodes_self_grants() {
     assert_eq!(decoded.now_tick, 200);
     assert_eq!(query_self_grants(&mut exec).unwrap().grants.len(), 1);
 
-    // permission_request -> approval.request (including kind=service and ttl_ms/host/port)
+    // permission_request -> approval.request (including kind=service and ttl_ms/host/port/ip)
     let perm = execute_tool(
         &mut exec,
         "permission_request",
         &parse_json(
-            r#"{"kind":"egress","resource":"api.example.com:443","action":"https_get","reason":"fetch docs","mission_id":2,"ttl_ms":60000,"host":"api.example.com","port":443}"#,
+            r#"{"kind":"egress","resource":"api.example.com:443","action":"https_get","reason":"fetch docs","mission_id":2,"ttl_ms":60000,"host":"api.example.com","port":443,"ip":"198.51.100.42"}"#,
         )
         .unwrap(),
     )
@@ -747,6 +747,18 @@ fn translates_all_remaining_canonical_tools_and_decodes_self_grants() {
         Some("api.example.com")
     );
     assert_eq!(last.arg("port").and_then(Value::as_u64), Some(443));
+    assert_eq!(
+        last.arg("ip").and_then(Value::as_str),
+        Some("198.51.100.42")
+    );
+    let perm_schema = find_tool("permission_request").unwrap().input_schema();
+    assert!(
+        perm_schema
+            .get("properties")
+            .and_then(|p| p.get("ip"))
+            .is_some(),
+        "permission_request schema must include optional ip property"
+    );
 
     let svc_perm = execute_tool(
         &mut exec,

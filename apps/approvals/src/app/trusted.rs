@@ -94,7 +94,11 @@ fn clip_utf8_bytes(raw: &str, max_bytes: usize) -> String {
 fn sanitize_single_line(raw: &str, max_bytes: usize) -> String {
     let mut clean = String::new();
     let mut last_space = false;
+    let scan_cap = max_bytes.saturating_add(4);
     for ch in raw.chars() {
+        if clean.len() > scan_cap {
+            break;
+        }
         if ch == '\n' || ch == '\r' || ch == '\t' {
             if !last_space && !clean.is_empty() {
                 clean.push(' ');

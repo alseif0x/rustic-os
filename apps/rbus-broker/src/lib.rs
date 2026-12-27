@@ -12,6 +12,7 @@ pub mod agent_session_ops;
 pub mod ai_ops;
 pub mod app_firewall;
 pub mod approval_exec;
+pub mod approval_preview;
 pub mod approval_schema;
 pub mod archive_ops;
 pub mod audio_client;

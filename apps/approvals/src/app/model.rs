@@ -356,6 +356,37 @@ impl RunOutputView {
     }
 }
 
+/// Chunk size requested per `approval.show` page.
+pub(super) const APPROVAL_SHOW_CHUNK_BYTES: u64 = 8_192;
+
+/// Hard in-memory cap on accumulated approval payload content (256 KiB).
+pub(super) const MAX_APPROVAL_CONTENT_BYTES: usize = 256 * 1024;
+
+/// Result of appending one paginated `approval.show` chunk onto an [`ApprovalItem`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum AppendChunkOutcome {
+    Complete,
+    MoreAvailable,
+    CapReached,
+    Stalled,
+    DigestMismatch,
+}
+
+fn clamp_utf8_bytes(raw: &str, max_bytes: usize) -> (String, bool) {
+    if raw.len() <= max_bytes {
+        return (String::from(raw), false);
+    }
+    let mut end = 0usize;
+    for (idx, ch) in raw.char_indices() {
+        let next = idx + ch.len_utf8();
+        if next > max_bytes {
+            break;
+        }
+        end = next;
+    }
+    (String::from(&raw[..end]), true)
+}
+
 /// Exact-content approval ticket returned by `approval.list` / `approval.show`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct ApprovalItem {
@@ -372,7 +403,10 @@ pub(super) struct ApprovalItem {
     pub(super) preview: String,
     pub(super) full_content: String,
     pub(super) content_bytes: u64,
-    pub(super) content_truncated: bool,
+    pub(super) loaded_bytes: u64,
+    pub(super) next_offset: u64,
+    pub(super) truncated: bool,
+    pub(super) detail_loaded: bool,
     pub(super) agent_reason: Option<String>,
     pub(super) agent_reason_untrusted: bool,
     pub(super) precondition_summary: String,
@@ -420,33 +454,46 @@ impl ApprovalItem {
             .unwrap_or_default();
 
         let preview = String::from(entry.get("preview").and_then(Value::as_str).unwrap_or(""));
-        let full_content = String::from(
-            entry
-                .get("full_content")
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-                .or_else(|| {
-                    entry
-                        .get("content_preview")
-                        .and_then(Value::as_str)
-                        .filter(|s| !s.is_empty())
-                })
-                .or_else(|| {
-                    entry
-                        .get("preview")
-                        .and_then(Value::as_str)
-                        .filter(|s| !s.is_empty())
-                })
-                .unwrap_or(""),
-        );
+        let show_chunk = entry
+            .get("full_content")
+            .and_then(Value::as_str)
+            .or_else(|| entry.get("content_preview").and_then(Value::as_str));
+        let detail_loaded = show_chunk.is_some()
+            || entry.get("content_bytes").is_some()
+            || entry.get("truncated").is_some()
+            || entry.get("next_offset").is_some();
+        let raw_full = match show_chunk {
+            Some(s) => s,
+            None => preview.as_str(),
+        };
+        let (full_content, exceeded_cap) = clamp_utf8_bytes(raw_full, MAX_APPROVAL_CONTENT_BYTES);
+        let loaded_bytes = if detail_loaded {
+            full_content.len() as u64
+        } else {
+            0
+        };
         let content_bytes = entry
             .get("content_bytes")
             .and_then(Value::as_u64)
-            .unwrap_or(full_content.len() as u64);
-        let content_truncated = entry
-            .get("truncated")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
+            .unwrap_or(if detail_loaded {
+                raw_full.len() as u64
+            } else {
+                preview.len() as u64
+            });
+        let next_offset = if exceeded_cap {
+            full_content.len() as u64
+        } else {
+            entry
+                .get("next_offset")
+                .and_then(Value::as_u64)
+                .unwrap_or(loaded_bytes)
+        };
+        let truncated = exceeded_cap
+            || entry
+                .get("truncated")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+            || (detail_loaded && content_bytes > next_offset);
 
         Some(Self {
             id,
@@ -475,7 +522,10 @@ impl ApprovalItem {
             preview,
             full_content,
             content_bytes,
-            content_truncated,
+            loaded_bytes,
+            next_offset,
+            truncated,
+            detail_loaded,
             agent_reason,
             agent_reason_untrusted,
             precondition_summary,
@@ -492,6 +542,92 @@ impl ApprovalItem {
 
     pub(super) fn is_pending(&self) -> bool {
         self.state == "pending"
+    }
+
+    pub(super) fn reached_inspection_cap(&self) -> bool {
+        self.full_content.len() >= MAX_APPROVAL_CONTENT_BYTES
+    }
+
+    /// Appends one paginated `approval.show` chunk onto `self.full_content` while enforcing
+    /// the hard `MAX_APPROVAL_CONTENT_BYTES` memory ceiling and fail-closed truncation tracking.
+    pub(super) fn append_show_chunk(
+        &mut self,
+        req_offset: u64,
+        payload: &Value,
+    ) -> AppendChunkOutcome {
+        if let Some(dig) = payload.get("request_digest").and_then(Value::as_str)
+            && !dig.is_empty()
+            && !self.request_digest.is_empty()
+            && dig != self.request_digest
+        {
+            return AppendChunkOutcome::DigestMismatch;
+        }
+        if let Some(st) = payload.get("state").and_then(Value::as_str) {
+            self.state = String::from(st);
+        }
+        if let Some(status) = payload.get("status").and_then(Value::as_str) {
+            self.status = String::from(status);
+        }
+        if let Some(exp) = payload.get("expires_tick").and_then(Value::as_u64) {
+            self.expires_tick = exp;
+        }
+        if self.short_code.is_empty()
+            && let Some(code) = payload.get("short_code").and_then(Value::as_str)
+        {
+            self.short_code = String::from(code);
+        }
+
+        let chunk = payload
+            .get("full_content")
+            .and_then(Value::as_str)
+            .or_else(|| payload.get("content_preview").and_then(Value::as_str))
+            .unwrap_or("");
+        let remaining_cap = MAX_APPROVAL_CONTENT_BYTES.saturating_sub(self.full_content.len());
+        if chunk.len() > remaining_cap {
+            let (safe_chunk, _) = clamp_utf8_bytes(chunk, remaining_cap);
+            let appended = safe_chunk.len() as u64;
+            self.full_content.push_str(&safe_chunk);
+            self.loaded_bytes = self.full_content.len() as u64;
+            self.next_offset = req_offset.saturating_add(appended);
+            let resp_total = payload
+                .get("content_bytes")
+                .and_then(Value::as_u64)
+                .unwrap_or(self.content_bytes);
+            self.content_bytes = self.content_bytes.max(resp_total).max(self.loaded_bytes);
+            self.truncated = true;
+            self.detail_loaded = true;
+            return AppendChunkOutcome::CapReached;
+        }
+
+        self.full_content.push_str(chunk);
+        self.loaded_bytes = self.full_content.len() as u64;
+        let resp_total = payload
+            .get("content_bytes")
+            .and_then(Value::as_u64)
+            .unwrap_or(self.content_bytes);
+        self.content_bytes = self.content_bytes.max(resp_total).max(self.loaded_bytes);
+        let next_offset = payload
+            .get("next_offset")
+            .and_then(Value::as_u64)
+            .unwrap_or_else(|| req_offset.saturating_add(chunk.len() as u64));
+        let resp_truncated = payload.get("truncated").and_then(Value::as_bool);
+        let still_truncated = resp_truncated.unwrap_or(next_offset < self.content_bytes)
+            || next_offset < self.content_bytes;
+        self.detail_loaded = true;
+
+        if still_truncated && chunk.is_empty() && next_offset <= req_offset {
+            self.truncated = true;
+            return AppendChunkOutcome::Stalled;
+        }
+        self.next_offset = next_offset;
+        self.truncated = still_truncated;
+        if !still_truncated {
+            AppendChunkOutcome::Complete
+        } else if self.reached_inspection_cap() {
+            AppendChunkOutcome::CapReached
+        } else {
+            AppendChunkOutcome::MoreAvailable
+        }
     }
 
     pub(super) fn inspectable_content(&self) -> &str {

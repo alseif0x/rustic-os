@@ -901,3 +901,320 @@ fn p1_6_permissions_inspector_displays_full_scrollable_approval_content() {
         back_bus.node_text("approval_content_view")
     );
 }
+
+fn build_sized_approval_payload(total_bytes: usize, head_tag: &str, tail_tag: &str) -> String {
+    let mut payload = String::with_capacity(total_bytes);
+    payload.push_str(head_tag);
+    payload.push('\n');
+    let suffix_len = tail_tag.len() + 1;
+    let body_target = total_bytes.saturating_sub(suffix_len);
+    let mut line_no = 1usize;
+    while payload.len() < body_target {
+        let chunk = format!("seg {line_no:04}: payload inspection padding line abcdefghij\n");
+        let rem = body_target - payload.len();
+        if chunk.len() <= rem {
+            payload.push_str(&chunk);
+        } else {
+            payload.push_str(&chunk[..rem]);
+        }
+        line_no += 1;
+    }
+    payload.push('\n');
+    payload.push_str(tail_tag);
+    assert_eq!(payload.len(), total_bytes);
+    payload
+}
+
+#[test]
+fn p2_4_truncated_approval_blocks_approve_until_load_more_completes() {
+    let cfg = GuardConfig::parse("").unwrap();
+    let payload_12k =
+        build_sized_approval_payload(12_000, "CHUNK1_HEAD_SENTINEL", "CHUNK2_TAIL_SENTINEL_12K");
+
+    let make_12k_ticket = || MockTicket {
+        id: 10,
+        state: "pending",
+        short_code: "12c0de",
+        resource: String::from("/work/big_script.sh"),
+        preview: String::from("write /work/big_script.sh (12000 bytes)"),
+        full_content: Some(payload_12k.clone()),
+        content_truncated: false,
+        reason: Some(String::from("Update multi-stage release script")),
+        precondition: Some(String::from("/work/big_script.sh gen=1")),
+        mission_id: Some(1),
+    };
+
+    // 1. Truncated approval (`content_bytes=12000`, `next_offset=8192`, `truncated=true`) MUST
+    //    refuse Approve Once, For Mission, AND row Allow with 0 Trusted Prompt / approve calls!
+    for (cw, ch) in [(480u64, 360u64), (800u64, 600u64), (960u64, 640u64)] {
+        let resize_arg = format!("{cw}x{ch}");
+        let mut blocked_bus = MockAgentsBus::new([
+            MockEvent::hw(0, "resize", &resize_arg),
+            MockEvent::hw(NODE_TAB_PERMISSIONS, "click", ""),
+            MockEvent::hw(NODE_APPROVAL_APPROVE_ONCE, "click", ""),
+            MockEvent::hw(NODE_APPROVAL_APPROVE_MISSION, "click", ""),
+            MockEvent::hw(NODE_APPROVE_BASE, "click", ""),
+            MockEvent::hw(0, "close", ""),
+        ]);
+        blocked_bus.approval_tickets = vec![make_12k_ticket()];
+        let rep = execute(&cfg, &mut blocked_bus).unwrap();
+        assert_eq!(rep.decisions, 0);
+        assert!(
+            blocked_bus.trusted_prompts_shown.is_empty(),
+            "truncated approval MUST NOT open Trusted System Prompt"
+        );
+        assert!(
+            !blocked_bus
+                .calls
+                .iter()
+                .any(|(s, a, _)| s == "approval" && a == "approve"),
+            "truncated approval MUST NOT call approval.approve, got: {:?}",
+            blocked_bus.calls
+        );
+        assert!(
+            blocked_bus.approval_show_calls.contains(&(10, 0, 8_192)),
+            "expected initial approval.show(10, 0, 8192), got: {:?}",
+            blocked_bus.approval_show_calls
+        );
+        assert!(
+            blocked_bus.has_node("approval_load_more"),
+            "truncated approval must render Load More button in {cw}x{ch}"
+        );
+        assert!(
+            !blocked_bus.has_node("approve_once_10") && !blocked_bus.has_node("approve_mission_10"),
+            "Approve Once / For Mission buttons must stay hidden while truncated"
+        );
+        assert_eq!(
+            blocked_bus.node_text("status"),
+            "Load full approval content before approving (payload truncated)"
+        );
+        if cw >= 800 {
+            assert!(
+                blocked_bus
+                    .rendered_text()
+                    .contains("TRUNCATED - Click Load More before approving"),
+                "expected clear truncated warning hint, got: {}",
+                blocked_bus.rendered_text()
+            );
+        }
+        assert_scene_valid(
+            &blocked_bus.last_scene_nodes,
+            &blocked_bus.last_scene_cmds,
+            blocked_bus.last_scene_wire_bytes,
+            cw,
+            ch,
+        );
+    }
+
+    // 2. Clicking Load More fetches `offset=8192, max_bytes=8192`, appends the second chunk,
+    //    clears `truncated=false`, reveals the tail sentinel on scroll, and exposes Approve Once!
+    let mut inspect_events = vec![
+        MockEvent::hw(0, "resize", "960x640"),
+        MockEvent::hw(NODE_TAB_PERMISSIONS, "click", ""),
+        MockEvent::hw(NODE_APPROVAL_LOAD_MORE, "click", ""),
+    ];
+    for _ in 0..80 {
+        inspect_events.push(MockEvent::hw(0, "key", "PageDown"));
+    }
+    inspect_events.push(MockEvent::hw(0, "close", ""));
+    let mut inspect_bus = MockAgentsBus::new(inspect_events);
+    inspect_bus.approval_tickets = vec![make_12k_ticket()];
+    execute(&cfg, &mut inspect_bus).unwrap();
+    assert!(
+        inspect_bus.approval_show_calls.contains(&(10, 0, 8_192))
+            && inspect_bus
+                .approval_show_calls
+                .contains(&(10, 8_192, 8_192)),
+        "Load More must fetch offset=8192 max_bytes=8192, got: {:?}",
+        inspect_bus.approval_show_calls
+    );
+    assert!(
+        !inspect_bus.has_node("approval_load_more"),
+        "Load More button must hide once full payload is loaded"
+    );
+    assert!(
+        inspect_bus.has_node("approve_once_10") && inspect_bus.has_node("approve_mission_10"),
+        "Approve Once and For Mission must appear once truncated=false"
+    );
+    assert!(
+        inspect_bus
+            .node_text("approval_content_view")
+            .contains("CHUNK2_TAIL_SENTINEL_12K"),
+        "appended chunk 2 tail must be inspectable after Load More, got: {}",
+        inspect_bus.node_text("approval_content_view")
+    );
+    assert_scene_valid(
+        &inspect_bus.last_scene_nodes,
+        &inspect_bus.last_scene_cmds,
+        inspect_bus.last_scene_wire_bytes,
+        960,
+        640,
+    );
+
+    // 3. After Load More clears `truncated=false`, Approve Once opens Trusted System Prompt
+    //    and approves cleanly!
+    let mut approve_bus = MockAgentsBus::new([
+        MockEvent::hw(0, "resize", "960x640"),
+        MockEvent::hw(NODE_TAB_PERMISSIONS, "click", ""),
+        MockEvent::hw(NODE_APPROVAL_LOAD_MORE, "click", ""),
+        MockEvent::hw(NODE_APPROVAL_APPROVE_ONCE, "click", ""),
+        MockEvent::hw(0, "close", ""),
+    ]);
+    approve_bus.approval_tickets = vec![make_12k_ticket()];
+    let rep_ok = execute(&cfg, &mut approve_bus).unwrap();
+    assert_eq!(rep_ok.decisions, 1);
+    assert_eq!(approve_bus.trusted_prompts_shown.len(), 1);
+    assert!(
+        approve_bus
+            .approval_show_calls
+            .contains(&(10, 8_192, 8_192))
+    );
+    assert!(
+        approve_bus
+            .calls
+            .iter()
+            .any(|(s, a, arg)| { s == "approval" && a == "approve" && arg == "10:once:0:12c0de" })
+    );
+}
+
+#[test]
+fn p2_4_row_allow_fetches_show_first_and_256k_cap_and_refresh_safety() {
+    let cfg = GuardConfig::parse("").unwrap();
+    let payload_12k = build_sized_approval_payload(12_000, "UNSEL_CHUNK1", "UNSEL_CHUNK2_TAIL");
+
+    let short_ticket = |id: u64, code: &'static str| MockTicket {
+        id,
+        state: "pending",
+        short_code: code,
+        resource: String::from("/work/welcome.txt"),
+        preview: String::from("write /work/welcome.txt short M14 payload"),
+        full_content: None,
+        content_truncated: false,
+        reason: Some(String::from("Short edit")),
+        precondition: None,
+        mission_id: Some(1),
+    };
+    let big_ticket = |id: u64, code: &'static str| MockTicket {
+        id,
+        state: "pending",
+        short_code: code,
+        resource: String::from("/work/large.sh"),
+        preview: String::from("write /work/large.sh"),
+        full_content: Some(payload_12k.clone()),
+        content_truncated: false,
+        reason: None,
+        precondition: None,
+        mission_id: Some(1),
+    };
+
+    // 1. Clicking row `Allow` on an UNSELECTED truncated ticket (#2) MUST fetch `approval.show(2)`
+    //    first and REFUSE to approve with 0 Trusted Prompt / approve calls!
+    let mut row_block_bus = MockAgentsBus::new([
+        MockEvent::hw(0, "resize", "960x640"),
+        MockEvent::hw(NODE_TAB_PERMISSIONS, "click", ""),
+        MockEvent::hw(NODE_APPROVE_BASE + 1, "click", ""),
+        MockEvent::hw(0, "close", ""),
+    ]);
+    row_block_bus.approval_tickets = vec![short_ticket(1, "111111"), big_ticket(2, "222222")];
+    let rep_blk = execute(&cfg, &mut row_block_bus).unwrap();
+    assert_eq!(rep_blk.decisions, 0);
+    assert!(row_block_bus.approval_show_calls.contains(&(2, 0, 8_192)));
+    assert!(row_block_bus.trusted_prompts_shown.is_empty());
+    assert!(
+        !row_block_bus
+            .calls
+            .iter()
+            .any(|(s, a, _)| s == "approval" && a == "approve")
+    );
+    assert_eq!(
+        row_block_bus.node_text("status"),
+        "Load full approval content before approving (payload truncated)"
+    );
+
+    // 2. Clicking row `Allow` on an UNSELECTED short ticket (#2, M14 style) fetches
+    //    `approval.show(2)` first, confirms `truncated=false`, and approves in 1 click!
+    let mut row_ok_bus = MockAgentsBus::new([
+        MockEvent::hw(0, "resize", "960x640"),
+        MockEvent::hw(NODE_TAB_PERMISSIONS, "click", ""),
+        MockEvent::hw(NODE_APPROVE_BASE + 1, "click", ""),
+        MockEvent::hw(0, "close", ""),
+    ]);
+    row_ok_bus.approval_tickets = vec![big_ticket(1, "111111"), short_ticket(2, "222222")];
+    let rep_ok = execute(&cfg, &mut row_ok_bus).unwrap();
+    assert_eq!(rep_ok.decisions, 1);
+    assert!(row_ok_bus.approval_show_calls.contains(&(2, 0, 8_192)));
+    assert_eq!(row_ok_bus.trusted_prompts_shown.len(), 1);
+    assert!(
+        row_ok_bus
+            .calls
+            .iter()
+            .any(|(s, a, arg)| { s == "approval" && a == "approve" && arg == "2:once:0:222222" })
+    );
+
+    // 3. Idle `refresh()` MUST preserve already-loaded paginated chunks for the same ticket,
+    //    and a hostile >256 KiB payload is safely capped with approval permanently blocked.
+    let mut st_bus = MockAgentsBus::new([]);
+    st_bus.approval_tickets = vec![big_ticket(10, "101010")];
+    let mut st = state::GuardState::new(960, 640);
+    st.refresh(&mut st_bus);
+    assert!(st.selected_approval().unwrap().truncated);
+    assert!(st.load_more_approval_content(10, &mut st_bus));
+    {
+        let det = st.selected_approval().unwrap();
+        assert!(!det.truncated);
+        assert_eq!(det.loaded_bytes, 12_000);
+        assert_eq!(det.next_offset, 12_000);
+    }
+    st.refresh(&mut st_bus);
+    {
+        let det = st.selected_approval().unwrap();
+        assert!(
+            !det.truncated && det.loaded_bytes == 12_000,
+            "idle refresh must not discard already-loaded approval chunks"
+        );
+    }
+
+    // Hostile 270 KiB payload (> 256 KiB cap): never allocates past 256 KiB, keeps approval blocked.
+    let huge_payload = build_sized_approval_payload(270_000, "HUGE_HEAD", "HUGE_TAIL");
+    let mut huge_bus = MockAgentsBus::new([]);
+    huge_bus.approval_tickets = vec![MockTicket {
+        id: 11,
+        state: "pending",
+        short_code: "999999",
+        resource: String::from("/work/hostile_huge.bin"),
+        preview: String::from("write /work/hostile_huge.bin (270000 bytes)"),
+        full_content: Some(huge_payload),
+        content_truncated: false,
+        reason: None,
+        precondition: None,
+        mission_id: Some(1),
+    }];
+    let mut huge_st = state::GuardState::new(960, 640);
+    huge_st.refresh(&mut huge_bus);
+    for _ in 0..40 {
+        let _ = huge_st.load_more_approval_content(11, &mut huge_bus);
+    }
+    let huge_det = huge_st.selected_approval().unwrap();
+    assert!(huge_det.full_content.len() <= 256 * 1024);
+    assert!(huge_det.truncated);
+    assert!(huge_st.status_line.contains("256 KiB"));
+    huge_st.approve_once(11, &mut huge_bus);
+    huge_st.approve_for_mission(11, &mut huge_bus);
+    assert!(huge_bus.trusted_prompts_shown.is_empty());
+    assert!(
+        !huge_bus
+            .calls
+            .iter()
+            .any(|(s, a, _)| s == "approval" && a == "approve")
+    );
+
+    // Failed `approval.show` MUST fail closed (never approve from `approval.list` summary).
+    let mut fail_bus = MockAgentsBus::new([]);
+    fail_bus.approval_tickets = vec![short_ticket(12, "121212")];
+    fail_bus.approval_show_fail = true;
+    let mut fail_st = state::GuardState::new(960, 640);
+    fail_st.refresh(&mut fail_bus);
+    fail_st.approve_once(12, &mut fail_bus);
+    assert!(fail_bus.trusted_prompts_shown.is_empty());
+    assert!(fail_st.status_line.contains("approval blocked"));
+}

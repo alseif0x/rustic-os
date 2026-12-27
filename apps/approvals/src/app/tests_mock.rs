@@ -98,6 +98,8 @@ pub(super) struct MockAgentsBus {
     pub(super) run_output_lines: usize,
     pub(super) run_list_filters: Vec<Option<u64>>,
     pub(super) approval_tickets: Vec<MockTicket>,
+    pub(super) approval_show_calls: Vec<(u64, u64, u64)>,
+    pub(super) approval_show_fail: bool,
     pub(super) audit_verify_ok: bool,
     pub(super) audit_rollback_events: u64,
     pub(super) audit_tampered_seq: Option<u64>,
@@ -152,6 +154,8 @@ impl MockAgentsBus {
                 precondition: Some(String::from("/work/store/price.js gen=4")),
                 mission_id: Some(1),
             }],
+            approval_show_calls: Vec::new(),
+            approval_show_fail: false,
             audit_verify_ok: true,
             audit_rollback_events: 0,
             audit_tampered_seq: None,
@@ -173,7 +177,7 @@ impl MockAgentsBus {
         }
     }
 
-    pub(super) fn encode_ticket(t: &MockTicket, include_full: bool) -> Value {
+    pub(super) fn encode_ticket(t: &MockTicket, window: Option<(usize, usize)>) -> Value {
         let pre = match &t.precondition {
             Some(s) => Value::Map(vec![
                 (
@@ -219,15 +223,38 @@ impl MockAgentsBus {
             ),
             (String::from("expires_tick"), Value::U64(900_000)),
         ];
-        if include_full {
+        if let Some((offset, max_bytes)) = window {
             let full = t.full_content.as_deref().unwrap_or(&t.preview);
-            fields.push((String::from("full_content"), Value::Str(String::from(full))));
+            let total = full.len();
+            let (slice, next_offset, slice_truncated) = if offset >= total || max_bytes == 0 {
+                let clamped = offset.min(total);
+                ("", clamped, clamped < total)
+            } else {
+                let mut start = offset;
+                while start < total && !full.is_char_boundary(start) {
+                    start += 1;
+                }
+                let mut end = start.saturating_add(max_bytes).min(total);
+                while end > start && !full.is_char_boundary(end) {
+                    end -= 1;
+                }
+                (&full[start..end], end, end < total)
+            };
+            fields.push((
+                String::from("full_content"),
+                Value::Str(String::from(slice)),
+            ));
             fields.push((
                 String::from("content_preview"),
-                Value::Str(String::from(full)),
+                Value::Str(String::from(slice)),
             ));
-            fields.push((String::from("content_bytes"), Value::U64(full.len() as u64)));
-            fields.push((String::from("truncated"), Value::Bool(t.content_truncated)));
+            fields.push((String::from("content_bytes"), Value::U64(total as u64)));
+            fields.push((String::from("offset"), Value::U64(offset as u64)));
+            fields.push((String::from("next_offset"), Value::U64(next_offset as u64)));
+            fields.push((
+                String::from("truncated"),
+                Value::Bool(slice_truncated || t.content_truncated),
+            ));
         }
         Value::Map(fields)
     }
@@ -990,7 +1017,7 @@ impl GuardBus for MockAgentsBus {
                 let entries = self
                     .approval_tickets
                     .iter()
-                    .map(|t| Self::encode_ticket(t, false))
+                    .map(|t| Self::encode_ticket(t, None))
                     .collect();
                 ok(Value::Map(vec![(
                     String::from("entries"),
@@ -999,8 +1026,20 @@ impl GuardBus for MockAgentsBus {
             }
             ("approval", "show") => {
                 let id = req.arg("id").and_then(Value::as_u64).unwrap_or(0);
+                let offset = req.arg("offset").and_then(Value::as_u64).unwrap_or(0);
+                let max_bytes = req
+                    .arg("max_bytes")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(8_192);
+                self.approval_show_calls.push((id, offset, max_bytes));
+                if self.approval_show_fail {
+                    return Err(RBusError::Io);
+                }
                 if let Some(t) = self.approval_tickets.iter().find(|t| t.id == id) {
-                    ok(Self::encode_ticket(t, true))
+                    ok(Self::encode_ticket(
+                        t,
+                        Some((offset as usize, max_bytes as usize)),
+                    ))
                 } else {
                     Err(RBusError::NotFound)
                 }

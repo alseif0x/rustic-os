@@ -12,9 +12,10 @@ use rustic_sdk::ui_kit::{ShellThemeSnapshot, parse_shell_config, query_shell_con
 
 use super::diff::{ActiveDiffView, visible_diff_rows_for_height};
 use super::model::{
-    AgentSessionItem, AgentsTab, AppFirewallRow, ApprovalItem, AuditRow, AuditVerifyStatus,
-    MissionItem, OrphanBranchItem, PermSubview, PolicyRuleItem, PolicyStatus, RunItem,
-    RunOutputView, SubjectGrants,
+    APPROVAL_SHOW_CHUNK_BYTES, AgentSessionItem, AgentsTab, AppFirewallRow, AppendChunkOutcome,
+    ApprovalItem, AuditRow, AuditVerifyStatus, MAX_APPROVAL_CONTENT_BYTES, MissionItem,
+    OrphanBranchItem, PermSubview, PolicyRuleItem, PolicyStatus, RunItem, RunOutputView,
+    SubjectGrants,
 };
 use super::render_security::wrap_full_content_lines;
 use super::trusted::{PendingTrustedPrompt, STATUS_AWAITING_TRUSTED_PROMPT};
@@ -227,7 +228,27 @@ impl GuardState {
             }
         }
         if let Some(aid) = self.selected_approval_id {
-            let _ = self.load_approval_detail(aid, bus);
+            let list_item = self.items.iter().find(|a| a.id == aid);
+            let keep_loaded = match (&self.selected_approval_detail, list_item) {
+                (Some(det), Some(item)) => {
+                    det.id == aid
+                        && det.detail_loaded
+                        && (det.request_digest.is_empty()
+                            || item.request_digest.is_empty()
+                            || det.request_digest == item.request_digest)
+                }
+                _ => false,
+            };
+            if keep_loaded {
+                if let (Some(det), Some(item)) = (&mut self.selected_approval_detail, list_item) {
+                    det.state = item.state.clone();
+                    det.status = item.status.clone();
+                    det.expires_tick = item.expires_tick;
+                    det.mission_id = item.mission_id.or(det.mission_id);
+                }
+            } else {
+                let _ = self.load_approval_detail(aid, bus);
+            }
         }
         self.update_idle_status_line();
     }
@@ -624,7 +645,10 @@ impl GuardState {
             args: vec![
                 (String::from("id"), Value::U64(id)),
                 (String::from("offset"), Value::U64(0)),
-                (String::from("max_bytes"), Value::U64(8_192)),
+                (
+                    String::from("max_bytes"),
+                    Value::U64(APPROVAL_SHOW_CHUNK_BYTES),
+                ),
             ],
             expected_version: None,
             idempotency_key: None,
@@ -632,14 +656,148 @@ impl GuardState {
         };
         match bus.call(&req) {
             Ok(resp) if resp.status.is_ok() => {
-                if let Some(detail) = ApprovalItem::from_value(&resp.payload) {
+                if let Some(mut detail) = ApprovalItem::from_value(&resp.payload) {
+                    detail.detail_loaded = true;
                     self.selected_approval_detail = Some(detail);
                     return true;
                 }
+                self.selected_approval_detail = None;
                 false
             }
             _ => {
-                self.selected_approval_detail = self.items.iter().find(|a| a.id == id).cloned();
+                self.selected_approval_detail = None;
+                false
+            }
+        }
+    }
+
+    /// Fetches the next paginated 8 KiB chunk of `approval.show` for `id`, appending onto
+    /// `selected_approval_detail.full_content` up to `MAX_APPROVAL_CONTENT_BYTES` (256 KiB).
+    pub(super) fn load_more_approval_content(&mut self, id: u64, bus: &mut impl GuardBus) -> bool {
+        if self.selected_approval_id != Some(id) {
+            self.approval_content_scroll = 0;
+            self.selected_approval_id = Some(id);
+        }
+        let needs_initial = self
+            .selected_approval_detail
+            .as_ref()
+            .is_none_or(|d| d.id != id || !d.detail_loaded);
+        if needs_initial {
+            if !self.load_approval_detail(id, bus) {
+                self.status_line = format!("Failed to load approval content for ticket #{id}");
+                return false;
+            }
+            if let Some(ref detail) = self.selected_approval_detail {
+                if detail.truncated {
+                    self.status_line = format!(
+                        "Loaded {}/{} B for ticket #{id} (click Load More for rest)",
+                        detail.loaded_bytes, detail.content_bytes
+                    );
+                } else {
+                    self.status_line = format!(
+                        "Loaded full approval content for ticket #{id} ({} B)",
+                        detail.loaded_bytes
+                    );
+                }
+            }
+            return true;
+        }
+
+        let (already_complete, cap_reached, total_bytes, req_offset, req_max) = {
+            let Some(ref detail) = self.selected_approval_detail else {
+                return false;
+            };
+            let rem = MAX_APPROVAL_CONTENT_BYTES.saturating_sub(detail.full_content.len()) as u64;
+            (
+                !detail.truncated,
+                detail.reached_inspection_cap(),
+                detail.content_bytes,
+                detail.next_offset,
+                APPROVAL_SHOW_CHUNK_BYTES.min(rem),
+            )
+        };
+        if already_complete {
+            self.status_line =
+                format!("Ticket #{id} approval content already fully loaded ({total_bytes} B)");
+            return true;
+        }
+        if cap_reached || req_max == 0 {
+            self.status_line = format!(
+                "Approval payload exceeds 256 KiB inspection cap ({total_bytes} B total); approval blocked"
+            );
+            return false;
+        }
+
+        let req = CallRequest {
+            service: String::from("approval"),
+            action: String::from("show"),
+            resource: String::from("service:approval"),
+            args: vec![
+                (String::from("id"), Value::U64(id)),
+                (String::from("offset"), Value::U64(req_offset)),
+                (String::from("max_bytes"), Value::U64(req_max)),
+            ],
+            expected_version: None,
+            idempotency_key: None,
+            confirmed: false,
+        };
+        let Ok(resp) = bus.call(&req) else {
+            self.status_line = format!("Failed to load more content for ticket #{id}");
+            return false;
+        };
+        if resp.status.is_err() {
+            self.status_line = format!("Failed to load more content for ticket #{id}");
+            return false;
+        }
+        let outcome = {
+            let Some(ref mut detail) = self.selected_approval_detail else {
+                return false;
+            };
+            detail.append_show_chunk(req_offset, &resp.payload)
+        };
+        match outcome {
+            AppendChunkOutcome::Complete => {
+                let loaded = self
+                    .selected_approval_detail
+                    .as_ref()
+                    .map_or(0, |d| d.loaded_bytes);
+                self.status_line =
+                    format!("Loaded full approval content for ticket #{id} ({loaded} B)");
+                true
+            }
+            AppendChunkOutcome::MoreAvailable => {
+                let (loaded, total) = self
+                    .selected_approval_detail
+                    .as_ref()
+                    .map_or((0, 0), |d| (d.loaded_bytes, d.content_bytes));
+                self.status_line = format!(
+                    "Loaded {loaded}/{total} B for ticket #{id} (click Load More for rest)"
+                );
+                true
+            }
+            AppendChunkOutcome::CapReached => {
+                let total = self
+                    .selected_approval_detail
+                    .as_ref()
+                    .map_or(total_bytes, |d| d.content_bytes);
+                self.status_line = format!(
+                    "Approval payload exceeds 256 KiB inspection cap ({total} B total); approval blocked"
+                );
+                false
+            }
+            AppendChunkOutcome::Stalled => {
+                let loaded = self
+                    .selected_approval_detail
+                    .as_ref()
+                    .map_or(0, |d| d.loaded_bytes);
+                self.status_line = format!(
+                    "Approval payload stalled at {loaded} B for ticket #{id}; approval blocked"
+                );
+                false
+            }
+            AppendChunkOutcome::DigestMismatch => {
+                let _ = self.load_approval_detail(id, bus);
+                self.status_line = format!("Approval ticket #{id} changed; reloaded from start");
                 false
             }
         }
@@ -1046,11 +1204,18 @@ impl GuardState {
     }
 
     pub(super) fn select_approval(&mut self, id: u64, bus: &mut impl GuardBus) {
-        if self.selected_approval_id != Some(id) {
+        let changed = self.selected_approval_id != Some(id);
+        if changed {
             self.approval_content_scroll = 0;
         }
         self.selected_approval_id = Some(id);
-        let _ = self.load_approval_detail(id, bus);
+        let already_loaded = self
+            .selected_approval_detail
+            .as_ref()
+            .is_some_and(|d| d.id == id && d.detail_loaded);
+        if changed || !already_loaded {
+            let _ = self.load_approval_detail(id, bus);
+        }
         self.status_line = format!("Inspecting approval ticket #{id}");
     }
 
@@ -1093,9 +1258,18 @@ impl GuardState {
         let next = (self.approval_offset as isize + delta).clamp(0, max_off) as usize;
         self.approval_offset = next;
         if let Some(id) = self.items.get(next).map(|i| i.id) {
+            let changed = self.selected_approval_id != Some(id);
             self.selected_approval_id = Some(id);
-            self.approval_content_scroll = 0;
-            let _ = self.load_approval_detail(id, bus);
+            let already_loaded = self
+                .selected_approval_detail
+                .as_ref()
+                .is_some_and(|d| d.id == id && d.detail_loaded);
+            if changed {
+                self.approval_content_scroll = 0;
+            }
+            if changed || !already_loaded {
+                let _ = self.load_approval_detail(id, bus);
+            }
         }
     }
 
@@ -1175,10 +1349,10 @@ impl GuardState {
         let has_reason = self
             .selected_approval()
             .is_some_and(|a| a.agent_reason.is_some());
-        let is_pending = self
+        let has_actions = self
             .selected_approval()
-            .is_some_and(ApprovalItem::is_pending);
-        let overhead = 40 + if is_pending { 30 } else { 6 } + if has_reason { 38 } else { 0 } + 14;
+            .is_some_and(|a| a.is_pending() || a.truncated);
+        let overhead = 40 + if has_actions { 30 } else { 6 } + if has_reason { 38 } else { 0 } + 14;
         let vis = (det_h.saturating_sub(overhead) / 13).clamp(1, 10) as usize;
         (max_ch, vis)
     }

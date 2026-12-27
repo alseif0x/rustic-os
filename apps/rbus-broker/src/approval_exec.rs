@@ -19,6 +19,7 @@ use rustic_rbus::{
 };
 use rustic_sdk::vfs::{FileKind, VfsError};
 
+use crate::approval_preview::{format_binary_preview, format_run_args_preview};
 pub(crate) use crate::approval_schema::{
     canonical_call_hash, encode_precondition, register_approval_schema,
 };
@@ -338,7 +339,7 @@ impl<F: BrokerFs> BrokerEngine<F> {
                                 format!(" content=\"{clean}\"")
                             }
                         }
-                        Err(_) => format!(" content=[binary {new_len}B]"),
+                        Err(_) => format!(" content={}", format_binary_preview(bytes, 32)),
                     },
                     None => String::new(),
                 };
@@ -426,17 +427,14 @@ impl<F: BrokerFs> BrokerEngine<F> {
                 let mid = req.arg("mission_id").and_then(Value::as_u64).unwrap_or(0);
                 let kind = req.arg("kind").and_then(Value::as_str).unwrap_or("?");
                 let entry = req.arg("entry").and_then(Value::as_str).unwrap_or("?");
-                let arg_count = match req.arg("args") {
-                    Some(Value::List(items)) => items.len(),
-                    _ => 0,
-                };
+                let args_str = format_run_args_preview(req.arg("args"));
                 if let Some((resolved_entry, elf_vfs_path)) = self.resolve_elf_run_target(req) {
                     let file_gen = self.stat_generation_or_zero(&elf_vfs_path);
                     format!(
-                        "run.start kind={kind} mission={mid} entry={resolved_entry} gen={file_gen} args={arg_count}"
+                        "run.start kind={kind} mission={mid} entry={resolved_entry} gen={file_gen} args={args_str}"
                     )
                 } else {
-                    format!("run.start kind={kind} mission={mid} entry={entry} args={arg_count}")
+                    format!("run.start kind={kind} mission={mid} entry={entry} args={args_str}")
                 }
             }
             _ => format!("{}.{} {label}", req.service, req.action),

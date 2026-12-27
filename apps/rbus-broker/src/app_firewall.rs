@@ -14,6 +14,8 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
+use rustic_rbus::ActionMask;
+
 const MAX_PID_ENTRIES: usize = 64;
 const MAX_ROLE_ENTRIES: usize = 32;
 const MAX_SCOPED_EGRESS_TARGETS: usize = 64;
@@ -24,29 +26,80 @@ const MAX_RULES_PER_SCOPED_TARGET: usize = 16;
 pub struct ScopedEgressRule {
     pub host: String,
     pub port: u16,
+    pub actions: ActionMask,
+    pub expires_tick: Option<u64>,
+    pub pinned_ip: Option<String>,
     pub allowed_count: u64,
 }
 
 impl ScopedEgressRule {
-    pub fn new(host: String, port: u16) -> Self {
+    pub fn new(
+        host: String,
+        port: u16,
+        actions: ActionMask,
+        expires_tick: Option<u64>,
+        pinned_ip: Option<String>,
+    ) -> Self {
         Self {
             host,
             port,
+            actions,
+            expires_tick,
+            pinned_ip,
             allowed_count: 0,
         }
     }
 
-    /// Evaluates strict exact-host (and exact-port when `self.port != 0`) match.
-    /// For `proto == "dns"`, only DNS lookups for the explicitly allowed host are permitted.
-    pub fn permits(&self, proto: &str, host: &str, port: u16) -> bool {
+    /// Returns `true` when this rule has a finite expiry and `now_tick >= expires_tick`.
+    pub const fn is_expired(&self, now_tick: u64) -> bool {
+        match self.expires_tick {
+            Some(exp) => now_tick >= exp,
+            None => false,
+        }
+    }
+
+    /// Evaluates strict exact-host, exact-port (when `self.port != 0`), and `ActionMask` match.
+    /// For `proto == "dns"`, only DNS lookups for the explicitly allowed host with `READ` action are permitted.
+    pub fn matches_endpoint(
+        &self,
+        proto: &str,
+        host: &str,
+        port: u16,
+        required_action: ActionMask,
+    ) -> bool {
         let req_host = strip_host_brackets(host);
         if !req_host.eq_ignore_ascii_case(&self.host) {
+            return false;
+        }
+        if !self.actions.contains(required_action) {
             return false;
         }
         if proto == "dns" {
             return true;
         }
         self.port == 0 || self.port == port
+    }
+
+    /// Evaluates forced-IP pinning:
+    /// - When `forced_ip` is `Some(ip)`, the rule MUST carry the exact same `pinned_ip == Some(ip)`.
+    /// - When `forced_ip` is `None`, the rule MUST be DNS-resolved (`pinned_ip == None`).
+    pub fn matches_ip(&self, forced_ip: Option<&str>) -> bool {
+        self.pinned_ip.as_deref() == forced_ip
+    }
+
+    /// Full evaluation combining expiry, endpoint/action scope, and forced-IP pinning.
+    pub fn permits(
+        &self,
+        proto: &str,
+        host: &str,
+        port: u16,
+        required_action: ActionMask,
+        forced_ip: Option<&str>,
+        now_tick: u64,
+    ) -> bool {
+        !self.is_expired(now_tick)
+            && self.matches_endpoint(proto, host, port, required_action)
+            && self.matches_ip(forced_ip)
     }
 }
 
@@ -56,6 +109,40 @@ pub(crate) fn strip_host_brackets(host: &str) -> &str {
         .strip_prefix('[')
         .and_then(|s| s.strip_suffix(']'))
         .unwrap_or(trimmed)
+}
+
+fn parse_strict_ipv4(s: &str) -> Option<[u8; 4]> {
+    let mut parts = s.split('.');
+    let mut out = [0u8; 4];
+    for slot in &mut out {
+        let part = parts.next()?;
+        if part.is_empty() || part.len() > 3 {
+            return None;
+        }
+        if part.len() > 1 && part.starts_with('0') {
+            return None;
+        }
+        if !part.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        *slot = part.parse::<u8>().ok()?;
+    }
+    if parts.next().is_some() {
+        return None;
+    }
+    Some(out)
+}
+
+/// Validates and canonicalizes an IPv4 or IPv6 literal for egress IP pinning.
+pub fn canonicalize_ip_literal(raw: &str) -> Option<String> {
+    let bare = strip_host_brackets(raw);
+    if bare.is_empty() {
+        return None;
+    }
+    if let Some([a, b, c, d]) = parse_strict_ipv4(bare) {
+        return Some(format!("{a}.{b}.{c}.{d}"));
+    }
+    rustic_net::parse_ipv6_literal(bare).map(rustic_net::format_ipv6)
 }
 
 /// Validates a non-wildcard explicit destination host for scoped agent/mission egress rules.
@@ -155,6 +242,9 @@ pub struct AppPolicySnapshot {
     pub policy: &'static str,
     pub host: String,
     pub port: u16,
+    pub actions: String,
+    pub expires_tick: Option<u64>,
+    pub pinned_ip: Option<String>,
     pub allowed: u64,
     pub blocked: u64,
 }
@@ -299,14 +389,29 @@ impl AppFirewall {
         Ok(())
     }
 
-    /// Adds an explicit exact-host/port egress allow rule to an active agent session.
+    /// Adds an explicit exact-host/port egress allow rule to an active agent session,
+    /// carrying finite expiry, HTTP/DNS action scope, and optional pinned IP.
+    #[allow(clippy::too_many_arguments)]
     pub fn allow_session_egress(
         &mut self,
         session_id: u64,
         host: &str,
         port: u16,
+        actions: ActionMask,
+        expires_tick: Option<u64>,
+        pinned_ip: Option<&str>,
+        now_tick: u64,
     ) -> Result<(), &'static str> {
-        Self::add_scoped_rule(&mut self.session_rules, session_id, host, port)
+        Self::add_scoped_rule(
+            &mut self.session_rules,
+            session_id,
+            host,
+            port,
+            actions,
+            expires_tick,
+            pinned_ip,
+            now_tick,
+        )
     }
 
     /// Removes all explicit egress rules bound to `session_id`.
@@ -321,14 +426,29 @@ impl AppFirewall {
             .map_or(&[], Vec::as_slice)
     }
 
-    /// Adds an explicit exact-host/port egress allow rule to a mission.
+    /// Adds an explicit exact-host/port egress allow rule to a mission,
+    /// carrying finite expiry, HTTP/DNS action scope, and optional pinned IP.
+    #[allow(clippy::too_many_arguments)]
     pub fn allow_mission_egress(
         &mut self,
         mission_id: u64,
         host: &str,
         port: u16,
+        actions: ActionMask,
+        expires_tick: Option<u64>,
+        pinned_ip: Option<&str>,
+        now_tick: u64,
     ) -> Result<(), &'static str> {
-        Self::add_scoped_rule(&mut self.mission_rules, mission_id, host, port)
+        Self::add_scoped_rule(
+            &mut self.mission_rules,
+            mission_id,
+            host,
+            port,
+            actions,
+            expires_tick,
+            pinned_ip,
+            now_tick,
+        )
     }
 
     /// Removes all explicit egress rules bound to `mission_id`.
@@ -336,11 +456,16 @@ impl AppFirewall {
         self.mission_rules.remove(&mission_id);
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn add_scoped_rule(
         table: &mut BTreeMap<u64, Vec<ScopedEgressRule>>,
         id: u64,
         host: &str,
         port: u16,
+        actions: ActionMask,
+        expires_tick: Option<u64>,
+        pinned_ip: Option<&str>,
+        now_tick: u64,
     ) -> Result<(), &'static str> {
         if id == 0 {
             return Err("invalid_app_target");
@@ -348,29 +473,58 @@ impl AppFirewall {
         if !is_valid_exact_egress_host(host) {
             return Err("invalid_egress_host");
         }
+        if actions.is_empty() {
+            return Err("invalid_egress_actions");
+        }
+        if expires_tick.is_some_and(|exp| exp <= now_tick) {
+            return Err("egress_rule_expired");
+        }
+        let canonical_ip = match pinned_ip.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(raw) => Some(canonicalize_ip_literal(raw).ok_or("invalid_egress_ip")?),
+            None => None,
+        };
         if table.len() >= MAX_SCOPED_EGRESS_TARGETS && !table.contains_key(&id) {
             return Err("app_policy_table_full");
         }
         let canonical = strip_host_brackets(host).to_ascii_lowercase();
         let rules = table.entry(id).or_default();
-        if rules.iter().any(|r| r.host == canonical && r.port == port) {
+        rules.retain(|r| !r.is_expired(now_tick));
+        if let Some(existing) = rules.iter_mut().find(|r| {
+            r.host == canonical
+                && r.port == port
+                && r.actions == actions
+                && r.pinned_ip == canonical_ip
+        }) {
+            existing.expires_tick = match (existing.expires_tick, expires_tick) {
+                (Some(a), Some(b)) => Some(a.max(b)),
+                (None, _) | (_, None) => None,
+            };
             return Ok(());
         }
         if rules.len() >= MAX_RULES_PER_SCOPED_TARGET {
             return Err("app_policy_table_full");
         }
-        rules.push(ScopedEgressRule::new(canonical, port));
+        rules.push(ScopedEgressRule::new(
+            canonical,
+            port,
+            actions,
+            expires_tick,
+            canonical_ip,
+        ));
         Ok(())
     }
 
     /// Evaluates egress policy for an unprivileged caller `pid`, enforcing strict
-    /// **default-deny egress** whenever the caller belongs to an active `AgentSession`.
+    /// **default-deny egress**, per-rule TTL expiry, action/method scoping, and forced-IP
+    /// pinning whenever the caller belongs to an active `AgentSession`.
     ///
     /// - Non-agent desktop callers (`agent_session_id == None`) preserve existing
     ///   per-PID / per-role / global-fallback behavior.
-    /// - Agent session callers (`agent_session_id == Some(sid)`) are DENIED unless an
-    ///   explicit exact-host rule on `sid`, one of `active_mission_ids`, or a non-wildcard
-    ///   per-PID `AllowHost` override explicitly permits `(proto, host, port)`.
+    /// - Agent session callers (`agent_session_id == Some(sid)`) are DENIED unless a live,
+    ///   non-expired exact-host rule on `sid`, one of `active_mission_ids`, or a non-wildcard
+    ///   per-PID `AllowHost` override (when `forced_ip` is `None`) permits
+    ///   `(proto, host, port, required_action, forced_ip)` at `now_tick`.
+    #[allow(clippy::too_many_arguments)]
     pub fn check_egress_for_caller(
         &mut self,
         pid: u64,
@@ -379,26 +533,61 @@ impl AppFirewall {
         proto: &str,
         host: &str,
         port: u16,
+        required_action: ActionMask,
+        forced_ip: Option<&str>,
+        now_tick: u64,
     ) -> Result<(), &'static str> {
         let Some(sid) = agent_session_id else {
             return self.check_egress(pid, proto, host, port);
         };
 
-        if let Some(rules) = self.session_rules.get_mut(&sid)
-            && let Some(rule) = rules.iter_mut().find(|r| r.permits(proto, host, port))
-        {
-            rule.allowed_count = rule.allowed_count.saturating_add(1);
-            self.total_allowed = self.total_allowed.saturating_add(1);
-            return Ok(());
-        }
+        let canonical_forced_ip = match forced_ip.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(raw) => match canonicalize_ip_literal(raw) {
+                Some(ip) => Some(ip),
+                None => {
+                    self.total_blocked = self.total_blocked.saturating_add(1);
+                    return Err("egress_ip_mismatch");
+                }
+            },
+            None => None,
+        };
+        let forced_ip_ref = canonical_forced_ip.as_deref();
+        let mut ip_mismatch = false;
 
-        for &mid in active_mission_ids {
-            if let Some(rules) = self.mission_rules.get_mut(&mid)
-                && let Some(rule) = rules.iter_mut().find(|r| r.permits(proto, host, port))
+        if let Some(rules) = self.session_rules.get_mut(&sid) {
+            rules.retain(|r| !r.is_expired(now_tick));
+            if let Some(rule) = rules
+                .iter_mut()
+                .find(|r| r.permits(proto, host, port, required_action, forced_ip_ref, now_tick))
             {
                 rule.allowed_count = rule.allowed_count.saturating_add(1);
                 self.total_allowed = self.total_allowed.saturating_add(1);
                 return Ok(());
+            }
+            if rules
+                .iter()
+                .any(|r| r.matches_endpoint(proto, host, port, required_action))
+            {
+                ip_mismatch = true;
+            }
+        }
+
+        for &mid in active_mission_ids {
+            if let Some(rules) = self.mission_rules.get_mut(&mid) {
+                rules.retain(|r| !r.is_expired(now_tick));
+                if let Some(rule) = rules.iter_mut().find(|r| {
+                    r.permits(proto, host, port, required_action, forced_ip_ref, now_tick)
+                }) {
+                    rule.allowed_count = rule.allowed_count.saturating_add(1);
+                    self.total_allowed = self.total_allowed.saturating_add(1);
+                    return Ok(());
+                }
+                if rules
+                    .iter()
+                    .any(|r| r.matches_endpoint(proto, host, port, required_action))
+                {
+                    ip_mismatch = true;
+                }
             }
         }
 
@@ -415,20 +604,31 @@ impl AppFirewall {
             let host_ok = req_host.eq_ignore_ascii_case(allowed_bare);
             let port_ok = proto == "dns" || *allowed_port == 0 || *allowed_port == port;
             if host_ok && port_ok {
-                profile.allowed_count = profile.allowed_count.saturating_add(1);
-                self.total_allowed = self.total_allowed.saturating_add(1);
-                return Ok(());
+                if forced_ip_ref.is_none() {
+                    profile.allowed_count = profile.allowed_count.saturating_add(1);
+                    self.total_allowed = self.total_allowed.saturating_add(1);
+                    return Ok(());
+                }
+                ip_mismatch = true;
             }
             profile.blocked_count = profile.blocked_count.saturating_add(1);
             self.total_blocked = self.total_blocked.saturating_add(1);
-            return Err("agent_egress_denied");
+            return Err(if ip_mismatch {
+                "egress_ip_mismatch"
+            } else {
+                "agent_egress_denied"
+            });
         }
 
         if let Some(profile) = self.pid_profiles.get_mut(&pid) {
             profile.blocked_count = profile.blocked_count.saturating_add(1);
         }
         self.total_blocked = self.total_blocked.saturating_add(1);
-        Err("agent_egress_denied")
+        Err(if ip_mismatch {
+            "egress_ip_mismatch"
+        } else {
+            "agent_egress_denied"
+        })
     }
 
     /// Evaluates egress policy for an unprivileged caller `pid`.
@@ -489,6 +689,9 @@ impl AppFirewall {
                 policy: prof.mode.as_str(),
                 host: String::from(prof.mode.host()),
                 port: prof.mode.port(),
+                actions: String::new(),
+                expires_tick: None,
+                pinned_ip: None,
                 allowed: prof.allowed_count,
                 blocked: prof.blocked_count,
             });
@@ -502,6 +705,9 @@ impl AppFirewall {
                 policy: prof.mode.as_str(),
                 host: String::from(prof.mode.host()),
                 port: prof.mode.port(),
+                actions: String::new(),
+                expires_tick: None,
+                pinned_ip: None,
                 allowed: prof.allowed_count,
                 blocked: prof.blocked_count,
             });
@@ -515,6 +721,9 @@ impl AppFirewall {
                     policy: "allow_host",
                     host: rule.host.clone(),
                     port: rule.port,
+                    actions: rustic_agent::format_action_mask(rule.actions),
+                    expires_tick: rule.expires_tick,
+                    pinned_ip: rule.pinned_ip.clone(),
                     allowed: rule.allowed_count,
                     blocked: 0,
                 });
@@ -529,6 +738,9 @@ impl AppFirewall {
                     policy: "allow_host",
                     host: rule.host.clone(),
                     port: rule.port,
+                    actions: rustic_agent::format_action_mask(rule.actions),
+                    expires_tick: rule.expires_tick,
+                    pinned_ip: rule.pinned_ip.clone(),
                     allowed: rule.allowed_count,
                     blocked: 0,
                 });
@@ -605,5 +817,137 @@ mod tests {
         );
         assert_eq!(fw.total_allowed(), 2);
         assert_eq!(fw.total_blocked(), 2);
+    }
+
+    #[test]
+    fn scoped_rules_enforce_expiry_action_isolation_and_ip_pinning() {
+        let mut fw = AppFirewall::new();
+        fw.allow_session_egress(1, "a.test", 443, ActionMask::READ, Some(200), None, 100)
+            .unwrap();
+        fw.allow_session_egress(
+            1,
+            "b.test",
+            443,
+            ActionMask::WRITE,
+            Some(500),
+            Some("198.51.100.42"),
+            100,
+        )
+        .unwrap();
+
+        assert_eq!(
+            fw.check_egress_for_caller(
+                10,
+                Some(1),
+                &[],
+                "https",
+                "a.test",
+                443,
+                ActionMask::READ,
+                None,
+                199
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            fw.check_egress_for_caller(
+                10,
+                Some(1),
+                &[],
+                "https",
+                "a.test",
+                443,
+                ActionMask::WRITE,
+                None,
+                199
+            ),
+            Err("agent_egress_denied")
+        );
+        assert_eq!(
+            fw.check_egress_for_caller(
+                10,
+                Some(1),
+                &[],
+                "https",
+                "a.test",
+                443,
+                ActionMask::READ,
+                Some("198.51.100.42"),
+                199
+            ),
+            Err("egress_ip_mismatch")
+        );
+        // Expired at tick 200 and pruned.
+        assert_eq!(
+            fw.check_egress_for_caller(
+                10,
+                Some(1),
+                &[],
+                "https",
+                "a.test",
+                443,
+                ActionMask::READ,
+                None,
+                200
+            ),
+            Err("agent_egress_denied")
+        );
+        // IP-pinned WRITE rule on b.test accepts exact IP and rejects wrong/missing IP or READ.
+        assert_eq!(
+            fw.check_egress_for_caller(
+                10,
+                Some(1),
+                &[],
+                "https",
+                "b.test",
+                443,
+                ActionMask::WRITE,
+                Some("198.51.100.42"),
+                200
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            fw.check_egress_for_caller(
+                10,
+                Some(1),
+                &[],
+                "https",
+                "b.test",
+                443,
+                ActionMask::WRITE,
+                Some("198.51.100.99"),
+                200
+            ),
+            Err("egress_ip_mismatch")
+        );
+        assert_eq!(
+            fw.check_egress_for_caller(
+                10,
+                Some(1),
+                &[],
+                "https",
+                "b.test",
+                443,
+                ActionMask::WRITE,
+                None,
+                200
+            ),
+            Err("egress_ip_mismatch")
+        );
+        assert_eq!(
+            fw.check_egress_for_caller(
+                10,
+                Some(1),
+                &[],
+                "https",
+                "b.test",
+                443,
+                ActionMask::READ,
+                Some("198.51.100.42"),
+                200
+            ),
+            Err("agent_egress_denied")
+        );
     }
 }

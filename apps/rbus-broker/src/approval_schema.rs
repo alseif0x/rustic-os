@@ -240,6 +240,12 @@ pub(crate) fn register_approval_schema(registry: &mut SchemaRegistry) {
                         "Optional destination port for kind=egress (1..=65535)",
                     ),
                     p(
+                        "ip",
+                        ParamType::Str,
+                        false,
+                        "Optional pinned destination IPv4/IPv6 address for kind=egress",
+                    ),
+                    p(
                         "args",
                         ParamType::Str,
                         false,

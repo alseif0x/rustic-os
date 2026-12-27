@@ -1125,6 +1125,11 @@ fn exec_permission_request(
     if let Some(port) = optional_u64(arguments, "port")? {
         args.push((String::from("port"), Value::U64(port)));
     }
+    if let Some(ip) = optional_str(arguments, "ip")?
+        && !ip.is_empty()
+    {
+        args.push((String::from("ip"), Value::Str(String::from(ip))));
+    }
     if let Some(extra) = arguments.get("args")
         && !matches!(extra, JsonValue::Null)
     {

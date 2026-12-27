@@ -325,9 +325,16 @@ fn cmd_mission_status(
         .and_then(Value::as_str)
         .unwrap_or("ok");
     let blocks = p.get("own_blocks").and_then(Value::as_u64).unwrap_or(0);
-    let line = format!(
-        "mission id={id} name={name} state={state} branch=/missions/{bid} scope={scope} changes={chg} conflicts={conf} own_blocks={blocks} reconcile={rec}\n"
-    );
+    let digest = p.get("review_digest").and_then(Value::as_str).unwrap_or("");
+    let line = if digest.is_empty() {
+        format!(
+            "mission id={id} name={name} state={state} branch=/missions/{bid} scope={scope} changes={chg} conflicts={conf} own_blocks={blocks} reconcile={rec}\n"
+        )
+    } else {
+        format!(
+            "mission id={id} name={name} state={state} branch=/missions/{bid} scope={scope} changes={chg} conflicts={conf} own_blocks={blocks} reconcile={rec} digest={digest}\n"
+        )
+    };
     out.extend_from_slice(line.as_bytes());
     Ok(())
 }
@@ -614,47 +621,23 @@ fn cmd_mission_merge(
     rbus: &mut impl ShellRBus,
     out: &mut Vec<u8>,
 ) -> Result<(), String> {
-    if rest.is_empty() || rest.len() > 2 {
+    if rest.len() != 2 || rest[1].trim().is_empty() {
         return Err(String::from(
-            "usage: mission merge <id|name> [expected_review_digest]",
+            "usage: mission merge <id|name> <expected_review_digest>\nrun `mission diff <id|name>` or `mission status <id|name>` first and pass the reviewed digest",
         ));
     }
-    let mut args = vec![target_arg(&rest[0])];
-    let digest = if let Some(dig) = rest.get(1) {
-        Some(dig.clone())
-    } else {
-        let st_resp = rbus
-            .call(&mission_call("status", vec![target_arg(&rest[0])]))
-            .map_err(|e| format!("mission merge: {e}"))?;
-        if let Err(err) = st_resp.status {
-            return Err(format!(
-                "mission merge: {}",
-                call_error_detail(&st_resp, err)
-            ));
-        }
-        let state = st_resp
-            .payload
-            .get("state")
-            .and_then(Value::as_str)
-            .unwrap_or("");
-        let review_digest = st_resp
-            .payload
-            .get("review_digest")
-            .and_then(Value::as_str)
-            .unwrap_or("");
-        if state == "submitted" && !review_digest.is_empty() {
-            Some(String::from(review_digest))
-        } else {
-            None
-        }
-    };
-    if let Some(dig) = digest {
-        args.push((
+    let dig = rest[1].trim();
+    let args = vec![
+        target_arg(&rest[0]),
+        (
             String::from("expected_review_digest"),
-            Value::Str(dig.clone()),
-        ));
-        args.push((String::from("expected_digest"), Value::Str(dig)));
-    }
+            Value::Str(String::from(dig)),
+        ),
+        (
+            String::from("expected_digest"),
+            Value::Str(String::from(dig)),
+        ),
+    ];
     let resp = rbus
         .call(&mission_call("merge", args))
         .map_err(|e| format!("mission merge: {e}"))?;
@@ -901,4 +884,138 @@ fn cmd_mission_reconcile(
     let line = format!("mission reconcile ok mismatches={mm} orphans={orph}\n");
     out.extend_from_slice(line.as_bytes());
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rustic_sdk::rbus::{
+        AuditEntry, CallResponse, GrantId, GrantIssuePayload, GrantRecord, RBusError, ServiceDesc,
+        SubjectId,
+    };
+
+    struct MissionMockRBus {
+        calls: Vec<CallRequest>,
+    }
+
+    impl MissionMockRBus {
+        fn new() -> Self {
+            Self { calls: Vec::new() }
+        }
+    }
+
+    impl ShellRBus for MissionMockRBus {
+        fn available(&self) -> bool {
+            true
+        }
+        fn mcp_pid(&self) -> u64 {
+            0
+        }
+        fn clock_ticks(&self) -> u64 {
+            100
+        }
+        fn list(&mut self) -> Result<Vec<String>, RBusError> {
+            Ok(Vec::new())
+        }
+        fn describe(&mut self, _: &str) -> Result<ServiceDesc, RBusError> {
+            Err(RBusError::Unsupported)
+        }
+        fn call(&mut self, req: &CallRequest) -> Result<CallResponse, RBusError> {
+            self.calls.push(req.clone());
+            match (req.service.as_str(), req.action.as_str()) {
+                ("mission", "merge") => Ok(CallResponse {
+                    status: Ok(()),
+                    new_version: None,
+                    payload: Value::Map(vec![
+                        (String::from("mission_id"), Value::U64(1)),
+                        (String::from("applied"), Value::U64(2)),
+                        (String::from("revoked_grants"), Value::U64(1)),
+                    ]),
+                    audit_seq: 10,
+                }),
+                ("mission", "status") => Ok(CallResponse {
+                    status: Ok(()),
+                    new_version: None,
+                    payload: Value::Map(vec![
+                        (String::from("mission_id"), Value::U64(1)),
+                        (String::from("state"), Value::Str(String::from("submitted"))),
+                        (
+                            String::from("review_digest"),
+                            Value::Str(String::from("auto-fetched-digest")),
+                        ),
+                    ]),
+                    audit_seq: 9,
+                }),
+                _ => Ok(CallResponse {
+                    status: Err(RBusError::Unsupported),
+                    new_version: None,
+                    payload: Value::Null,
+                    audit_seq: 0,
+                }),
+            }
+        }
+        fn grant_issue(&mut self, _: &GrantIssuePayload) -> Result<GrantId, RBusError> {
+            Err(RBusError::Unsupported)
+        }
+        fn grant_revoke(&mut self, _: GrantId) -> Result<(), RBusError> {
+            Err(RBusError::Unsupported)
+        }
+        fn revoke_subject(&mut self, _: SubjectId) -> Result<u64, RBusError> {
+            Err(RBusError::Unsupported)
+        }
+        fn grant_list(&mut self) -> Result<Vec<GrantRecord>, RBusError> {
+            Ok(Vec::new())
+        }
+        fn audit_tail(&mut self, _: usize) -> Result<Vec<AuditEntry>, RBusError> {
+            Ok(Vec::new())
+        }
+    }
+
+    fn s(v: &str) -> String {
+        String::from(v)
+    }
+
+    #[test]
+    fn mission_merge_rejects_missing_digest_without_silently_fetching_status() {
+        let mut rbus = MissionMockRBus::new();
+        let mut out = Vec::new();
+        let err = cmd_mission("/", &[s("merge"), s("1")], &mut rbus, &mut out).unwrap_err();
+        assert!(
+            err.contains("<expected_review_digest>"),
+            "missing usage hint: {err}"
+        );
+        assert!(
+            err.contains("mission diff") && err.contains("mission status"),
+            "missing review instructions: {err}"
+        );
+        assert!(
+            rbus.calls.is_empty(),
+            "mission merge without digest MUST NOT silently query status or call merge: {:?}",
+            rbus.calls
+        );
+    }
+
+    #[test]
+    fn mission_merge_forwards_explicit_reviewed_digest() {
+        let mut rbus = MissionMockRBus::new();
+        let mut out = Vec::new();
+        cmd_mission(
+            "/",
+            &[s("merge"), s("1"), s("abcdef123456")],
+            &mut rbus,
+            &mut out,
+        )
+        .unwrap();
+        assert_eq!(rbus.calls.len(), 1);
+        assert_eq!(rbus.calls[0].service, "mission");
+        assert_eq!(rbus.calls[0].action, "merge");
+        assert_eq!(
+            rbus.calls[0]
+                .arg("expected_review_digest")
+                .and_then(Value::as_str),
+            Some("abcdef123456")
+        );
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("mission merged id=1 applied=2"), "{text}");
+    }
 }

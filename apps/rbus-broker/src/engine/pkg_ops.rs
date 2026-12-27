@@ -10,7 +10,7 @@ use rustic_net::HttpMethod;
 use rustic_pkg::{
     InstallReceipt, Package, PkgError, PkgFs, RECEIPT_DIR, RepoIndex, SLOTS_META_PATH, SystemSlots,
 };
-use rustic_rbus::{CallRequest, RBusError, Value};
+use rustic_rbus::{ActionMask, CallRequest, RBusError, Value};
 use rustic_sdk::vfs::VfsError;
 
 use super::net_ops::{TargetIp, parse_target_ip, perform_dual_stack_https, require_port_arg};
@@ -148,6 +148,7 @@ impl<F: BrokerFs> BrokerEngine<F> {
         Ok(pubkey_bytes.as_chunks::<32>().0.to_vec())
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn fetch_signed_repo_index(
         &mut self,
         caller: CallerContext,
@@ -156,8 +157,18 @@ impl<F: BrokerFs> BrokerEngine<F> {
         path: &str,
         ip: Option<TargetIp>,
         trusted: &[[u8; 32]],
+        tick: u64,
     ) -> Result<RepoIndex, ExecFailure> {
-        self.check_app_egress(caller, "https", host, port)?;
+        let forced_ip = ip.map(TargetIp::to_canonical_string);
+        self.check_app_egress(
+            caller,
+            "https",
+            host,
+            port,
+            ActionMask::READ,
+            forced_ip.as_deref(),
+            tick,
+        )?;
         let net = self
             .net
             .as_deref_mut()
@@ -177,6 +188,7 @@ impl<F: BrokerFs> BrokerEngine<F> {
         &mut self,
         caller: CallerContext,
         req: &CallRequest,
+        tick: u64,
     ) -> Result<ExecSuccess, ExecFailure> {
         let host = require_str_arg(req, "host")?;
         let port = require_port_arg(req, "port")?;
@@ -189,7 +201,7 @@ impl<F: BrokerFs> BrokerEngine<F> {
             None => None,
         };
         let trusted = self.load_pkg_trusted_pubkeys(req)?;
-        let index = self.fetch_signed_repo_index(caller, host, port, path, ip, &trusted)?;
+        let index = self.fetch_signed_repo_index(caller, host, port, path, ip, &trusted, tick)?;
         let entries: Vec<Value> = index
             .entries
             .iter()
@@ -213,6 +225,7 @@ impl<F: BrokerFs> BrokerEngine<F> {
         &mut self,
         caller: CallerContext,
         req: &CallRequest,
+        tick: u64,
     ) -> Result<ExecSuccess, ExecFailure> {
         let host = require_str_arg(req, "host")?;
         let port = require_port_arg(req, "port")?;
@@ -231,13 +244,23 @@ impl<F: BrokerFs> BrokerEngine<F> {
             .map_err(|err| ExecFailure::with_detail(err, "invalid_path"))?;
 
         let trusted = self.load_pkg_trusted_pubkeys(req)?;
-        let index = self.fetch_signed_repo_index(caller, host, port, index_path, ip, &trusted)?;
+        let index =
+            self.fetch_signed_repo_index(caller, host, port, index_path, ip, &trusted, tick)?;
         let entry = index
             .find(pkg_name)
             .cloned()
             .ok_or_else(|| ExecFailure::with_detail(RBusError::NotFound, "pkg_not_in_repo"))?;
 
-        self.check_app_egress(caller, "https", host, port)?;
+        let forced_ip = ip.map(TargetIp::to_canonical_string);
+        self.check_app_egress(
+            caller,
+            "https",
+            host,
+            port,
+            ActionMask::READ,
+            forced_ip.as_deref(),
+            tick,
+        )?;
         let net = self
             .net
             .as_deref_mut()
