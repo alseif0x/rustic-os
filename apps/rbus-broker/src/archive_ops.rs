@@ -39,12 +39,10 @@ impl<F: BrokerFs> BrokerEngine<F> {
             .write_file(&dest_path, &png, false)
             .map_err(|err| ExecFailure::from_err(map_vfs_error(err)))?;
         let next_ver = self
-            .versions
-            .get(&dest_path)
-            .copied()
-            .unwrap_or(0)
-            .saturating_add(1);
-        self.versions.insert(dest_path.clone(), next_ver);
+            .fs
+            .stat(&dest_path)
+            .map(|st| st.generation)
+            .unwrap_or(1);
 
         if let Some(ui) = self.ui.as_deref_mut() {
             let short = dest_path.rsplit('/').next().unwrap_or(&dest_path);
@@ -108,12 +106,10 @@ impl<F: BrokerFs> BrokerEngine<F> {
             .write_file(&archive_path, &tgz, false)
             .map_err(|err| ExecFailure::from_err(map_vfs_error(err)))?;
         let next_ver = self
-            .versions
-            .get(&archive_path)
-            .copied()
-            .unwrap_or(0)
-            .saturating_add(1);
-        self.versions.insert(archive_path.clone(), next_ver);
+            .fs
+            .stat(&archive_path)
+            .map(|st| st.generation)
+            .unwrap_or(1);
 
         let payload = Value::Map(vec![
             (String::from("archive"), Value::Str(archive_path.clone())),
@@ -170,13 +166,6 @@ impl<F: BrokerFs> BrokerEngine<F> {
                 self.fs
                     .write_file(&target, &entry.data, false)
                     .map_err(|err| ExecFailure::from_err(map_vfs_error(err)))?;
-                let next_ver = self
-                    .versions
-                    .get(&target)
-                    .copied()
-                    .unwrap_or(0)
-                    .saturating_add(1);
-                self.versions.insert(target, next_ver);
                 files = files.saturating_add(1);
                 total_bytes = total_bytes.saturating_add(entry.data.len() as u64);
             }

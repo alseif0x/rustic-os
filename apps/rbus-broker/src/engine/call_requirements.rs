@@ -9,7 +9,7 @@
 
 use super::ui_ops::{require_u32_arg, require_window_id_arg, ui_action_label};
 use super::*;
-use crate::branch::BranchState;
+use crate::mission::{MissionState, parse_branch_id_from_vfs_path};
 use crate::open_file_ops::{is_launchable, open_path_arg};
 use crate::pty::pty_spawn_target;
 use crate::workflow::{MAX_PLAN_STEPS, PlanStep};
@@ -254,6 +254,14 @@ impl<F: BrokerFs> BrokerEngine<F> {
         tick: u64,
     ) -> Result<CallRequirements, ExecFailure> {
         match (req.service.as_str(), req.action.as_str()) {
+            ("vfs", "read" | "list" | "stat") if is_vfs_mission_call(req, raw_path) => {
+                self.vfs_mission_requirements(caller, req, raw_path, false, base)
+            }
+            ("vfs", "write" | "mkdir" | "unlink" | "rmdir" | "rename")
+                if is_vfs_mission_call(req, raw_path) =>
+            {
+                self.vfs_mission_requirements(caller, req, raw_path, true, base)
+            }
             ("vfs", "write") => {
                 let Some(content) = content_label(req) else {
                     return Ok(base);
@@ -439,22 +447,18 @@ impl<F: BrokerFs> BrokerEngine<F> {
             ("ui", "set_telemetry" | "shell_overlay" | "tiling" | "a11y_log") => {
                 Err(denied("admin_required"))
             }
-            ("mission", "create") => {
+            ("mission", "open" | "create") => {
                 let scope = sandbox_scope_arg(req)?;
                 Ok(base
-                    .labelled(format!("mission:create@{scope}"))
+                    .labelled(format!("mission:open@{scope}"))
                     .also_read(&scope))
             }
-            ("mission", "step" | "diff") => self.mission_requirements(caller, req, base),
-            ("branch", "create") | ("workflow", "add_rule") => Ok(base.also_read(raw_path)),
-            ("branch", "read" | "write" | "delete") => {
-                self.branch_requirements(caller, require_str_arg(req, "branch")?, base)
-            }
-            ("branch", "diff" | "discard") => {
-                let name = require_str_arg(req, "branch")?;
-                let label = format!("branch/{name}");
-                self.branch_requirements(caller, name, base.labelled(label))
-            }
+            (
+                "mission",
+                "status" | "step" | "diff" | "submit" | "refresh" | "discard" | "abandon"
+                | "suspend",
+            ) => self.mission_requirements(caller, req, base),
+            ("workflow", "add_rule") => Ok(base.also_read(raw_path)),
             ("workflow", "define") => {
                 let name = require_str_arg(req, "name")?;
                 let scope = sandbox_scope_arg(req)?;
@@ -495,67 +499,91 @@ impl<F: BrokerFs> BrokerEngine<F> {
                 };
                 let steps = parse_request_plan_steps(req, max_steps)?;
                 let reqs = plan_snap_requirements(&steps, base.also_read(raw_path))?;
-                match self.branches.get(name) {
-                    Some(branch) if matches!(branch.state, BranchState::Open) => {
-                        self.branch_requirements(caller, name, reqs)
+                if let Some(m) = self.missions.find_by_name(name, None)
+                    && matches!(m.state, MissionState::Open)
+                {
+                    if m.owner() != caller.subject {
+                        return Err(denied("mission_subject_mismatch"));
                     }
-                    _ => Ok(reqs),
+                    return Ok(reqs.also_read(&m.scope));
                 }
+                Ok(reqs)
             }
             _ => Ok(base),
         }
     }
 
-    fn branch_requirements(
+    fn vfs_mission_requirements(
         &self,
         caller: CallerContext,
-        name: &str,
+        req: &CallRequest,
+        raw_path: &str,
+        mutating: bool,
         base: CallRequirements,
     ) -> Result<CallRequirements, ExecFailure> {
-        match self.branches.get(name) {
-            None => Ok(base),
-            Some(branch) if branch.owner != caller.subject => Err(denied("branch_owner_mismatch")),
-            Some(branch) => Ok(base.also_read(&branch.scope_prefix)),
+        let mission = if let Some(mid) = req
+            .arg("mission_id")
+            .and_then(Value::as_u64)
+            .filter(|&id| id > 0)
+        {
+            self.missions.get(mid)
+        } else {
+            let norm = normalize_workspace_path(raw_path).map_err(ExecFailure::from_err)?;
+            let bid =
+                parse_branch_id_from_vfs_path(&norm).ok_or_else(|| denied("admin_required"))?;
+            self.missions.find_by_branch_id(bid)
+        };
+        let Some(mission) = mission else {
+            return Err(denied("mission_not_found"));
+        };
+        if mission.owner() != caller.subject {
+            return Err(denied("mission_subject_mismatch"));
         }
+        let svc_act = if mutating {
+            ActionMask::SNAPSHOT
+        } else {
+            ActionMask::READ
+        };
+        let label = format!("mission/{}:vfs.{}@{raw_path}", mission.id, req.action);
+        let _ = base;
+        let mut needed = vec![
+            (ResourceScope::Service(String::from("mission")), svc_act),
+            (
+                ResourceScope::Workspace(mission.scope.clone()),
+                ActionMask::READ,
+            ),
+        ];
+        if mutating {
+            needed.push((
+                ResourceScope::Workspace(mission.scope.clone()),
+                ActionMask::SNAPSHOT,
+            ));
+        }
+        Ok(CallRequirements { label, needed })
     }
 
-    /// `mission.step` names a mission by id; `mission.diff` also accepts a branch name.
+    /// Checks ownership and live workspace read scope for `mission.*` calls targeting a mission.
     fn mission_requirements(
         &self,
         caller: CallerContext,
         req: &CallRequest,
         base: CallRequirements,
     ) -> Result<CallRequirements, ExecFailure> {
-        let id = req.arg("mission_id").and_then(Value::as_u64).unwrap_or(0);
-        let by_branch = if id == 0 && req.action == "diff" {
-            optional_str_arg(req, "branch")?
-        } else {
-            None
+        let Some(mission) = self
+            .missions
+            .resolve_request_target(req, caller.subject, true)
+        else {
+            return Ok(base);
         };
-        let mission = match by_branch {
-            Some(name) => self.missions.find_by_branch(name),
-            None => self.missions.get(id),
-        };
-        match (mission, by_branch) {
-            (Some(mission), _) => {
-                if mission.subject != caller.subject {
-                    return Err(denied("mission_subject_mismatch"));
-                }
-                let mut label = format!("mission/{}@{}", mission.id, mission.scope);
-                if req.action == "step" {
-                    let op = require_str_arg(req, "op")?;
-                    label.push_str(&format!(" {op} {:?}", path_arg(req, "path")?));
-                }
-                let reqs = base.labelled(label).also_read(&mission.scope);
-                // A closed mission's branch name can be reused by somebody else.
-                self.branch_requirements(caller, &mission.branch_name, reqs)
-            }
-            (None, Some(name)) => {
-                let label = format!("branch/{name}");
-                self.branch_requirements(caller, name, base.labelled(label))
-            }
-            (None, None) => Ok(base),
+        if mission.owner() != caller.subject {
+            return Err(denied("mission_subject_mismatch"));
         }
+        let mut label = format!("mission/{}@{}", mission.id, mission.scope);
+        if req.action == "step" {
+            let op = require_str_arg(req, "op")?;
+            label.push_str(&format!(" {op} {:?}", path_arg(req, "path")?));
+        }
+        Ok(base.labelled(label).also_read(&mission.scope))
     }
 
     /// Own windows keep the schema's right. Windows of administrator clients are never
@@ -681,6 +709,18 @@ fn content_label(req: &CallRequest) -> Option<String> {
     Some(label)
 }
 
+fn is_vfs_mission_call(req: &CallRequest, raw_path: &str) -> bool {
+    if req
+        .arg("mission_id")
+        .and_then(Value::as_u64)
+        .is_some_and(|id| id > 0)
+    {
+        return true;
+    }
+    normalize_workspace_path(raw_path)
+        .is_ok_and(|p| p == "/missions" || p.starts_with("/missions/"))
+}
+
 fn arg_is_present(req: &CallRequest, key: &str) -> bool {
     req.arg(key).is_some_and(|v| !matches!(v, Value::Null))
 }
@@ -721,6 +761,13 @@ fn resolve_scope(
                 ));
             }
             let raw = extract_path(req, false, caller.is_admin)?;
+            if is_vfs_mission_call(req, &raw) {
+                return Ok((
+                    ResourceScope::Service(String::from("mission")),
+                    raw.clone(),
+                    raw,
+                ));
+            }
             Ok(workspace_target(raw))
         }
         "snap" => {
@@ -755,35 +802,6 @@ fn resolve_scope(
                 String::from("service:audio"),
                 String::new(),
             )),
-        },
-        "branch" => match req.action.as_str() {
-            "merge" => Ok((
-                ResourceScope::Service(String::from("branch")),
-                String::from("service:branch"),
-                String::new(),
-            )),
-            "read" | "write" | "delete" => {
-                let raw = extract_path(req, false, caller.is_admin)?;
-                Ok(workspace_target(raw))
-            }
-            "create" => {
-                let scope = match req.arg("scope") {
-                    Some(Value::Str(s)) if !s.is_empty() => String::from(s.as_str()),
-                    _ if !req.resource.is_empty() && req.resource.starts_with('/') => {
-                        req.resource.clone()
-                    }
-                    _ => String::from("/work"),
-                };
-                Ok(workspace_target(scope))
-            }
-            _ => {
-                let scope = if !req.resource.is_empty() && req.resource.starts_with('/') {
-                    req.resource.clone()
-                } else {
-                    String::from("/work")
-                };
-                Ok(workspace_target(scope))
-            }
         },
         "index" => {
             let scope = match req.arg("path") {

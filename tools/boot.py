@@ -7,7 +7,8 @@ from boot_support.runner import run, suite
 from boot_support.scenarios import MODES
 
 
-if __name__ == "__main__":
+def build_parser():
+    """Construct the CLI parser for `tools/boot.py`."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "action",
@@ -107,6 +108,22 @@ if __name__ == "__main__":
         help="optional HTTPS OpenAI-compatible Chat Completions URL seeded into `/etc/assistant/endpoint.txt` for RusticOS Copilot (`[AI]`)",
     )
     parser.add_argument(
+        "--agents",
+        action="store_true",
+        help=(
+            f"enable persistent agent mode in `gui`: formats a {gui_launcher.AGENTS_DISK_SIZE_MIB} MiB "
+            f"RusticFS disk and attaches the host MCP bridge socket (default: {gui_launcher.DEFAULT_AGENTS_MCP_SOCKET})"
+        ),
+    )
+    parser.add_argument(
+        "--mcp-socket",
+        default=None,
+        help=(
+            "Unix domain socket path for the host MCP bridge in `gui --agents` "
+            f"(default: {gui_launcher.DEFAULT_AGENTS_MCP_SOCKET})"
+        ),
+    )
+    parser.add_argument(
         "--memory",
         type=int,
         default=DEFAULT_MEMORY_MIB,
@@ -114,6 +131,11 @@ if __name__ == "__main__":
         f"reference `test` suite stays at {DEFAULT_MEMORY_MIB} MiB",
     )
     parser.add_argument("--timeout", type=float, default=30)
+    return parser
+
+
+if __name__ == "__main__":
+    parser = build_parser()
     args = parser.parse_args()
     if not 1 <= args.timeout <= 120:
         parser.error("timeout must be between 1 and 120 seconds")
@@ -155,6 +177,8 @@ if __name__ == "__main__":
                 fat_disk=args.fat_disk,
                 public_web=args.public_web,
                 llm_url=args.llm_url,
+                agents=args.agents,
+                mcp_socket=args.mcp_socket,
             )
         )
     elif args.action == "iso":

@@ -523,7 +523,6 @@ impl<F: BrokerFs> BrokerEngine<F> {
                 reboot_required: false,
             }
         };
-        self.versions.clear();
 
         let mut entries = self.format_slots_entries(&slots);
         entries.push(kv("esp_flashed", Value::Bool(esp_outcome.esp_flashed)));

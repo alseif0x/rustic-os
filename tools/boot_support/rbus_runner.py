@@ -3,6 +3,7 @@
 import json
 import os
 from pathlib import Path
+import re
 import select
 import shutil
 import socket
@@ -421,7 +422,8 @@ def execute_dual_operator_mission(shell, mcp, deadline):
     if (
         is_err
         or not read_alpha.get("ok")
-        or alpha_ver != 1
+        or not isinstance(alpha_ver, int)
+        or alpha_ver < 1
         or alpha_content != ALPHA_INITIAL_BYTES.decode("utf-8")
     ):
         raise RuntimeError(f"MCP vfs.read /work/alpha/doc.txt failed: isError={is_err} {read_alpha!r}")
@@ -431,20 +433,26 @@ def execute_dual_operator_mission(shell, mcp, deadline):
     write_args = {
         "path": ALPHA_GUEST_PATH,
         "content": AGENT_EDIT_TEXT,
-        "expected_version": 1,
+        "expected_version": alpha_ver,
         "idempotency_key": 42,
     }
     is_err, write_alpha = mcp.call_tool("vfs.write", write_args, 4, deadline, pump=pump)
-    if is_err or not write_alpha.get("ok") or write_alpha.get("new_version") != 2:
+    write_ver = write_alpha.get("new_version")
+    if (
+        is_err
+        or not write_alpha.get("ok")
+        or not isinstance(write_ver, int)
+        or write_ver <= alpha_ver
+    ):
         raise RuntimeError(
             f"MCP vfs.write /work/alpha/doc.txt failed: isError={is_err} {write_alpha!r}"
         )
     checks["write_alpha_ok"] = True
-    checks["write_alpha_new_version"] = write_alpha.get("new_version")
+    checks["write_alpha_new_version"] = write_ver
 
-    # Idempotent retry of EXACT same write must return version 2 with ZERO conflict.
+    # Idempotent retry of EXACT same write must return identical generation with ZERO conflict.
     is_err, retry_alpha = mcp.call_tool("vfs.write", write_args, 5, deadline, pump=pump)
-    if is_err or not retry_alpha.get("ok") or retry_alpha.get("new_version") != 2:
+    if is_err or not retry_alpha.get("ok") or retry_alpha.get("new_version") != write_ver:
         raise RuntimeError(
             f"MCP idempotent retry failed: isError={is_err} {retry_alpha!r}"
         )
@@ -467,20 +475,24 @@ def execute_dual_operator_mission(shell, mcp, deadline):
         raise RuntimeError(f"MCP path traversal read was not denied: isError={is_err} {trav_resp!r}")
     checks["traversal_denied"] = True
 
-    # 3. Human concurrent edit bumps optimistic version 2 -> 3.
+    # 3. Human concurrent edit bumps real Stat.generation past `write_ver`.
     human_write = shell.run_command(
         f'rbus write {ALPHA_GUEST_PATH} "{HUMAN_OVERRIDE_TEXT}"', deadline
     )
-    if "new_version=3" not in human_write:
-        raise RuntimeError(f"human rbus write did not bump to version 3:\n{human_write}")
+    ver_match = re.search(r"new_version=([1-9][0-9]*)", human_write)
+    if ver_match is None or int(ver_match.group(1)) <= write_ver:
+        raise RuntimeError(
+            f"human rbus write did not advance Stat.generation past {write_ver}:\n{human_write}"
+        )
+    human_ver = int(ver_match.group(1))
 
-    # 4. External MCP Agent stale write (expected_version=2) must hit CONFLICT.
+    # 4. External MCP Agent stale write (expected_version=write_ver) must hit CONFLICT.
     is_err, stale_resp = mcp.call_tool(
         "vfs.write",
         {
             "path": ALPHA_GUEST_PATH,
             "content": STALE_OVERWRITE_TEXT,
-            "expected_version": 2,
+            "expected_version": write_ver,
             "idempotency_key": 99,
         },
         8,
@@ -553,7 +565,8 @@ def execute_dual_operator_mission(shell, mcp, deadline):
     is_err, approved_resp = mcp.call_tool(
         "vfs.write", approved_write_args, 11, deadline, pump=pump
     )
-    if is_err or not approved_resp.get("ok") or approved_resp.get("new_version") != 4:
+    approved_ver = approved_resp.get("new_version")
+    if is_err or not approved_resp.get("ok") or not isinstance(approved_ver, int) or approved_ver <= human_ver:
         raise RuntimeError(
             f"MCP approved write failed: isError={is_err} {approved_resp!r}"
         )

@@ -45,6 +45,8 @@ pub(super) fn run() -> Result<(), String> {
             "-p",
             "rustic-rbus",
             "-p",
+            "rustic-agent",
+            "-p",
             "rustic-crypto",
             "-p",
             "rustic-pkg",

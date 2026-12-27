@@ -2,14 +2,14 @@
 //! Pure `#![no_std]` live workspace full-text / semantic relevance indexer (`index` service).
 //!
 //! Incrementally tracks UTF-8 workspace documents across `vfs.write`, `vfs.unlink`,
-//! `branch.merge`, and `snap.rollback` commits while strictly refusing to ever index
+//! `mission.merge`, and `snap.rollback` commits while strictly refusing to ever index
 //! encrypted `/vault` paths or `/var/vault.rfsenc` ciphertext containers.
 
 use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use crate::branch::path_within_scope;
+use crate::mission::path_within_scope;
 
 /// Maximum indexed documents retained in memory.
 pub const MAX_INDEXED_DOCS: usize = 128;

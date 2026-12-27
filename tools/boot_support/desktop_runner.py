@@ -2019,7 +2019,7 @@ def execute_desktop_mission(shell, qmp, ports, epoch_secs, fixture_app, bad_serv
         raise RuntimeError(f"M19 vsock LLM completion failed:\n{llm_ask}")
     checks["m19_vsock_llm_ok"] = True
 
-    # M19.3: Declarative workflow triggers + bounded multi-step CoW branch plan.
+    # M19.3: Declarative workflow triggers + bounded multi-step persistent CoW mission plan.
     shell.run_command("mkdir /work/inbox", deadline)
     wf_add = shell.run_command("workflow add-rule inbox-watch /work/inbox stage inbox-auto", deadline)
     if "workflow rule inbox-watch added" not in wf_add:
@@ -2028,48 +2028,51 @@ def execute_desktop_mission(shell, qmp, ports, epoch_secs, fixture_app, bad_serv
     wf_ev = shell.run_command("workflow events", deadline)
     if "[trigger] inbox-watch /work/inbox/item.txt" not in wf_ev:
         raise RuntimeError(f"M19 workflow trigger did not fire:\n{wf_ev}")
-    wf_live = shell.run_command("cat /work/.wf-inbox-watch.txt", deadline)
+    wf_live = shell.run_command("cat /work/inbox/.wf-inbox-watch.txt", deadline)
     if "not found" not in wf_live.lower() and "error" not in wf_live.lower():
-        raise RuntimeError(f"M19 workflow trigger mutated live /work prematurely:\n{wf_live}")
-    shell.run_command("branch discard inbox-auto", deadline)
+        raise RuntimeError(f"M19 workflow trigger mutated live /work/inbox prematurely:\n{wf_live}")
+    shell.run_command("mission discard inbox-auto", deadline)
     wf_plan = shell.run_command(
         "workflow run-plan doc-plan plan-br Welcome /work/plan_out.txt planned-note",
         deadline,
     )
     if "plan doc-plan branch=plan-br steps=3 changes=1" not in wf_plan:
         raise RuntimeError(f"M19 workflow run-plan failed:\n{wf_plan}")
-    shell.run_command("branch discard plan-br", deadline)
+    shell.run_command("mission discard plan-br", deadline)
     checks["m19_workflow_ok"] = True
 
-    # M19.4: Ephemeral CoW sandbox branches, live human conflict refusal, and 1-click Agent Guard
-    # Diff + Merge + Discard!
-    shell.run_command("branch create ai-draft /work", deadline)
-    shell.run_command("branch write ai-draft /work/draft_m19.txt nebula-m19-merged", deadline)
-    br_read = shell.run_command("branch read ai-draft /work/draft_m19.txt", deadline)
+    # M19.4: Persistent RusticFS CoW missions, submit sealing, live Stat.generation conflict
+    # refusal, and 1-click Agent Guard Diff + Merge + Discard!
+    shell.run_command("mission open ai-draft /work", deadline)
+    shell.run_command("mission write ai-draft /work/draft_m19.txt nebula-m19-merged", deadline)
+    br_read = shell.run_command("mission read ai-draft /work/draft_m19.txt", deadline)
     if "source=staged" not in br_read or "nebula-m19-merged" not in br_read:
-        raise RuntimeError(f"M19 branch overlay read failed:\n{br_read}")
+        raise RuntimeError(f"M19 persistent mission overlay read failed:\n{br_read}")
     live_before = shell.run_command("cat /work/draft_m19.txt", deadline)
     if "nebula-m19-merged" in live_before:
-        raise RuntimeError(f"M19 staged branch leaked into live /work before merge:\n{live_before}")
+        raise RuntimeError(f"M19 staged mission leaked into live /work before merge:\n{live_before}")
+    sub_out = shell.run_command("mission submit ai-draft", deadline)
+    if "mission submitted" not in sub_out or "digest=" not in sub_out:
+        raise RuntimeError(f"M19 mission submit sealing failed:\n{sub_out}")
 
-    # Create a second branch whose file is concurrently modified by a human -> conflict refusal.
+    # Create a second mission whose file is concurrently modified by a human -> conflict refusal.
     shell.run_command("rbus write /work/conf.txt v1", deadline)
-    shell.run_command("branch create ai-conflict /work", deadline)
-    shell.run_command("branch write ai-conflict /work/conf.txt agent-stale", deadline)
+    shell.run_command("mission open ai-conflict /work", deadline)
+    shell.run_command("mission write ai-conflict /work/conf.txt agent-stale", deadline)
     shell.run_command("rbus write /work/conf.txt human-v2", deadline)
-    br_conf_diff = shell.run_command("branch diff ai-conflict", deadline)
+    br_conf_diff = shell.run_command("mission diff ai-conflict", deadline)
     if "conflicts=1" not in br_conf_diff:
-        raise RuntimeError(f"M19 branch diff missed live human conflict:\n{br_conf_diff}")
-    br_conf_merge = shell.run_command("branch merge ai-conflict", deadline)
+        raise RuntimeError(f"M19 mission diff missed live human conflict:\n{br_conf_diff}")
+    br_conf_merge = shell.run_command("mission merge ai-conflict", deadline)
     if "conflict" not in br_conf_merge.lower():
-        raise RuntimeError(f"M19 branch merge did not refuse conflicted branch:\n{br_conf_merge}")
+        raise RuntimeError(f"M19 mission merge did not refuse conflicted mission:\n{br_conf_merge}")
 
     # Open Agent Guard via Floating Dock [Guard] (tile 6), inspect diff & 1-click Merge ai-draft, and Discard ai-conflict.
     _click_dock_launcher(qmp, fb_w, fb_h, 6, deadline=deadline, pump=pump)
     m19_guard_wins, _ = _wait_for_windows(
         shell,
         lambda wins: any(w["title"] == "Agent Guard" for w in wins),
-        "M19 Agent Guard spawn for CoW branches",
+        "M19 Agent Guard spawn for persistent CoW missions",
         deadline,
     )
     m19_guard_win = next(w for w in m19_guard_wins if w["title"] == "Agent Guard")
@@ -2077,14 +2080,14 @@ def execute_desktop_mission(shell, qmp, ports, epoch_secs, fixture_app, bad_serv
         shell,
         m19_guard_win["id"],
         lambda nodes: (
-            any(n["name"] == "br_diff_ai-draft" for n in nodes)
-            and any(n["name"] == "br_merge_ai-draft" for n in nodes)
-            and any(n["name"] == "br_discard_ai-conflict" for n in nodes)
+            any(n["name"] == "mission_card_diff_ai-draft" for n in nodes)
+            and any(n["name"] == "mission_card_merge_ai-draft" for n in nodes)
+            and any(n["name"] == "mission_card_discard_ai-conflict" for n in nodes)
         ),
-        "M19 Agent Guard CoW branch buttons",
+        "M19 Agent Guard persistent CoW mission buttons",
         deadline,
     )
-    br_diff_btn = next(n for n in m19_guard_nodes if n["name"] == "br_diff_ai-draft")
+    br_diff_btn = next(n for n in m19_guard_nodes if n["name"] == "mission_card_diff_ai-draft")
     shell.run_command(f"ui action {m19_guard_win['id']} {br_diff_btn['id']} click", deadline)
     _wait_for_tree(
         shell,
@@ -2092,16 +2095,16 @@ def execute_desktop_mission(shell, qmp, ports, epoch_secs, fixture_app, bad_serv
         lambda nodes: any(
             n["name"] == "diff_summary" and "/work/draft_m19.txt" in n["text"] for n in nodes
         ),
-        "M19 Agent Guard branch diff summary",
+        "M19 Agent Guard mission diff summary",
         deadline,
     )
-    br_merge_btn = next(n for n in m19_guard_nodes if n["name"] == "br_merge_ai-draft")
+    br_merge_btn = next(n for n in m19_guard_nodes if n["name"] == "mission_card_merge_ai-draft")
     shell.run_command(f"ui action {m19_guard_win['id']} {br_merge_btn['id']} click", deadline)
     m19_after_merge, _ = _wait_for_tree(
         shell,
         m19_guard_win["id"],
         lambda nodes: any(
-            n["name"] == "status" and "Merged branch ai-draft" in n["text"] for n in nodes
+            n["name"] == "status" and "Merged mission ai-draft" in n["text"] for n in nodes
         ),
         "M19 Agent Guard 1-click Merge ai-draft",
         deadline,
@@ -2113,13 +2116,13 @@ def execute_desktop_mission(shell, qmp, ports, epoch_secs, fixture_app, bad_serv
     if "/work/draft_m19.txt" not in idx_after:
         raise RuntimeError(f"M19 live index did not incrementally index merged file:\n{idx_after}")
 
-    br_disc_btn = next(n for n in m19_after_merge if n["name"] == "br_discard_ai-conflict")
+    br_disc_btn = next(n for n in m19_after_merge if n["name"] == "mission_card_discard_ai-conflict")
     shell.run_command(f"ui action {m19_guard_win['id']} {br_disc_btn['id']} click", deadline)
     _wait_for_tree(
         shell,
         m19_guard_win["id"],
         lambda nodes: any(
-            n["name"] == "status" and "Discarded branch ai-conflict" in n["text"] for n in nodes
+            n["name"] == "status" and "Discarded mission ai-conflict" in n["text"] for n in nodes
         ),
         "M19 Agent Guard 1-click Discard ai-conflict",
         deadline,

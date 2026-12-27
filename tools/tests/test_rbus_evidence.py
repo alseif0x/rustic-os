@@ -208,7 +208,7 @@ class RbusEvidenceAndRunnerTests(unittest.TestCase):
             ("server_name", "other"),
             ("tools_listed", ["vfs.read"]),
             ("read_alpha_ok", False),
-            ("read_alpha_version", 2),
+            ("read_alpha_version", 0),
             ("write_alpha_ok", False),
             ("write_alpha_new_version", 1),
             ("idempotent_retry_ok", False),

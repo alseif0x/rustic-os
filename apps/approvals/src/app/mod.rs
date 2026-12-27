@@ -222,8 +222,8 @@ pub fn execute(config: &GuardConfig, bus: &mut impl GuardBus) -> Result<GuardRep
             idle_polls += 1;
             if idle_polls.is_multiple_of(15) {
                 let prev_items = state.items.clone();
-                let prev_branches = state.branches.clone();
                 let prev_missions = state.missions.clone();
+                let prev_orphans = state.orphans;
                 let prev_snaps = state.snapshots.clone();
                 let prev_subjects = state.subjects.clone();
                 let prev_audit = state.audit_rows.clone();
@@ -232,8 +232,8 @@ pub fn execute(config: &GuardConfig, bus: &mut impl GuardBus) -> Result<GuardRep
                 state.refresh(bus);
                 if (theme_changed
                     || state.items != prev_items
-                    || state.branches != prev_branches
                     || state.missions != prev_missions
+                    || state.orphans != prev_orphans
                     || state.snapshots != prev_snaps
                     || state.subjects != prev_subjects
                     || state.audit_rows != prev_audit
@@ -397,22 +397,22 @@ fn handle_click(state: &mut GuardState, node_id: u64, bus: &mut impl GuardBus) {
         .contains(&node_id)
     {
         let idx = (node_id - NODE_BR_DIFF_BASE) as usize;
-        if let Some(name) = state.branches.get(idx).map(|b| b.name.clone()) {
-            state.inspect_branch_diff(&name, bus);
+        if let Some(mid) = state.active_missions().get(idx).map(|m| m.id) {
+            state.inspect_mission_diff_inline(mid, bus);
         }
     } else if (NODE_BR_MERGE_BASE..NODE_BR_MERGE_BASE + MAX_VISIBLE_BRANCHES as u64)
         .contains(&node_id)
     {
         let idx = (node_id - NODE_BR_MERGE_BASE) as usize;
-        if let Some(name) = state.branches.get(idx).map(|b| b.name.clone()) {
-            state.merge_branch(&name, bus);
+        if let Some(mid) = state.active_missions().get(idx).map(|m| m.id) {
+            state.merge_mission(mid, bus);
         }
     } else if (NODE_BR_DISCARD_BASE..NODE_BR_DISCARD_BASE + MAX_VISIBLE_BRANCHES as u64)
         .contains(&node_id)
     {
         let idx = (node_id - NODE_BR_DISCARD_BASE) as usize;
-        if let Some(name) = state.branches.get(idx).map(|b| b.name.clone()) {
-            state.discard_branch(&name, bus);
+        if let Some(mid) = state.active_missions().get(idx).map(|m| m.id) {
+            state.discard_mission(mid, bus);
         }
     }
 }

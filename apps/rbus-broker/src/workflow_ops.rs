@@ -15,13 +15,16 @@ use rustic_rbus::{
     ServiceDesc, Value,
 };
 
-use crate::branch::path_within_scope;
 use crate::engine::{
     BrokerEngine, BrokerFs, CallerContext, ExecFailure, ExecSuccess, map_vfs_error,
     optional_str_arg, require_str_arg, sandbox_scope_arg,
 };
 use crate::index::is_indexable_path;
-use crate::mission::{CreateMissionParams, MissionEgressPolicy, sanitize_mission_title};
+use crate::mission::{
+    MissionEgressPolicy, map_mission_error, mission_vfs_path, path_within_scope,
+    sanitize_mission_comment, sanitize_mission_name,
+};
+use crate::mission_ops::{OpenMissionSpec, ensure_branch_parent_dirs};
 use crate::workflow::{MAX_PLAN_STEPS, PlanStep, parse_plan_steps};
 
 fn p(name: &str, kind: ParamType, required: bool, description: &str) -> ParamDesc {
@@ -182,11 +185,12 @@ fn decode_json_steps(raw: &str) -> Result<Vec<Value>, RBusError> {
 }
 
 impl<F: BrokerFs> BrokerEngine<F> {
-    /// Executes one deterministic [`PlanStep`] inside `branch_name` strictly bounded by `scope`.
+    /// Executes one deterministic [`PlanStep`] inside persistent RusticFS branch `branch_id`
+    /// strictly bounded by `scope`.
     pub(crate) fn run_single_workflow_step(
         &mut self,
         caller: CallerContext,
-        branch_name: &str,
+        branch_id: u64,
         scope: &str,
         step_num: u64,
         step: &PlanStep,
@@ -207,19 +211,13 @@ impl<F: BrokerFs> BrokerEngine<F> {
                 if !path_within_scope(path, scope) {
                     return Err(ExecFailure::from_err(RBusError::Denied));
                 }
-                let bytes = match self
-                    .branches
-                    .read_overlay(branch_name, caller.subject, caller.is_admin, path)
-                    .map_err(ExecFailure::from_err)?
-                {
-                    Some(Some(b)) => b.len() as u64,
-                    Some(None) => return Err(ExecFailure::from_err(RBusError::NotFound)),
-                    None => self
-                        .fs
-                        .read_file(path)
-                        .map_err(|e| ExecFailure::from_err(map_vfs_error(e)))?
-                        .len() as u64,
-                };
+                let bp = mission_vfs_path(branch_id, scope, path)
+                    .map_err(|e| ExecFailure::with_detail(map_mission_error(e), e.as_str()))?;
+                let bytes = self
+                    .fs
+                    .read_file(&bp)
+                    .map_err(|e| ExecFailure::from_err(map_vfs_error(e)))?
+                    .len() as u64;
                 Ok(Value::Map(vec![
                     (String::from("step"), Value::U64(step_num)),
                     (String::from("op"), Value::Str(String::from("branch.read"))),
@@ -231,34 +229,36 @@ impl<F: BrokerFs> BrokerEngine<F> {
                 if !path_within_scope(path, scope) {
                     return Err(ExecFailure::from_err(RBusError::Denied));
                 }
-                let live_ver = self.live_file_version(path);
+                let bp = mission_vfs_path(branch_id, scope, path)
+                    .map_err(|e| ExecFailure::with_detail(map_mission_error(e), e.as_str()))?;
+                ensure_branch_parent_dirs(&mut self.fs, &bp);
+                self.fs
+                    .write_file(&bp, content.as_bytes(), false)
+                    .map_err(|e| ExecFailure::from_err(map_vfs_error(e)))?;
                 let count = self
-                    .branches
-                    .stage_write(
-                        branch_name,
-                        caller.subject,
-                        caller.is_admin,
-                        path,
-                        content.as_bytes().to_vec(),
-                        live_ver,
-                    )
-                    .map_err(ExecFailure::from_err)?;
+                    .fs
+                    .branch_changes(branch_id)
+                    .map_or(0, |c| c.len() as u64);
                 Ok(Value::Map(vec![
                     (String::from("step"), Value::U64(step_num)),
                     (String::from("op"), Value::Str(String::from("branch.write"))),
                     (String::from("path"), Value::Str(path.clone())),
-                    (String::from("staged_count"), Value::U64(count as u64)),
+                    (String::from("staged_count"), Value::U64(count)),
                 ]))
             }
             PlanStep::BranchDelete { path } => {
                 if !path_within_scope(path, scope) {
                     return Err(ExecFailure::from_err(RBusError::Denied));
                 }
-                let live_ver = self.live_file_version(path);
+                let bp = mission_vfs_path(branch_id, scope, path)
+                    .map_err(|e| ExecFailure::with_detail(map_mission_error(e), e.as_str()))?;
+                self.fs
+                    .unlink(&bp)
+                    .map_err(|e| ExecFailure::from_err(map_vfs_error(e)))?;
                 let count = self
-                    .branches
-                    .stage_delete(branch_name, caller.subject, caller.is_admin, path, live_ver)
-                    .map_err(ExecFailure::from_err)?;
+                    .fs
+                    .branch_changes(branch_id)
+                    .map_or(0, |c| c.len() as u64);
                 Ok(Value::Map(vec![
                     (String::from("step"), Value::U64(step_num)),
                     (
@@ -266,29 +266,18 @@ impl<F: BrokerFs> BrokerEngine<F> {
                         Value::Str(String::from("branch.delete")),
                     ),
                     (String::from("path"), Value::Str(path.clone())),
-                    (String::from("staged_count"), Value::U64(count as u64)),
+                    (String::from("staged_count"), Value::U64(count)),
                 ]))
             }
             PlanStep::AssertContains { path, needle } => {
                 if !path_within_scope(path, scope) {
                     return Err(ExecFailure::from_err(RBusError::Denied));
                 }
-                let raw_bytes = match self
-                    .branches
-                    .read_overlay(branch_name, caller.subject, caller.is_admin, path)
-                    .map_err(ExecFailure::from_err)?
-                {
-                    Some(Some(b)) => b.to_vec(),
-                    Some(None) => {
-                        return Err(ExecFailure::with_detail(
-                            RBusError::Invalid,
-                            "assertion_failed",
-                        ));
-                    }
-                    None => self.fs.read_file(path).map_err(|_| {
-                        ExecFailure::with_detail(RBusError::Invalid, "assertion_failed")
-                    })?,
-                };
+                let bp = mission_vfs_path(branch_id, scope, path)
+                    .map_err(|e| ExecFailure::with_detail(map_mission_error(e), e.as_str()))?;
+                let raw_bytes = self.fs.read_file(&bp).map_err(|_| {
+                    ExecFailure::with_detail(RBusError::Invalid, "assertion_failed")
+                })?;
                 let text = String::from_utf8_lossy(&raw_bytes);
                 if !text.contains(needle.as_str()) {
                     return Err(ExecFailure::with_detail(
@@ -324,9 +313,9 @@ impl<F: BrokerFs> BrokerEngine<F> {
             }
             PlanStep::BranchDiff => {
                 let changes = self
-                    .branches
-                    .get(branch_name)
-                    .map_or(0, |b| b.staged.len() as u64);
+                    .fs
+                    .branch_changes(branch_id)
+                    .map_or(0, |c| c.len() as u64);
                 Ok(Value::Map(vec![
                     (String::from("step"), Value::U64(step_num)),
                     (String::from("op"), Value::Str(String::from("branch.diff"))),
@@ -407,72 +396,49 @@ impl<F: BrokerFs> BrokerEngine<F> {
             (def.scope.clone(), def.steps.clone())
         };
 
-        // Allocate a dedicated M61 CoW Mission Sandbox for this offline workflow run!
-        let mission_id = self.missions.alloc_id();
-        let branch_name = format!("mission-{mission_id}");
-        let display_branch = format!("mission/{mission_id}");
-        let base_snapshot = format!("mission-base-{mission_id}");
-        let title = sanitize_mission_title(&format!("wf:{name}"))
+        // Allocate a dedicated persistent CoW Mission Sandbox for this offline workflow run.
+        let title = sanitize_mission_name(&format!("wf:{name}"))
             .unwrap_or_else(|_| String::from("workflow"));
-
-        self.fs
-            .snap_create("/", &base_snapshot)
-            .map_err(|e| ExecFailure::from_err(map_vfs_error(e)))?;
-        if let Err(err) = self.branches.create(
-            &branch_name,
-            caller.subject,
-            self.max_open_branches(caller.subject),
-            &scope,
-            base_snapshot.clone(),
-            tick,
-        ) {
-            let _ = self.fs.snap_delete("/", &base_snapshot);
-            return Err(ExecFailure::from_err(err));
-        }
-
         let max_steps = (steps.len() as u64).max(1);
-        if let Err(err) = self.missions.insert(CreateMissionParams {
-            id: mission_id,
-            title,
-            branch_name: branch_name.clone(),
-            display_branch: display_branch.clone(),
-            subject: caller.subject,
-            scope: scope.clone(),
-            base_snapshot: base_snapshot.clone(),
-            grant_ids: Vec::new(),
-            egress_policy: MissionEgressPolicy::Deny,
-            egress_applied: false,
-            max_steps,
-            created_tick: tick,
-            expires_tick: None,
-        }) {
-            let _ = self.branches.discard(&branch_name, caller.subject, true);
-            let _ = self.fs.snap_delete("/", &base_snapshot);
-            return Err(ExecFailure::from_err(err));
-        }
+        let mission = self.open_persistent_mission(
+            OpenMissionSpec {
+                name: title,
+                owner: caller.subject,
+                scope: scope.clone(),
+                max_steps,
+                expires_tick: None,
+                egress_policy: MissionEgressPolicy::Deny,
+                apply_fw: false,
+                mint_grants: false,
+                grant_write: false,
+                comment: format!("workflow:{name}"),
+            },
+            tick,
+        )?;
+        let mission_id = mission.id;
+        let branch_id = mission.branch_id;
+        let branch_path = mission.branch_root();
+        let display_branch = mission.display_branch();
 
         let mut trace = Vec::with_capacity(steps.len());
         let mut executed = 0u64;
         for (idx, step) in steps.iter().enumerate() {
-            match self.run_single_workflow_step(
-                caller,
-                &branch_name,
-                &scope,
-                (idx + 1) as u64,
-                step,
-            ) {
+            match self.run_single_workflow_step(caller, branch_id, &scope, (idx + 1) as u64, step) {
                 Ok(entry) => {
                     executed += 1;
-                    let _ = self
-                        .missions
-                        .record_step(mission_id, format!("wf:{name}#{}", idx + 1));
+                    if let Some(m) = self.missions.get_mut(mission_id) {
+                        m.record_step(format!("wf:{name}#{}", idx + 1), tick);
+                    }
                     trace.push(entry);
                 }
                 Err(fail) => {
-                    let _ = self.branches.discard(&branch_name, caller.subject, true);
+                    let _ = self.fs.branch_drop(branch_id);
                     if let Some(m) = self.missions.get_mut(mission_id) {
-                        m.state = crate::mission::MissionState::RolledBack;
+                        m.comment =
+                            sanitize_mission_comment(&format!("workflow_fail:{}", fail.detail));
+                        let _ = m.discard(tick);
                     }
+                    let _ = self.persist_mission_record(mission_id);
                     let _ = self.workflows.record_run(
                         caller.subject,
                         name,
@@ -497,10 +463,11 @@ impl<F: BrokerFs> BrokerEngine<F> {
             }
         }
 
+        let _ = self.persist_mission_record(mission_id);
         let changes = self
-            .branches
-            .get(&branch_name)
-            .map_or(0, |b| b.staged.len() as u64);
+            .fs
+            .branch_changes(branch_id)
+            .map_or(0, |c| c.len() as u64);
         self.workflows.bump_def_runs(name);
         let run_id = self.workflows.record_run(
             caller.subject,
@@ -526,7 +493,8 @@ impl<F: BrokerFs> BrokerEngine<F> {
             (String::from("run_id"), Value::U64(run_id)),
             (String::from("name"), Value::Str(String::from(name))),
             (String::from("mission_id"), Value::U64(mission_id)),
-            (String::from("branch"), Value::Str(branch_name)),
+            (String::from("branch_id"), Value::U64(branch_id)),
+            (String::from("branch"), Value::Str(branch_path)),
             (String::from("display_branch"), Value::Str(display_branch)),
             (String::from("status"), Value::Str(String::from("ok"))),
             (String::from("offline"), Value::Bool(true)),

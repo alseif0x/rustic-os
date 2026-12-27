@@ -15,12 +15,17 @@ workspace = true
 native = []
 
 [dependencies]
+rustic-agent = { path = "../../crates/agent" }
 rustic-ai-local = { path = "../../crates/ai-local" }
 rustic-crypto = { path = "../../crates/crypto" }
 rustic-net = { path = "../../crates/net" }
 rustic-pkg = { path = "../../crates/pkg" }
 rustic-rbus = { path = "../../crates/rbus" }
 rustic-sdk = { path = "../../crates/sdk" }
+
+[dev-dependencies]
+rustic-rusticfs = { path = "../../crates/rusticfs" }
+rustic-vfs = { path = "../../crates/vfs" }
 
 [[bin]]
 name = "rbus-broker"

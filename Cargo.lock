@@ -80,6 +80,15 @@ name = "rustic-abi"
 version = "5.0.0"
 
 [[package]]
+name = "rustic-agent"
+version = "5.0.0"
+dependencies = [
+ "rustic-crypto",
+ "rustic-rbus",
+ "rustic-vfs",
+]
+
+[[package]]
 name = "rustic-ahci-drv"
 version = "5.0.0"
 dependencies = [
@@ -360,12 +369,15 @@ version = "5.0.0"
 name = "rustic-rbus-broker"
 version = "5.0.0"
 dependencies = [
+ "rustic-agent",
  "rustic-ai-local",
  "rustic-crypto",
  "rustic-net",
  "rustic-pkg",
  "rustic-rbus",
+ "rustic-rusticfs",
  "rustic-sdk",
+ "rustic-vfs",
 ]
 
 [[package]]

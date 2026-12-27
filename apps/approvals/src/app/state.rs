@@ -10,10 +10,7 @@ use rustic_sdk::rbus::{CallRequest, RBusError, Value};
 use rustic_sdk::ui_kit::{ShellThemeSnapshot, parse_shell_config, query_shell_config_request};
 
 use super::diff::{ActiveDiffView, MissionItem};
-use super::{
-    GuardBus, MAX_VISIBLE_AUDIT, MAX_VISIBLE_BRANCHES, MAX_VISIBLE_FW, MAX_VISIBLE_MISSIONS,
-    MAX_VISIBLE_SNAPS, MAX_VISIBLE_SUBJECTS,
-};
+use super::{GuardBus, MAX_VISIBLE_AUDIT, MAX_VISIBLE_FW, MAX_VISIBLE_SNAPS, MAX_VISIBLE_SUBJECTS};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct ApprovalItem {
@@ -23,14 +20,6 @@ pub(super) struct ApprovalItem {
     pub(super) service: String,
     pub(super) action: String,
     pub(super) resource: String,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct BranchItem {
-    pub(super) name: String,
-    pub(super) owner_pid: u64,
-    pub(super) changes: u64,
-    pub(super) conflicts: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -75,8 +64,8 @@ pub(super) struct GuardState {
     pub(super) tab: GuardTab,
     pub(super) items: Vec<ApprovalItem>,
     pub(super) approval_offset: usize,
-    pub(super) branches: Vec<BranchItem>,
     pub(super) missions: Vec<MissionItem>,
+    pub(super) orphans: usize,
     pub(super) active_diff: Option<ActiveDiffView>,
     pub(super) snapshots: Vec<String>,
     pub(super) subjects: Vec<SubjectGrants>,
@@ -98,8 +87,8 @@ impl GuardState {
             tab: GuardTab::Approvals,
             items: Vec::new(),
             approval_offset: 0,
-            branches: Vec::new(),
             missions: Vec::new(),
+            orphans: 0,
             active_diff: None,
             snapshots: Vec::new(),
             subjects: Vec::new(),
@@ -108,7 +97,7 @@ impl GuardState {
             fw_total_allowed: 0,
             fw_total_blocked: 0,
             diff_summary: String::from(
-                "Select [Diff] on any branch or snapshot to inspect changes",
+                "Select [Diff] on any mission or snapshot to inspect changes",
             ),
             status_line: String::from("Monitoring ADR-0002 approvals & CoW missions"),
             decisions: 0,
@@ -225,23 +214,29 @@ impl GuardState {
         } else if self.approval_offset >= self.items.len() {
             self.approval_offset = self.items.len() - 1;
         }
-        self.refresh_branches(bus);
         self.refresh_missions(bus);
         self.refresh_snapshots(bus);
         self.refresh_audit_and_grants(bus);
         self.refresh_app_firewall(bus);
+        let active_m = self.active_missions().len();
         self.status_line = match self.tab {
             GuardTab::Approvals => format!(
-                "{pending_count} pending, {} branches, {} snapshots",
-                self.branches.len(),
+                "{pending_count} pending, {active_m} active missions, {} snapshots",
                 self.snapshots.len()
             ),
             GuardTab::Missions => {
-                let open_m = self.missions.iter().filter(|m| m.state == "open").count();
-                format!(
-                    "CoW Missions: {} total ({open_m} open) | Side-by-Side Diff ready",
-                    self.missions.len()
-                )
+                if self.orphans > 0 {
+                    format!(
+                        "CoW Missions: {} total ({active_m} active, {} orphan branches)",
+                        self.missions.len(),
+                        self.orphans
+                    )
+                } else {
+                    format!(
+                        "CoW Missions: {} total ({active_m} active) | Side-by-Side Diff ready",
+                        self.missions.len()
+                    )
+                }
             }
             GuardTab::Audit => format!(
                 "{} active PIDs, {} audit entries",
@@ -255,6 +250,13 @@ impl GuardState {
                 self.fw_total_blocked
             ),
         };
+    }
+
+    pub(super) fn active_missions(&self) -> Vec<&MissionItem> {
+        self.missions
+            .iter()
+            .filter(|m| m.state == "open" || m.state == "submitted")
+            .collect()
     }
 
     pub(super) fn refresh_missions(&mut self, bus: &mut impl GuardBus) {
@@ -275,23 +277,32 @@ impl GuardState {
         }
         let mut parsed = Vec::new();
         if let Some(list) = resp.payload.get("missions").and_then(Value::as_list) {
-            for item in list.iter().rev().take(MAX_VISIBLE_MISSIONS) {
+            for item in list.iter().rev() {
                 let id = item.get("mission_id").and_then(Value::as_u64).unwrap_or(0);
                 if id == 0 {
                     continue;
                 }
+                let state =
+                    String::from(item.get("state").and_then(Value::as_str).unwrap_or("open"));
+                let undo_available = item
+                    .get("undo_available")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(state == "merged");
                 parsed.push(MissionItem {
                     id,
-                    title: String::from(item.get("title").and_then(Value::as_str).unwrap_or("?")),
+                    title: String::from(
+                        item.get("name")
+                            .or_else(|| item.get("title"))
+                            .and_then(Value::as_str)
+                            .unwrap_or("?"),
+                    ),
                     display_branch: String::from(
                         item.get("display_branch")
                             .and_then(Value::as_str)
                             .unwrap_or("mission/?"),
                     ),
                     subject_pid: item.get("subject_pid").and_then(Value::as_u64).unwrap_or(0),
-                    state: String::from(
-                        item.get("state").and_then(Value::as_str).unwrap_or("open"),
-                    ),
+                    state,
                     steps_used: item.get("steps_used").and_then(Value::as_u64).unwrap_or(0),
                     max_steps: item.get("max_steps").and_then(Value::as_u64).unwrap_or(0),
                     changes: item.get("changes").and_then(Value::as_u64).unwrap_or(0),
@@ -305,13 +316,39 @@ impl GuardState {
                         .get("active_grants")
                         .and_then(Value::as_u64)
                         .unwrap_or(0),
+                    reconcile_status: String::from(
+                        item.get("reconcile_status")
+                            .and_then(Value::as_str)
+                            .unwrap_or("ok"),
+                    ),
+                    undo_available,
                 });
             }
         }
+        // Prioritize active/suspended missions ahead of terminal records, newest first in each bucket.
+        parsed.sort_by(|a, b| {
+            let rank = |st: &str| match st {
+                "open" | "submitted" => 0u8,
+                "suspended" => 1u8,
+                "merged" => 2u8,
+                _ => 3u8,
+            };
+            rank(&a.state).cmp(&rank(&b.state)).then(b.id.cmp(&a.id))
+        });
+        parsed.truncate(16);
+        self.orphans = resp
+            .payload
+            .get("orphans")
+            .and_then(Value::as_list)
+            .map_or(0, <[Value]>::len);
         self.missions = parsed;
     }
 
-    pub(super) fn inspect_mission_diff(&mut self, mission_id: u64, bus: &mut impl GuardBus) {
+    pub(super) fn inspect_mission_diff_inline(
+        &mut self,
+        mission_id: u64,
+        bus: &mut impl GuardBus,
+    ) -> bool {
         let req = CallRequest {
             service: String::from("mission"),
             action: String::from("diff"),
@@ -332,15 +369,28 @@ impl GuardState {
                     view.conflicts
                 );
                 self.active_diff = Some(view);
-                self.tab = GuardTab::Missions;
+                true
             }
             _ => {
                 self.status_line = format!("Failed to inspect diff for mission #{mission_id}");
+                false
             }
         }
     }
 
+    pub(super) fn inspect_mission_diff(&mut self, mission_id: u64, bus: &mut impl GuardBus) {
+        if self.inspect_mission_diff_inline(mission_id, bus) {
+            self.tab = GuardTab::Missions;
+        }
+    }
+
     pub(super) fn merge_mission(&mut self, mission_id: u64, bus: &mut impl GuardBus) {
+        let title = self
+            .missions
+            .iter()
+            .find(|m| m.id == mission_id)
+            .map(|m| m.title.clone())
+            .unwrap_or_else(|| format!("#{mission_id}"));
         let req = CallRequest {
             service: String::from("mission"),
             action: String::from("merge"),
@@ -370,17 +420,50 @@ impl GuardState {
                 }
                 self.refresh(bus);
                 self.diff_summary = format!(
-                    "Merged mission/{mission_id} ({applied} files, {revoked} grants revoked)"
+                    "Merged mission {title} (mission/{mission_id}, {applied} files, {revoked} grants revoked)"
                 );
-                self.status_line = format!("Merged mission #{mission_id} ({applied} files)");
+                self.status_line = format!("Merged mission {title} ({applied} files)");
             }
             Ok(resp) if resp.status == Err(RBusError::Conflict) => {
-                self.diff_summary =
-                    format!("Merge blocked: mission/{mission_id} has live conflict");
-                self.status_line = format!("Conflict on mission #{mission_id}");
+                self.diff_summary = format!("Merge blocked: mission {title} has live conflict");
+                self.status_line = format!("Conflict on mission {title}");
             }
             _ => {
-                self.status_line = format!("Failed to merge mission #{mission_id}");
+                self.status_line = format!("Failed to merge mission {title}");
+            }
+        }
+    }
+
+    pub(super) fn discard_mission(&mut self, mission_id: u64, bus: &mut impl GuardBus) {
+        let title = self
+            .missions
+            .iter()
+            .find(|m| m.id == mission_id)
+            .map(|m| m.title.clone())
+            .unwrap_or_else(|| format!("#{mission_id}"));
+        let req = CallRequest {
+            service: String::from("mission"),
+            action: String::from("discard"),
+            resource: String::from("service:mission"),
+            args: vec![(String::from("mission_id"), Value::U64(mission_id))],
+            expected_version: None,
+            idempotency_key: None,
+            confirmed: false,
+        };
+        match bus.call(&req) {
+            Ok(resp) if resp.status.is_ok() => {
+                self.decisions += 1;
+                if let Some(ref mut d) = self.active_diff
+                    && d.mission_id == mission_id
+                {
+                    d.state = String::from("discarded");
+                }
+                self.refresh(bus);
+                self.diff_summary = format!("Discarded mission {title} (live /work untouched)");
+                self.status_line = format!("Discarded mission {title}");
+            }
+            _ => {
+                self.status_line = format!("Failed to discard mission {title}");
             }
         }
     }
@@ -620,166 +703,6 @@ impl GuardState {
             }
             _ => {
                 self.status_line = format!("Failed to revoke PID {pid}");
-            }
-        }
-    }
-
-    fn refresh_branches(&mut self, bus: &mut impl GuardBus) {
-        let req = CallRequest {
-            service: String::from("branch"),
-            action: String::from("list"),
-            resource: String::from("/work"),
-            args: Vec::new(),
-            expected_version: None,
-            idempotency_key: None,
-            confirmed: false,
-        };
-        let Ok(resp) = bus.call(&req) else {
-            return;
-        };
-        if resp.status.is_err() {
-            return;
-        }
-        let mut open = Vec::new();
-        if let Some(list) = resp.payload.get("branches").and_then(Value::as_list) {
-            for item in list {
-                let state = item.get("state").and_then(Value::as_str).unwrap_or("");
-                if state != "open" {
-                    continue;
-                }
-                let Some(name) = item.get("name").and_then(Value::as_str) else {
-                    continue;
-                };
-                open.push(BranchItem {
-                    name: String::from(name),
-                    owner_pid: item.get("owner_pid").and_then(Value::as_u64).unwrap_or(0),
-                    changes: item.get("changes").and_then(Value::as_u64).unwrap_or(0),
-                    conflicts: item.get("conflicts").and_then(Value::as_u64).unwrap_or(0),
-                });
-                if open.len() >= MAX_VISIBLE_BRANCHES {
-                    break;
-                }
-            }
-        }
-        self.branches = open;
-    }
-
-    pub(super) fn inspect_branch_diff(&mut self, branch: &str, bus: &mut impl GuardBus) {
-        let req = CallRequest {
-            service: String::from("branch"),
-            action: String::from("diff"),
-            resource: String::from("/work"),
-            args: vec![(String::from("branch"), Value::Str(String::from(branch)))],
-            expected_version: None,
-            idempotency_key: None,
-            confirmed: false,
-        };
-        match bus.call(&req) {
-            Ok(resp) if resp.status.is_ok() => {
-                let conflicts = resp
-                    .payload
-                    .get("conflicts")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(0);
-                let mut parts = Vec::new();
-                if let Some(entries) = resp.payload.get("entries").and_then(Value::as_list) {
-                    for entry in entries.iter().take(4) {
-                        let kind = entry.get("kind").and_then(Value::as_str).unwrap_or("chg");
-                        let path = entry.get("path").and_then(Value::as_str).unwrap_or("?");
-                        let conf = entry
-                            .get("conflict")
-                            .and_then(Value::as_bool)
-                            .unwrap_or(false);
-                        if conf {
-                            parts.push(format!("{kind}!{path}"));
-                        } else {
-                            parts.push(format!("{kind} {path}"));
-                        }
-                    }
-                }
-                if parts.is_empty() {
-                    self.diff_summary = format!("branch {branch}: clean (0 changes)");
-                } else {
-                    self.diff_summary = format!(
-                        "branch {branch} (conflicts={conflicts}): {}",
-                        parts.join(", ")
-                    );
-                }
-                self.status_line = format!("Inspected branch {branch} (conflicts={conflicts})");
-            }
-            _ => {
-                self.diff_summary = format!("branch {branch}: diff failed");
-            }
-        }
-
-        // Best-effort preload side-by-side diff for the Missions tab as well.
-        let sbs_req = CallRequest {
-            service: String::from("mission"),
-            action: String::from("diff"),
-            resource: String::from("service:mission"),
-            args: vec![(String::from("branch"), Value::Str(String::from(branch)))],
-            expected_version: None,
-            idempotency_key: None,
-            confirmed: false,
-        };
-        if let Ok(resp) = bus.call(&sbs_req)
-            && resp.status.is_ok()
-        {
-            self.active_diff = Some(ActiveDiffView::parse_payload(&resp.payload));
-        }
-    }
-
-    pub(super) fn merge_branch(&mut self, branch: &str, bus: &mut impl GuardBus) {
-        let req = CallRequest {
-            service: String::from("branch"),
-            action: String::from("merge"),
-            resource: String::from("service:branch"),
-            args: vec![(String::from("branch"), Value::Str(String::from(branch)))],
-            expected_version: None,
-            idempotency_key: None,
-            confirmed: false,
-        };
-        match bus.call(&req) {
-            Ok(resp) if resp.status.is_ok() => {
-                let applied = resp
-                    .payload
-                    .get("applied")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(0);
-                self.decisions += 1;
-                self.refresh(bus);
-                self.diff_summary = format!("Merged branch {branch} ({applied} files applied)");
-                self.status_line = format!("Merged branch {branch}");
-            }
-            Ok(resp) if resp.status == Err(RBusError::Conflict) => {
-                self.diff_summary = format!("Merge blocked: branch {branch} has live conflict");
-                self.status_line = format!("Conflict on branch {branch}");
-            }
-            _ => {
-                self.status_line = format!("Failed to merge branch {branch}");
-            }
-        }
-    }
-
-    pub(super) fn discard_branch(&mut self, branch: &str, bus: &mut impl GuardBus) {
-        let req = CallRequest {
-            service: String::from("branch"),
-            action: String::from("discard"),
-            resource: String::from("/work"),
-            args: vec![(String::from("branch"), Value::Str(String::from(branch)))],
-            expected_version: None,
-            idempotency_key: None,
-            confirmed: false,
-        };
-        match bus.call(&req) {
-            Ok(resp) if resp.status.is_ok() => {
-                self.decisions += 1;
-                self.refresh(bus);
-                self.diff_summary = format!("Discarded branch {branch} (live /work untouched)");
-                self.status_line = format!("Discarded branch {branch}");
-            }
-            _ => {
-                self.status_line = format!("Failed to discard branch {branch}");
             }
         }
     }

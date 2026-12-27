@@ -1,5 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 //! `vfs.*`, `snap.*`, `audit.*`, and encrypted `/vault` `BrokerEngine` handlers.
+//!
+//! File optimistic concurrency versions come directly from `Stat.generation` on the backing
+//! filesystem (so edits outside the broker are always detected), and `vfs.*` calls carrying a
+//! `mission_id` (or `/missions/<branch_id>/...` path) route cleanly to that mission's RusticFS
+//! branch within its scope.
 
 use alloc::format;
 use alloc::string::String;
@@ -12,15 +17,118 @@ use rustic_sdk::vfs::{FileKind, VfsError};
 
 use super::call_requirements::rename_label;
 use super::*;
+use crate::mission::{
+    MissionState, ReconcileTrigger, map_mission_error, mission_vfs_path,
+    parse_branch_id_from_vfs_path,
+};
+use crate::mission_ops::ensure_branch_parent_dirs;
 
 impl<F: BrokerFs> BrokerEngine<F> {
-    pub(super) fn exec_vfs_read(&mut self, raw_path: &str) -> Result<ExecSuccess, ExecFailure> {
+    /// Resolves a `vfs.*` target path into `(actual_fs_path, display_path, in_mission)`.
+    fn resolve_vfs_mission_target(
+        &self,
+        caller: CallerContext,
+        raw_path: &str,
+        req: &CallRequest,
+        mutating: bool,
+        tick: u64,
+    ) -> Result<(String, String, bool), ExecFailure> {
         let norm = normalize_workspace_path(raw_path).map_err(ExecFailure::from_err)?;
+        if let Some(mid) = req
+            .arg("mission_id")
+            .and_then(Value::as_u64)
+            .filter(|&id| id > 0)
+        {
+            let m = self.missions.get(mid).ok_or_else(|| {
+                ExecFailure::with_detail(RBusError::NotFound, "mission_not_found")
+            })?;
+            if !caller.is_admin && m.owner() != caller.subject {
+                return Err(ExecFailure::with_detail(
+                    RBusError::Denied,
+                    "mission_subject_mismatch",
+                ));
+            }
+            if mutating {
+                if !matches!(m.state, MissionState::Open) {
+                    return Err(ExecFailure::with_detail(
+                        RBusError::Invalid,
+                        "mission_not_open",
+                    ));
+                }
+                if m.is_expired(tick) {
+                    return Err(ExecFailure::with_detail(
+                        RBusError::Expired,
+                        "mission_expired",
+                    ));
+                }
+            }
+            let branch_path = mission_vfs_path(m.branch_id, &m.scope, &norm)
+                .map_err(|e| ExecFailure::with_detail(map_mission_error(e), e.as_str()))?;
+            return Ok((branch_path, norm, true));
+        }
+
+        if norm == "/missions" || norm.starts_with("/missions/") {
+            if let Some(branch_id) = parse_branch_id_from_vfs_path(&norm) {
+                match self.missions.find_by_branch_id(branch_id) {
+                    Some(m) => {
+                        if !caller.is_admin && m.owner() != caller.subject {
+                            return Err(ExecFailure::with_detail(
+                                RBusError::Denied,
+                                "mission_subject_mismatch",
+                            ));
+                        }
+                        if mutating {
+                            if !matches!(m.state, MissionState::Open) {
+                                return Err(ExecFailure::with_detail(
+                                    RBusError::Invalid,
+                                    "mission_not_open",
+                                ));
+                            }
+                            if m.is_expired(tick) {
+                                return Err(ExecFailure::with_detail(
+                                    RBusError::Expired,
+                                    "mission_expired",
+                                ));
+                            }
+                        }
+                    }
+                    None if !caller.is_admin => {
+                        return Err(ExecFailure::with_detail(
+                            RBusError::Denied,
+                            "admin_required",
+                        ));
+                    }
+                    None => {}
+                }
+            } else if !caller.is_admin {
+                return Err(ExecFailure::with_detail(
+                    RBusError::Denied,
+                    "admin_required",
+                ));
+            }
+            return Ok((norm.clone(), norm, true));
+        }
+
+        Ok((norm.clone(), norm, false))
+    }
+
+    pub(super) fn exec_vfs_read(
+        &mut self,
+        caller: CallerContext,
+        raw_path: &str,
+        req: &CallRequest,
+    ) -> Result<ExecSuccess, ExecFailure> {
+        let (target, display, _) =
+            self.resolve_vfs_mission_target(caller, raw_path, req, false, 0)?;
         let bytes = self
             .fs
-            .read_file(&norm)
+            .read_file(&target)
             .map_err(|err| ExecFailure::from_err(map_vfs_error(err)))?;
-        let version = *self.versions.entry(norm.clone()).or_insert(1);
+        let version = self
+            .fs
+            .stat(&target)
+            .map_err(|err| ExecFailure::from_err(map_vfs_error(err)))?
+            .generation;
         let size = bytes.len() as u64;
         let content = if bytes.len() <= rustic_rbus::WIRE_MAX_STRING_BYTES {
             match String::from_utf8(bytes) {
@@ -31,21 +139,23 @@ impl<F: BrokerFs> BrokerEngine<F> {
             Value::Bytes(bytes)
         };
         let payload = Value::Map(vec![
-            (String::from("path"), Value::Str(norm.clone())),
+            (String::from("path"), Value::Str(display.clone())),
             (String::from("content"), content),
             (String::from("size"), Value::U64(size)),
             (String::from("version"), Value::U64(version)),
         ]);
-        Ok((Some(version), payload, norm))
+        Ok((Some(version), payload, display))
     }
 
     pub(super) fn exec_vfs_write(
         &mut self,
+        caller: CallerContext,
         raw_path: &str,
         req: &CallRequest,
         tick: u64,
     ) -> Result<ExecSuccess, ExecFailure> {
-        let norm = normalize_workspace_path(raw_path).map_err(ExecFailure::from_err)?;
+        let (target, display, in_mission) =
+            self.resolve_vfs_mission_target(caller, raw_path, req, true, tick)?;
         let data = match req.arg("content") {
             Some(Value::Str(s)) => s.as_bytes(),
             Some(Value::Bytes(b)) => b.as_slice(),
@@ -57,18 +167,11 @@ impl<F: BrokerFs> BrokerEngine<F> {
             _ => return Err(ExecFailure::simple(RBusError::Invalid, "invalid_append")),
         };
 
-        let current_version = if let Some(&ver) = self.versions.get(&norm) {
-            ver
-        } else {
-            match self.fs.stat(&norm) {
-                Ok(st) if st.kind == FileKind::File => {
-                    self.versions.insert(norm.clone(), 1);
-                    1
-                }
-                Ok(_) => return Err(ExecFailure::simple(RBusError::Invalid, "is_directory")),
-                Err(VfsError::NotFound) => 0,
-                Err(err) => return Err(ExecFailure::from_err(map_vfs_error(err))),
-            }
+        let current_version = match self.fs.stat(&target) {
+            Ok(st) if st.kind == FileKind::File => st.generation,
+            Ok(_) => return Err(ExecFailure::simple(RBusError::Invalid, "is_directory")),
+            Err(VfsError::NotFound) => 0,
+            Err(err) => return Err(ExecFailure::from_err(map_vfs_error(err))),
         };
 
         if let Some(expected) = req.expected_version
@@ -85,28 +188,41 @@ impl<F: BrokerFs> BrokerEngine<F> {
             });
         }
 
+        if in_mission {
+            ensure_branch_parent_dirs(&mut self.fs, &target);
+        }
         self.fs
-            .write_file(&norm, data, append)
+            .write_file(&target, data, append)
             .map_err(|err| ExecFailure::from_err(map_vfs_error(err)))?;
-        let new_version = current_version.saturating_add(1);
-        self.versions.insert(norm.clone(), new_version);
+        let new_version = self
+            .fs
+            .stat(&target)
+            .map_or(current_version.saturating_add(1), |st| st.generation);
         let written_len = data.len() as u64;
-        let written_copy = data.to_vec();
-        self.on_live_file_written(&norm, &written_copy, append, tick);
+        if !in_mission {
+            let written_copy = data.to_vec();
+            self.on_live_file_written(&display, &written_copy, append, tick);
+        }
 
         let payload = Value::Map(vec![
-            (String::from("path"), Value::Str(norm.clone())),
+            (String::from("path"), Value::Str(display.clone())),
             (String::from("bytes_written"), Value::U64(written_len)),
             (String::from("version"), Value::U64(new_version)),
         ]);
-        Ok((Some(new_version), payload, norm))
+        Ok((Some(new_version), payload, display))
     }
 
-    pub(super) fn exec_vfs_list(&mut self, raw_path: &str) -> Result<ExecSuccess, ExecFailure> {
-        let norm = normalize_workspace_path(raw_path).map_err(ExecFailure::from_err)?;
+    pub(super) fn exec_vfs_list(
+        &mut self,
+        caller: CallerContext,
+        raw_path: &str,
+        req: &CallRequest,
+    ) -> Result<ExecSuccess, ExecFailure> {
+        let (target, display, _) =
+            self.resolve_vfs_mission_target(caller, raw_path, req, false, 0)?;
         let entries = self
             .fs
-            .readdir(&norm)
+            .readdir(&target)
             .map_err(|err| ExecFailure::from_err(map_vfs_error(err)))?;
         let items = entries
             .into_iter()
@@ -123,25 +239,27 @@ impl<F: BrokerFs> BrokerEngine<F> {
             })
             .collect();
         let payload = Value::Map(vec![
-            (String::from("path"), Value::Str(norm.clone())),
+            (String::from("path"), Value::Str(display.clone())),
             (String::from("entries"), Value::List(items)),
         ]);
-        Ok((None, payload, norm))
+        Ok((None, payload, display))
     }
 
-    pub(super) fn exec_vfs_stat(&mut self, raw_path: &str) -> Result<ExecSuccess, ExecFailure> {
-        let norm = normalize_workspace_path(raw_path).map_err(ExecFailure::from_err)?;
+    pub(super) fn exec_vfs_stat(
+        &mut self,
+        caller: CallerContext,
+        raw_path: &str,
+        req: &CallRequest,
+    ) -> Result<ExecSuccess, ExecFailure> {
+        let (target, display, _) =
+            self.resolve_vfs_mission_target(caller, raw_path, req, false, 0)?;
         let st = self
             .fs
-            .stat(&norm)
+            .stat(&target)
             .map_err(|err| ExecFailure::from_err(map_vfs_error(err)))?;
-        let file_version = if st.kind == FileKind::File {
-            Some(*self.versions.entry(norm.clone()).or_insert(1))
-        } else {
-            None
-        };
+        let file_version = (st.kind == FileKind::File).then_some(st.generation);
         let mut fields = vec![
-            (String::from("path"), Value::Str(norm.clone())),
+            (String::from("path"), Value::Str(display.clone())),
             (String::from("ino"), Value::U64(st.ino)),
             (
                 String::from("kind"),
@@ -156,67 +274,98 @@ impl<F: BrokerFs> BrokerEngine<F> {
         if let Some(ver) = file_version {
             fields.push((String::from("version"), Value::U64(ver)));
         }
-        Ok((file_version, Value::Map(fields), norm))
+        Ok((file_version, Value::Map(fields), display))
     }
 
-    pub(super) fn exec_vfs_mkdir(&mut self, raw_path: &str) -> Result<ExecSuccess, ExecFailure> {
-        let norm = normalize_workspace_path(raw_path).map_err(ExecFailure::from_err)?;
+    pub(super) fn exec_vfs_mkdir(
+        &mut self,
+        caller: CallerContext,
+        raw_path: &str,
+        req: &CallRequest,
+        tick: u64,
+    ) -> Result<ExecSuccess, ExecFailure> {
+        let (target, display, _) =
+            self.resolve_vfs_mission_target(caller, raw_path, req, true, tick)?;
         let ino = self
             .fs
-            .mkdir(&norm)
+            .mkdir(&target)
             .map_err(|err| ExecFailure::from_err(map_vfs_error(err)))?;
         let payload = Value::Map(vec![
-            (String::from("path"), Value::Str(norm.clone())),
+            (String::from("path"), Value::Str(display.clone())),
             (String::from("ino"), Value::U64(ino)),
         ]);
-        Ok((None, payload, norm))
+        Ok((None, payload, display))
     }
 
-    pub(super) fn exec_vfs_unlink(&mut self, raw_path: &str) -> Result<ExecSuccess, ExecFailure> {
-        let norm = normalize_workspace_path(raw_path).map_err(ExecFailure::from_err)?;
+    pub(super) fn exec_vfs_unlink(
+        &mut self,
+        caller: CallerContext,
+        raw_path: &str,
+        req: &CallRequest,
+        tick: u64,
+    ) -> Result<ExecSuccess, ExecFailure> {
+        let (target, display, in_mission) =
+            self.resolve_vfs_mission_target(caller, raw_path, req, true, tick)?;
         self.fs
-            .unlink(&norm)
+            .unlink(&target)
             .map_err(|err| ExecFailure::from_err(map_vfs_error(err)))?;
-        self.versions.remove(&norm);
-        self.index.remove(&norm);
+        if !in_mission {
+            self.index.remove(&display);
+        }
         let payload = Value::Map(vec![
-            (String::from("path"), Value::Str(norm.clone())),
+            (String::from("path"), Value::Str(display.clone())),
             (String::from("unlinked"), Value::Bool(true)),
         ]);
-        Ok((None, payload, norm))
+        Ok((None, payload, display))
     }
 
-    pub(super) fn exec_vfs_rmdir(&mut self, raw_path: &str) -> Result<ExecSuccess, ExecFailure> {
-        let norm = normalize_workspace_path(raw_path).map_err(ExecFailure::from_err)?;
+    pub(super) fn exec_vfs_rmdir(
+        &mut self,
+        caller: CallerContext,
+        raw_path: &str,
+        req: &CallRequest,
+        tick: u64,
+    ) -> Result<ExecSuccess, ExecFailure> {
+        let (target, display, _) =
+            self.resolve_vfs_mission_target(caller, raw_path, req, true, tick)?;
         self.fs
-            .rmdir(&norm)
+            .rmdir(&target)
             .map_err(|err| ExecFailure::from_err(map_vfs_error(err)))?;
         let payload = Value::Map(vec![
-            (String::from("path"), Value::Str(norm.clone())),
+            (String::from("path"), Value::Str(display.clone())),
             (String::from("removed"), Value::Bool(true)),
         ]);
-        Ok((None, payload, norm))
+        Ok((None, payload, display))
     }
 
     pub(super) fn exec_vfs_rename(
         &mut self,
+        caller: CallerContext,
         raw_path: &str,
         req: &CallRequest,
+        tick: u64,
     ) -> Result<ExecSuccess, ExecFailure> {
-        let old_norm = normalize_workspace_path(raw_path).map_err(ExecFailure::from_err)?;
+        let (old_target, old_display, in_mission) =
+            self.resolve_vfs_mission_target(caller, raw_path, req, true, tick)?;
         let raw_dest = require_str_arg(req, "dest")?;
-        let new_norm = normalize_workspace_path(raw_dest).map_err(ExecFailure::from_err)?;
-        self.fs
-            .rename(&old_norm, &new_norm)
-            .map_err(|err| ExecFailure::from_err(map_vfs_error(err)))?;
-        if let Some(ver) = self.versions.remove(&old_norm) {
-            self.versions.insert(new_norm.clone(), ver);
+        let (new_target, new_display, dest_in_mission) =
+            self.resolve_vfs_mission_target(caller, raw_dest, req, true, tick)?;
+        if in_mission != dest_in_mission {
+            return Err(ExecFailure::with_detail(
+                RBusError::Invalid,
+                "cross_mission_rename",
+            ));
         }
-        self.index.remove(&old_norm);
-        let label = rename_label(&old_norm, &new_norm);
+        self.fs
+            .rename(&old_target, &new_target)
+            .map_err(|err| ExecFailure::from_err(map_vfs_error(err)))?;
+        if !in_mission {
+            self.index.remove(&old_display);
+        }
+        let label = rename_label(&old_display, &new_display);
         let payload = Value::Map(vec![
-            (String::from("path"), Value::Str(old_norm)),
-            (String::from("dest"), Value::Str(new_norm)),
+            (String::from("path"), Value::Str(old_display)),
+            (String::from("dest"), Value::Str(new_display)),
             (String::from("renamed"), Value::Bool(true)),
         ]);
         Ok((None, payload, label))
@@ -299,18 +448,29 @@ impl<F: BrokerFs> BrokerEngine<F> {
         &mut self,
         raw_path: &str,
         req: &CallRequest,
+        tick: u64,
     ) -> Result<ExecSuccess, ExecFailure> {
         let norm = normalize_workspace_path(raw_path).map_err(ExecFailure::from_err)?;
         let name = require_str_arg(req, "name")?;
         self.fs
             .snap_rollback(&norm, name)
             .map_err(|err| ExecFailure::from_err(map_vfs_error(err)))?;
-        self.versions.clear();
         self.idempotency.clear();
         self.index.clear();
+        let reconcile =
+            self.missions
+                .load_and_reconcile(&mut self.fs, ReconcileTrigger::SnapRollback, tick);
         let payload = Value::Map(vec![
             (String::from("name"), Value::Str(String::from(name))),
             (String::from("rolled_back"), Value::Bool(true)),
+            (
+                String::from("reconcile_mismatches"),
+                Value::U64(reconcile.mismatches.len() as u64),
+            ),
+            (
+                String::from("reconcile_orphans"),
+                Value::U64(reconcile.orphans.len() as u64),
+            ),
         ]);
         Ok((None, payload, norm))
     }

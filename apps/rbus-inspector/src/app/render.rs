@@ -1169,7 +1169,10 @@ impl InspectorState {
 fn mission_badge(state: &str) -> (&'static str, BadgeTone) {
     match state {
         "merged" | "ok" | "approved" => ("OK", BadgeTone::Success),
+        "submitted" => ("Review", BadgeTone::Info),
         "open" | "active" | "pending" => ("Pending", BadgeTone::Warning),
+        "suspended" => ("Paused", BadgeTone::Warning),
+        "undone" | "discarded" | "rolled_back" => ("Closed", BadgeTone::Neutral),
         _ => ("Denied", BadgeTone::Danger),
     }
 }
