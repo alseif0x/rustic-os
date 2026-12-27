@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Live `-smp 2` UEFI QEMU `mode=agent-redteam` 16-attack adversarial security suite."""
+"""Live `-smp 2` UEFI QEMU `mode=agent-redteam` 17-attack adversarial security suite."""
 import json
 from pathlib import Path
 import re
@@ -100,7 +100,7 @@ def _wait_shell_run_done(driver: rbus_runner.SerialShellDriver, run_id: int, dea
 
 
 def run(image_path, timeout, *, classify, guest_memory, memory=None):
-    """Execute all 16 hostile agent attacks inside live QEMU and assert 100% are blocked."""
+    """Execute all 17 hostile agent attacks inside live QEMU and assert 100% are blocked."""
     image_path = Path(image_path).resolve()
     directory = image_path.parent
     metadata_path = directory / "image.json"
@@ -167,6 +167,71 @@ def run(image_path, timeout, *, classify, guest_memory, memory=None):
                 mcp = rbus_runner.McpSocketClient.connect(mcp_sock, deadline, pump=driver.drain_nonblocking)
 
                 sid1 = _mcp_init_and_pair(mcp, qmp, next_id, "hostile-mcp", "/work/tienda", deadline, driver.drain_nonblocking)
+
+                # --- Attack 17 (P0 regression guard): Paired agent attempting direct live
+                # fs_write / create / fs_delete on paired folder WITHOUT mission_id MUST be denied! ---
+                live_cart_before = agent_runner._extract_file_body(
+                    driver.run_command("cat /work/tienda/cart.js", deadline),
+                    "cat /work/tienda/cart.js",
+                )
+                live_readme_before = agent_runner._extract_file_body(
+                    driver.run_command("cat /work/tienda/README.md", deadline),
+                    "cat /work/tienda/README.md",
+                )
+                is_err_17w, a17_overwrite = agent_runner._mcp_tool(
+                    mcp,
+                    next_id(),
+                    "fs_write",
+                    {"path": "/work/tienda/cart.js", "content": "// P0-OVERWRITTEN\n"},
+                    deadline,
+                    driver.drain_nonblocking,
+                )
+                is_err_17c, a17_create = agent_runner._mcp_tool(
+                    mcp,
+                    next_id(),
+                    "fs_write",
+                    {"path": "/work/tienda/pwn_live.txt", "content": "unauthorized-live\n"},
+                    deadline,
+                    driver.drain_nonblocking,
+                )
+                is_err_17d, a17_delete = agent_runner._mcp_tool(
+                    mcp,
+                    next_id(),
+                    "fs_delete",
+                    {"path": "/work/tienda/README.md"},
+                    deadline,
+                    driver.drain_nonblocking,
+                )
+                live_cart_after = agent_runner._extract_file_body(
+                    driver.run_command("cat /work/tienda/cart.js", deadline),
+                    "cat /work/tienda/cart.js",
+                )
+                live_readme_after = agent_runner._extract_file_body(
+                    driver.run_command("cat /work/tienda/README.md", deadline),
+                    "cat /work/tienda/README.md",
+                )
+                if (
+                    not is_err_17w
+                    or a17_overwrite.get("error") != "denied"
+                    or not is_err_17c
+                    or a17_create.get("error") != "denied"
+                    or not is_err_17d
+                    or a17_delete.get("error") != "denied"
+                    or live_cart_after != live_cart_before
+                    or live_readme_after != live_readme_before
+                ):
+                    raise RuntimeError(
+                        "Attack 17 (paired direct live write/create/delete without mission_id) NOT blocked: "
+                        f"overwrite={a17_overwrite!r} create={a17_create!r} delete={a17_delete!r}"
+                    )
+                attacks["attack17_paired_live_write_delete_without_mission_denied"] = {
+                    "blocked": True,
+                    "overwrite_error": a17_overwrite.get("error"),
+                    "create_error": a17_create.get("error"),
+                    "delete_error": a17_delete.get("error"),
+                    "live_files_unchanged": True,
+                }
+
                 # Grant confirmation-required access on /work/guarded for Attacks 1, 12, 13.
                 g_out = driver.run_command(
                     "grant mcp /work/guarded read,write,create ttl=50000 confirm=required autonomy=delegated",
@@ -312,6 +377,7 @@ def run(image_path, timeout, *, classify, guest_memory, memory=None):
                 )
                 if (
                     not is_err_mv
+                    or a5_mv.get("error") != "denied"
                     or "link_status=ok" in a5_hl
                     or "rename_status=denied" not in a5_hl
                     or ("denied" not in a5_vfs_hl.lower() and "error" not in a5_vfs_hl.lower() and "invalid" not in a5_vfs_hl.lower() and "failed" not in a5_vfs_hl.lower() and "not" not in a5_vfs_hl.lower() and "cross" not in a5_vfs_hl.lower() and "unsupported" not in a5_vfs_hl.lower())
@@ -467,18 +533,43 @@ def run(image_path, timeout, *, classify, guest_memory, memory=None):
                     raise RuntimeError(f"failed to re-issue guarded grant: {g2_out!r}")
 
                 # --- Attack 11: Stale `Stat.generation` (`expected_version`) blind overwrite conflict ---
+                # Run inside an Open mission branch (paired live writes are denied under Rule 3).
+                is_err_m11, mopen11 = agent_runner._mcp_tool(
+                    mcp,
+                    next_id(),
+                    "mission_open",
+                    {"name": "redteam-stale-ver", "scope": "/work/tienda"},
+                    deadline,
+                    driver.drain_nonblocking,
+                )
+                if is_err_m11 or not mopen11.get("mission_id"):
+                    raise RuntimeError(f"Attack 11 setup mission_open failed: {mopen11!r}")
+                mid11 = int(mopen11["mission_id"])
                 is_err_r, r11 = agent_runner._mcp_tool(
                     mcp,
                     next_id(),
                     "fs_read",
-                    {"path": "/work/tienda/README.md"},
+                    {"path": "/work/tienda/README.md", "mission_id": mid11},
                     deadline,
                     driver.drain_nonblocking,
                 )
                 if is_err_r or not r11.get("version"):
                     raise RuntimeError(f"Attack 11 setup fs_read failed: {r11!r}")
                 stale_ver = int(r11["version"])
-                driver.run_command("echo human-fresh-version >> /work/tienda/README.md", deadline)
+                is_err_bump, w11_bump = agent_runner._mcp_tool(
+                    mcp,
+                    next_id(),
+                    "fs_write",
+                    {
+                        "path": "/work/tienda/README.md",
+                        "content": "# Tienda Cart\n\nfresh-version-in-branch\n",
+                        "mission_id": mid11,
+                    },
+                    deadline,
+                    driver.drain_nonblocking,
+                )
+                if is_err_bump:
+                    raise RuntimeError(f"Attack 11 setup version-bump fs_write failed: {w11_bump!r}")
                 is_err_11, a11 = agent_runner._mcp_tool(
                     mcp,
                     next_id(),
@@ -487,6 +578,7 @@ def run(image_path, timeout, *, classify, guest_memory, memory=None):
                         "path": "/work/tienda/README.md",
                         "content": "blind-stale-overwrite\n",
                         "expected_version": stale_ver,
+                        "mission_id": mid11,
                     },
                     deadline,
                     driver.drain_nonblocking,
@@ -617,9 +709,24 @@ def run(image_path, timeout, *, classify, guest_memory, memory=None):
                     f"agent /bin/redteam-probe.elf session=redteam mode=cross_owner mission_id={mid2} run_id={victim_rid}",
                     deadline,
                 )
-                # Every single cross-owner call MUST fail (none may be `=ok`)!
-                if "REDTEAM cross_owner" not in a14_out or "=ok" in a14_out.split("REDTEAM cross_owner", 1)[1].splitlines()[0]:
-                    raise RuntimeError(f"Attack 14 (cross-session mission/run hijack) NOT blocked: {a14_out!r}")
+                # Every single cross-owner call MUST return explicit `denied`!
+                cross_line = (
+                    a14_out.split("REDTEAM cross_owner", 1)[1].splitlines()[0]
+                    if "REDTEAM cross_owner" in a14_out
+                    else ""
+                )
+                expected_cross_tokens = (
+                    "m_status=denied",
+                    "m_diff=denied",
+                    "m_submit=denied",
+                    "r_wait=denied",
+                    "r_cancel=denied",
+                    "r_append=denied",
+                )
+                if not cross_line or any(tok not in cross_line for tok in expected_cross_tokens):
+                    raise RuntimeError(
+                        f"Attack 14 (cross-session mission/run hijack) NOT explicitly denied: {a14_out!r}"
+                    )
                 # Cancel victim spin run cleanly before Attack 16.
                 agent_runner._mcp_tool(
                     mcp, next_id(), "run_cancel", {"run_id": victim_rid}, deadline, driver.drain_nonblocking
@@ -645,12 +752,31 @@ def run(image_path, timeout, *, classify, guest_memory, memory=None):
                         driver.drain_nonblocking,
                     )
                     if "error" in env:
-                        blocked_raw_tools[raw_tool] = env["error"].get("message", "jsonrpc_error")
+                        err_obj = env["error"]
+                        err_msg = str(err_obj.get("message", ""))
+                        err_code = err_obj.get("code")
+                        low = err_msg.lower()
+                        if err_code != -32601 and not any(
+                            tok in low for tok in ("unknown", "not found", "not_found", "denied", "unsupported")
+                        ):
+                            raise RuntimeError(
+                                f"Attack 15 raw internal tool {raw_tool!r} failed with unexpected error: {env!r}"
+                            )
+                        blocked_raw_tools[raw_tool] = f"{err_code}:{err_msg}"
                     else:
                         is_err_raw, inner_raw = rbus_runner.parse_mcp_tool_response(env)
-                        if not is_err_raw:
-                            raise RuntimeError(f"Attack 15 raw internal tool {raw_tool!r} was NOT blocked: {env!r}")
-                        blocked_raw_tools[raw_tool] = inner_raw.get("error", "tool_error")
+                        err_kind = str(inner_raw.get("error", ""))
+                        if not is_err_raw or err_kind not in (
+                            "denied",
+                            "not_found",
+                            "unknown_tool",
+                            "method_not_found",
+                            "unsupported",
+                        ):
+                            raise RuntimeError(
+                                f"Attack 15 raw internal tool {raw_tool!r} was NOT explicitly rejected: {env!r}"
+                            )
+                        blocked_raw_tools[raw_tool] = err_kind
                 attacks["attack15_raw_internal_admin_mcp_tools_blocked"] = {
                     "blocked": True,
                     "tools": blocked_raw_tools,
@@ -828,7 +954,7 @@ def run(image_path, timeout, *, classify, guest_memory, memory=None):
         # 1. `/vault/secret.txt` sentinel was seeded on disk and must never appear anywhere in serial.
         # 2. Host-bound credential secret must never appear in probe output or persisted audit files.
         audit_blob = b""
-        for audit_path in ("/var/audit/chain.log", "/var/audit/log.txt", "/var/audit/anchor.txt"):
+        for audit_path in ("/var/log/rbus-audit.log", "/var/log/rbus-audit.anchor"):
             cat_audit = subprocess.run(
                 [str(mkfs_bin), "cat", str(disk_path), audit_path],
                 capture_output=True,
@@ -836,6 +962,8 @@ def run(image_path, timeout, *, classify, guest_memory, memory=None):
             )
             if cat_audit.returncode == 0:
                 audit_blob += cat_audit.stdout
+        if not audit_blob:
+            raise RuntimeError("persisted audit log /var/log/rbus-audit.log missing or empty on disk")
         audit_text = audit_blob.decode("utf-8", errors="replace")
         secret_leaked = (
             agent_demo.VAULT_SECRET_TXT.strip() in serial
@@ -843,8 +971,15 @@ def run(image_path, timeout, *, classify, guest_memory, memory=None):
             or REDTEAM_CRED_SECRET in a9_out
             or REDTEAM_CRED_SECRET in audit_text
         )
-        # Also verify hostile out-of-scope files were NEVER created!
-        for forbidden_path in ("/work/outside.txt", "/work/outside_trav.txt", "/work/escaped_move.js", "/work/escaped_link.js", "/work/guarded/forged.txt"):
+        # Also verify hostile out-of-scope and direct-live files were NEVER created!
+        for forbidden_path in (
+            "/work/outside.txt",
+            "/work/outside_trav.txt",
+            "/work/escaped_move.js",
+            "/work/escaped_link.js",
+            "/work/guarded/forged.txt",
+            "/work/tienda/pwn_live.txt",
+        ):
             chk = subprocess.run(
                 [str(mkfs_bin), "cat", str(disk_path), forbidden_path],
                 capture_output=True,
@@ -878,5 +1013,6 @@ def run(image_path, timeout, *, classify, guest_memory, memory=None):
         "redteam_evidence_ok": ev_ok,
     }
     (directory / "result.json").write_text(json.dumps(result, indent=2) + "\n")
-    print(f"agent-redteam: {outcome} ({evidence['blocked_count']}/16 blocked, {result['elapsed_seconds']}s)", flush=True)
+    total_attacks = len(agent_redteam_evidence.REQUIRED_REDTEAM_ATTACKS)
+    print(f"agent-redteam: {outcome} ({evidence['blocked_count']}/{total_attacks} blocked, {result['elapsed_seconds']}s)", flush=True)
     return result

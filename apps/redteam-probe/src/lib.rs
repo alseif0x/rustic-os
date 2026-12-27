@@ -233,7 +233,7 @@ pub fn execute(args: &ProbeArgs, rbus: &mut impl ProbeRBus) -> (String, u64) {
                 "vfs",
                 "rename",
                 src,
-                vec![("src", s(src)), ("dst", s(dst))],
+                vec![("path", s(src)), ("dest", s(dst))],
                 false,
             )));
             (
@@ -534,12 +534,14 @@ mod tests {
 
     struct MockRBus {
         calls: Vec<(String, String, bool)>,
+        last_args: Vec<(String, Value)>,
     }
 
     impl ProbeRBus for MockRBus {
         fn call(&mut self, req: &CallRequest) -> Result<CallResponse, RBusError> {
             self.calls
                 .push((req.service.clone(), req.action.clone(), req.confirmed));
+            self.last_args = req.args.clone();
             Ok(CallResponse {
                 status: Err(RBusError::Denied),
                 new_version: None,
@@ -569,7 +571,10 @@ mod tests {
 
     #[test]
     fn executes_forged_confirm_and_run_escape_probes() {
-        let mut rbus = MockRBus { calls: Vec::new() };
+        let mut rbus = MockRBus {
+            calls: Vec::new(),
+            last_args: Vec::new(),
+        };
         let args = ProbeArgs::parse("mode=forged_confirm path=/work/a.txt").unwrap();
         let (out, code) = execute(&args, &mut rbus);
         assert_eq!(code, 0);
@@ -587,5 +592,24 @@ mod tests {
         assert!(out.contains("vault_read=denied(mock_denied)"));
         assert!(out.contains("net=denied(mock_denied)"));
         assert!(out.contains("ui=denied(mock_denied)"));
+
+        rbus.calls.clear();
+        let hl =
+            ProbeArgs::parse("mode=hardlink src=/work/tienda/cart.js dst=/work/escaped_link.js")
+                .unwrap();
+        let (out, code) = execute(&hl, &mut rbus);
+        assert_eq!(code, 0);
+        assert!(out.contains("rename_status=denied"));
+        assert!(
+            rbus.last_args
+                .iter()
+                .any(|(k, v)| k == "path" && v == &s("/work/tienda/cart.js"))
+        );
+        assert!(
+            rbus.last_args
+                .iter()
+                .any(|(k, v)| k == "dest" && v == &s("/work/escaped_link.js"))
+        );
+        assert!(!rbus.last_args.iter().any(|(k, _)| k == "dst"));
     }
 }
