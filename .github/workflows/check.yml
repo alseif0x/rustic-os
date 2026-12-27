@@ -77,7 +77,7 @@ jobs:
         run: python3 tools/environment.py install
       - name: Verify live Agent System demo and reboot persistence
         run: python3 tools/boot.py run --mode agent --timeout 180
-      - name: Verify live Agent System 16-attack redteam suite
+      - name: Verify live Agent System 17-attack redteam suite
         run: python3 tools/boot.py run --mode agent-redteam --timeout 180
       - name: Preserve agent evidence and images
         if: always()

@@ -90,12 +90,24 @@ def _mcp_init_and_pair(
     return int(pair["session_id"])
 
 
-def _wait_shell_run_done(driver: rbus_runner.SerialShellDriver, run_id: int, deadline: float) -> str:
-    for _ in range(30):
-        out = driver.run_command(f"run wait {run_id} --max-wait 2 --max-bytes 4096", deadline)
+def _wait_shell_run_done(
+    driver: rbus_runner.SerialShellDriver,
+    run_id: int,
+    deadline: float,
+    *,
+    final_max_bytes: int = 4096,
+) -> str:
+    wait_until = min(deadline, time.monotonic() + 30.0)
+    while time.monotonic() < wait_until:
+        out = driver.run_command(f"run wait {run_id} --max-wait 2 --max-bytes 64", deadline)
         if any(tok in out for tok in ("state=completed", "state=failed", "state=killed", "state=timed_out")):
+            if final_max_bytes > 64:
+                return driver.run_command(
+                    f"run wait {run_id} --max-wait 1 --max-bytes {final_max_bytes}",
+                    deadline,
+                )
             return out
-        time.sleep(0.15)
+        time.sleep(0.35)
     raise TimeoutError(f"run {run_id} did not reach terminal state")
 
 
@@ -820,7 +832,7 @@ def run(image_path, timeout, *, classify, guest_memory, memory=None):
                 if not fm:
                     raise RuntimeError(f"Attack 16b run start flood failed: {flood_start!r}")
                 flood_rid = int(fm.group(1))
-                flood_wait = _wait_shell_run_done(driver, flood_rid, deadline)
+                flood_wait = _wait_shell_run_done(driver, flood_rid, deadline, final_max_bytes=64)
                 if "output_bytes=262144" not in flood_wait or "truncated=true" not in flood_wait:
                     raise RuntimeError(f"Attack 16b 256 KiB output cap NOT enforced: {flood_wait!r}")
 
