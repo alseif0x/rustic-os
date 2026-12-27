@@ -31,6 +31,7 @@ pub use executor::{
     recommended_wait_poll_ms, requested_wait_seconds,
 };
 pub use export::{
-    encode_mcp_tools_list, tool_to_anthropic_json, tool_to_mcp_json, tool_to_openai_json,
-    tools_to_anthropic_json, tools_to_mcp_json, tools_to_openai_json,
+    encode_mcp_tools_list, tool_to_anthropic_json, tool_to_gemini_json, tool_to_mcp_json,
+    tool_to_openai_json, tools_to_anthropic_json, tools_to_gemini_json, tools_to_mcp_json,
+    tools_to_openai_json,
 };

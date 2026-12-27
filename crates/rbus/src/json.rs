@@ -11,8 +11,8 @@ use crate::error::RBusError;
 pub const MAX_JSON_DEPTH: usize = 32;
 /// Maximum number of elements in a single JSON array or object.
 pub const MAX_JSON_ITEMS: usize = 4096;
-/// Maximum decoded UTF-8 byte length of a single JSON string.
-pub const MAX_JSON_STRING_BYTES: usize = 65_536;
+/// Maximum decoded UTF-8 byte length of a single JSON string (128 KiB).
+pub const MAX_JSON_STRING_BYTES: usize = 131_072;
 
 /// Integer-focused JSON value tree for edge MCP JSON-RPC 2.0 translation and audit formatting.
 #[derive(Clone, Debug, PartialEq, Eq)]

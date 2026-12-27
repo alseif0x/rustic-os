@@ -13,9 +13,9 @@ use rustic_sdk::ui_kit::{
 };
 
 use crate::app::{
-    AssistantBus, NODE_APPLY_APPROVED, NODE_ASK, NODE_CLEAR, NODE_INSPECT_UI, NODE_MISSION_BADGE,
-    NODE_PROMPT_INPUT, NODE_PROV_ANTHROPIC, NODE_PROV_GEMINI, NODE_PROV_OLLAMA, NODE_PROV_OPENAI,
-    NODE_STATUS,
+    AssistantBus, NODE_APPLY_APPROVED, NODE_ASK, NODE_BUDGET_BADGE, NODE_CANCEL, NODE_CLEAR,
+    NODE_INSPECT_UI, NODE_MISSION_BADGE, NODE_PROMPT_INPUT, NODE_PROV_ANTHROPIC, NODE_PROV_GEMINI,
+    NODE_PROV_OLLAMA, NODE_PROV_OPENAI, NODE_RESUME, NODE_STATUS,
 };
 use crate::providers::LlmProvider;
 
@@ -33,6 +33,10 @@ pub(crate) struct SceneSnapshot<'a> {
     pub(crate) scroll_offset: usize,
     pub(crate) mission_id: u64,
     pub(crate) mission_badge: &'a str,
+    pub(crate) budget_summary: &'a str,
+    pub(crate) phase_label: &'a str,
+    pub(crate) is_active: bool,
+    pub(crate) is_paused: bool,
     pub(crate) status_line: &'a str,
     pub(crate) theme: &'a ShellThemeSnapshot,
 }
@@ -93,16 +97,19 @@ pub(crate) fn render_copilot_scene(s: &SceneSnapshot<'_>) -> (Vec<Value>, Vec<Va
     // 1. Compact top header bar (`y = 0..44`) with Copilot icon, model pill, provider pills & Clear.
     render_header(&mut sb, &pal, s, w);
 
-    // 2. Compact CoW Mission & Guard action strip (`y = 44..78`).
+    // 2. Compact CoW Mission, Guard, Cancel, and Resume action strip (`y = 44..78`).
     render_action_strip(&mut sb, &pal, s, w);
 
-    // 3. Bottom-anchored prompt composer (`y = h - 72..h`) with rounded input + copper Send button.
+    // 3. Compact live budget & turn phase strip (`y = 78..102`).
+    render_budget_strip(&mut sb, &pal, s, w);
+
+    // 4. Bottom-anchored prompt composer (`y = h - 72..h`) with rounded input + copper Send button.
     let composer_h = 72u64;
-    let composer_y = h.saturating_sub(composer_h).max(120);
+    let composer_y = h.saturating_sub(composer_h).max(140);
     render_bottom_composer(&mut sb, &pal, s, w, h, composer_y);
 
-    // 4. Scrollable middle chat message area (`y = 82..composer_y - 6`) with rounded chat bubbles.
-    let chat_y = 82u64;
+    // 5. Scrollable middle chat message area (`y = 104..composer_y - 6`) with rounded chat bubbles.
+    let chat_y = 104u64;
     let chat_h = composer_y.saturating_sub(chat_y + 6).max(36);
     render_chat_bubbles(&mut sb, &pal, s, w, chat_y, chat_h);
 
@@ -227,14 +234,24 @@ fn render_action_strip(sb: &mut SceneBuilder, pal: &ThemePalette, s: &SceneSnaps
     sb.fill_rect(0, strip_y, w, 34, pal.bg_sidebar);
     sb.divider(pal, 0, strip_y + 33, w);
 
-    let apply_w = if w < 440 { 116u64 } else { 138u64 };
-    let insp_w = if w < 440 { 76u64 } else { 90u64 };
+    let compact = w < 520;
+    let apply_w = if compact { 96u64 } else { 118u64 };
+    let insp_w = if compact { 66u64 } else { 80u64 };
+    let cancel_w = if compact { 52u64 } else { 62u64 };
+    let resume_w = if compact { 56u64 } else { 66u64 };
+    let gap = 6u64;
+
+    let apply_x = 10u64;
+    let insp_x = apply_x + apply_w + gap;
+    let cancel_x = insp_x + insp_w + gap;
+    let resume_x = cancel_x + cancel_w + gap;
+
     sb.button(
         NODE_APPLY_APPROVED,
         "apply_approved",
-        "Apply Approved",
+        if compact { "Apply" } else { "Apply Approved" },
         ButtonStyle::Success,
-        10,
+        apply_x,
         strip_y + 5,
         apply_w,
         24,
@@ -243,33 +260,114 @@ fn render_action_strip(sb: &mut SceneBuilder, pal: &ThemePalette, s: &SceneSnaps
     sb.button(
         NODE_INSPECT_UI,
         "inspect_ui",
-        "Inspect UI",
+        if compact { "Inspect" } else { "Inspect UI" },
         ButtonStyle::Secondary,
-        10 + apply_w + 8,
+        insp_x,
         strip_y + 5,
         insp_w,
         24,
         pal,
     );
+    sb.button(
+        NODE_CANCEL,
+        "cancel",
+        "Cancel",
+        if s.is_active {
+            ButtonStyle::Danger
+        } else {
+            ButtonStyle::Ghost
+        },
+        cancel_x,
+        strip_y + 5,
+        cancel_w,
+        24,
+        pal,
+    );
+    sb.button(
+        NODE_RESUME,
+        "resume",
+        "Resume",
+        if s.is_paused {
+            ButtonStyle::Primary
+        } else {
+            ButtonStyle::Ghost
+        },
+        resume_x,
+        strip_y + 5,
+        resume_w,
+        24,
+        pal,
+    );
 
-    let badge_x = 10 + apply_w + 8 + insp_w + 10;
-    let badge_w = w.saturating_sub(badge_x + 10).max(60);
-    let badge_chars = (badge_w.saturating_sub(14) / CHAR_W).max(8) as usize;
-    let badge_clip = truncate_chars(s.mission_badge, badge_chars);
-    let tone = if s.mission_id > 0 {
-        BadgeTone::Success
+    let badge_x = resume_x + resume_w + 8;
+    if w > badge_x + 56 {
+        let badge_w = w.saturating_sub(badge_x + 10);
+        let badge_chars = (badge_w.saturating_sub(14) / CHAR_W).max(8) as usize;
+        let badge_clip = truncate_chars(s.mission_badge, badge_chars);
+        let tone = if s.mission_id > 0 {
+            BadgeTone::Success
+        } else {
+            BadgeTone::Info
+        };
+        sb.badge(&badge_clip, tone, badge_x, strip_y + 6, badge_w, 22, pal);
+        sb.push_node(
+            NODE_MISSION_BADGE,
+            "label",
+            "mission_badge",
+            s.mission_badge,
+            "",
+            false,
+            (badge_x, strip_y + 6, badge_w, 22),
+            &[],
+        );
+    }
+}
+
+fn render_budget_strip(sb: &mut SceneBuilder, pal: &ThemePalette, s: &SceneSnapshot<'_>, w: u64) {
+    let bar_y = 78u64;
+    sb.fill_rect(0, bar_y, w, 24, pal.bg_surface);
+    sb.divider(pal, 0, bar_y + 23, w);
+
+    let phase_w = 96u64;
+    let phase_x = w.saturating_sub(phase_w + 10);
+    let phase_tone = if s.phase_label == "Error" {
+        BadgeTone::Danger
+    } else if s.is_paused {
+        BadgeTone::Warning
+    } else if s.is_active {
+        BadgeTone::Accent
     } else {
         BadgeTone::Info
     };
-    sb.badge(&badge_clip, tone, badge_x, strip_y + 6, badge_w, 22, pal);
+    sb.badge(
+        s.phase_label,
+        phase_tone,
+        phase_x,
+        bar_y + 3,
+        phase_w,
+        18,
+        pal,
+    );
+
+    let budget_w = phase_x.saturating_sub(20).max(120);
+    let budget_clip = truncate_chars(s.budget_summary, (budget_w / CHAR_W).max(14) as usize);
+    sb.text_px(
+        12,
+        bar_y + 6,
+        11,
+        WEIGHT_MEDIUM,
+        FAMILY_MONO,
+        pal.text_secondary,
+        &budget_clip,
+    );
     sb.push_node(
-        NODE_MISSION_BADGE,
+        NODE_BUDGET_BADGE,
         "label",
-        "mission_badge",
-        s.mission_badge,
+        "budget_badge",
+        s.budget_summary,
         "",
         false,
-        (badge_x, strip_y + 6, badge_w, 22),
+        (12, bar_y + 3, budget_w, 18),
         &[],
     );
 }
@@ -330,9 +428,12 @@ fn render_chat_bubbles(
         }
         let is_user = b.raw.starts_with("You:");
         let is_tool = b.raw.starts_with("[Tool]");
+        let is_error = b.raw.starts_with("Error:");
         let is_warn = b.raw.starts_with("Approval")
             || b.raw.starts_with("Snapshot")
-            || b.raw.starts_with("Warning");
+            || b.raw.starts_with("Warning")
+            || b.raw.starts_with("[Paused]")
+            || b.raw.starts_with("[Resumed]");
         let is_ai =
             b.raw.starts_with("AI:") || b.raw.starts_with("AI [") || b.raw.starts_with("Approved");
 
@@ -352,6 +453,8 @@ fn render_chat_bubbles(
 
         let (bg, border, fg, family) = if is_user {
             (pal.accent_soft, pal.accent, pal.text_primary, FAMILY_SANS)
+        } else if is_error {
+            (pal.danger_soft, pal.danger, pal.danger, FAMILY_SANS)
         } else if is_tool {
             (pal.success_soft, pal.success, pal.success, FAMILY_MONO)
         } else if is_warn {
@@ -605,17 +708,36 @@ mod tests {
             client_w: 680,
             client_h: 460,
             provider: LlmProvider::OpenAi,
-            model: "rustic-copilot",
+            model: "gpt-4o-mini",
             prompt: "hello",
             transcript: &transcript,
             scroll_offset: 0,
             mission_id: 1,
             mission_badge: "Mission #1 (1/16)",
+            budget_summary: "Turns 1/8 | 2s/120s | ~320/32000 tok",
+            phase_label: "Streaming",
+            is_active: true,
+            is_paused: false,
             status_line: "Ready",
             theme: &theme,
         });
 
-        assert!(cmds.len() < 160, "expected < 160 cmds, got {}", cmds.len());
+        assert!(cmds.len() < 180, "expected < 180 cmds, got {}", cmds.len());
+        assert!(
+            nodes
+                .iter()
+                .any(|n| n.get("id").and_then(Value::as_u64) == Some(NODE_CANCEL))
+        );
+        assert!(
+            nodes
+                .iter()
+                .any(|n| n.get("id").and_then(Value::as_u64) == Some(NODE_RESUME))
+        );
+        assert!(
+            nodes
+                .iter()
+                .any(|n| n.get("id").and_then(Value::as_u64) == Some(NODE_BUDGET_BADGE))
+        );
         let prompt_node = nodes
             .iter()
             .find(|n| n.get("id").and_then(Value::as_u64) == Some(NODE_PROMPT_INPUT))

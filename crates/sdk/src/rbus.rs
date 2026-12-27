@@ -13,21 +13,23 @@ pub use rustic_rbus::{
 /// Default kernel boot generation used for [`SubjectId`] registration and grants.
 pub const DEFAULT_BOOT_GEN: u64 = 1;
 
-/// Number of 4 KiB pages allocated for each [`RBusClient`]'s shared transfer VMO (256 KiB,
-/// supporting full-resolution 1280x800 PNG images and `.tar.gz` archives over `RBus`).
-pub const TRANSFER_VMO_PAGES: u64 = 64;
-/// Byte size of the shared transfer VMO (`64 * 4096 = 262_144`).
+/// Number of 4 KiB pages allocated for each [`RBusClient`]'s shared transfer VMO (384 KiB:
+/// 128 KiB request buffer + 256 KiB response buffer supporting full-resolution 1280x800 PNG
+/// screenshots, `.tar.gz` archives, and multi-turn LLM tool contexts over `RBus`).
+pub const TRANSFER_VMO_PAGES: u64 = 96;
+/// Byte size of the shared transfer VMO (`96 * 4096 = 393_216`).
 pub const TRANSFER_VMO_BYTES: usize =
     (TRANSFER_VMO_PAGES as usize) * (crate::vmo::PAGE_SIZE as usize);
+
+/// Maximum encoded `CallRequest` payload size placed in the shared transfer VMO (128 KiB).
+pub const CALL_IN_CAP: usize = 131_072;
+/// Maximum encoded `CallResponse` payload size returned in the shared transfer VMO (256 KiB).
+pub const CALL_OUT_CAP: usize = TRANSFER_VMO_BYTES - CALL_IN_CAP;
 
 #[cfg(any(test, all(target_arch = "x86_64", target_os = "none")))]
 const IN_OFF: usize = 0;
 #[cfg(any(test, all(target_arch = "x86_64", target_os = "none")))]
-const CALL_IN_CAP: usize = 32_768;
-#[cfg(any(test, all(target_arch = "x86_64", target_os = "none")))]
 const CALL_OUT_OFF: usize = CALL_IN_CAP;
-#[cfg(any(test, all(target_arch = "x86_64", target_os = "none")))]
-const CALL_OUT_CAP: usize = TRANSFER_VMO_BYTES - CALL_OUT_OFF;
 
 #[cfg(any(test, all(target_arch = "x86_64", target_os = "none")))]
 const NAME_IN_OFF: usize = 0;
@@ -98,7 +100,7 @@ mod guest {
 
     /// Synchronous Ring-3 client for `rbus-broker`.
     ///
-    /// Owns the IPC [`Endpoint`] and a reusable 64 KiB mapped shared [`Vmo`]
+    /// Owns the IPC [`Endpoint`] and a reusable 384 KiB mapped shared [`Vmo`]
     /// attached on [`RBusClient::connect`]. Dropping an [`RBusClient`] unmaps and
     /// closes the transfer VMO and closes the IPC endpoint cleanly.
     pub struct RBusClient {
@@ -110,7 +112,7 @@ mod guest {
 
     impl RBusClient {
         /// Connects to `rbus-broker` over `channel_token`, allocating, mapping,
-        /// sharing, and attaching a 16-page (64 KiB) transfer VMO.
+        /// sharing, and attaching a 96-page (384 KiB) transfer VMO.
         pub fn connect(channel_token: u64) -> Result<Self, RBusError> {
             if channel_token == 0 {
                 return Err(RBusError::Invalid);
@@ -408,7 +410,11 @@ mod tests {
     #[test]
     fn transfer_layout_and_vmo_helpers_enforce_bounds() {
         const {
-            assert!(TRANSFER_VMO_BYTES == 262_144);
+            assert!(TRANSFER_VMO_PAGES == 96);
+            assert!(TRANSFER_VMO_BYTES == 393_216);
+            assert!(CALL_IN_CAP == 131_072);
+            assert!(CALL_OUT_CAP == 262_144);
+            assert!(CALL_OUT_CAP >= 224_000);
             assert!(IN_OFF + CALL_IN_CAP == CALL_OUT_OFF);
             assert!(CALL_OUT_OFF + CALL_OUT_CAP == TRANSFER_VMO_BYTES);
             assert!(NAME_IN_OFF + NAME_IN_CAP == DESC_OUT_OFF);
@@ -475,6 +481,49 @@ mod tests {
         assert_eq!(
             write_vmo_bytes(&mut buf, IN_OFF, CALL_IN_CAP, &vec![0u8; CALL_IN_CAP + 1]),
             Err(RBusError::TooLarge)
+        );
+    }
+
+    #[test]
+    fn large_128k_streaming_request_fits_without_shrinking_output_budget() {
+        const _: () = {
+            assert!(CALL_IN_CAP == 131_072);
+            assert!(CALL_OUT_CAP >= 224_000);
+            assert!(CALL_OUT_CAP == 262_144);
+        };
+
+        let large_body = "x".repeat(120_000);
+        let req = CallRequest {
+            service: String::from("net"),
+            action: String::from("https_stream_start"),
+            resource: String::from("service:net"),
+            args: vec![
+                (
+                    String::from("host"),
+                    Value::Str(String::from("api.openai.com")),
+                ),
+                (String::from("port"), Value::U64(443)),
+                (
+                    String::from("path"),
+                    Value::Str(String::from("/v1/chat/completions")),
+                ),
+                (String::from("body"), Value::Str(large_body.clone())),
+            ],
+            expected_version: None,
+            idempotency_key: None,
+            confirmed: false,
+        };
+        let encoded = req.encode().expect("120 KiB streaming CallRequest encodes");
+        assert!(encoded.len() <= CALL_IN_CAP);
+
+        let mut buf = vec![0u8; TRANSFER_VMO_BYTES];
+        let (off, len) = write_vmo_bytes(&mut buf, IN_OFF, CALL_IN_CAP, &encoded).unwrap();
+        assert_eq!(off, 0);
+        let decoded =
+            CallRequest::decode(read_vmo_slice(&buf, IN_OFF, CALL_IN_CAP, len).unwrap()).unwrap();
+        assert_eq!(
+            decoded.arg("body").and_then(Value::as_str),
+            Some(large_body.as_str())
         );
     }
 }

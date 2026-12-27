@@ -36,7 +36,7 @@ pub const DEFAULT_TCP_RTO_TICKS: u64 = 20;
 /// Maximum TCP retransmissions before closing a stalled connection.
 pub const MAX_TCP_RETRIES: u8 = 12;
 /// Maximum queued outbound TCP payload bytes per connection.
-pub const MAX_TCP_TX_BUFFER: usize = 131_072;
+pub const MAX_TCP_TX_BUFFER: usize = 262_144;
 /// Maximum buffered out-of-order TCP segments per connection.
 pub const MAX_TCP_OOO_SEGMENTS: usize = 32;
 /// Maximum queued incoming UDP datagrams across all ports.

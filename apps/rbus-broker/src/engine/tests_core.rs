@@ -1161,3 +1161,160 @@ fn vfs_rename_and_rmdir_enforce_scoped_dest_authority() {
     assert_eq!(rm.status, Ok(()));
     assert!(engine.fs.stat("/work/box/empty").is_err());
 }
+
+#[test]
+fn non_blocking_https_stream_start_and_128k_body_forward_cleanly_through_broker() {
+    use crate::net_client::{HttpsResult, HttpsStreamChunkResult, HttpsStreamStartResult};
+    use rustic_net::{HttpMethod, Protocol};
+
+    struct SlowStartStreamNet {
+        last_body_len: usize,
+        polls: usize,
+    }
+    impl NetBackend for SlowStartStreamNet {
+        fn set_trust(&mut self, _: &[u8], _: u64) -> Result<(u64, u64), NetCallError> {
+            Ok((0, 0))
+        }
+        fn allow_egress(
+            &mut self,
+            _: Option<&str>,
+            _: Protocol,
+            _: u16,
+            _: Option<[u8; 4]>,
+        ) -> Result<u64, NetCallError> {
+            Ok(1)
+        }
+        fn clear_egress(&mut self) -> Result<(), NetCallError> {
+            Ok(())
+        }
+        fn dns_resolve(&mut self, _: &str, _: [u8; 4], _: u16) -> Result<[u8; 4], NetCallError> {
+            Ok([10, 0, 2, 2])
+        }
+        fn https_request(
+            &mut self,
+            _: HttpMethod,
+            _: &str,
+            _: Option<[u8; 4]>,
+            _: u16,
+            _: &str,
+            _: &[u8],
+        ) -> Result<HttpsResult, NetCallError> {
+            Ok(HttpsResult {
+                status: 200,
+                body: Vec::new(),
+                is_h2: false,
+                reused: false,
+            })
+        }
+        fn https_stream_start(
+            &mut self,
+            _: HttpMethod,
+            _: &str,
+            _: Option<[u8; 4]>,
+            _: u16,
+            _: &str,
+            _: &str,
+            body: &[u8],
+        ) -> Result<HttpsStreamStartResult, NetCallError> {
+            self.last_body_len = body.len();
+            Ok(HttpsStreamStartResult {
+                status: 0,
+                stream_id: 9,
+                is_h2: false,
+                headers_ready: false,
+            })
+        }
+        fn https_stream_poll(&mut self, _: u64) -> Result<HttpsStreamChunkResult, NetCallError> {
+            self.polls += 1;
+            if self.polls == 1 {
+                Ok(HttpsStreamChunkResult {
+                    status: 0,
+                    headers_ready: false,
+                    is_h2: false,
+                    data: Vec::new(),
+                    done: false,
+                })
+            } else {
+                Ok(HttpsStreamChunkResult {
+                    status: 200,
+                    headers_ready: true,
+                    is_h2: true,
+                    data: b"data: ok\n\n".to_vec(),
+                    done: true,
+                })
+            }
+        }
+    }
+
+    let mut engine = seeded_engine();
+    engine.attach_net(alloc::boxed::Box::new(SlowStartStreamNet {
+        last_body_len: 0,
+        polls: 0,
+    }));
+    let big_body = "x".repeat(120_000);
+    let start_req = CallRequest {
+        service: String::from("net"),
+        action: String::from("https_stream_start"),
+        resource: String::from("service:net"),
+        args: vec![
+            (
+                String::from("host"),
+                Value::Str(String::from("api.openai.com")),
+            ),
+            (String::from("port"), Value::U64(443)),
+            (
+                String::from("path"),
+                Value::Str(String::from("/v1/chat/completions")),
+            ),
+            (String::from("body"), Value::Str(big_body)),
+        ],
+        expected_version: None,
+        idempotency_key: None,
+        confirmed: false,
+    };
+    let wire = start_req.encode().expect("120 KiB CallRequest must encode");
+    let decoded = CallRequest::decode(&wire).expect("120 KiB CallRequest must decode");
+    let started = engine.handle_call(ADMIN, &decoded, 10);
+    assert_eq!(started.status, Ok(()));
+    assert_eq!(
+        started.payload.get("status").and_then(Value::as_u64),
+        Some(0)
+    );
+    assert_eq!(
+        started
+            .payload
+            .get("headers_ready")
+            .and_then(Value::as_bool),
+        Some(false)
+    );
+    assert_eq!(
+        started.payload.get("stream_id").and_then(Value::as_u64),
+        Some(9)
+    );
+
+    let poll_req = CallRequest {
+        service: String::from("net"),
+        action: String::from("https_stream_poll"),
+        resource: String::from("service:net"),
+        args: vec![(String::from("stream_id"), Value::U64(9))],
+        expected_version: None,
+        idempotency_key: None,
+        confirmed: false,
+    };
+    let p1 = engine.handle_call(ADMIN, &poll_req, 11);
+    assert_eq!(
+        p1.payload.get("headers_ready").and_then(Value::as_bool),
+        Some(false)
+    );
+    let p2 = engine.handle_call(ADMIN, &poll_req, 12);
+    assert_eq!(p2.payload.get("status").and_then(Value::as_u64), Some(200));
+    assert_eq!(
+        p2.payload.get("headers_ready").and_then(Value::as_bool),
+        Some(true)
+    );
+    assert_eq!(
+        p2.payload.get("chunk").and_then(Value::as_str),
+        Some("data: ok\n\n")
+    );
+    assert_eq!(p2.payload.get("done").and_then(Value::as_bool), Some(true));
+}

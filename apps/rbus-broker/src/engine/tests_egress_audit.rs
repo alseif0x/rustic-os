@@ -164,6 +164,7 @@ impl NetBackend for CaptureNet {
             status: 200,
             stream_id: sid,
             is_h2: true,
+            headers_ready: true,
         })
     }
 }

@@ -30,17 +30,21 @@ pub struct HttpsResult {
     pub reused: bool,
 }
 
-/// Metadata returned when starting an incremental HTTPS SSE/NDJSON stream (M62).
+/// Metadata returned when starting an incremental HTTPS SSE/NDJSON stream (M62 / F5b).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct HttpsStreamStartResult {
     pub status: u16,
     pub stream_id: u64,
     pub is_h2: bool,
+    pub headers_ready: bool,
 }
 
-/// One incremental chunk returned by polling an active HTTPS stream (M62).
+/// One incremental chunk returned by polling an active HTTPS stream (M62 / F5b).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HttpsStreamChunkResult {
+    pub status: u16,
+    pub headers_ready: bool,
+    pub is_h2: bool,
     pub data: Vec<u8>,
     pub done: bool,
 }
@@ -400,13 +404,16 @@ pub const fn unpack_ipv4(packed: u64) -> Option<[u8; 4]> {
     Some((packed as u32).to_le_bytes())
 }
 
+/// Maximum HTTP request body byte length accepted by `net-srv` (128 KiB).
+pub const MAX_NET_REQ_BODY_BYTES: usize = 131_072;
+
 /// Encodes `(host, path, body)` into `net-srv`'s length-prefixed HTTPS request payload.
 pub fn encode_https_payload(host: &str, path: &str, body: &[u8]) -> Result<Vec<u8>, NetCallError> {
     if host.is_empty()
         || host.len() > 255
         || path.is_empty()
         || path.len() > 2048
-        || body.len() > 32_768
+        || body.len() > MAX_NET_REQ_BODY_BYTES
     {
         return Err(NetCallError::new(RBusError::Invalid, "invalid_request"));
     }
@@ -432,7 +439,7 @@ pub fn encode_https_stream_payload(
         || path.is_empty()
         || path.len() > 2048
         || headers_raw.len() > 4096
-        || body.len() > 32_768
+        || body.len() > MAX_NET_REQ_BODY_BYTES
     {
         return Err(NetCallError::new(RBusError::Invalid, "invalid_request"));
     }
@@ -495,10 +502,12 @@ mod guest {
         vmo::{PAGE_SIZE, RIGHT_MAP, RIGHT_READ, RIGHT_WRITE, Vmo, VmoMapping},
     };
 
-    const VMO_PAGES: u64 = 64;
+    const VMO_PAGES: u64 = 100;
     const VMO_BYTES: usize = (VMO_PAGES as usize) * (PAGE_SIZE as usize);
     const IN_OFF: usize = 0;
-    const IN_CAP: usize = 32_768;
+    // 144 KiB request buffer holds a full 128 KiB body plus host/path/headers framing
+    // while keeping a full 256 KiB output buffer (`OUT_CAP = 262_144`).
+    const IN_CAP: usize = 147_456;
     const OUT_OFF: usize = IN_CAP;
     const OUT_CAP: usize = VMO_BYTES - OUT_OFF;
 
@@ -1176,10 +1185,12 @@ mod guest {
             }
             let status = u16::try_from(reply[1])
                 .map_err(|_| NetCallError::new(RBusError::Io, "http_error"))?;
+            let headers_ready = reply[4] != 0 || status != 0;
             Ok(HttpsStreamStartResult {
                 status,
                 stream_id: reply[2],
                 is_h2: reply[3] == 2,
+                headers_ready,
             })
         }
 
@@ -1206,7 +1217,13 @@ mod guest {
             let n = usize::try_from(reply[1])
                 .map_err(|_| NetCallError::new(RBusError::TooLarge, "bounds"))?;
             let data = if n > 0 { self.read_out(n)? } else { Vec::new() };
+            let status = u16::try_from(reply[3])
+                .map_err(|_| NetCallError::new(RBusError::Io, "http_error"))?;
+            let headers_ready = reply[4] != 0 || status != 0;
             Ok(HttpsStreamChunkResult {
+                status,
+                headers_ready,
+                is_h2: reply[5] == 2,
                 data,
                 done: reply[2] != 0,
             })
@@ -1387,5 +1404,24 @@ mod tests {
         let encoded = encode_https_payload("fixture.rustic.test", "/hello", b"hi").unwrap();
         assert_eq!(&encoded[0..2], &(19u16).to_le_bytes());
         assert_eq!(&encoded[2..21], b"fixture.rustic.test");
+
+        let large_body = alloc::vec![b'z'; MAX_NET_REQ_BODY_BYTES];
+        let large_stream = encode_https_stream_payload(
+            "api.openai.com",
+            "/v1/chat/completions",
+            "Accept: text/event-stream",
+            &large_body,
+        )
+        .unwrap();
+        assert!(large_stream.len() > 131_072);
+        assert!(
+            encode_https_stream_payload(
+                "api.openai.com",
+                "/v1/chat/completions",
+                "",
+                &alloc::vec![b'z'; MAX_NET_REQ_BODY_BYTES + 1],
+            )
+            .is_err()
+        );
     }
 }
