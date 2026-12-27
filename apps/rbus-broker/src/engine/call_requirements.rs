@@ -558,9 +558,16 @@ impl<F: BrokerFs> BrokerEngine<F> {
             // The desktop shell itself: the approval counter, do-not-disturb, what covers the
             // screen, global focus announcements, and where every window goes, those of
             // administrators included.
-            ("ui", "set_telemetry" | "shell_overlay" | "tiling" | "a11y_log") => {
-                Err(denied("admin_required"))
-            }
+            (
+                "ui",
+                "set_telemetry"
+                | "shell_overlay"
+                | "tiling"
+                | "a11y_log"
+                | "trusted_prompt_show"
+                | "trusted_prompt_poll"
+                | "trusted_prompt_dismiss",
+            ) => Err(denied("admin_required")),
             ("mission", "open" | "create") => {
                 let scope = sandbox_scope_arg(req)?;
                 Ok(base

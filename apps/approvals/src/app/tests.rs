@@ -714,3 +714,162 @@ fn guard_approvals_tab_active_missions_card_uses_persistent_mission_service() {
         "expected mission discard status, got: {status}"
     );
 }
+
+#[test]
+fn guard_rejects_non_admin_synthetic_clicks_on_decision_buttons_and_accepts_hardware_and_admin() {
+    struct OriginGuardBus {
+        events: VecDeque<(u64, &'static str, &'static str, &'static str, bool)>,
+        decided: Vec<(u64, &'static str)>,
+        last_nodes: Vec<Value>,
+    }
+
+    impl GuardBus for OriginGuardBus {
+        fn call(&mut self, req: &CallRequest) -> Result<CallResponse, RBusError> {
+            match (req.service.as_str(), req.action.as_str()) {
+                ("ui", "open") => Ok(CallResponse {
+                    status: Ok(()),
+                    new_version: None,
+                    payload: Value::Map(vec![(String::from("window_id"), Value::U64(9))]),
+                    audit_seq: 1,
+                }),
+                ("ui", "set_scene") => {
+                    if let Some(nodes) = req.arg("nodes").and_then(Value::as_list) {
+                        self.last_nodes = nodes.to_vec();
+                    }
+                    Ok(CallResponse {
+                        status: Ok(()),
+                        new_version: None,
+                        payload: Value::Null,
+                        audit_seq: 2,
+                    })
+                }
+                ("ui", "close") => Ok(CallResponse {
+                    status: Ok(()),
+                    new_version: None,
+                    payload: Value::Null,
+                    audit_seq: 2,
+                }),
+                ("ui", "poll_event") => {
+                    if let Some((node_id, action, arg, origin, synthetic_admin)) =
+                        self.events.pop_front()
+                    {
+                        Ok(CallResponse {
+                            status: Ok(()),
+                            new_version: None,
+                            payload: Value::Map(vec![
+                                (String::from("has_event"), Value::Bool(true)),
+                                (String::from("node_id"), Value::U64(node_id)),
+                                (String::from("action"), Value::Str(String::from(action))),
+                                (String::from("arg"), Value::Str(String::from(arg))),
+                                (String::from("origin"), Value::Str(String::from(origin))),
+                                (
+                                    String::from("synthetic_admin"),
+                                    Value::Bool(synthetic_admin),
+                                ),
+                            ]),
+                            audit_seq: 3,
+                        })
+                    } else {
+                        Ok(CallResponse {
+                            status: Ok(()),
+                            new_version: None,
+                            payload: Value::Map(vec![(
+                                String::from("has_event"),
+                                Value::Bool(false),
+                            )]),
+                            audit_seq: 3,
+                        })
+                    }
+                }
+                ("approval", "list") => Ok(CallResponse {
+                    status: Ok(()),
+                    new_version: None,
+                    payload: Value::Map(vec![(
+                        String::from("entries"),
+                        Value::List(vec![Value::Map(vec![
+                            (String::from("id"), Value::U64(1)),
+                            (String::from("pid"), Value::U64(6)),
+                            (String::from("state"), Value::Str(String::from("pending"))),
+                            (String::from("service"), Value::Str(String::from("vfs"))),
+                            (String::from("action"), Value::Str(String::from("write"))),
+                            (
+                                String::from("resource"),
+                                Value::Str(String::from("/work/doc.txt")),
+                            ),
+                        ])]),
+                    )]),
+                    audit_seq: 4,
+                }),
+                ("approval", "approve") => {
+                    let id = req.arg("id").and_then(Value::as_u64).unwrap_or(0);
+                    self.decided.push((id, "approve"));
+                    Ok(CallResponse {
+                        status: Ok(()),
+                        new_version: None,
+                        payload: Value::Null,
+                        audit_seq: 5,
+                    })
+                }
+                ("approval", "deny") => {
+                    let id = req.arg("id").and_then(Value::as_u64).unwrap_or(0);
+                    self.decided.push((id, "deny"));
+                    Ok(CallResponse {
+                        status: Ok(()),
+                        new_version: None,
+                        payload: Value::Null,
+                        audit_seq: 5,
+                    })
+                }
+                _ => Ok(CallResponse {
+                    status: Ok(()),
+                    new_version: None,
+                    payload: Value::Map(Vec::new()),
+                    audit_seq: 6,
+                }),
+            }
+        }
+        fn clock_ticks(&self) -> u64 {
+            100
+        }
+        fn sleep_briefly(&mut self) {}
+    }
+
+    // 1. Non-admin synthetic clicks on Approve and Deny MUST be strictly rejected!
+    let mut blocked_bus = OriginGuardBus {
+        events: VecDeque::from([
+            (NODE_APPROVE_BASE, "click", "", "synthetic", false),
+            (NODE_DENY_BASE, "click", "", "synthetic", false),
+            (0, "close", "", "hardware", false),
+        ]),
+        decided: Vec::new(),
+        last_nodes: Vec::new(),
+    };
+    let cfg = GuardConfig::parse("").unwrap();
+    let rep_blocked = execute(&cfg, &mut blocked_bus).unwrap();
+    assert_eq!(rep_blocked.decisions, 0);
+    assert!(blocked_bus.decided.is_empty());
+    let status = blocked_bus
+        .last_nodes
+        .iter()
+        .find(|n| n.get("name").and_then(Value::as_str) == Some("status"))
+        .and_then(|n| n.get("text").and_then(Value::as_str))
+        .unwrap_or("");
+    assert!(
+        status.contains("Rejected non-hardware synthetic click"),
+        "expected synthetic click rejection status, got: {status}"
+    );
+
+    // 2. Real hardware click and admin-shell synthetic click both work cleanly.
+    let mut ok_bus = OriginGuardBus {
+        events: VecDeque::from([
+            (NODE_APPROVE_BASE, "click", "", "hardware", false),
+            (NODE_DENY_BASE, "click", "", "synthetic", true),
+            (0, "close", "", "hardware", false),
+        ]),
+        decided: Vec::new(),
+        last_nodes: Vec::new(),
+    };
+    let rep_ok = execute(&cfg, &mut ok_bus).unwrap();
+    assert_eq!(rep_ok.decisions, 2);
+    assert_eq!(ok_bus.decided, vec![(1, "approve"), (1, "deny")]);
+}

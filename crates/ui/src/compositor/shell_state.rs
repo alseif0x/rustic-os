@@ -679,14 +679,15 @@ impl Desktop {
         next
     }
 
-    /// Returns whether any shell overlay animation (e.g., Quick Access Drawer slide) is active.
+    /// Returns whether any shell overlay animation (e.g., Quick Access Drawer slide or
+    /// trusted system prompt arming countdown) is active.
     pub const fn has_active_animations(&self) -> bool {
-        self.m92.drawer_progress.active
+        self.m92.drawer_progress.active || self.trusted_prompt_needs_arming_tick()
     }
 
-    /// Advances active shell animations by `dt_ms` milliseconds, returning `true` if a frame
-    /// repaint is needed.
-    pub fn tick_animations(&mut self, dt_ms: u32) -> bool {
+    /// Advances M92 shell overlay animations (e.g. Quick Access Drawer slide) without advancing
+    /// the trusted prompt clock (for guest loops that drive trusted prompt time from wall clock).
+    pub fn tick_m92_animations(&mut self, dt_ms: u32) -> bool {
         self.m92.anim_clock_ms = self
             .m92
             .anim_clock_ms
@@ -701,5 +702,13 @@ impl Desktop {
         } else {
             false
         }
+    }
+
+    /// Advances active shell animations and trusted prompt arming clock by `dt_ms` milliseconds,
+    /// returning `true` if a frame repaint is needed.
+    pub fn tick_animations(&mut self, dt_ms: u32) -> bool {
+        let prompt_dirty = self.tick_trusted_prompt(dt_ms);
+        let drawer_dirty = self.tick_m92_animations(dt_ms);
+        prompt_dirty || drawer_dirty
     }
 }

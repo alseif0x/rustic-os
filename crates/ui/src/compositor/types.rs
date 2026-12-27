@@ -337,6 +337,7 @@ pub enum UiError {
     UnsupportedAction,
     OutOfBounds,
     Unauthorized,
+    Denied,
     TooManyWindows,
     InvalidGeometry,
 }
@@ -349,6 +350,7 @@ impl fmt::Display for UiError {
             Self::UnsupportedAction => "action not supported by semantic node",
             Self::OutOfBounds => "region is empty or outside desktop bounds",
             Self::Unauthorized => "requested capture region exceeds authorized window bounds",
+            Self::Denied => "operation denied while trusted system prompt is active",
             Self::TooManyWindows => "maximum window capacity reached",
             Self::InvalidGeometry => "window geometry is invalid or too small for chrome",
         };

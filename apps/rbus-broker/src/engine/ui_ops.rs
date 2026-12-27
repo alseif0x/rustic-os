@@ -452,7 +452,11 @@ impl<F: BrokerFs> BrokerEngine<F> {
         Ok((None, payload, format!("ui:window:{window_id}")))
     }
 
-    pub(super) fn exec_ui_action(&mut self, req: &CallRequest) -> Result<ExecSuccess, ExecFailure> {
+    pub(super) fn exec_ui_action(
+        &mut self,
+        caller: CallerContext,
+        req: &CallRequest,
+    ) -> Result<ExecSuccess, ExecFailure> {
         let window_id = require_window_id_arg(req)?;
         let node_id = require_u32_arg(req, "node_id")?;
         let action = require_str_arg(req, "action")?;
@@ -467,7 +471,7 @@ impl<F: BrokerFs> BrokerEngine<F> {
             .as_deref_mut()
             .ok_or_else(|| ExecFailure::with_detail(RBusError::Unsupported, "ui_unavailable"))?;
         let queued = ui
-            .dispatch_action(window_id, node_id, action, arg)
+            .dispatch_action_with_admin(window_id, node_id, action, arg, caller.is_admin)
             .map_err(ExecFailure::from_ui)?;
         let payload = Value::Map(vec![
             (String::from("ok"), Value::Bool(true)),
@@ -494,6 +498,18 @@ impl<F: BrokerFs> BrokerEngine<F> {
             (String::from("node_id"), Value::U64(u64::from(ev.node_id))),
             (String::from("action"), Value::Str(ev.action)),
             (String::from("arg"), Value::Str(ev.arg)),
+            (
+                String::from("origin"),
+                Value::Str(String::from(ev.origin.as_str())),
+            ),
+            (
+                String::from("is_hardware"),
+                Value::Bool(ev.origin == crate::ui_client::UiInputOrigin::Hardware),
+            ),
+            (
+                String::from("synthetic_admin"),
+                Value::Bool(ev.synthetic_admin),
+            ),
         ]);
         Ok((None, payload, format!("ui:window:{window_id}")))
     }

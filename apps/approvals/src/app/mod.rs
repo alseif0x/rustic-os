@@ -21,6 +21,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use rustic_sdk::rbus::{CallRequest, CallResponse, RBusError, Value};
+use rustic_sdk::ui_kit::parse_event_origin;
 use rustic_ui::{Rect, WindowChrome};
 
 use self::state::{GuardState, GuardTab};
@@ -263,6 +264,8 @@ pub fn execute(config: &GuardConfig, bus: &mut impl GuardBus) -> Result<GuardRep
             .get("arg")
             .and_then(Value::as_str)
             .unwrap_or("");
+        let (origin, synthetic_admin) = parse_event_origin(&poll_resp.payload);
+        let allow_decision_click = origin.is_hardware() || synthetic_admin;
 
         match action {
             "close" => {
@@ -279,7 +282,7 @@ pub fn execute(config: &GuardConfig, bus: &mut impl GuardBus) -> Result<GuardRep
                 }
             }
             "click" => {
-                handle_click(&mut state, node_id, bus);
+                handle_click(&mut state, node_id, allow_decision_click, bus);
                 let _ = push_scene(window_id, &state, bus);
             }
             _ => {}
@@ -293,7 +296,35 @@ pub fn execute(config: &GuardConfig, bus: &mut impl GuardBus) -> Result<GuardRep
     })
 }
 
-fn handle_click(state: &mut GuardState, node_id: u64, bus: &mut impl GuardBus) {
+fn is_privileged_decision_node(node_id: u64) -> bool {
+    node_id == NODE_DIFF_MERGE_ACTIVE
+        || node_id == NODE_DIFF_ROLLBACK_ACTIVE
+        || (NODE_APPROVE_BASE..NODE_APPROVE_BASE + MAX_VISIBLE_ROWS as u64).contains(&node_id)
+        || (NODE_DENY_BASE..NODE_DENY_BASE + MAX_VISIBLE_ROWS as u64).contains(&node_id)
+        || (NODE_ROLLBACK_BASE..NODE_ROLLBACK_BASE + MAX_VISIBLE_SNAPS as u64).contains(&node_id)
+        || (NODE_BR_MERGE_BASE..NODE_BR_MERGE_BASE + MAX_VISIBLE_BRANCHES as u64).contains(&node_id)
+        || (NODE_BR_DISCARD_BASE..NODE_BR_DISCARD_BASE + MAX_VISIBLE_BRANCHES as u64)
+            .contains(&node_id)
+        || (NODE_REVOKE_BASE..NODE_REVOKE_BASE + MAX_VISIBLE_SUBJECTS as u64).contains(&node_id)
+        || (NODE_FW_ALLOW_BASE..NODE_FW_ALLOW_BASE + MAX_VISIBLE_FW as u64).contains(&node_id)
+        || (NODE_FW_DENY_BASE..NODE_FW_DENY_BASE + MAX_VISIBLE_FW as u64).contains(&node_id)
+        || (NODE_MISSION_MERGE_BASE..NODE_MISSION_MERGE_BASE + MAX_VISIBLE_MISSIONS as u64)
+            .contains(&node_id)
+        || (NODE_MISSION_ROLLBACK_BASE..NODE_MISSION_ROLLBACK_BASE + MAX_VISIBLE_MISSIONS as u64)
+            .contains(&node_id)
+}
+
+fn handle_click(
+    state: &mut GuardState,
+    node_id: u64,
+    allow_decision_click: bool,
+    bus: &mut impl GuardBus,
+) {
+    if is_privileged_decision_node(node_id) && !allow_decision_click {
+        state.status_line =
+            String::from("Rejected non-hardware synthetic click on decision control");
+        return;
+    }
     if node_id == NODE_TAB_APPROVALS {
         state.tab = GuardTab::Approvals;
         state.refresh(bus);

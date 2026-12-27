@@ -11,8 +11,9 @@ use rustic_ui::compositor::{
 };
 
 use super::{
-    Reply, UI_STATUS_BOUNDS, UI_STATUS_OK, WireError, decode_bool_word, decode_window_id,
-    pack_u32_pair, unpack_u32_pair, write_str,
+    Reply, UI_OP_TRUSTED_PROMPT_DISMISS, UI_OP_TRUSTED_PROMPT_POLL, UI_OP_TRUSTED_PROMPT_SHOW,
+    UI_STATUS_BOUNDS, UI_STATUS_OK, WireError, decode_bool_word, decode_window_id, pack_u32_pair,
+    unpack_u32_pair, write_str,
 };
 
 /// M84 extended compositor opcodes (lockstep with `rbus-broker/src/ui_client/ext.rs`).
@@ -220,6 +221,9 @@ pub enum ExtRequest {
     GetShellConfig,
     SetTelemetry(u64),
     ShellControl(u64, u64, u64),
+    TrustedPromptShow(u64, u64),
+    TrustedPromptPoll,
+    TrustedPromptDismiss(u64),
 }
 
 impl ExtRequest {
@@ -257,6 +261,13 @@ impl ExtRequest {
             Self::SetTelemetry(packed) => [UI_OP_SET_TELEMETRY, packed, 0, 0, 0, 0, 0, 0],
             Self::ShellControl(sub_op, arg1, arg2) => {
                 [UI_OP_SHELL_CONTROL, sub_op, arg1, arg2, 0, 0, 0, 0]
+            }
+            Self::TrustedPromptShow(in_off, in_len) => {
+                [UI_OP_TRUSTED_PROMPT_SHOW, in_off, in_len, 0, 0, 0, 0, 0]
+            }
+            Self::TrustedPromptPoll => [UI_OP_TRUSTED_PROMPT_POLL, 0, 0, 0, 0, 0, 0, 0],
+            Self::TrustedPromptDismiss(prompt_id) => {
+                [UI_OP_TRUSTED_PROMPT_DISMISS, prompt_id, 0, 0, 0, 0, 0, 0]
             }
         }
     }
@@ -319,6 +330,9 @@ impl ExtRequest {
                     validate_shell_control_words(w[1], w[2], w[3]).ok_or(WireError::Invalid)?;
                 Ok((Self::ShellControl(w[1], w[2], w[3]), trailing_start))
             }
+            UI_OP_TRUSTED_PROMPT_SHOW if w[2] != 0 => Ok((Self::TrustedPromptShow(w[1], w[2]), 3)),
+            UI_OP_TRUSTED_PROMPT_POLL => Ok((Self::TrustedPromptPoll, 1)),
+            UI_OP_TRUSTED_PROMPT_DISMISS => Ok((Self::TrustedPromptDismiss(w[1]), 2)),
             _ => Err(WireError::Invalid),
         }
     }

@@ -105,6 +105,13 @@ impl<S: BlitSink> CompositorService<S> {
             ExtRequest::ShellControl(sub_op, arg1, arg2) => {
                 self.handle_shell_control(sub_op, arg1, arg2)
             }
+            ExtRequest::TrustedPromptShow(in_off, in_len) => {
+                self.handle_trusted_prompt_show(in_off, in_len, vmo)
+            }
+            ExtRequest::TrustedPromptPoll => self.handle_trusted_prompt_poll(),
+            ExtRequest::TrustedPromptDismiss(prompt_id) => {
+                self.handle_trusted_prompt_dismiss(prompt_id)
+            }
         }
     }
 

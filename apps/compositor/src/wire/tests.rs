@@ -46,6 +46,7 @@ fn request_reply_and_scene_codecs_round_trip() {
             node_id: 0,
             in_offset: 0,
             in_len: 12,
+            admin_synthetic: false,
         },
         Request::PollEvent {
             window_id: 1,
@@ -593,5 +594,109 @@ fn m92_telemetry_and_shell_control_wire_round_trip_and_invalid_rejections() {
     ] {
         let frame = runtime::encode(bad_words);
         assert_eq!(Request::decode(&frame), Err(WireError::Invalid));
+    }
+}
+
+#[test]
+fn trusted_prompt_wire_opcodes_event_origin_and_payload_round_trip() {
+    use rustic_ui::{InputOrigin, TrustedPromptDecision, TrustedPromptKind, TrustedPromptRequest};
+
+    for req in [
+        Request::DispatchAction {
+            window_id: 2,
+            node_id: 5,
+            in_offset: 0,
+            in_len: 16,
+            admin_synthetic: true,
+        },
+        Request::Ext(ExtRequest::TrustedPromptShow(0, 128)),
+        Request::Ext(ExtRequest::TrustedPromptPoll),
+        Request::Ext(ExtRequest::TrustedPromptDismiss(0)),
+        Request::Ext(ExtRequest::TrustedPromptDismiss(42)),
+    ] {
+        assert_eq!(Request::decode(&req.encode()), Ok(req));
+    }
+
+    // Legacy DispatchAction frame with word 5 == 0 decodes cleanly as admin_synthetic=false.
+    let legacy = runtime::encode([UI_OP_DISPATCH_ACTION, 1, 2, 0, 10, 0, 0, 0]);
+    assert_eq!(
+        Request::decode(&legacy),
+        Ok(Request::DispatchAction {
+            window_id: 1,
+            node_id: 2,
+            in_offset: 0,
+            in_len: 10,
+            admin_synthetic: false,
+        })
+    );
+
+    // Reject invalid admin_synthetic word (>1), zero-len TrustedPromptShow, and trailing garbage.
+    for bad in [
+        [UI_OP_DISPATCH_ACTION, 1, 2, 0, 10, 2, 0, 0],
+        [UI_OP_TRUSTED_PROMPT_SHOW, 0, 0, 0, 0, 0, 0, 0],
+        [UI_OP_TRUSTED_PROMPT_SHOW, 0, 16, 1, 0, 0, 0, 0],
+        [UI_OP_TRUSTED_PROMPT_POLL, 1, 0, 0, 0, 0, 0, 0],
+        [UI_OP_TRUSTED_PROMPT_DISMISS, 1, 1, 0, 0, 0, 0, 0],
+    ] {
+        assert_eq!(
+            Request::decode(&runtime::encode(bad)),
+            Err(WireError::Invalid)
+        );
+    }
+
+    // PollEvent origin flags round-trip cleanly.
+    let hw_rep =
+        Reply::poll_event_with_origin(3, 12, pack_event_origin_flags(InputOrigin::Hardware, false));
+    assert_eq!(hw_rep, Reply::poll_event(3, 12));
+    assert_eq!(Reply::decode(&hw_rep.encode()), Ok(hw_rep));
+
+    let syn_rep =
+        Reply::poll_event_with_origin(3, 12, pack_event_origin_flags(InputOrigin::Synthetic, true));
+    assert_eq!(
+        syn_rep.w4,
+        EVENT_ORIGIN_FLAG_SYNTHETIC | EVENT_ORIGIN_FLAG_ADMIN_SYNTHETIC
+    );
+    assert_eq!(Reply::decode(&syn_rep.encode()), Ok(syn_rep));
+
+    // TrustedPromptShow payload round-trip + trailing byte rejection.
+    let prompt = TrustedPromptRequest {
+        prompt_id: 99,
+        kind: TrustedPromptKind::Permission,
+        title: String::from("Grant Read Access"),
+        actor: String::from("agent:docs"),
+        action_summary: String::from("Read /work/spec.md"),
+        detail_lines: vec![
+            String::from("Path: /work/spec.md"),
+            String::from("Mode: Read-Only"),
+        ],
+        agent_reason: Some(String::from("Summarize design doc")),
+        digest_short: String::from("abcd1234ef56"),
+        allow_label: String::from("Grant"),
+        deny_label: String::from("Deny"),
+        created_ms: 4200,
+    };
+    let enc = encode_trusted_prompt_request(&prompt).unwrap();
+    assert_eq!(decode_trusted_prompt_request(&enc), Ok(prompt));
+    let mut bad_enc = enc;
+    bad_enc.push(0);
+    assert_eq!(
+        decode_trusted_prompt_request(&bad_enc),
+        Err(UI_STATUS_INVALID)
+    );
+
+    // TrustedPrompt replies round-trip cleanly.
+    for rep in [
+        reply_trusted_prompt_shown(99, 4200, 3),
+        reply_trusted_prompt_poll(true, 99, false, 450, None),
+        reply_trusted_prompt_poll(
+            false,
+            0,
+            false,
+            0,
+            Some((99, TrustedPromptDecision::Approved)),
+        ),
+        reply_trusted_prompt_dismissed(true, 99, 4),
+    ] {
+        assert_eq!(Reply::decode(&rep.encode()), Ok(rep));
     }
 }

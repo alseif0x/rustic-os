@@ -8,13 +8,14 @@ use alloc::vec::Vec;
 use rustic_rbus::{ActionDesc, ActionMask, CallRequest, ParamDesc, ParamType, RBusError, Value};
 
 use crate::ui_client::{
-    SHELL_CFG_MASK_ACCENT, SHELL_CFG_MASK_CONTROLS, SHELL_CFG_MASK_LAYOUT, SHELL_CFG_MASK_THEME,
-    SHELL_CFG_MASK_TOPBAR, SHELL_CFG_MASK_WALLPAPER, SHELL_CTRL_QUERY, SHELL_CTRL_SET_DND,
-    SHELL_CTRL_SET_OVERLAY, SHELL_CTRL_SET_PERF_HUD, SHELL_CTRL_SET_REDUCED_MOTION,
-    SHELL_CTRL_SET_TILING, UiShellConfig, UiShellState, UiShellTelemetry, pack_shell_config_patch,
+    MAX_TRUSTED_PROMPT_DETAILS, SHELL_CFG_MASK_ACCENT, SHELL_CFG_MASK_CONTROLS,
+    SHELL_CFG_MASK_LAYOUT, SHELL_CFG_MASK_THEME, SHELL_CFG_MASK_TOPBAR, SHELL_CFG_MASK_WALLPAPER,
+    SHELL_CTRL_QUERY, SHELL_CTRL_SET_DND, SHELL_CTRL_SET_OVERLAY, SHELL_CTRL_SET_PERF_HUD,
+    SHELL_CTRL_SET_REDUCED_MOTION, SHELL_CTRL_SET_TILING, TRUSTED_PROMPT_ARMING_DELAY_MS,
+    UiShellConfig, UiShellState, UiShellTelemetry, UiTrustedPromptRequest, pack_shell_config_patch,
     parse_drawer_tab, parse_power_profile, parse_shell_accent, parse_shell_controls,
     parse_shell_layout, parse_shell_overlay, parse_shell_theme_opt, parse_shell_topbar,
-    parse_shell_wallpaper, parse_tiling_mode,
+    parse_shell_wallpaper, parse_tiling_mode, parse_trusted_prompt_kind,
 };
 
 use super::*;
@@ -93,6 +94,61 @@ pub(super) fn ui_m92_action_descs() -> Vec<ActionDesc> {
                 "mode",
                 Str,
                 "Optional tiling mode: on|off|toggle (omit to query)",
+            )],
+        ),
+        m92_act(
+            "trusted_prompt_show",
+            "Display an unforgeable compositor-owned Trusted System Prompt (admin only)",
+            &[
+                (
+                    "prompt_id",
+                    U64,
+                    "Optional prompt ID (0 or omit to auto-assign)",
+                ),
+                ("kind", Str, "Prompt kind: approval|pairing|permission"),
+                ("title", Str, "Dialog title (required)"),
+                ("actor", Str, "Actor or agent session identifier (required)"),
+                (
+                    "action_summary",
+                    Str,
+                    "OS-verified action summary (required)",
+                ),
+                (
+                    "detail_lines",
+                    Str,
+                    "Up to 8 OS-verified detail lines (list of strings or newline-separated string)",
+                ),
+                ("agent_reason", Str, "Optional untrusted agent rationale"),
+                ("digest_short", Str, "Optional short SHA-256 request digest"),
+                (
+                    "allow_label",
+                    Str,
+                    "Optional Allow button label (default: Allow)",
+                ),
+                (
+                    "deny_label",
+                    Str,
+                    "Optional Deny button label (default: Deny)",
+                ),
+                (
+                    "created_ms",
+                    U64,
+                    "Optional creation timestamp in ms (0 = compositor clock)",
+                ),
+            ],
+        ),
+        m92_act(
+            "trusted_prompt_poll",
+            "Poll active status, arming hold, and human decision of the compositor Trusted System Prompt (admin only)",
+            &[],
+        ),
+        m92_act(
+            "trusted_prompt_dismiss",
+            "Dismiss the active compositor Trusted System Prompt (admin only)",
+            &[(
+                "prompt_id",
+                U64,
+                "Optional prompt ID to dismiss (0 or omit to dismiss any active prompt)",
             )],
         ),
     ]
@@ -345,6 +401,201 @@ impl<F: BrokerFs> BrokerEngine<F> {
         }
         .map_err(ExecFailure::from_ui)?;
         let payload = Value::Map(vec![(String::from("tiling"), Value::Bool(st.tiling))]);
+        Ok((None, payload, String::from("service:ui")))
+    }
+
+    pub(super) fn exec_ui_trusted_prompt_show(
+        &mut self,
+        caller: CallerContext,
+        req: &CallRequest,
+    ) -> Result<ExecSuccess, ExecFailure> {
+        if !caller.is_admin {
+            return Err(ExecFailure::with_detail(
+                RBusError::Denied,
+                "admin_required",
+            ));
+        }
+        let prompt_id = match req.arg("prompt_id") {
+            None | Some(Value::Null) => 0,
+            Some(Value::U64(id)) => *id,
+            _ => {
+                return Err(ExecFailure::with_detail(
+                    RBusError::Invalid,
+                    "invalid_prompt_id",
+                ));
+            }
+        };
+        let kind = match optional_str_arg(req, "kind")? {
+            None => 0,
+            Some(raw) => parse_trusted_prompt_kind(raw)
+                .ok_or_else(|| ExecFailure::with_detail(RBusError::Invalid, "invalid_kind"))?,
+        };
+        let title = String::from(require_str_arg(req, "title")?);
+        let actor = String::from(require_str_arg(req, "actor")?);
+        let action_summary = String::from(require_str_arg(req, "action_summary")?);
+        let digest_short = optional_str_arg(req, "digest_short")?
+            .map(String::from)
+            .unwrap_or_default();
+        let allow_label = optional_str_arg(req, "allow_label")?
+            .map(String::from)
+            .unwrap_or_else(|| String::from("Allow"));
+        let deny_label = optional_str_arg(req, "deny_label")?
+            .map(String::from)
+            .unwrap_or_else(|| String::from("Deny"));
+        let agent_reason = optional_str_arg(req, "agent_reason")?.map(String::from);
+        let created_ms = match req.arg("created_ms") {
+            None | Some(Value::Null) => 0,
+            Some(Value::U64(ms)) => *ms,
+            _ => {
+                return Err(ExecFailure::with_detail(
+                    RBusError::Invalid,
+                    "invalid_created_ms",
+                ));
+            }
+        };
+        let mut detail_lines = Vec::new();
+        match req.arg("detail_lines") {
+            None | Some(Value::Null) => {}
+            Some(Value::Str(raw)) => {
+                for line in raw.lines().filter(|l| !l.is_empty()) {
+                    if detail_lines.len() >= MAX_TRUSTED_PROMPT_DETAILS {
+                        return Err(ExecFailure::with_detail(
+                            RBusError::TooLarge,
+                            "too_many_detail_lines",
+                        ));
+                    }
+                    detail_lines.push(String::from(line));
+                }
+            }
+            Some(Value::List(items)) => {
+                if items.len() > MAX_TRUSTED_PROMPT_DETAILS {
+                    return Err(ExecFailure::with_detail(
+                        RBusError::TooLarge,
+                        "too_many_detail_lines",
+                    ));
+                }
+                for item in items {
+                    match item {
+                        Value::Str(line) => detail_lines.push(line.clone()),
+                        _ => {
+                            return Err(ExecFailure::with_detail(
+                                RBusError::Invalid,
+                                "invalid_detail_lines",
+                            ));
+                        }
+                    }
+                }
+            }
+            _ => {
+                return Err(ExecFailure::with_detail(
+                    RBusError::Invalid,
+                    "invalid_detail_lines",
+                ));
+            }
+        }
+        let ui = self
+            .ui
+            .as_deref_mut()
+            .ok_or_else(|| ExecFailure::with_detail(RBusError::Unsupported, "ui_unavailable"))?;
+        let shown = ui
+            .trusted_prompt_show(&UiTrustedPromptRequest {
+                prompt_id,
+                kind,
+                title,
+                actor,
+                action_summary,
+                detail_lines,
+                agent_reason,
+                digest_short,
+                allow_label,
+                deny_label,
+                created_ms,
+            })
+            .map_err(ExecFailure::from_ui)?;
+        let payload = Value::Map(vec![
+            (String::from("prompt_id"), Value::U64(shown.prompt_id)),
+            (String::from("created_ms"), Value::U64(shown.created_ms)),
+            (String::from("blits"), Value::U64(shown.blits)),
+            (
+                String::from("arming_delay_ms"),
+                Value::U64(TRUSTED_PROMPT_ARMING_DELAY_MS),
+            ),
+        ]);
+        Ok((None, payload, String::from("service:ui")))
+    }
+
+    pub(super) fn exec_ui_trusted_prompt_poll(
+        &mut self,
+        caller: CallerContext,
+    ) -> Result<ExecSuccess, ExecFailure> {
+        if !caller.is_admin {
+            return Err(ExecFailure::with_detail(
+                RBusError::Denied,
+                "admin_required",
+            ));
+        }
+        let ui = self
+            .ui
+            .as_deref_mut()
+            .ok_or_else(|| ExecFailure::with_detail(RBusError::Unsupported, "ui_unavailable"))?;
+        let st = ui.trusted_prompt_poll().map_err(ExecFailure::from_ui)?;
+        let payload = Value::Map(vec![
+            (String::from("active"), Value::Bool(st.active)),
+            (
+                String::from("active_prompt_id"),
+                Value::U64(st.active_prompt_id),
+            ),
+            (String::from("armed"), Value::Bool(st.armed)),
+            (
+                String::from("remaining_arming_ms"),
+                Value::U64(st.remaining_arming_ms),
+            ),
+            (String::from("has_decision"), Value::Bool(st.has_decision)),
+            (
+                String::from("decision_prompt_id"),
+                Value::U64(st.decision_prompt_id),
+            ),
+            (
+                String::from("decision"),
+                Value::Str(String::from(st.decision_str())),
+            ),
+        ]);
+        Ok((None, payload, String::from("service:ui")))
+    }
+
+    pub(super) fn exec_ui_trusted_prompt_dismiss(
+        &mut self,
+        caller: CallerContext,
+        req: &CallRequest,
+    ) -> Result<ExecSuccess, ExecFailure> {
+        if !caller.is_admin {
+            return Err(ExecFailure::with_detail(
+                RBusError::Denied,
+                "admin_required",
+            ));
+        }
+        let prompt_id = match req.arg("prompt_id") {
+            None | Some(Value::Null) => 0,
+            Some(Value::U64(id)) => *id,
+            _ => {
+                return Err(ExecFailure::with_detail(
+                    RBusError::Invalid,
+                    "invalid_prompt_id",
+                ));
+            }
+        };
+        let ui = self
+            .ui
+            .as_deref_mut()
+            .ok_or_else(|| ExecFailure::with_detail(RBusError::Unsupported, "ui_unavailable"))?;
+        let res = ui
+            .trusted_prompt_dismiss(prompt_id)
+            .map_err(ExecFailure::from_ui)?;
+        let payload = Value::Map(vec![
+            (String::from("dismissed"), Value::Bool(res.dismissed)),
+            (String::from("prompt_id"), Value::U64(res.prompt_id)),
+            (String::from("blits"), Value::U64(res.blits)),
+        ]);
         Ok((None, payload, String::from("service:ui")))
     }
 }

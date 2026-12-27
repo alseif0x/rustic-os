@@ -16,6 +16,7 @@ mod shell_bar_draw;
 pub mod shell_state;
 pub mod shell_theme;
 pub mod snap_tiling;
+pub mod trusted;
 mod types;
 
 pub use a11y::*;
@@ -25,6 +26,7 @@ pub use quick_drawer::*;
 pub use shell_bar::*;
 pub use shell_state::*;
 pub use shell_theme::*;
+pub use trusted::*;
 pub use types::*;
 
 use alloc::string::String;
@@ -99,6 +101,7 @@ pub struct Desktop {
     sr_log: Vec<ScreenReaderEntry>,
     next_sr_seq: u64,
     pub(super) m92: ShellOverlayState,
+    pub(super) trusted_prompt: TrustedPromptState,
     super_tap_clean: bool,
     paired_resize_partners: Vec<WindowId>,
 }
@@ -159,6 +162,7 @@ impl Desktop {
             sr_log: Vec::new(),
             next_sr_seq: 1,
             m92: ShellOverlayState::default(),
+            trusted_prompt: TrustedPromptState::new(),
             super_tap_clean: false,
             paired_resize_partners: Vec::new(),
         }
@@ -1374,6 +1378,7 @@ impl Desktop {
         self.render_a11y_pill();
         self.render_magnifier_lens();
         self.render_file_drag_ghost();
+        self.render_trusted_prompt();
         self.finish_full_render_cursor();
 
         (&self.surface, &self.last_damage)
@@ -1390,6 +1395,9 @@ impl Desktop {
         authorized_rect: Rect,
         requested_rect: Rect,
     ) -> Result<CaptureResult, UiError> {
+        if self.has_trusted_prompt() {
+            return Err(UiError::Denied);
+        }
         let win_pos = self
             .windows
             .iter()

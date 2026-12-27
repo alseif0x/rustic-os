@@ -631,6 +631,9 @@ pub fn run(client_ep: u64, expected_pid: u64, packed_driver_eps: u64) -> u64 {
             pending_input_blit = true;
         }
         let now_tick = sdk_runtime::clock();
+        if service.sync_clock_ms(now_tick.saturating_mul(10)) {
+            pending_input_blit = true;
+        }
         if pending_input_blit
             && (discrete_input || now_tick.saturating_sub(last_blit_tick) >= VSYNC_PACING_TICKS)
         {
@@ -641,7 +644,7 @@ pub fn run(client_ep: u64, expected_pid: u64, packed_driver_eps: u64) -> u64 {
         if service.has_active_animations() {
             let dt_ms = (now_tick.saturating_sub(last_anim_tick) * 10).clamp(10, 100) as u32;
             last_anim_tick = now_tick;
-            if service.tick_animations(dt_ms) {
+            if service.tick_m92_animations(dt_ms) {
                 service.render_and_blit();
                 pending_input_blit = false;
                 last_blit_tick = now_tick;
@@ -705,6 +708,7 @@ pub fn run(client_ep: u64, expected_pid: u64, packed_driver_eps: u64) -> u64 {
                 break;
             }
             other => {
+                let _ = service.sync_clock_ms(sdk_runtime::clock().saturating_mul(10));
                 let vmo_slice = vmo_state.as_mut().and_then(AttachedVmo::slice_mut);
                 let reply = service.dispatch(other, vmo_slice);
                 if send_reply(&client, correlation, reply).is_err() {

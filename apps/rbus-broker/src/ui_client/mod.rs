@@ -2,8 +2,10 @@
 //! Abstract `compositor` backend trait and Ring-3 IPC + 128 KiB shared-VMO client for `rbus-broker`.
 
 pub mod ext;
+pub mod trusted;
 pub mod v5_wire;
 pub use ext::*;
+pub use trusted::*;
 pub use v5_wire::*;
 
 use alloc::string::String;
@@ -186,6 +188,8 @@ pub struct UiEvent {
     pub node_id: u32,
     pub action: String,
     pub arg: String,
+    pub origin: UiInputOrigin,
+    pub synthetic_admin: bool,
 }
 
 /// Bounded visual capture metrics returned by [`UiBackend::capture`].
@@ -261,6 +265,16 @@ pub trait UiBackend {
         action: &str,
         arg: &str,
     ) -> Result<u64, UiCallError>;
+    fn dispatch_action_with_admin(
+        &mut self,
+        window_id: u32,
+        node_id: u32,
+        action: &str,
+        arg: &str,
+        _is_admin: bool,
+    ) -> Result<u64, UiCallError> {
+        self.dispatch_action(window_id, node_id, action, arg)
+    }
     fn poll_event(
         &mut self,
         window_id: u32,
@@ -422,6 +436,30 @@ pub trait UiBackend {
     ) -> Result<UiShellState, UiCallError> {
         UiShellState::default().apply_control(sub_op, arg1, arg2)
     }
+    fn trusted_prompt_show(
+        &mut self,
+        _req: &UiTrustedPromptRequest,
+    ) -> Result<UiTrustedPromptShown, UiCallError> {
+        Err(UiCallError::new(
+            RBusError::Unsupported,
+            "trusted_prompt_unsupported",
+        ))
+    }
+    fn trusted_prompt_poll(&mut self) -> Result<UiTrustedPromptPoll, UiCallError> {
+        Err(UiCallError::new(
+            RBusError::Unsupported,
+            "trusted_prompt_unsupported",
+        ))
+    }
+    fn trusted_prompt_dismiss(
+        &mut self,
+        _prompt_id: u64,
+    ) -> Result<UiTrustedPromptDismissed, UiCallError> {
+        Err(UiCallError::new(
+            RBusError::Unsupported,
+            "trusted_prompt_unsupported",
+        ))
+    }
 }
 
 /// `compositor` 64-byte IPC wire opcodes (must stay in lockstep with `apps/compositor/src/wire.rs`).
@@ -460,6 +498,7 @@ pub const UI_STATUS_UNAUTHORIZED: u64 = 5;
 pub const UI_STATUS_OUT_OF_BOUNDS: u64 = 6;
 pub const UI_STATUS_FULL: u64 = 7;
 pub const UI_STATUS_UNSUPPORTED: u64 = 8;
+pub const UI_STATUS_DENIED: u64 = 9;
 
 const CMD_FILL_RECT: u8 = 1;
 const CMD_BORDER: u8 = 2;
@@ -490,6 +529,7 @@ pub const fn map_ui_status(status: u64) -> UiCallError {
         UI_STATUS_OUT_OF_BOUNDS => UiCallError::new(RBusError::Denied, "out_of_bounds"),
         UI_STATUS_FULL => UiCallError::new(RBusError::Full, "full"),
         UI_STATUS_UNSUPPORTED => UiCallError::new(RBusError::Unsupported, "unsupported"),
+        UI_STATUS_DENIED => UiCallError::new(RBusError::Denied, "trusted_prompt_active"),
         _ => UiCallError::new(RBusError::Io, "ui_error"),
     }
 }
