@@ -173,7 +173,7 @@ impl AutonomyMode {
 pub enum ConfirmationPolicy {
     /// No per-call confirmation required beyond live grant authorization.
     None = 0,
-    /// Caller must supply explicit confirmation for each matching operation.
+    /// A human must approve each matching operation; the caller cannot confirm it itself.
     Required = 1,
 }
 
@@ -401,6 +401,9 @@ impl AuthorityTable {
     ///
     /// A single live grant must cover the entire `scope` and the entire `required_actions`
     /// bitmask; two separate grants are never combined to manufacture permission.
+    ///
+    /// `confirmed` states that the enforcing broker holds a live human approval for this exact
+    /// call. It must never be taken from the request being authorized.
     pub fn authorize(
         &self,
         subject: SubjectId,

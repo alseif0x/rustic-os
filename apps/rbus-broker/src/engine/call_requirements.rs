@@ -1,0 +1,855 @@
+// SPDX-License-Identifier: Apache-2.0
+//! What a service call needs before it may run (`ADR-0002`).
+//!
+//! A call names its target in its own arguments, so the schema's `required_action` on one scope
+//! is not always enough: a rename also touches a destination, a sandbox reads its whole scope
+//! with broker rights, and a click may land in somebody else's window. This module lists every
+//! `(scope, actions)` pair a non-administrator must hold live, all confirmed by the same
+//! single-use ticket, and the label a human sees when approving that ticket.
+
+use super::ui_ops::{require_u32_arg, require_window_id_arg, ui_action_label};
+use super::*;
+use crate::branch::BranchState;
+use crate::open_file_ops::{is_launchable, open_path_arg};
+use crate::pty::pty_spawn_target;
+use crate::workflow::{MAX_PLAN_STEPS, PlanStep};
+use crate::workflow_ops::{is_reserved_snapshot_name, parse_request_plan_steps};
+use rustic_rbus::ActionMask;
+
+/// Longest escaped `ui.action` argument a ticket carries, so the approver sees all of it.
+const MAX_TICKET_ARG_BYTES: usize = 160;
+
+/// Arguments that decide what a `pkg.*` call installs, removes or trusts.
+const PKG_LABEL_ARGS: [&str; 8] = [
+    "path",
+    "name",
+    "pkg_name",
+    "snapshot",
+    "host",
+    "index_path",
+    "dest",
+    "pubkey_path",
+];
+
+/// Outcome of a permitted call, consumed by [`BrokerEngine::handle_call`].
+pub(super) struct CallAuthorization {
+    pub(super) grant_id: Option<GrantId>,
+    pub(super) consumed_approval_id: Option<u64>,
+    pub(super) idempotent_replay: Option<CallResponse>,
+    pub(super) resource_label: String,
+    pub(super) raw_path: String,
+}
+
+/// Every right a call needs plus the resource label used for its ticket and audit records.
+struct CallRequirements {
+    label: String,
+    needed: Vec<(ResourceScope, ActionMask)>,
+}
+
+impl CallRequirements {
+    /// The caller must hold `actions` over the workspace path `scope`.
+    fn also(mut self, scope: &str, actions: ActionMask) -> Self {
+        self.needed
+            .push((ResourceScope::Workspace(String::from(scope)), actions));
+        self
+    }
+
+    /// The caller must read everything the broker reads for it inside `scope`.
+    fn also_read(self, scope: &str) -> Self {
+        self.also(scope, ActionMask::READ)
+    }
+
+    fn labelled(mut self, label: String) -> Self {
+        self.label = label;
+        self
+    }
+}
+
+/// Label naming both ends of a rename or an archive operation; quoting keeps the two paths unambiguous.
+pub(super) fn rename_label(source: &str, dest: &str) -> String {
+    format!("{source:?} -> {dest:?}")
+}
+
+/// Workspace scope of a new mission or workflow (`scope` argument, default `/work`).
+pub(crate) fn sandbox_scope_arg(req: &CallRequest) -> Result<String, ExecFailure> {
+    let raw = optional_str_arg(req, "scope")?.unwrap_or("/work");
+    normalize_workspace_path(raw).map_err(ExecFailure::from_err)
+}
+
+impl<F: BrokerFs> BrokerEngine<F> {
+    /// Authorizes `req` for `caller`. Only a live approved ticket for this exact
+    /// call, arguments included, confirms a [`rustic_rbus::ConfirmationPolicy::Required`]
+    /// grant; it is consumed once every requirement holds. `Err` is the recorded refusal.
+    pub(super) fn authorize_call(
+        &mut self,
+        caller: CallerContext,
+        req: &CallRequest,
+        required_action: ActionMask,
+        call_hash: Option<[u8; 32]>,
+        tick: u64,
+    ) -> Result<CallAuthorization, CallResponse> {
+        let (scope, base_label, raw_path) = match resolve_scope(caller, req) {
+            Ok(resolved) => resolved,
+            Err(err) => {
+                let failure = ExecFailure::from_err(err);
+                return Err(self.refuse_call(caller, req, &req.resource, failure, tick));
+            }
+        };
+        if caller.is_admin {
+            let idempotent_replay = req
+                .idempotency_key
+                .zip(call_hash)
+                .and_then(|(key, hash)| self.lookup_idempotency(caller.subject, key, hash));
+            return Ok(CallAuthorization {
+                grant_id: None,
+                consumed_approval_id: None,
+                idempotent_replay,
+                resource_label: base_label,
+                raw_path,
+            });
+        }
+
+        let subject = caller.subject;
+        let base = CallRequirements {
+            label: base_label.clone(),
+            needed: vec![(scope.clone(), required_action)],
+        };
+        let CallRequirements { label, needed } =
+            match self.call_requirements(caller, req, &raw_path, base, tick) {
+                Ok(requirements) => requirements,
+                Err(failure) => {
+                    // Only a caller holding the base right learns why its target is refused.
+                    let failure = self
+                        .authority
+                        .authorize(subject, &scope, required_action, tick, true)
+                        .map_or_else(ExecFailure::from_err, |_| failure);
+                    let label = match (req.service.as_str(), window_target_label(req)) {
+                        ("ui", Ok(target)) => target,
+                        _ => base_label,
+                    };
+                    return Err(self.refuse_call(caller, req, &label, failure, tick));
+                }
+            };
+
+        let mut grant_id = None;
+        let mut asking = Vec::new();
+        for (scope, actions) in &needed {
+            let allowed_by = |confirmed| {
+                self.authority
+                    .authorize(subject, scope, *actions, tick, confirmed)
+            };
+            let granted = match allowed_by(false) {
+                Err(RBusError::ConfirmationRequired) => {
+                    allowed_by(true).inspect(|id| asking.push(*id))
+                }
+                other => other,
+            };
+            match granted {
+                Ok(id) => grant_id = grant_id.or(Some(id)),
+                Err(err) => {
+                    let failure = ExecFailure::from_err(err);
+                    return Err(self.refuse_call(caller, req, &label, failure, tick));
+                }
+            }
+        }
+        // Check idempotent replay AFTER verifying live grants but BEFORE consuming any
+        // approved single-use ticket (or queueing a duplicate pending ticket on retry).
+        if let Some((key, hash)) = req.idempotency_key.zip(call_hash)
+            && let Some(cached) = self.lookup_idempotency(subject, key, hash)
+        {
+            return Ok(CallAuthorization {
+                grant_id,
+                consumed_approval_id: None,
+                idempotent_replay: Some(cached),
+                resource_label: label,
+                raw_path,
+            });
+        }
+        let ticket = self.find_approved_ticket(subject, req, &label, &asking, tick);
+        if ticket.is_none() && !asking.is_empty() {
+            return Err(self.request_confirmation(caller, req, &label, asking, tick));
+        }
+        let consumed_approval_id = ticket.map(|idx| {
+            self.approvals[idx].finish(ApprovalState::Consumed);
+            self.approvals[idx].id
+        });
+        Ok(CallAuthorization {
+            grant_id,
+            consumed_approval_id,
+            idempotent_replay: None,
+            resource_label: label,
+            raw_path,
+        })
+    }
+
+    fn refuse_call(
+        &mut self,
+        caller: CallerContext,
+        req: &CallRequest,
+        label: &str,
+        failure: ExecFailure,
+        tick: u64,
+    ) -> CallResponse {
+        let audit_seq = self.record_audit(
+            tick,
+            caller.subject,
+            None,
+            &req.service,
+            &req.action,
+            label,
+            AuditOutcome::from_error(failure.error),
+            failure.detail,
+        );
+        CallResponse {
+            status: Err(failure.error),
+            new_version: failure.new_version,
+            payload: failure.payload,
+            audit_seq,
+        }
+    }
+
+    /// Queues (or finds) the pending ticket for this call and reports its id.
+    fn request_confirmation(
+        &mut self,
+        caller: CallerContext,
+        req: &CallRequest,
+        label: &str,
+        asking: Vec<GrantId>,
+        tick: u64,
+    ) -> CallResponse {
+        let queued = self.enqueue_pending_approval(caller.subject, req, label, asking, tick);
+        let approval_id = match queued {
+            Ok(id) => id,
+            Err(failure) => return self.refuse_call(caller, req, label, failure, tick),
+        };
+        let audit_seq = self.record_audit(
+            tick,
+            caller.subject,
+            None,
+            &req.service,
+            &req.action,
+            label,
+            AuditOutcome::from_error(RBusError::ConfirmationRequired),
+            &format!("approval_id={approval_id}"),
+        );
+        CallResponse {
+            status: Err(RBusError::ConfirmationRequired),
+            new_version: None,
+            payload: Value::Map(vec![
+                (String::from("approval_id"), Value::U64(approval_id)),
+                (String::from("state"), Value::Str(String::from("pending"))),
+            ]),
+            audit_seq,
+        }
+    }
+
+    /// Extends `base` with the rights implied by the target a non-administrator names.
+    /// Targets that do not exist add nothing; their handler reports the error.
+    fn call_requirements(
+        &mut self,
+        caller: CallerContext,
+        req: &CallRequest,
+        raw_path: &str,
+        base: CallRequirements,
+        tick: u64,
+    ) -> Result<CallRequirements, ExecFailure> {
+        match (req.service.as_str(), req.action.as_str()) {
+            ("vfs", "write") => {
+                let Some(content) = content_label(req) else {
+                    return Ok(base);
+                };
+                let label = format!("{:?} ({content})", base.label);
+                Ok(base.labelled(label))
+            }
+            ("vfs", "rename") => {
+                let source = normalize_workspace_path(raw_path).map_err(ExecFailure::from_err)?;
+                let dest = path_arg(req, "dest")?;
+                Ok(base
+                    .labelled(rename_label(&source, &dest))
+                    .also(&dest, ActionMask::CREATE | ActionMask::WRITE))
+            }
+            ("vfs", "tar_create") => {
+                let archive = normalize_workspace_path(raw_path).map_err(ExecFailure::from_err)?;
+                let source = path_arg(req, "source")?;
+                Ok(base
+                    .labelled(rename_label(&source, &archive))
+                    .also_read(&source))
+            }
+            ("vfs", "tar_extract") => {
+                let dest = normalize_workspace_path(raw_path).map_err(ExecFailure::from_err)?;
+                let archive = path_arg(req, "archive")?;
+                Ok(base
+                    .labelled(rename_label(&archive, &dest))
+                    .also_read(&archive))
+            }
+            ("snap", "create" | "rollback" | "delete") => {
+                let name = require_str_arg(req, "name")?;
+                let label = format!("snap:{} {name:?} on {:?}", req.action, base.label);
+                Ok(base.labelled(label))
+            }
+            ("pkg", action) => {
+                let mut reqs = base.labelled(pkg_label(req));
+                if matches!(action, "repo_list" | "check_update") {
+                    let pkg_scope = ResourceScope::Service(String::from("pkg"));
+                    let net_scope = ResourceScope::Service(String::from("net"));
+                    if self
+                        .authority
+                        .authorize(caller.subject, &pkg_scope, ActionMask::ADMIN, tick, false)
+                        .is_ok()
+                    {
+                        reqs.needed.push((pkg_scope, ActionMask::ADMIN));
+                    } else if self
+                        .authority
+                        .authorize(caller.subject, &net_scope, ActionMask::READ, tick, false)
+                        .is_ok()
+                    {
+                        reqs.needed.push((net_scope, ActionMask::READ));
+                    } else if self
+                        .authority
+                        .authorize(caller.subject, &pkg_scope, ActionMask::ADMIN, tick, true)
+                        .is_ok()
+                    {
+                        reqs.needed.push((pkg_scope, ActionMask::ADMIN));
+                    } else {
+                        reqs.needed.push((net_scope, ActionMask::READ));
+                    }
+                }
+                if let Some(raw_pk) = optional_str_arg(req, "pubkey_path")? {
+                    let pk_path =
+                        normalize_workspace_path(raw_pk).map_err(ExecFailure::from_err)?;
+                    if pk_path != DEFAULT_PKG_PUBKEY_PATH {
+                        reqs.needed.push((
+                            ResourceScope::Service(String::from("pkg")),
+                            ActionMask::ADMIN,
+                        ));
+                        reqs = reqs.also_read(&pk_path);
+                    }
+                }
+                Ok(reqs)
+            }
+            ("sys", "launch_app") => {
+                let app = require_str_arg(req, "app")?.trim();
+                Ok(base.labelled(format!("sys:launch:{app:?}")))
+            }
+            ("pty", "spawn") => {
+                let (program, path) = pty_spawn_target(req)?;
+                Ok(base.labelled(format!("pty:spawn:{program} {path:?}")).also(
+                    &path,
+                    ActionMask::READ | ActionMask::WRITE | ActionMask::CREATE,
+                ))
+            }
+            ("ui", "screenshot") => {
+                let dest = self.screenshot_path(req)?;
+                Ok(base
+                    .labelled(format!("ui:screenshot -> {dest:?}"))
+                    .also(&dest, ActionMask::WRITE))
+            }
+            ("sys", "open_file") => {
+                let path = open_path_arg(req)?;
+                let mut reqs = base.labelled(format!("sys:open:{path}")).also_read(&path);
+                if is_launchable(&path) {
+                    reqs.needed.push((
+                        ResourceScope::Service(String::from("sys")),
+                        ActionMask::EXEC,
+                    ));
+                }
+                Ok(reqs)
+            }
+            ("ui", "action" | "activate" | "resize" | "focus_next") => {
+                self.window_requirements(caller, req, base)
+            }
+            ("ui", "tree") => {
+                let window_id = require_window_id_arg(req)?;
+                let ui = self.ui.as_deref_mut().ok_or_else(|| {
+                    ExecFailure::with_detail(RBusError::Unsupported, "ui_unavailable")
+                })?;
+                let owner_pid = ui
+                    .list_windows()
+                    .map_err(ExecFailure::from_ui)?
+                    .into_iter()
+                    .find(|window| window.id == window_id)
+                    .map(|window| window.owner_pid)
+                    .ok_or_else(|| ExecFailure::from_err(RBusError::NotFound))?;
+                if self.admin_pids.contains(&owner_pid) {
+                    return Err(denied("admin_window"));
+                }
+                Ok(base.labelled(format!("ui:window:{window_id}/tree")))
+            }
+            ("ui", "capture") => {
+                let window_id = require_window_id_arg(req)?;
+                let ui = self.ui.as_deref_mut().ok_or_else(|| {
+                    ExecFailure::with_detail(RBusError::Unsupported, "ui_unavailable")
+                })?;
+                let owner_pid = ui
+                    .list_windows()
+                    .map_err(ExecFailure::from_ui)?
+                    .into_iter()
+                    .find(|window| window.id == window_id)
+                    .map(|window| window.owner_pid)
+                    .ok_or_else(|| ExecFailure::from_err(RBusError::NotFound))?;
+                if self.admin_pids.contains(&owner_pid) {
+                    return Err(denied("admin_window"));
+                }
+                if owner_pid != caller.subject.pid {
+                    return Err(ExecFailure {
+                        error: RBusError::Denied,
+                        detail: "capture_unauthorized",
+                        new_version: None,
+                        payload: Value::Str(String::from("capture_unauthorized")),
+                    });
+                }
+                Ok(base.labelled(format!("ui:window:{window_id}/capture")))
+            }
+            ("ui", "keymap") => {
+                let mut reqs = base;
+                if arg_is_present(req, "layout") {
+                    reqs.needed.push((
+                        ResourceScope::Service(String::from("ui")),
+                        ActionMask::ADMIN,
+                    ));
+                }
+                Ok(reqs)
+            }
+            ("ui", "theme") => {
+                let mut reqs = base;
+                if arg_is_present(req, "mode") {
+                    reqs.needed.push((
+                        ResourceScope::Service(String::from("ui")),
+                        ActionMask::ADMIN,
+                    ));
+                }
+                Ok(reqs)
+            }
+            ("ui", "monitors") => {
+                let mut reqs = base;
+                if ["secondary", "width", "height", "scale_pct"]
+                    .iter()
+                    .any(|key| arg_is_present(req, key))
+                {
+                    reqs.needed.push((
+                        ResourceScope::Service(String::from("ui")),
+                        ActionMask::ADMIN,
+                    ));
+                }
+                Ok(reqs)
+            }
+            // The desktop shell itself: the approval counter, do-not-disturb, what covers the
+            // screen, global focus announcements, and where every window goes, those of
+            // administrators included.
+            ("ui", "set_telemetry" | "shell_overlay" | "tiling" | "a11y_log") => {
+                Err(denied("admin_required"))
+            }
+            ("mission", "create") => {
+                let scope = sandbox_scope_arg(req)?;
+                Ok(base
+                    .labelled(format!("mission:create@{scope}"))
+                    .also_read(&scope))
+            }
+            ("mission", "step" | "diff") => self.mission_requirements(caller, req, base),
+            ("branch", "create") | ("workflow", "add_rule") => Ok(base.also_read(raw_path)),
+            ("branch", "read" | "write" | "delete") => {
+                self.branch_requirements(caller, require_str_arg(req, "branch")?, base)
+            }
+            ("branch", "diff" | "discard") => {
+                let name = require_str_arg(req, "branch")?;
+                let label = format!("branch/{name}");
+                self.branch_requirements(caller, name, base.labelled(label))
+            }
+            ("workflow", "define") => {
+                let name = require_str_arg(req, "name")?;
+                let scope = sandbox_scope_arg(req)?;
+                if let Some(def) = self.workflows.get_def(name)
+                    && def.owner != caller.subject
+                {
+                    return Err(denied("workflow_owner_mismatch"));
+                }
+                let steps = parse_request_plan_steps(req, MAX_PLAN_STEPS)?;
+                let reqs = base
+                    .labelled(format!("workflow/{name}@{scope}"))
+                    .also_read(&scope);
+                plan_snap_requirements(&steps, reqs)
+            }
+            ("workflow", "run") => {
+                let name = require_str_arg(req, "name")?;
+                let Some(def) = self.workflows.get_def(name) else {
+                    return Ok(base);
+                };
+                // What administrators define is there for everybody, each with their own rights
+                // over its scope. From another client it could be a trap with a familiar name.
+                if def.owner != caller.subject && !self.admin_pids.contains(&def.owner.pid) {
+                    return Err(denied("workflow_owner_mismatch"));
+                }
+                let reqs = base
+                    .labelled(format!("workflow/{name}@{}", def.scope))
+                    .also_read(&def.scope);
+                plan_snap_requirements(&def.steps, reqs)
+            }
+            ("workflow", "run_plan") => {
+                let name = require_str_arg(req, "branch")?;
+                let max_steps = match req.arg("max_steps") {
+                    None | Some(Value::Null) => MAX_PLAN_STEPS,
+                    Some(Value::U64(n)) => usize::try_from(*n).unwrap_or(MAX_PLAN_STEPS),
+                    _ => {
+                        return Err(ExecFailure::simple(RBusError::Invalid, "invalid_max_steps"));
+                    }
+                };
+                let steps = parse_request_plan_steps(req, max_steps)?;
+                let reqs = plan_snap_requirements(&steps, base.also_read(raw_path))?;
+                match self.branches.get(name) {
+                    Some(branch) if matches!(branch.state, BranchState::Open) => {
+                        self.branch_requirements(caller, name, reqs)
+                    }
+                    _ => Ok(reqs),
+                }
+            }
+            _ => Ok(base),
+        }
+    }
+
+    fn branch_requirements(
+        &self,
+        caller: CallerContext,
+        name: &str,
+        base: CallRequirements,
+    ) -> Result<CallRequirements, ExecFailure> {
+        match self.branches.get(name) {
+            None => Ok(base),
+            Some(branch) if branch.owner != caller.subject => Err(denied("branch_owner_mismatch")),
+            Some(branch) => Ok(base.also_read(&branch.scope_prefix)),
+        }
+    }
+
+    /// `mission.step` names a mission by id; `mission.diff` also accepts a branch name.
+    fn mission_requirements(
+        &self,
+        caller: CallerContext,
+        req: &CallRequest,
+        base: CallRequirements,
+    ) -> Result<CallRequirements, ExecFailure> {
+        let id = req.arg("mission_id").and_then(Value::as_u64).unwrap_or(0);
+        let by_branch = if id == 0 && req.action == "diff" {
+            optional_str_arg(req, "branch")?
+        } else {
+            None
+        };
+        let mission = match by_branch {
+            Some(name) => self.missions.find_by_branch(name),
+            None => self.missions.get(id),
+        };
+        match (mission, by_branch) {
+            (Some(mission), _) => {
+                if mission.subject != caller.subject {
+                    return Err(denied("mission_subject_mismatch"));
+                }
+                let mut label = format!("mission/{}@{}", mission.id, mission.scope);
+                if req.action == "step" {
+                    let op = require_str_arg(req, "op")?;
+                    label.push_str(&format!(" {op} {:?}", path_arg(req, "path")?));
+                }
+                let reqs = base.labelled(label).also_read(&mission.scope);
+                // A closed mission's branch name can be reused by somebody else.
+                self.branch_requirements(caller, &mission.branch_name, reqs)
+            }
+            (None, Some(name)) => {
+                let label = format!("branch/{name}");
+                self.branch_requirements(caller, name, base.labelled(label))
+            }
+            (None, None) => Ok(base),
+        }
+    }
+
+    /// Own windows keep the schema's right. Windows of administrator clients are never
+    /// reachable; any other window needs `EXEC` instead, under a label naming the exact effect.
+    fn window_requirements(
+        &mut self,
+        caller: CallerContext,
+        req: &CallRequest,
+        base: CallRequirements,
+    ) -> Result<CallRequirements, ExecFailure> {
+        let window_id = require_window_id_arg(req)?;
+        let ui = self
+            .ui
+            .as_deref_mut()
+            .ok_or_else(|| ExecFailure::with_detail(RBusError::Unsupported, "ui_unavailable"))?;
+        let owner_pid = ui
+            .list_windows()
+            .map_err(ExecFailure::from_ui)?
+            .into_iter()
+            .find(|window| window.id == window_id)
+            .map(|window| window.owner_pid)
+            .ok_or_else(|| ExecFailure::from_err(RBusError::NotFound))?;
+        if owner_pid == caller.subject.pid {
+            return Ok(base);
+        }
+        if self.admin_pids.contains(&owner_pid) {
+            return Err(denied("admin_window"));
+        }
+        let mut label = window_target_label(req)?;
+        if req.action == "action"
+            && let Some(text) = optional_text_arg(req, "arg")?
+        {
+            let shown = format!("({text:?})");
+            if shown.len() > MAX_TICKET_ARG_BYTES {
+                return Err(ExecFailure::with_detail(
+                    RBusError::TooLarge,
+                    "action_arg_too_long_to_approve",
+                ));
+            }
+            label.push_str(&shown);
+        }
+        Ok(CallRequirements {
+            label,
+            needed: vec![(ResourceScope::Service(String::from("ui")), ActionMask::EXEC)],
+        })
+    }
+}
+
+/// Names the window, node and effect of a `ui.*` call that targets one window.
+fn window_target_label(req: &CallRequest) -> Result<String, ExecFailure> {
+    let window_id = require_window_id_arg(req)?;
+    match req.action.as_str() {
+        "action" => {
+            let node_id = require_u32_arg(req, "node_id")?;
+            let action = require_str_arg(req, "action")?;
+            if !action
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+            {
+                return Err(ExecFailure::with_detail(
+                    RBusError::Invalid,
+                    "invalid_action",
+                ));
+            }
+            Ok(ui_action_label(window_id, node_id, action))
+        }
+        "resize" => Ok(format!(
+            "ui:window:{window_id}/resize:{}x{}",
+            require_u32_arg(req, "w")?,
+            require_u32_arg(req, "h")?
+        )),
+        other => Ok(format!("ui:window:{window_id}/{other}")),
+    }
+}
+
+fn plan_snap_requirements(
+    steps: &[PlanStep],
+    mut base: CallRequirements,
+) -> Result<CallRequirements, ExecFailure> {
+    let mut needs_root_snap = false;
+    for step in steps {
+        if let PlanStep::SnapCreate { name } = step {
+            if is_reserved_snapshot_name(name) {
+                return Err(denied("reserved_snapshot_name"));
+            }
+            needs_root_snap = true;
+        }
+    }
+    if needs_root_snap {
+        base = base.also("/", ActionMask::SNAPSHOT);
+    }
+    Ok(base)
+}
+
+fn path_arg(req: &CallRequest, key: &str) -> Result<String, ExecFailure> {
+    normalize_workspace_path(require_str_arg(req, key)?).map_err(ExecFailure::from_err)
+}
+
+/// Names the package, its source and the trust anchor a `pkg.*` call chooses.
+fn pkg_label(req: &CallRequest) -> String {
+    let mut label = format!("pkg:{}", req.action);
+    for key in PKG_LABEL_ARGS {
+        if let Some(Value::Str(text)) = req.arg(key) {
+            label.push_str(&format!(" {key}={text:?}"));
+        }
+    }
+    label
+}
+
+/// Tells two writes to the same file apart. The content itself may be long or a secret.
+fn content_label(req: &CallRequest) -> Option<String> {
+    let content = match req.arg("content")? {
+        Value::Str(text) => text.as_bytes(),
+        Value::Bytes(bytes) => bytes.as_slice(),
+        _ => return None,
+    };
+    let append = req.arg("append").and_then(Value::as_bool).unwrap_or(false);
+    let how = if append { "append " } else { "" };
+    let mut label = format!("{how}{} bytes, sha256 ", content.len());
+    for byte in &rustic_crypto::sha256(content)[..8] {
+        label.push_str(&format!("{byte:02x}"));
+    }
+    Some(label)
+}
+
+fn arg_is_present(req: &CallRequest, key: &str) -> bool {
+    req.arg(key).is_some_and(|v| !matches!(v, Value::Null))
+}
+
+fn denied(detail: &'static str) -> ExecFailure {
+    ExecFailure::with_detail(RBusError::Denied, detail)
+}
+
+/// Optional free text: absent, null and empty all mean "no argument".
+fn optional_text_arg<'a>(req: &'a CallRequest, key: &str) -> Result<Option<&'a str>, ExecFailure> {
+    match req.arg(key) {
+        Some(Value::Str(s)) if s.is_empty() => Ok(None),
+        _ => optional_str_arg(req, key),
+    }
+}
+
+/// Scope, label and path of a call on a workspace path. The label shows the path that will be
+/// used; one that is not valid stays as it came, for the record of its refusal.
+fn workspace_target(raw: String) -> (ResourceScope, String, String) {
+    let label = normalize_workspace_path(&raw).unwrap_or_else(|_| raw.clone());
+    (ResourceScope::Workspace(raw.clone()), label, raw)
+}
+
+fn resolve_scope(
+    caller: CallerContext,
+    req: &CallRequest,
+) -> Result<(ResourceScope, String, String), RBusError> {
+    match req.service.as_str() {
+        "vfs" => {
+            if matches!(
+                req.action.as_str(),
+                "vault_unlock" | "vault_lock" | "vault_status"
+            ) {
+                return Ok((
+                    ResourceScope::Workspace(String::from("/vault")),
+                    String::from("/vault"),
+                    String::from("/vault"),
+                ));
+            }
+            let raw = extract_path(req, false, caller.is_admin)?;
+            Ok(workspace_target(raw))
+        }
+        "snap" => {
+            let raw = extract_path(req, true, caller.is_admin)?;
+            Ok(workspace_target(raw))
+        }
+        "audit" => Ok((
+            ResourceScope::Service(String::from("audit")),
+            String::from("audit"),
+            String::new(),
+        )),
+        "net" => match req.action.as_str() {
+            "tcp_listen" | "tcp_unlisten" | "tcp_accept" | "tcp_io" | "tcp_close" => Ok((
+                ResourceScope::Service(String::from("net_listen")),
+                String::from("service:net_listen"),
+                String::new(),
+            )),
+            _ => Ok((
+                ResourceScope::Service(String::from("net")),
+                String::from("service:net"),
+                String::new(),
+            )),
+        },
+        "audio" => match req.action.as_str() {
+            "capture_info" | "capture_start" | "capture_read" | "capture_stop" => Ok((
+                ResourceScope::Service(String::from("audio_capture")),
+                String::from("service:audio_capture"),
+                String::new(),
+            )),
+            _ => Ok((
+                ResourceScope::Service(String::from("audio")),
+                String::from("service:audio"),
+                String::new(),
+            )),
+        },
+        "branch" => match req.action.as_str() {
+            "merge" => Ok((
+                ResourceScope::Service(String::from("branch")),
+                String::from("service:branch"),
+                String::new(),
+            )),
+            "read" | "write" | "delete" => {
+                let raw = extract_path(req, false, caller.is_admin)?;
+                Ok(workspace_target(raw))
+            }
+            "create" => {
+                let scope = match req.arg("scope") {
+                    Some(Value::Str(s)) if !s.is_empty() => String::from(s.as_str()),
+                    _ if !req.resource.is_empty() && req.resource.starts_with('/') => {
+                        req.resource.clone()
+                    }
+                    _ => String::from("/work"),
+                };
+                Ok(workspace_target(scope))
+            }
+            _ => {
+                let scope = if !req.resource.is_empty() && req.resource.starts_with('/') {
+                    req.resource.clone()
+                } else {
+                    String::from("/work")
+                };
+                Ok(workspace_target(scope))
+            }
+        },
+        "index" => {
+            let scope = match req.arg("path") {
+                Some(Value::Str(s)) if !s.is_empty() => String::from(s.as_str()),
+                _ if !req.resource.is_empty() && req.resource.starts_with('/') => {
+                    req.resource.clone()
+                }
+                _ => String::from("/work"),
+            };
+            Ok(workspace_target(scope))
+        }
+        "workflow" => match req.action.as_str() {
+            "add_rule" => {
+                let raw = extract_path(req, false, caller.is_admin)?;
+                Ok(workspace_target(raw))
+            }
+            _ => {
+                let scope = match req.arg("path") {
+                    Some(Value::Str(s)) if !s.is_empty() => String::from(s.as_str()),
+                    _ if !req.resource.is_empty() && req.resource.starts_with('/') => {
+                        req.resource.clone()
+                    }
+                    _ => String::from("/work"),
+                };
+                Ok(workspace_target(scope))
+            }
+        },
+        svc @ ("pkg" | "ui" | "pty" | "js" | "mission" | "approval" | "llm" | "ai" | "keyring"
+        | "session" | "sys" | "ssh") => Ok((
+            ResourceScope::Service(String::from(svc)),
+            format!("service:{svc}"),
+            String::new(),
+        )),
+        _ => Err(RBusError::NotFound),
+    }
+}
+
+fn extract_path(
+    req: &CallRequest,
+    default_root: bool,
+    is_admin: bool,
+) -> Result<String, RBusError> {
+    let path_arg = match req.arg("path") {
+        None | Some(Value::Null) => None,
+        Some(Value::Str(s)) => Some(s.as_str()),
+        _ => return Err(RBusError::Invalid),
+    };
+    if let Some(p) = path_arg {
+        if !req.resource.is_empty() && req.resource != p {
+            return Err(if is_admin {
+                RBusError::Invalid
+            } else {
+                RBusError::Denied
+            });
+        }
+        if p.is_empty() {
+            return Err(RBusError::Invalid);
+        }
+        return Ok(String::from(p));
+    }
+    if !req.resource.is_empty() {
+        return Ok(req.resource.clone());
+    }
+    if default_root {
+        Ok(String::from("/"))
+    } else {
+        Err(RBusError::Invalid)
+    }
+}

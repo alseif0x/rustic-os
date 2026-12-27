@@ -16,6 +16,15 @@ use rustic_sdk::rbus::{CallRequest, RBusError, Value};
 use crate::app::AssistantBus;
 use crate::client::ToolCall;
 
+/// A call the broker queued for human approval, kept to be sent again once approved.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PendingApproval {
+    pub id: u64,
+    pub req: CallRequest,
+    /// What the call does, as shown to the user.
+    pub effect: String,
+}
+
 /// Structured result of executing one OS semantic tool step.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ToolExecutionOutcome {
@@ -27,6 +36,8 @@ pub struct ToolExecutionOutcome {
     pub status: String,
     /// `true` if the tool call succeeded.
     pub ok: bool,
+    /// Set when the call waits for a human decision in Agent Guard.
+    pub approval: Option<PendingApproval>,
 }
 
 /// Active CoW Mission Sandbox tracked by the Copilot session.
@@ -144,6 +155,7 @@ pub fn execute_os_tool(
                         observation: format!("vfs.list({path}): [{joined}]"),
                         status: format!("Listed {path} ({} entries)", entries.len()),
                         ok: true,
+                        approval: None,
                     }
                 }
                 _ => err_out("vfs.list", path),
@@ -170,6 +182,7 @@ pub fn execute_os_tool(
                         observation: format!("vfs.read({path}) ({}B): {preview}", text.len()),
                         status: format!("Read {path} ({} bytes)", text.len()),
                         ok: true,
+                        approval: None,
                     }
                 }
                 _ => err_out("vfs.read", path),
@@ -184,6 +197,7 @@ pub fn execute_os_tool(
                         observation: format!("error: mission.create failed ({reason})"),
                         status: format!("Mission create blocked: {reason}"),
                         ok: false,
+                        approval: None,
                     };
                 }
             };
@@ -222,6 +236,7 @@ pub fn execute_os_tool(
                         ),
                         status: format!("Staged {path} in mission #{mid} ({used}/{max})"),
                         ok: true,
+                        approval: None,
                     }
                 }
                 Ok(resp) => {
@@ -262,6 +277,7 @@ pub fn execute_os_tool(
                         observation: format!("mission.step delete ok on {path}"),
                         status: format!("Staged delete {path} in mission #{mid}"),
                         ok: true,
+                        approval: None,
                     }
                 }
                 _ => err_out("mission.step", path),
@@ -288,6 +304,7 @@ pub fn execute_os_tool(
                         observation: format!("ui.windows({}): {joined}", wins.len()),
                         status: format!("Inspected {} open semantic windows", wins.len()),
                         ok: true,
+                        approval: None,
                     }
                 }
                 _ => err_out("ui.windows", "unavailable"),
@@ -331,6 +348,7 @@ pub fn execute_os_tool(
                         ),
                         status: format!("Inspected win={window_id} ({} nodes)", nodes.len()),
                         ok: true,
+                        approval: None,
                     }
                 }
                 _ => err_out("ui.tree", "failed"),
@@ -357,8 +375,33 @@ pub fn execute_os_tool(
                     observation: format!("ui.action ok: win={window_id} node={node_id} {action}"),
                     status: format!("Triggered {action} on win={window_id}#{node_id}"),
                     ok: true,
+                    approval: None,
                 },
-                _ => err_out("ui.action", action),
+                // Another application's window: a person must approve this exact action.
+                Ok(resp) if resp.status == Err(RBusError::ConfirmationRequired) => {
+                    let id = resp
+                        .payload
+                        .get("approval_id")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0);
+                    let effect = format!("ui.action {action} on win={window_id}#{node_id}");
+                    ToolExecutionOutcome {
+                        trace_line: format!("Approval #{id} required for {effect}"),
+                        observation: format!("{effect} is waiting for approval #{id}"),
+                        status: format!("Waiting approval #{id} in Agent Guard"),
+                        ok: false,
+                        approval: Some(PendingApproval { id, req, effect }),
+                    }
+                }
+                Ok(resp) => {
+                    let reason = resp
+                        .payload
+                        .get("error")
+                        .and_then(Value::as_str)
+                        .unwrap_or_else(|| resp.status.err().map_or("failed", RBusError::as_str));
+                    err_out("ui.action", reason)
+                }
+                Err(e) => err_out("ui.action", e.as_str()),
             }
         }
         ToolCall::SysPowerInfo => {
@@ -397,6 +440,7 @@ pub fn execute_os_tool(
                         observation: format!("sys.power_info: {obs}"),
                         status: format!("Power: {obs}"),
                         ok: true,
+                        approval: None,
                     }
                 }
                 _ => err_out("sys.power_info", "unavailable"),
@@ -423,6 +467,7 @@ pub fn execute_os_tool(
                         observation: format!("sys.telemetry: {obs}"),
                         status: format!("Telemetry: {obs}"),
                         ok: true,
+                        approval: None,
                     }
                 }
                 _ => err_out("sys.telemetry", "unavailable"),
@@ -447,6 +492,7 @@ pub fn execute_os_tool(
                         observation: format!("pkg.list({}): [{}]", pkgs.len(), names.join(", ")),
                         status: format!("App Store: {} packages installed", pkgs.len()),
                         ok: true,
+                        approval: None,
                     }
                 }
                 _ => err_out("pkg.list", "unavailable"),
@@ -466,6 +512,7 @@ pub fn execute_os_tool(
                         observation: format!("pkg.slots: active_slot={active}"),
                         status: format!("Active A/B slot: {active}"),
                         ok: true,
+                        approval: None,
                     }
                 }
                 _ => err_out("pkg.slots", "unavailable"),
@@ -484,6 +531,7 @@ pub fn execute_os_tool(
                     observation: format!("sys.open_file ok: queued {path} in Editor IDE"),
                     status: format!("Opened {path} in Editor"),
                     ok: true,
+                    approval: None,
                 },
                 _ => err_out("sys.open_file", path),
             }
@@ -507,6 +555,7 @@ pub fn execute_os_tool(
                         observation: format!("snap.diff({from}): {count} entries"),
                         status: format!("Diff {from}: {count} changes"),
                         ok: true,
+                        approval: None,
                     }
                 }
                 _ => err_out("snap.diff", from),
@@ -542,6 +591,7 @@ pub fn execute_os_tool(
                         ),
                         status: format!("Search '{query}': {} hits", hits.len()),
                         ok: true,
+                        approval: None,
                     }
                 }
                 _ => err_out("index.search", query),
@@ -580,6 +630,7 @@ pub fn execute_os_tool(
                     observation: format!("branch.write ok: {branch} -> {path}"),
                     status: format!("Staged in branch {branch}"),
                     ok: true,
+                    approval: None,
                 },
                 _ => err_out("branch.write", branch),
             }
@@ -622,6 +673,7 @@ pub fn execute_os_tool(
                         ),
                         status: format!("Workflow {name} staged in mission #{mid}"),
                         ok: true,
+                        approval: None,
                     }
                 }
                 _ => err_out("workflow.run", name),
@@ -632,6 +684,7 @@ pub fn execute_os_tool(
             observation: String::from("vfs.write pending human confirmation"),
             status: format!("Awaiting approval for {path}"),
             ok: true,
+            approval: None,
         },
     }
 }
@@ -642,5 +695,6 @@ fn err_out(tool: &str, detail: &str) -> ToolExecutionOutcome {
         observation: format!("error: {tool} failed ({detail})"),
         status: format!("{tool} failed: {detail}"),
         ok: false,
+        approval: None,
     }
 }

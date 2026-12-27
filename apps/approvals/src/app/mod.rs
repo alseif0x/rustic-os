@@ -37,6 +37,8 @@ pub(super) const NODE_TAB_FIREWALL: u64 = 4;
 pub(super) const NODE_TAB_MISSIONS: u64 = 5;
 pub(super) const NODE_DIFF_PREV_FILE: u64 = 6;
 pub(super) const NODE_DIFF_NEXT_FILE: u64 = 7;
+pub(super) const NODE_APPROVAL_PREV: u64 = 8;
+pub(super) const NODE_APPROVAL_NEXT: u64 = 9;
 pub(super) const NODE_DIFF_LABEL: u64 = 50;
 pub(super) const NODE_STATUS_LABEL: u64 = 51;
 pub(super) const NODE_DIFF_VIEW_LABEL: u64 = 52;
@@ -55,6 +57,7 @@ pub(super) const NODE_MISSION_MERGE_BASE: u64 = 1050;
 pub(super) const NODE_MISSION_ROLLBACK_BASE: u64 = 1100;
 pub(super) const NODE_DIFF_MERGE_ACTIVE: u64 = 1150;
 pub(super) const NODE_DIFF_ROLLBACK_ACTIVE: u64 = 1151;
+pub(super) const NODE_TICKET_LABEL_BASE: u64 = 1200;
 
 pub(super) const MAX_VISIBLE_ROWS: usize = 3;
 pub(super) const MAX_VISIBLE_BRANCHES: usize = 3;
@@ -310,6 +313,10 @@ fn handle_click(state: &mut GuardState, node_id: u64, bus: &mut impl GuardBus) {
         state.step_diff_file(-1);
     } else if node_id == NODE_DIFF_NEXT_FILE {
         state.step_diff_file(1);
+    } else if node_id == NODE_APPROVAL_PREV {
+        state.step_approval_offset(-1);
+    } else if node_id == NODE_APPROVAL_NEXT {
+        state.step_approval_offset(1);
     } else if node_id == NODE_DIFF_MERGE_ACTIVE {
         if let Some(mid) = state
             .active_diff
@@ -366,12 +373,12 @@ fn handle_click(state: &mut GuardState, node_id: u64, bus: &mut impl GuardBus) {
             state.revoke_pid(pid, bus);
         }
     } else if (NODE_APPROVE_BASE..NODE_APPROVE_BASE + MAX_VISIBLE_ROWS as u64).contains(&node_id) {
-        let idx = (node_id - NODE_APPROVE_BASE) as usize;
+        let idx = state.approval_offset + (node_id - NODE_APPROVE_BASE) as usize;
         if let Some(id) = state.items.get(idx).map(|i| i.id) {
             state.decide(id, true, bus);
         }
     } else if (NODE_DENY_BASE..NODE_DENY_BASE + MAX_VISIBLE_ROWS as u64).contains(&node_id) {
-        let idx = (node_id - NODE_DENY_BASE) as usize;
+        let idx = state.approval_offset + (node_id - NODE_DENY_BASE) as usize;
         if let Some(id) = state.items.get(idx).map(|i| i.id) {
             state.decide(id, false, bus);
         }

@@ -19,14 +19,16 @@ use rustic_rbus::{
 use rustic_sdk::vfs::{FileKind, VfsError};
 
 use crate::app_firewall::AppEgressMode;
-use crate::branch::{BranchState, StagedOp, path_within_scope};
+use crate::branch::{
+    BranchState, MISSION_BRANCH_PREFIX, SandboxBranch, StagedOp, path_within_scope,
+};
 use crate::engine::{
     BOOT_GEN, BrokerEngine, BrokerFs, CallerContext, ExecFailure, ExecSuccess, map_vfs_error,
-    optional_str_arg, require_str_arg,
+    optional_str_arg, require_str_arg, sandbox_scope_arg,
 };
 use crate::mission::{
     CreateMissionParams, DEFAULT_MISSION_STEPS, MAX_MISSION_STEPS, MissionEgressPolicy,
-    MissionState, compute_side_by_side_diff, sanitize_mission_title,
+    MissionRecord, MissionState, compute_side_by_side_diff, sanitize_mission_title,
 };
 
 fn p(name: &str, kind: ParamType, required: bool, description: &str) -> ParamDesc {
@@ -178,7 +180,33 @@ fn ensure_parent_dirs<F: BrokerFs>(fs: &mut F, norm_path: &str) {
     }
 }
 
+/// Refuses a caller-chosen branch name that could pass for the branch of a mission.
+pub(crate) fn refuse_mission_name(branch: &str) -> Result<(), ExecFailure> {
+    if branch.starts_with(MISSION_BRANCH_PREFIX) {
+        return Err(ExecFailure::with_detail(
+            RBusError::Denied,
+            "reserved_branch_name",
+        ));
+    }
+    Ok(())
+}
+
 impl<F: BrokerFs> BrokerEngine<F> {
+    /// The branch of `mission`, provided it really is the one created for it.
+    fn mission_branch(&self, mission: &MissionRecord) -> Result<&SandboxBranch, ExecFailure> {
+        let branch = self
+            .branches
+            .get(&mission.branch_name)
+            .ok_or_else(|| ExecFailure::from_err(RBusError::NotFound))?;
+        if branch.owner != mission.subject || branch.scope_prefix != mission.scope {
+            return Err(ExecFailure::with_detail(
+                RBusError::Conflict,
+                "mission_branch_mismatch",
+            ));
+        }
+        Ok(branch)
+    }
+
     pub(crate) fn exec_mission_create(
         &mut self,
         caller: CallerContext,
@@ -205,10 +233,7 @@ impl<F: BrokerFs> BrokerEngine<F> {
         }
         let target_subject = SubjectId::new(BOOT_GEN, target_pid);
 
-        let raw_scope = optional_str_arg(req, "scope")?
-            .filter(|s| !s.is_empty())
-            .unwrap_or("/work");
-        let scope = normalize_workspace_path(raw_scope).map_err(ExecFailure::from_err)?;
+        let scope = sandbox_scope_arg(req)?;
         if scope == "/vault" || scope.starts_with("/vault/") {
             return Err(ExecFailure::with_detail(
                 RBusError::Denied,
@@ -280,6 +305,7 @@ impl<F: BrokerFs> BrokerEngine<F> {
         if let Err(err) = self.branches.create(
             &branch_name,
             target_subject,
+            self.max_open_branches(target_subject),
             &scope,
             base_snapshot.clone(),
             tick,
@@ -341,6 +367,11 @@ impl<F: BrokerFs> BrokerEngine<F> {
             }
         }
 
+        let prev_fw = if apply_fw {
+            self.app_firewall.pid_policy(target_pid)
+        } else {
+            None
+        };
         let egress_applied = if apply_fw {
             let fw_mode = match &egress_policy {
                 MissionEgressPolicy::Deny => AppEgressMode::Deny,
@@ -377,13 +408,18 @@ impl<F: BrokerFs> BrokerEngine<F> {
             expires_tick,
         }) {
             let _ = self.branches.discard(&branch_name, caller.subject, true);
+            let _ = self.fs.snap_delete("/", &base_snapshot);
             for gid in grant_ids {
-                let _ = self.authority.revoke_grant(gid, tick);
+                let _ = self.revoke_grant(gid, tick);
+            }
+            if egress_applied {
+                self.app_firewall.restore_pid_policy(target_pid, prev_fw);
             }
             return Err(ExecFailure::from_err(err));
         }
 
         self.workflows.push_event(
+            target_subject,
             "mission_create",
             &display_branch,
             &scope,
@@ -412,10 +448,13 @@ impl<F: BrokerFs> BrokerEngine<F> {
         Ok((None, payload, format!("mission/{id}")))
     }
 
-    pub(crate) fn exec_mission_list(&mut self) -> Result<ExecSuccess, ExecFailure> {
+    pub(crate) fn exec_mission_list(
+        &mut self,
+        caller: CallerContext,
+    ) -> Result<ExecSuccess, ExecFailure> {
         let mut staged_paths = Vec::new();
         for m in self.missions.all() {
-            if let Some(br) = self.branches.get(&m.branch_name) {
+            if let Ok(br) = self.mission_branch(m) {
                 for p in br.staged.keys() {
                     staged_paths.push(p.clone());
                 }
@@ -426,8 +465,9 @@ impl<F: BrokerFs> BrokerEngine<F> {
         }
 
         let mut items = Vec::with_capacity(self.missions.all().len());
-        for m in self.missions.all() {
-            let (changes, conflicts) = if let Some(br) = self.branches.get(&m.branch_name) {
+        let visible = |m: &&MissionRecord| caller.is_admin || m.subject == caller.subject;
+        for m in self.missions.all().iter().filter(visible) {
+            let (changes, conflicts) = if let Ok(br) = self.mission_branch(m) {
                 let chg = br.staged.len() as u64;
                 let conf = br
                     .staged
@@ -528,7 +568,7 @@ impl<F: BrokerFs> BrokerEngine<F> {
                     "path_outside_mission_scope",
                 ));
             }
-            let branch_name = mission.branch_name.clone();
+            let branch_name = self.mission_branch(mission)?.name.clone();
             let (source, bytes) = match self
                 .branches
                 .read_overlay(&branch_name, caller.subject, true, &norm)
@@ -564,7 +604,7 @@ impl<F: BrokerFs> BrokerEngine<F> {
                 .missions
                 .check_step_budget(mission_id, caller.subject, caller.is_admin, tick)
                 .map_err(|(err, detail)| ExecFailure::with_detail(err, detail))?;
-            (m.branch_name.clone(), m.scope.clone())
+            (self.mission_branch(m)?.name.clone(), m.scope.clone())
         };
         if !path_within_scope(&norm, &scope) {
             return Err(ExecFailure::with_detail(
@@ -643,7 +683,7 @@ impl<F: BrokerFs> BrokerEngine<F> {
                 })?;
                 (
                     m.id,
-                    m.branch_name.clone(),
+                    self.mission_branch(m)?.name.clone(),
                     m.display_branch.clone(),
                     m.title.clone(),
                     String::from(m.state.as_str()),
@@ -654,7 +694,7 @@ impl<F: BrokerFs> BrokerEngine<F> {
                 if let Some(m) = self.missions.find_by_branch(br_name) {
                     (
                         m.id,
-                        m.branch_name.clone(),
+                        self.mission_branch(m)?.name.clone(),
                         m.display_branch.clone(),
                         m.title.clone(),
                         String::from(m.state.as_str()),
@@ -790,7 +830,7 @@ impl<F: BrokerFs> BrokerEngine<F> {
                 ));
             }
             (
-                m.branch_name.clone(),
+                self.mission_branch(m)?.name.clone(),
                 m.display_branch.clone(),
                 m.scope.clone(),
                 m.grant_ids.clone(),
@@ -887,7 +927,7 @@ impl<F: BrokerFs> BrokerEngine<F> {
         // 5. Atomically revoke all ephemeral mission grants and lock down subject egress.
         let mut revoked_grants = 0u64;
         for gid in grant_ids {
-            if self.authority.revoke_grant(gid, tick).is_ok() {
+            if self.revoke_grant(gid, tick).is_ok() {
                 revoked_grants += 1;
             }
         }
@@ -904,6 +944,7 @@ impl<F: BrokerFs> BrokerEngine<F> {
         }
 
         self.workflows.push_event(
+            SubjectId::new(BOOT_GEN, subject_pid),
             "mission_merge",
             &display_branch,
             &scope,
@@ -955,9 +996,15 @@ impl<F: BrokerFs> BrokerEngine<F> {
             )
         };
 
+        let own_branch = self
+            .missions
+            .get(mission_id)
+            .is_some_and(|m| self.mission_branch(m).is_ok());
         let (mode, restored_snapshot) = match state {
             MissionState::Open => {
-                let _ = self.branches.discard(&branch_name, caller.subject, true);
+                if own_branch {
+                    let _ = self.branches.discard(&branch_name, caller.subject, true);
+                }
                 ("discarded_open", String::new())
             }
             MissionState::Merged { merge_snapshot } => {
@@ -978,7 +1025,7 @@ impl<F: BrokerFs> BrokerEngine<F> {
 
         let mut revoked_grants = 0u64;
         for gid in grant_ids {
-            if self.authority.revoke_grant(gid, tick).is_ok() {
+            if self.revoke_grant(gid, tick).is_ok() {
                 revoked_grants += 1;
             }
         }
@@ -992,6 +1039,7 @@ impl<F: BrokerFs> BrokerEngine<F> {
         }
 
         self.workflows.push_event(
+            SubjectId::new(BOOT_GEN, subject_pid),
             "mission_rollback",
             &display_branch,
             &scope,

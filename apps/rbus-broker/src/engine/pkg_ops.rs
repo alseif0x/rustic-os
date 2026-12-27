@@ -26,23 +26,7 @@ impl<F: BrokerFs> BrokerEngine<F> {
         let raw_pkg_path = require_str_arg(req, "path")?;
         let pkg_path = normalize_workspace_path(raw_pkg_path)
             .map_err(|err| ExecFailure::with_detail(err, "invalid_path"))?;
-        let pubkey_raw = optional_str_arg(req, "pubkey_path")?.unwrap_or(DEFAULT_PKG_PUBKEY_PATH);
-        let pubkey_path = normalize_workspace_path(pubkey_raw)
-            .map_err(|err| ExecFailure::with_detail(err, "invalid_path"))?;
-
-        let pubkey_bytes = self.fs.read_file(&pubkey_path).map_err(|err| {
-            ExecFailure::with_detail(map_vfs_error(err), "missing_trusted_pubkey")
-        })?;
-        if pubkey_bytes.is_empty() || !pubkey_bytes.len().is_multiple_of(32) {
-            return Err(ExecFailure::with_detail(
-                RBusError::Invalid,
-                "invalid_trusted_pubkey",
-            ));
-        }
-        let mut trusted_pubkeys = Vec::with_capacity(pubkey_bytes.len() / 32);
-        for chunk in pubkey_bytes.as_chunks::<32>().0 {
-            trusted_pubkeys.push(*chunk);
-        }
+        let trusted_pubkeys = self.load_pkg_trusted_pubkeys(req)?;
 
         let pkg_bytes = self
             .fs
@@ -158,12 +142,14 @@ impl<F: BrokerFs> BrokerEngine<F> {
 
     pub(super) fn fetch_signed_repo_index(
         &mut self,
+        caller: CallerContext,
         host: &str,
         port: u16,
         path: &str,
         ip: Option<TargetIp>,
         trusted: &[[u8; 32]],
     ) -> Result<RepoIndex, ExecFailure> {
+        self.check_app_egress(caller, "https", host, port)?;
         let net = self
             .net
             .as_deref_mut()
@@ -181,6 +167,7 @@ impl<F: BrokerFs> BrokerEngine<F> {
 
     pub(super) fn exec_pkg_repo_list(
         &mut self,
+        caller: CallerContext,
         req: &CallRequest,
     ) -> Result<ExecSuccess, ExecFailure> {
         let host = require_str_arg(req, "host")?;
@@ -194,7 +181,7 @@ impl<F: BrokerFs> BrokerEngine<F> {
             None => None,
         };
         let trusted = self.load_pkg_trusted_pubkeys(req)?;
-        let index = self.fetch_signed_repo_index(host, port, path, ip, &trusted)?;
+        let index = self.fetch_signed_repo_index(caller, host, port, path, ip, &trusted)?;
         let entries: Vec<Value> = index
             .entries
             .iter()
@@ -214,7 +201,11 @@ impl<F: BrokerFs> BrokerEngine<F> {
         Ok((None, payload, format!("https://{host}:{port}{path}")))
     }
 
-    pub(super) fn exec_pkg_fetch(&mut self, req: &CallRequest) -> Result<ExecSuccess, ExecFailure> {
+    pub(super) fn exec_pkg_fetch(
+        &mut self,
+        caller: CallerContext,
+        req: &CallRequest,
+    ) -> Result<ExecSuccess, ExecFailure> {
         let host = require_str_arg(req, "host")?;
         let port = require_port_arg(req, "port")?;
         let index_path = require_str_arg(req, "index_path")?;
@@ -232,12 +223,13 @@ impl<F: BrokerFs> BrokerEngine<F> {
             .map_err(|err| ExecFailure::with_detail(err, "invalid_path"))?;
 
         let trusted = self.load_pkg_trusted_pubkeys(req)?;
-        let index = self.fetch_signed_repo_index(host, port, index_path, ip, &trusted)?;
+        let index = self.fetch_signed_repo_index(caller, host, port, index_path, ip, &trusted)?;
         let entry = index
             .find(pkg_name)
             .cloned()
             .ok_or_else(|| ExecFailure::with_detail(RBusError::NotFound, "pkg_not_in_repo"))?;
 
+        self.check_app_egress(caller, "https", host, port)?;
         let net = self
             .net
             .as_deref_mut()

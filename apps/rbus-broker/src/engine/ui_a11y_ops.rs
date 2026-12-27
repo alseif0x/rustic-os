@@ -46,7 +46,7 @@ pub(super) fn ui_a11y_action_descs() -> Vec<ActionDesc> {
         act(
             "a11y_config",
             "Configure WCAG high-contrast mode, screen-reader announcements, magnifier (100..=200%), and focus ring",
-            M::WRITE,
+            M::ADMIN,
             &[
                 (
                     "high_contrast",
@@ -77,7 +77,7 @@ pub(super) fn ui_a11y_action_descs() -> Vec<ActionDesc> {
         act(
             "a11y_log",
             "Read recent screen-reader focus announcements from the compositor ring buffer",
-            M::READ,
+            M::ADMIN,
             &[(
                 "limit",
                 U64,
@@ -133,7 +133,7 @@ pub(super) fn ui_a11y_action_descs() -> Vec<ActionDesc> {
         act(
             "set_scale",
             "Query or set active desktop HiDPI UI scaling percentage (100, 150, or 200)",
-            M::WRITE,
+            M::ADMIN,
             &[(
                 "scale_pct",
                 U64,

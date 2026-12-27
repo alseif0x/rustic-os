@@ -407,8 +407,8 @@ pub fn encode_jsonrpc_error(id: &McpId, code: i64, message: &str) -> String {
 /// Translates an MCP `tools/call` invocation (`<service>.<action>` + JSON object arguments)
 /// into a typed `RBus` [`CallRequest`].
 ///
-/// Extracts envelope fields `resource` (falling back to `path`), `expected_version`,
-/// `idempotency_key`, and `confirmed`, while forwarding all service arguments cleanly.
+/// Extracts envelope fields `resource` (falling back to `path`), `expected_version` and
+/// `idempotency_key`, drops `confirmed`, and forwards all service arguments cleanly.
 pub fn mcp_tool_call_to_rbus(name: &str, arguments: &JsonValue) -> Result<CallRequest, RBusError> {
     let (service, action) = name.split_once('.').ok_or(RBusError::Invalid)?;
     if service.is_empty()
@@ -426,7 +426,6 @@ pub fn mcp_tool_call_to_rbus(name: &str, arguments: &JsonValue) -> Result<CallRe
     let mut fallback_path: Option<String> = None;
     let mut expected_version: Option<u64> = None;
     let mut idempotency_key: Option<u64> = None;
-    let mut confirmed = false;
     let mut args = Vec::new();
 
     for (key, val) in entries {
@@ -447,11 +446,8 @@ pub fn mcp_tool_call_to_rbus(name: &str, arguments: &JsonValue) -> Result<CallRe
                     idempotency_key = Some(val.as_u64().ok_or(RBusError::Invalid)?);
                 }
             },
-            "confirmed" => match val {
-                JsonValue::Null => confirmed = false,
-                JsonValue::Bool(b) => confirmed = *b,
-                _ => return Err(RBusError::Invalid),
-            },
+            // A model cannot confirm its own call; only an approved ticket does.
+            "confirmed" => {}
             "path" => {
                 let path = val.as_str().ok_or(RBusError::Invalid)?;
                 fallback_path = Some(String::from(path));
@@ -472,7 +468,7 @@ pub fn mcp_tool_call_to_rbus(name: &str, arguments: &JsonValue) -> Result<CallRe
         args,
         expected_version,
         idempotency_key,
-        confirmed,
+        confirmed: false,
     })
 }
 

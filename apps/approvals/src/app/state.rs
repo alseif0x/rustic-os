@@ -74,6 +74,7 @@ pub(super) struct GuardState {
     pub(super) client_h: u32,
     pub(super) tab: GuardTab,
     pub(super) items: Vec<ApprovalItem>,
+    pub(super) approval_offset: usize,
     pub(super) branches: Vec<BranchItem>,
     pub(super) missions: Vec<MissionItem>,
     pub(super) active_diff: Option<ActiveDiffView>,
@@ -96,6 +97,7 @@ impl GuardState {
             client_h,
             tab: GuardTab::Approvals,
             items: Vec::new(),
+            approval_offset: 0,
             branches: Vec::new(),
             missions: Vec::new(),
             active_diff: None,
@@ -204,8 +206,25 @@ impl GuardState {
                 }
             }
         }
+        // Always prioritize pending tickets (oldest first) ahead of closed/decided history
+        // (newest first) so completed tickets can never hide new approval requests.
+        parsed.sort_by(|a, b| {
+            let a_pending = a.state == "pending";
+            let b_pending = b.state == "pending";
+            match (a_pending, b_pending) {
+                (true, false) => core::cmp::Ordering::Less,
+                (false, true) => core::cmp::Ordering::Greater,
+                (true, true) => a.id.cmp(&b.id),
+                (false, false) => b.id.cmp(&a.id),
+            }
+        });
         let pending_count = parsed.iter().filter(|i| i.state == "pending").count();
         self.items = parsed;
+        if self.items.is_empty() {
+            self.approval_offset = 0;
+        } else if self.approval_offset >= self.items.len() {
+            self.approval_offset = self.items.len() - 1;
+        }
         self.refresh_branches(bus);
         self.refresh_missions(bus);
         self.refresh_snapshots(bus);
@@ -397,6 +416,16 @@ impl GuardState {
                 self.status_line = format!("Failed to rollback mission #{mission_id}");
             }
         }
+    }
+
+    pub(super) fn step_approval_offset(&mut self, delta: isize) {
+        if self.items.is_empty() {
+            self.approval_offset = 0;
+            return;
+        }
+        let max_off = self.items.len().saturating_sub(1) as isize;
+        let next = (self.approval_offset as isize + delta).clamp(0, max_off);
+        self.approval_offset = next as usize;
     }
 
     pub(super) fn step_diff_file(&mut self, delta: isize) {
@@ -852,6 +881,7 @@ impl GuardState {
         match bus.call(&req) {
             Ok(resp) if resp.status.is_ok() => {
                 self.decisions += 1;
+                self.approval_offset = 0;
                 self.refresh(bus);
                 self.status_line = format!(
                     "Ticket #{id} {}",

@@ -3,6 +3,7 @@
 //! networking, desktop compositor, and shell; serves control requests;
 //! and tears down in clean reverse dependency order.
 
+mod child_binding;
 mod desktop;
 mod disk_probe;
 mod driver_vm;

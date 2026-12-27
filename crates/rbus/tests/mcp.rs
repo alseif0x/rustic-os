@@ -284,6 +284,13 @@ fn mcp_full_session_flow_and_error_outcomes() {
             .and_then(JsonValue::as_str),
         Some("integer")
     );
+    assert!(
+        write_schema
+            .get("properties")
+            .and_then(|p| p.get("confirmed"))
+            .is_none(),
+        "self-confirmation must not be advertised"
+    );
     let required = write_schema
         .get("required")
         .and_then(JsonValue::as_array)
@@ -307,7 +314,9 @@ fn mcp_full_session_flow_and_error_outcomes() {
     assert_eq!(call_req.resource, "/work/a/note.txt");
     assert_eq!(call_req.expected_version, Some(7));
     assert_eq!(call_req.idempotency_key, Some(99));
-    assert!(call_req.confirmed);
+    // A model cannot confirm its own call: the envelope key is dropped at the edge.
+    assert!(!call_req.confirmed);
+    assert_eq!(call_req.arg("confirmed"), None);
     assert_eq!(
         call_req.arg("content"),
         Some(&Value::Str(String::from("hello")))
@@ -477,16 +486,6 @@ fn mcp_invalid_requests_and_translation_errors() {
         mcp_tool_call_to_rbus(
             "vfs.write",
             &JsonValue::Object(vec![(String::from("expected_version"), JsonValue::Int(-1))]),
-        ),
-        Err(RBusError::Invalid)
-    );
-    assert_eq!(
-        mcp_tool_call_to_rbus(
-            "vfs.write",
-            &JsonValue::Object(vec![(
-                String::from("confirmed"),
-                JsonValue::Str(String::from("yes")),
-            )]),
         ),
         Err(RBusError::Invalid)
     );

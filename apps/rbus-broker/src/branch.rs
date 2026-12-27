@@ -15,6 +15,10 @@ use rustic_rbus::{RBusError, SubjectId, normalize_workspace_path};
 
 /// Maximum concurrently tracked sandbox branches in the broker.
 pub const MAX_BRANCHES: usize = 16;
+/// Maximum open branches of one subject, those of its missions included.
+pub const MAX_OPEN_BRANCHES_PER_SUBJECT: usize = 4;
+/// Names starting like this belong to missions and are never chosen by a caller.
+pub const MISSION_BRANCH_PREFIX: &str = "mission-";
 /// Maximum staged file operations inside a single branch.
 pub const MAX_BRANCH_WRITES: usize = 64;
 /// Maximum UTF-8 byte length of a branch name.
@@ -140,23 +144,30 @@ impl BranchManager {
         seq
     }
 
-    /// Creates a new `Open` sandbox branch bound to `base_snapshot`.
+    /// Creates a new `Open` sandbox branch bound to `base_snapshot`. An `owner` with
+    /// `max_open` of them already gets none.
     pub fn create(
         &mut self,
         name: &str,
         owner: SubjectId,
+        max_open: usize,
         scope_prefix: &str,
         base_snapshot: String,
         tick: u64,
     ) -> Result<&SandboxBranch, RBusError> {
         validate_branch_name(name)?;
         let scope = normalize_workspace_path(scope_prefix).map_err(|_| RBusError::Invalid)?;
-        if self
-            .branches
-            .iter()
-            .any(|b| b.name == name && matches!(b.state, BranchState::Open))
+        if scope == "/vault" || scope.starts_with("/vault/") {
+            return Err(RBusError::Denied);
+        }
+        if let Some(existing) = self.branches.iter().find(|b| b.name == name)
+            && (matches!(existing.state, BranchState::Open) || existing.owner != owner)
         {
             return Err(RBusError::Conflict);
+        }
+        let open = |b: &&SandboxBranch| b.owner == owner && matches!(b.state, BranchState::Open);
+        if self.branches.iter().filter(open).count() >= max_open {
+            return Err(RBusError::Full);
         }
         // Evict the oldest closed (merged/discarded) branch if at capacity.
         if self.branches.len() >= MAX_BRANCHES {
@@ -386,6 +397,21 @@ impl BranchManager {
         Ok(())
     }
 
+    /// Discards the open branches of `owner` that have nothing staged and returns their names.
+    pub fn discard_empty_of(&mut self, owner: SubjectId) -> Vec<String> {
+        let mut discarded = Vec::new();
+        for branch in &mut self.branches {
+            if branch.owner == owner
+                && matches!(branch.state, BranchState::Open)
+                && branch.staged.is_empty()
+            {
+                branch.state = BranchState::Discarded;
+                discarded.push(branch.name.clone());
+            }
+        }
+        discarded
+    }
+
     /// Discards an open branch without ever touching the live workspace.
     pub fn discard(
         &mut self,
@@ -409,6 +435,12 @@ impl BranchManager {
         branch.state = BranchState::Discarded;
         Ok(dropped)
     }
+
+    #[cfg(test)]
+    pub(crate) fn drop_closed(&mut self, name: &str) {
+        self.branches
+            .retain(|b| b.name != name || matches!(b.state, BranchState::Open));
+    }
 }
 
 #[cfg(test)]
@@ -421,7 +453,8 @@ mod tests {
     #[test]
     fn branch_lifecycle_staging_conflict_and_discard() {
         let mut mgr = BranchManager::new();
-        mgr.create("ai-draft", AGENT_A, "/work", String::from("br-base-1"), 100)
+        let base = String::from("br-base-1");
+        mgr.create("ai-draft", AGENT_A, MAX_BRANCHES, "/work", base, 100)
             .unwrap();
 
         // Owner can stage within /work; other non-admin agents and out-of-scope paths are denied.
