@@ -155,13 +155,16 @@ mod tests;
 
 use actions::{
     add_net_rule, apply_static_net, bt_disconnect, bt_pair, bt_scan, clear_net_rules, create_user,
-    delete_selected_user, eject_usb, handle_hardware_click, lock_vault, logout_session,
-    play_test_tone, renew_dhcp_net, set_display_mode, set_keymap, set_net_profile,
-    set_shell_accent, set_shell_controls, set_shell_layout, set_shell_topbar, set_shell_wallpaper,
-    set_theme, set_timezone, set_volume, sync_ntp_clock, toggle_ssh, unlock_vault, update_password,
-    wifi_connect, wifi_disconnect, wifi_restart, wifi_scan,
+    delete_selected_user, eject_usb, handle_browser_click, handle_hardware_click, lock_vault,
+    logout_session, play_test_tone, refresh_apps_status, renew_dhcp_net, set_display_mode,
+    set_keymap, set_net_profile, set_shell_accent, set_shell_controls, set_shell_layout,
+    set_shell_topbar, set_shell_wallpaper, set_theme, set_timezone, set_volume, sync_ntp_clock,
+    toggle_ssh, unlock_vault, update_password, wifi_connect, wifi_disconnect, wifi_restart,
+    wifi_scan,
 };
-pub use scene::build_scene;
+pub use scene::{
+    NODE_BTN_BROWSER_AUTO, NODE_BTN_BROWSER_FIREFOX, NODE_BTN_BROWSER_LITE, build_scene,
+};
 pub use scene_hardware::*;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -304,6 +307,9 @@ pub struct SettingsState {
     pub bt_devices: Vec<BtDeviceRow>,
     pub bt_selected_addr: String,
     pub hardware: HardwareDomainState,
+    pub default_browser: String,
+    pub effective_browser: String,
+    pub firefox_available: bool,
     pub focused_input: u64,
     pub status_line: String,
 }
@@ -402,6 +408,9 @@ impl Default for SettingsState {
             bt_devices: Vec::new(),
             bt_selected_addr: String::new(),
             hardware: HardwareDomainState::default(),
+            default_browser: String::from("auto"),
+            effective_browser: String::from("browser-tab"),
+            firefox_available: false,
             focused_input: NODE_VAULT_INPUT,
             status_line: String::from("Ready"),
         }
@@ -511,6 +520,7 @@ pub fn refresh_state(bus: &mut impl SettingsBus, state: &mut SettingsState) {
     refresh_network(bus, state);
     refresh_wifi(bus, state);
     refresh_hardware(bus, state);
+    refresh_apps_status(bus, state);
 }
 
 pub fn refresh_wifi(bus: &mut impl SettingsBus, state: &mut SettingsState) {
@@ -1178,6 +1188,7 @@ pub fn execute(bus: &mut impl SettingsBus, cfg: &SettingsConfig) -> Result<(), &
                 }
                 (NODE_TAB_GENERAL, "click") => {
                     state.active_tab = SettingsTab::General;
+                    refresh_apps_status(bus, &mut state);
                 }
                 (NODE_TAB_USERS, "click") => {
                     state.active_tab = SettingsTab::Users;
@@ -1198,6 +1209,7 @@ pub fn execute(bus: &mut impl SettingsBus, cfg: &SettingsConfig) -> Result<(), &
                     state.active_tab = SettingsTab::Hardware;
                     refresh_hardware(bus, &mut state);
                 }
+                (id, "click") if handle_browser_click(id, bus, &mut state) => {}
                 (id, "click") if handle_hardware_click(id, bus, &mut state) => {}
                 (NODE_BTN_WIFI_SCAN, "click") => wifi_scan(bus, &mut state),
                 (NODE_BTN_WIFI_DISCONNECT, "click") => wifi_disconnect(bus, &mut state),

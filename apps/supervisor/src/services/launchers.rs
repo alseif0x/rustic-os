@@ -247,86 +247,6 @@ pub(super) fn bind_app_firewall_role(rbus: &mut RBusStack, pid: u64, role: &str)
     let _ = rbus.client.call(&req);
 }
 
-pub(super) fn launch_browser_app(
-    me: u64,
-    vfs: &mut VfsStack,
-    rbus: &mut RBusStack,
-    jobs: &mut Vec<TrackedJob>,
-    pending_rbus: &[PendingRBusChild],
-) {
-    let url = vfs
-        .client
-        .read_to_vec("/etc/browser/home.txt")
-        .ok()
-        .and_then(|raw| String::from_utf8(raw).ok())
-        .and_then(|text| {
-            text.lines()
-                .map(str::trim)
-                .find(|line| !line.is_empty())
-                .map(String::from)
-        })
-        .unwrap_or_else(|| String::from("about:home"));
-    let ip_part = if url.contains(".rustic.test") || url.contains("10.0.2.2") {
-        " ip=10.0.2.2"
-    } else {
-        ""
-    };
-    let args = format!(
-        "mode=interactive max_events=0 timeout_ticks=0 win_x=650 win_y=40 win_w=584 win_h=680{ip_part} url={url}"
-    );
-    let (_, active_home, _) = query_active_session(rbus);
-    let user_home = if active_home.starts_with("/home/") {
-        active_home
-    } else {
-        String::from("/home/rustic")
-    };
-    let _ = vfs.client.mkdir("/home");
-    let _ = vfs.client.mkdir(&user_home);
-    let grants = [
-        (
-            ResourceScope::Service(String::from("net")),
-            ActionMask::READ | ActionMask::WRITE,
-            ConfirmationPolicy::None,
-        ),
-        (
-            ResourceScope::Service(String::from("ui")),
-            ActionMask::READ | ActionMask::WRITE | ActionMask::CREATE | ActionMask::DELETE,
-            ConfirmationPolicy::None,
-        ),
-        (
-            ResourceScope::Service(String::from("js")),
-            ActionMask::READ | ActionMask::WRITE,
-            ConfirmationPolicy::None,
-        ),
-        (
-            ResourceScope::Service(String::from("session")),
-            ActionMask::READ,
-            ConfirmationPolicy::None,
-        ),
-        (
-            ResourceScope::Workspace(user_home),
-            ActionMask::READ | ActionMask::WRITE | ActionMask::CREATE,
-            ConfirmationPolicy::None,
-        ),
-    ];
-    if let Some(pid) = spawn_launcher_elf(
-        me,
-        vfs,
-        rbus,
-        jobs,
-        pending_rbus,
-        LauncherSpec {
-            elf_path: "/bin/browser-tab.elf",
-            args: &args,
-            grants: &grants,
-            admin_rbus: false,
-            expires_tick: None,
-        },
-    ) {
-        bind_app_firewall_role(rbus, pid, "browser");
-    }
-}
-
 #[allow(clippy::too_many_arguments)]
 pub(super) fn notes_node(
     id: u64,
@@ -720,6 +640,11 @@ pub(super) fn launch_settings_app(
     } else {
         ActionMask::READ
     };
+    let apps_mask = if is_admin {
+        ActionMask::READ | ActionMask::WRITE | ActionMask::ADMIN
+    } else {
+        ActionMask::READ
+    };
     let sys_mask = if is_admin {
         ActionMask::READ | ActionMask::ADMIN
     } else {
@@ -765,6 +690,11 @@ pub(super) fn launch_settings_app(
         (
             ResourceScope::Service(String::from("ssh")),
             ssh_mask,
+            ConfirmationPolicy::None,
+        ),
+        (
+            ResourceScope::Service(String::from("apps")),
+            apps_mask,
             ConfirmationPolicy::None,
         ),
     ];
@@ -1266,6 +1196,11 @@ pub(super) fn launch_spotlight_app(
             LAUNCH_SURFACE_SYS,
             ConfirmationPolicy::None,
         ),
+        (
+            ResourceScope::Service(String::from("apps")),
+            ActionMask::READ | ActionMask::WRITE,
+            ConfirmationPolicy::None,
+        ),
     ];
     if is_admin {
         grants.push((
@@ -1420,7 +1355,12 @@ pub(super) fn dispatch_desktop_app_launch(
             }
         }
         "ai" => super::assistant_launch::launch_assistant_app(me, vfs, rbus, jobs, pending_rbus),
-        "browser" => launch_browser_app(me, vfs, rbus, jobs, pending_rbus),
+        "browser" | "firefox" => {
+            app_domain::launch_default_browser_app(me, vfs, rbus, jobs, pending_rbus, false, None)
+        }
+        "browser-fallback" => {
+            app_domain::launch_default_browser_app(me, vfs, rbus, jobs, pending_rbus, true, None)
+        }
         "settings" => launch_settings_app(me, vfs, rbus, jobs, pending_rbus),
         "sysmon" => launch_sysmon_app(me, vfs, rbus, jobs, pending_rbus, desktop_session),
         "hwdiag" => launch_hwdiag_app(me, vfs, rbus, jobs, pending_rbus),

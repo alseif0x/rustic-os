@@ -30,7 +30,7 @@ fn result_icon(item: &SearchResult) -> u16 {
     match &item.target {
         ResultTarget::App(id) => match id.as_str() {
             "terminal" => icon::TERMINAL,
-            "browser" => icon::BROWSER,
+            "browser" | "browser-fallback" => icon::BROWSER,
             "files" => icon::FILES,
             "editor" => icon::EDITOR,
             "sysmon" => icon::SYSMON,
@@ -44,6 +44,20 @@ fn result_icon(item: &SearchResult) -> u16 {
             "demo3d" => icon::BOLT,
             _ => icon::HEX_LOGO,
         },
+        ResultTarget::LinuxApp(id) => {
+            if id.contains("term") {
+                icon::TERMINAL
+            } else if id.contains("code") || id.contains("ide") {
+                icon::CODE
+            } else if id.contains("browser") || id.contains("chrom") {
+                icon::BROWSER
+            } else if id.contains("edit") || id.contains("vim") {
+                icon::EDITOR
+            } else {
+                icon::PACKAGE
+            }
+        }
+        ResultTarget::OpenUrl(_) => icon::BROWSER,
         ResultTarget::File(path) => {
             if item.badge == "PKG" {
                 icon::PACKAGE
@@ -66,12 +80,15 @@ fn result_shortcut_or_badge(item: &SearchResult) -> (&'static str, BadgeTone) {
         ResultTarget::App(id) => match id.as_str() {
             "terminal" => ("Ctrl+Alt+T", BadgeTone::Neutral),
             "browser" => ("Super+B", BadgeTone::Neutral),
+            "browser-fallback" => ("LITE", BadgeTone::Neutral),
             "files" => ("Super+E", BadgeTone::Neutral),
             "settings" => ("Super+I", BadgeTone::Neutral),
             "store" => ("Super+S", BadgeTone::Neutral),
             "ai" => ("Super+A", BadgeTone::Accent),
             _ => ("APP", BadgeTone::Accent),
         },
+        ResultTarget::LinuxApp(_) => ("[Linux]", BadgeTone::Info),
+        ResultTarget::OpenUrl(_) => ("URL", BadgeTone::Accent),
         ResultTarget::File(_) => match item.badge {
             "PKG" => ("PKG", BadgeTone::Success),
             "IDX" => ("IDX", BadgeTone::Info),

@@ -36,8 +36,13 @@ const BUILTIN_APPS: &[BuiltinApp] = &[
     },
     BuiltinApp {
         id: "browser",
-        title: "Browser",
-        keywords: "browser web internet https html",
+        title: "Firefox",
+        keywords: "firefox mozilla browser web internet https html",
+    },
+    BuiltinApp {
+        id: "browser-fallback",
+        title: "Lite Browser (Offline)",
+        keywords: "lite browser fallback offline builtin",
     },
     BuiltinApp {
         id: "files",
@@ -151,6 +156,8 @@ pub trait LauncherBus {
 pub enum ResultTarget {
     App(String),
     File(String),
+    LinuxApp(String),
+    OpenUrl(String),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -169,6 +176,15 @@ pub struct InstalledApp {
     pub keywords: String,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LinuxDesktopApp {
+    pub id: String,
+    pub name: String,
+    pub exec: String,
+    pub icon: String,
+    pub categories: String,
+}
+
 #[derive(Clone, Debug)]
 pub struct LauncherState {
     pub theme: String,
@@ -177,6 +193,7 @@ pub struct LauncherState {
     pub scope: String,
     pub user_home: String,
     pub installed_apps: Vec<InstalledApp>,
+    pub linux_apps: Vec<LinuxDesktopApp>,
     pub cached_files: Vec<String>,
     pub results: Vec<SearchResult>,
     pub selected: usize,
@@ -192,6 +209,7 @@ impl LauncherState {
             scope,
             user_home: String::from("/home/rustic"),
             installed_apps: Vec::new(),
+            linux_apps: Vec::new(),
             cached_files: Vec::new(),
             results: Vec::new(),
             selected: 0,
@@ -397,6 +415,63 @@ fn discover_installed_apps(bus: &mut impl LauncherBus, state: &mut LauncherState
     state.installed_apps = discovered;
 }
 
+/// Parses `apps.list` TSV (`id\tname\texec\tdomain\ticon\tcategories`) into discovered Linux
+/// `.desktop` applications, skipping non-Linux domains and duplicate `"firefox"`.
+pub fn parse_linux_apps_tsv(tsv: &str) -> Vec<LinuxDesktopApp> {
+    let mut apps: Vec<LinuxDesktopApp> = Vec::new();
+    for line in tsv.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let cols: Vec<&str> = line.split('\t').collect();
+        if cols.len() < 4 {
+            continue;
+        }
+        let id = cols[0].trim();
+        let name = cols[1].trim();
+        let exec = cols[2].trim();
+        let domain = cols[3].trim();
+        if id.is_empty()
+            || name.is_empty()
+            || !domain.eq_ignore_ascii_case("linux")
+            || id.eq_ignore_ascii_case("firefox")
+            || apps.iter().any(|a| a.id.eq_ignore_ascii_case(id))
+        {
+            continue;
+        }
+        let icon = cols.get(4).map_or("", |s| s.trim());
+        let categories = cols.get(5).map_or("", |s| s.trim());
+        apps.push(LinuxDesktopApp {
+            id: String::from(id),
+            name: String::from(name),
+            exec: String::from(exec),
+            icon: String::from(icon),
+            categories: String::from(categories),
+        });
+    }
+    apps.sort_by(|a, b| a.name.cmp(&b.name));
+    apps
+}
+
+fn discover_linux_apps(bus: &mut impl LauncherBus, state: &mut LauncherState) {
+    let Ok(resp) = bus.call(&rbus_req("apps", "list", "service:apps", Vec::new())) else {
+        return;
+    };
+    if resp.status.is_err() {
+        return;
+    }
+    if let Some(tsv) = resp.payload.get("apps").and_then(Value::as_str) {
+        state.linux_apps = parse_linux_apps_tsv(tsv);
+    }
+}
+
+fn is_launchable_url(q: &str) -> bool {
+    let has_scheme = (q.len() > 7 && q[..7].eq_ignore_ascii_case("http://"))
+        || (q.len() > 8 && q[..8].eq_ignore_ascii_case("https://"));
+    has_scheme && q.len() <= 512 && !q.bytes().any(|b| b < 0x20 || b == 0x7f)
+}
+
 fn sync_shell_theme(bus: &mut impl LauncherBus, state: &mut LauncherState) {
     let mut snap = ShellThemeSnapshot::default();
     let mut theme_from_shell = false;
@@ -453,6 +528,7 @@ fn init_session_and_files(bus: &mut impl LauncherBus, state: &mut LauncherState)
     }
     sync_shell_theme(bus, state);
     discover_installed_apps(bus, state);
+    discover_linux_apps(bus, state);
     let mut files = Vec::new();
     collect_dir_files(bus, &state.user_home, &mut files);
     let dl_dir = format!("{}/Downloads", state.user_home.trim_end_matches('/'));
@@ -467,6 +543,15 @@ fn init_session_and_files(bus: &mut impl LauncherBus, state: &mut LauncherState)
 fn rebuild_results(bus: &mut impl LauncherBus, state: &mut LauncherState) {
     let q = state.query.trim();
     let mut results = Vec::new();
+
+    if is_launchable_url(q) {
+        results.push(SearchResult {
+            badge: "URL",
+            label: String::from("Open URL in Firefox"),
+            detail: String::from(q),
+            target: ResultTarget::OpenUrl(String::from(q)),
+        });
+    }
 
     let mut primary = Vec::new();
     let mut secondary = Vec::new();
@@ -502,6 +587,34 @@ fn rebuild_results(bus: &mut impl LauncherBus, state: &mut LauncherState) {
                 label: String::from(app.title),
                 detail: format!("Launch {}", app.title),
                 target: ResultTarget::App(String::from(app.id)),
+            };
+            if primary_match {
+                primary.push(item);
+            } else {
+                secondary.push(item);
+            }
+        }
+    }
+
+    // 3. Discovered Linux App-Domain `.desktop` applications (`apps.list`).
+    for app in &state.linux_apps {
+        let primary_match =
+            q.is_empty() || contains_ascii_ci(&app.name, q) || contains_ascii_ci(&app.id, q);
+        let secondary_match = !primary_match
+            && (contains_ascii_ci(&app.categories, q)
+                || contains_ascii_ci(&app.exec, q)
+                || contains_ascii_ci("linux", q));
+        if primary_match || secondary_match {
+            let detail = if app.categories.is_empty() {
+                format!("Linux App ({})", app.id)
+            } else {
+                format!("{} ({})", app.categories, app.id)
+            };
+            let item = SearchResult {
+                badge: "LINUX",
+                label: app.name.clone(),
+                detail,
+                target: ResultTarget::LinuxApp(app.id.clone()),
             };
             if primary_match {
                 primary.push(item);
@@ -586,21 +699,60 @@ fn rebuild_results(bus: &mut impl LauncherBus, state: &mut LauncherState) {
 }
 
 fn activate_result(bus: &mut impl LauncherBus, target: &ResultTarget) -> bool {
-    let req = match target {
-        ResultTarget::App(app_id) => rbus_req(
-            "sys",
-            "launch_app",
-            "service:sys",
-            vec![(String::from("app"), Value::Str(app_id.clone()))],
-        ),
-        ResultTarget::File(path) => rbus_req(
-            "sys",
-            "open_file",
-            "service:sys",
-            vec![(String::from("path"), Value::Str(path.clone()))],
-        ),
-    };
-    matches!(bus.call(&req), Ok(resp) if resp.status.is_ok())
+    match target {
+        ResultTarget::App(app_id) => {
+            let req = rbus_req(
+                "sys",
+                "launch_app",
+                "service:sys",
+                vec![(String::from("app"), Value::Str(app_id.clone()))],
+            );
+            matches!(bus.call(&req), Ok(resp) if resp.status.is_ok())
+        }
+        ResultTarget::File(path) => {
+            let req = rbus_req(
+                "sys",
+                "open_file",
+                "service:sys",
+                vec![(String::from("path"), Value::Str(path.clone()))],
+            );
+            matches!(bus.call(&req), Ok(resp) if resp.status.is_ok())
+        }
+        ResultTarget::LinuxApp(app_id) => {
+            let req = rbus_req(
+                "apps",
+                "launch",
+                "service:apps",
+                vec![
+                    (String::from("app_id"), Value::Str(app_id.clone())),
+                    (String::from("domain"), Value::Str(String::from("linux"))),
+                ],
+            );
+            matches!(bus.call(&req), Ok(resp) if resp.status.is_ok())
+        }
+        ResultTarget::OpenUrl(url) => {
+            let launch_req = rbus_req(
+                "apps",
+                "launch",
+                "service:apps",
+                vec![
+                    (String::from("app_id"), Value::Str(String::from("firefox"))),
+                    (String::from("url"), Value::Str(url.clone())),
+                    (String::from("domain"), Value::Str(String::from("linux"))),
+                ],
+            );
+            if matches!(bus.call(&launch_req), Ok(resp) if resp.status.is_ok()) {
+                return true;
+            }
+            let fallback_req = rbus_req(
+                "sys",
+                "launch_app",
+                "service:sys",
+                vec![(String::from("app"), Value::Str(String::from("browser")))],
+            );
+            matches!(bus.call(&fallback_req), Ok(resp) if resp.status.is_ok())
+        }
+    }
 }
 
 fn push_scene(
@@ -825,9 +977,14 @@ mod tests {
         events: VecDeque<(&'static str, u64, &'static str)>,
         launched_apps: Vec<String>,
         opened_files: Vec<String>,
+        linux_apps_tsv: String,
+        apps_list_err: Option<RBusError>,
+        apps_launch_err: Option<RBusError>,
+        launched_linux_apps: Vec<(String, String, String)>,
         open_flags: u64,
         open_size: (u64, u64),
         last_cmds_len: usize,
+        last_cmds: Vec<Value>,
     }
 
     impl MockLauncherBus {
@@ -836,9 +993,14 @@ mod tests {
                 events: events.into(),
                 launched_apps: Vec::new(),
                 opened_files: Vec::new(),
+                linux_apps_tsv: String::new(),
+                apps_list_err: None,
+                apps_launch_err: None,
+                launched_linux_apps: Vec::new(),
                 open_flags: 0,
                 open_size: (0, 0),
                 last_cmds_len: 0,
+                last_cmds: Vec::new(),
             }
         }
     }
@@ -920,6 +1082,7 @@ mod tests {
                 ("ui", "set_scene") => {
                     if let Some(Value::List(cmds)) = req.arg("cmds") {
                         self.last_cmds_len = cmds.len();
+                        self.last_cmds = cmds.clone();
                         assert!(cmds.len() < 160, "launcher cmds bloated: {}", cmds.len());
                     }
                     ok(Value::Map(Vec::new()))
@@ -948,6 +1111,49 @@ mod tests {
                         String::from("queued"),
                         Value::Bool(true),
                     )]))
+                }
+                ("apps", "list") => {
+                    if let Some(err) = self.apps_list_err {
+                        return Err(err);
+                    }
+                    let count = self
+                        .linux_apps_tsv
+                        .lines()
+                        .filter(|l| !l.trim().is_empty())
+                        .count() as u64;
+                    ok(Value::Map(vec![
+                        (String::from("count"), Value::U64(count)),
+                        (
+                            String::from("apps"),
+                            Value::Str(self.linux_apps_tsv.clone()),
+                        ),
+                        (String::from("procs"), Value::Str(String::new())),
+                    ]))
+                }
+                ("apps", "launch") => {
+                    if let Some(err) = self.apps_launch_err {
+                        return Ok(CallResponse {
+                            status: Err(err),
+                            new_version: None,
+                            payload: Value::Null,
+                            audit_seq: 1,
+                        });
+                    }
+                    let app_id = req.arg("app_id").and_then(Value::as_str).unwrap_or("");
+                    let url = req.arg("url").and_then(Value::as_str).unwrap_or("");
+                    let domain = req.arg("domain").and_then(Value::as_str).unwrap_or("linux");
+                    self.launched_linux_apps.push((
+                        String::from(app_id),
+                        String::from(url),
+                        String::from(domain),
+                    ));
+                    ok(Value::Map(vec![
+                        (String::from("ok"), Value::Bool(true)),
+                        (String::from("queued"), Value::Bool(true)),
+                        (String::from("request_id"), Value::U64(1)),
+                        (String::from("app_id"), Value::Str(String::from(app_id))),
+                        (String::from("domain"), Value::Str(String::from(domain))),
+                    ]))
                 }
                 ("sys", "open_file") => {
                     if let Some(path) = req.arg("path").and_then(Value::as_str) {
@@ -1027,5 +1233,109 @@ mod tests {
         ]);
         execute(&mut bus_3d, &LauncherConfig::default()).unwrap();
         assert_eq!(bus_3d.launched_apps, vec![String::from("demo3d")]);
+    }
+
+    #[test]
+    fn spotlight_firefox_default_and_lite_browser_fallback_search() {
+        // Searching "firefox" selects builtin "browser" (Firefox).
+        let mut bus_ff = MockLauncherBus::with_events([
+            ("set_value", NODE_QUERY, "firefox"),
+            ("submit", NODE_QUERY, "firefox"),
+        ]);
+        execute(&mut bus_ff, &LauncherConfig::default()).unwrap();
+        assert_eq!(bus_ff.launched_apps, vec![String::from("browser")]);
+
+        // Searching "browser" puts Firefox ("browser") first and Lite Browser second.
+        let mut bus_br = MockLauncherBus::with_events([
+            ("set_value", NODE_QUERY, "browser"),
+            ("submit", NODE_QUERY, "browser"),
+        ]);
+        execute(&mut bus_br, &LauncherConfig::default()).unwrap();
+        assert_eq!(bus_br.launched_apps, vec![String::from("browser")]);
+
+        // Searching "lite" selects builtin "browser-fallback" and renders icon::BROWSER.
+        let mut bus_lite = MockLauncherBus::with_events([
+            ("set_value", NODE_QUERY, "lite"),
+            ("submit", NODE_QUERY, "lite"),
+        ]);
+        execute(&mut bus_lite, &LauncherConfig::default()).unwrap();
+        assert_eq!(
+            bus_lite.launched_apps,
+            vec![String::from("browser-fallback")]
+        );
+        assert!(bus_lite.last_cmds.iter().any(|c| {
+            c.get("kind").and_then(Value::as_str) == Some("icon")
+                && c.get("icon_id").and_then(Value::as_u64)
+                    == Some(u64::from(rustic_sdk::ui_kit::icon::BROWSER))
+        }));
+    }
+
+    #[test]
+    fn spotlight_discovers_linux_apps_dedupes_firefox_and_launches() {
+        let tsv = "firefox\tFirefox Web Browser\t/usr/bin/firefox\tlinux\tfirefox\tNetwork\n\
+                   gimp\tGNU Image Manipulation\t/usr/bin/gimp\tlinux\tgimp\tGraphics\n\
+                   notepad\tNotepad\tnotepad.exe\twindows\tnotepad\tUtility\n";
+        let mut bus = MockLauncherBus::with_events([
+            ("set_value", NODE_QUERY, "gimp"),
+            ("submit", NODE_QUERY, "gimp"),
+        ]);
+        bus.linux_apps_tsv = String::from(tsv);
+        execute(&mut bus, &LauncherConfig::default()).unwrap();
+        assert_eq!(
+            bus.launched_linux_apps,
+            vec![(String::from("gimp"), String::new(), String::from("linux"))]
+        );
+        assert!(bus.last_cmds.iter().any(|c| {
+            c.get("text")
+                .and_then(Value::as_str)
+                .is_some_and(|t| t == "[Linux]")
+        }));
+
+        // Verify duplicate "firefox" and non-Linux ("windows") entries are skipped.
+        let parsed = parse_linux_apps_tsv(tsv);
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].id, "gimp");
+
+        // Legacy mock returning Denied/NotFound on apps.list must not break Spotlight.
+        let mut legacy_bus = MockLauncherBus::with_events([
+            ("set_value", NODE_QUERY, "firefox"),
+            ("submit", NODE_QUERY, "firefox"),
+        ]);
+        legacy_bus.apps_list_err = Some(RBusError::Denied);
+        execute(&mut legacy_bus, &LauncherConfig::default()).unwrap();
+        assert_eq!(legacy_bus.launched_apps, vec![String::from("browser")]);
+    }
+
+    #[test]
+    fn spotlight_opens_url_in_firefox_and_falls_back_on_error() {
+        let mut bus = MockLauncherBus::with_events([
+            ("set_value", NODE_QUERY, "https://example.com"),
+            ("submit", NODE_QUERY, "https://example.com"),
+        ]);
+        execute(&mut bus, &LauncherConfig::default()).unwrap();
+        assert_eq!(
+            bus.launched_linux_apps,
+            vec![(
+                String::from("firefox"),
+                String::from("https://example.com"),
+                String::from("linux"),
+            )]
+        );
+        assert!(bus.launched_apps.is_empty());
+        assert!(bus.last_cmds.iter().any(|c| {
+            c.get("text")
+                .and_then(Value::as_str)
+                .is_some_and(|t| t.contains("Open URL in Firefox"))
+        }));
+
+        // When apps.launch fails, fall back cleanly to sys.launch_app("browser").
+        let mut fb_bus = MockLauncherBus::with_events([
+            ("set_value", NODE_QUERY, "http://rustic.local/docs"),
+            ("submit", NODE_QUERY, "http://rustic.local/docs"),
+        ]);
+        fb_bus.apps_launch_err = Some(RBusError::NotFound);
+        execute(&mut fb_bus, &LauncherConfig::default()).unwrap();
+        assert!(fb_bus.launched_linux_apps.is_empty());
+        assert_eq!(fb_bus.launched_apps, vec![String::from("browser")]);
     }
 }

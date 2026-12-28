@@ -13,11 +13,21 @@ use crate::{m4_cmds::call_error_detail, rbus_cmds::ShellRBus};
 const DMESG_USAGE: &str = "usage: dmesg [lines]";
 const LSPCI_USAGE: &str = "usage: lspci";
 const DRIVERS_USAGE: &str = "usage: drivers [status | mode <consolidated|strict> | fallback <net|storage|audio|input> <auto|always|off> | override <BB:DD.F> <native|domain|auto> | override clear | restart]";
+const FIREFOX_USAGE: &str = "usage: firefox [url]";
+const APPS_USAGE: &str = "usage: apps [status | list [linux|windows|all] | launch <app_id> [url] | stop <pid> [--force] | browser <auto|firefox|browser-tab>]";
 
 /// Appends the `drivers` command summary to shell `help` output.
 pub(crate) fn write_drivers_help_line(out: &mut Vec<u8>) {
     out.extend_from_slice(
         b"  drivers [status|mode|fallback|override|restart]  Manage driver domains & PCI policy\n",
+    );
+}
+
+/// Appends the `firefox` and `apps` command summaries to shell `help` output.
+pub(crate) fn write_apps_help_lines(out: &mut Vec<u8>) {
+    out.extend_from_slice(
+        b"  firefox [url]                                    Launch Firefox in Linux App-Domain\n\
+          \x20 apps [status|list|launch|stop|browser]           Manage Linux/Windows App-Domain apps\n",
     );
 }
 
@@ -452,6 +462,251 @@ pub(crate) fn cmd_drivers(
     }
 }
 
+fn call_apps_launch(
+    rbus: &mut impl ShellRBus,
+    app_id: &str,
+    url: Option<&str>,
+    label: &str,
+) -> Result<(u64, String), String> {
+    let mut call_args = vec![
+        (String::from("app_id"), Value::Str(String::from(app_id))),
+        (String::from("domain"), Value::Str(String::from("linux"))),
+    ];
+    if let Some(u) = url {
+        call_args.push((String::from("url"), Value::Str(String::from(u))));
+    }
+    let resp = call_service(rbus, "apps", "launch", "service:apps", call_args, label)?;
+    let req_id = payload_u64(&resp, "request_id");
+    let dom = String::from(payload_str(&resp, "domain", "linux"));
+    Ok((req_id, dom))
+}
+
+/// Executes `firefox [url]` via `apps.status` / `apps.launch`, falling back to `sys.launch_app("browser")`.
+pub(crate) fn cmd_firefox(
+    args: &[String],
+    rbus: &mut impl ShellRBus,
+    out: &mut Vec<u8>,
+) -> Result<(), String> {
+    if !rbus.available() {
+        return Err(String::from("error: rbus service unavailable"));
+    }
+    let url = match args {
+        [] => None,
+        [u] => Some(u.as_str()),
+        _ => return Err(String::from(FIREFOX_USAGE)),
+    };
+    let st = call_service(
+        rbus,
+        "apps",
+        "status",
+        "service:apps",
+        Vec::new(),
+        "firefox",
+    )?;
+    let ready = payload_bool(&st, "firefox_available")
+        || payload_bool(&st, "linux_running")
+        || payload_bool(&st, "bundle_present");
+    if ready {
+        let (req_id, dom) = call_apps_launch(rbus, "firefox", url, "firefox")?;
+        let line = match url {
+            Some(u) => format!("firefox: queued launch request_id={req_id} domain={dom} url={u}\n"),
+            None => format!("firefox: queued launch request_id={req_id} domain={dom}\n"),
+        };
+        out.extend_from_slice(line.as_bytes());
+        return Ok(());
+    }
+    out.extend_from_slice(
+        b"firefox: Linux App-Domain bundle is not loaded (firefox_available=0 linux_running=0 bundle_present=0)\n",
+    );
+    let fb_args = vec![(String::from("app"), Value::Str(String::from("browser")))];
+    if call_sys(rbus, "launch_app", fb_args, "firefox fallback").is_ok() {
+        out.extend_from_slice(
+            b"firefox: launched offline Lite Browser fallback via sys.launch_app(\"browser\")\n",
+        );
+    } else {
+        out.extend_from_slice(
+            b"firefox: offline fallback available via 'browse' or sys.launch_app(\"browser\")\n",
+        );
+    }
+    Ok(())
+}
+
+/// Executes `apps [status | list | launch | stop | browser]` via `service:apps`.
+pub(crate) fn cmd_apps(
+    args: &[String],
+    rbus: &mut impl ShellRBus,
+    out: &mut Vec<u8>,
+) -> Result<(), String> {
+    if !rbus.available() {
+        return Err(String::from("error: rbus service unavailable"));
+    }
+    let sub = args.first().map(String::as_str).unwrap_or("status");
+    match sub {
+        "status" => {
+            if args.len() > 1 {
+                return Err(String::from(APPS_USAGE));
+            }
+            let p = call_service(rbus, "apps", "status", "service:apps", Vec::new(), "apps")?;
+            let state = |k| {
+                if payload_bool(&p, k) {
+                    "running"
+                } else {
+                    "stopped"
+                }
+            };
+            out.extend_from_slice(
+                format!(
+                    "apps linux={} windows={} distro={} bundle={}\n\
+                     \x20 bridge: wayland={} firefox={} wine={} home_mounted={}\n\
+                     \x20 browser: default={} effective={} installed={} running={}\n",
+                    state("linux_running"),
+                    state("windows_running"),
+                    payload_str(&p, "distro", "none"),
+                    u8::from(payload_bool(&p, "bundle_present")),
+                    u8::from(payload_bool(&p, "wayland_ready")),
+                    u8::from(payload_bool(&p, "firefox_available")),
+                    u8::from(payload_bool(&p, "wine_available")),
+                    u8::from(payload_bool(&p, "home_mounted")),
+                    payload_str(&p, "default_browser", "auto"),
+                    payload_str(&p, "effective_browser", "browser-tab"),
+                    payload_u64(&p, "installed_count"),
+                    payload_u64(&p, "running_count"),
+                )
+                .as_bytes(),
+            );
+            Ok(())
+        }
+        "list" => {
+            if args.len() > 2 {
+                return Err(String::from(APPS_USAGE));
+            }
+            let domain = args.get(1).map(String::as_str).unwrap_or("all");
+            if !matches!(domain, "all" | "linux" | "windows") {
+                return Err(String::from(APPS_USAGE));
+            }
+            let p = call_service(
+                rbus,
+                "apps",
+                "list",
+                "service:apps",
+                vec![(String::from("domain"), Value::Str(String::from(domain)))],
+                "apps list",
+            )?;
+            let apps_tsv = p.get("apps").and_then(Value::as_str).unwrap_or("");
+            let app_rows: Vec<&str> = apps_tsv.lines().filter(|l| !l.trim().is_empty()).collect();
+            let count = payload_u64(&p, "count").max(app_rows.len() as u64);
+            out.extend_from_slice(format!("apps ({count}, domain={domain}):\n").as_bytes());
+            if app_rows.is_empty() {
+                out.extend_from_slice(b"  (none)\n");
+            }
+            for row in app_rows {
+                let c: Vec<&str> = row.split('\t').collect();
+                let (id, name, exec, dom) = (
+                    c.first().copied().unwrap_or(""),
+                    c.get(1).copied().unwrap_or(""),
+                    c.get(2).copied().unwrap_or(""),
+                    c.get(3).copied().unwrap_or("linux"),
+                );
+                out.extend_from_slice(format!("  {id} [{dom}] {name} ({exec})\n").as_bytes());
+            }
+            let procs_tsv = p.get("procs").and_then(Value::as_str).unwrap_or("");
+            let proc_rows: Vec<&str> = procs_tsv.lines().filter(|l| !l.trim().is_empty()).collect();
+            out.extend_from_slice(format!("procs ({}):\n", proc_rows.len()).as_bytes());
+            if proc_rows.is_empty() {
+                out.extend_from_slice(b"  (none)\n");
+            }
+            for row in proc_rows {
+                let c: Vec<&str> = row.split('\t').collect();
+                let (pid, app_id, dom, st) = (
+                    c.first().copied().unwrap_or("0"),
+                    c.get(1).copied().unwrap_or(""),
+                    c.get(2).copied().unwrap_or("linux"),
+                    c.get(3).copied().unwrap_or("running"),
+                );
+                out.extend_from_slice(format!("  pid={pid} {app_id} [{dom}] {st}\n").as_bytes());
+            }
+            Ok(())
+        }
+        "launch" => {
+            if args.len() < 2 || args.len() > 3 {
+                return Err(String::from(APPS_USAGE));
+            }
+            let app_id = args[1].as_str();
+            let url = args.get(2).map(String::as_str);
+            let (req_id, dom) = call_apps_launch(rbus, app_id, url, "apps launch")?;
+            let line = match url {
+                Some(u) => format!(
+                    "apps launch queued request_id={req_id} app_id={app_id} domain={dom} url={u}\n"
+                ),
+                None => {
+                    format!("apps launch queued request_id={req_id} app_id={app_id} domain={dom}\n")
+                }
+            };
+            out.extend_from_slice(line.as_bytes());
+            Ok(())
+        }
+        "stop" => {
+            if args.len() < 2 || args.len() > 3 {
+                return Err(String::from(APPS_USAGE));
+            }
+            let pid = args[1]
+                .parse::<u64>()
+                .ok()
+                .filter(|&v| v >= 2)
+                .ok_or_else(|| String::from(APPS_USAGE))?;
+            let force = match args.get(2).map(String::as_str) {
+                None => false,
+                Some("--force") => true,
+                Some(_) => return Err(String::from(APPS_USAGE)),
+            };
+            let p = call_service(
+                rbus,
+                "apps",
+                "stop",
+                "service:apps",
+                vec![
+                    (String::from("pid"), Value::U64(pid)),
+                    (String::from("force"), Value::Bool(force)),
+                ],
+                "apps stop",
+            )?;
+            let req_id = payload_u64(&p, "request_id");
+            out.extend_from_slice(
+                format!(
+                    "apps stop queued request_id={req_id} pid={pid} force={}\n",
+                    u8::from(force)
+                )
+                .as_bytes(),
+            );
+            Ok(())
+        }
+        "browser" => {
+            if args.len() != 2 || !matches!(args[1].as_str(), "auto" | "firefox" | "browser-tab") {
+                return Err(String::from(APPS_USAGE));
+            }
+            let mode = args[1].as_str();
+            let p = call_service(
+                rbus,
+                "apps",
+                "set_config",
+                "service:apps",
+                vec![(
+                    String::from("default_browser"),
+                    Value::Str(String::from(mode)),
+                )],
+                "apps browser",
+            )?;
+            let actual = payload_str(&p, "default_browser", mode);
+            let cfg = payload_str(&p, "config_path", "/etc/sys/app-domains.cfg");
+            out.extend_from_slice(
+                format!("apps browser default={actual} saved={cfg}\n").as_bytes(),
+            );
+            Ok(())
+        }
+        _ => Err(String::from(APPS_USAGE)),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -487,37 +742,43 @@ mod tests {
         }
     }
 
+    macro_rules! stub_rbus_methods {
+        () => {
+            fn available(&self) -> bool {
+                self.available
+            }
+            fn mcp_pid(&self) -> u64 {
+                1
+            }
+            fn clock_ticks(&self) -> u64 {
+                100
+            }
+            fn list(&mut self) -> Result<Vec<String>, RBusError> {
+                Ok(Vec::new())
+            }
+            fn describe(&mut self, _: &str) -> Result<ServiceDesc, RBusError> {
+                Err(RBusError::NotFound)
+            }
+            fn grant_issue(&mut self, _: &GrantIssuePayload) -> Result<GrantId, RBusError> {
+                Err(RBusError::Unsupported)
+            }
+            fn grant_revoke(&mut self, _: GrantId) -> Result<(), RBusError> {
+                Err(RBusError::Unsupported)
+            }
+            fn revoke_subject(&mut self, _: SubjectId) -> Result<u64, RBusError> {
+                Err(RBusError::Unsupported)
+            }
+            fn grant_list(&mut self) -> Result<Vec<GrantRecord>, RBusError> {
+                Ok(Vec::new())
+            }
+            fn audit_tail(&mut self, _: usize) -> Result<Vec<AuditEntry>, RBusError> {
+                Ok(Vec::new())
+            }
+        };
+    }
+
     impl ShellRBus for MockDiagBus {
-        fn available(&self) -> bool {
-            self.available
-        }
-        fn mcp_pid(&self) -> u64 {
-            1
-        }
-        fn clock_ticks(&self) -> u64 {
-            100
-        }
-        fn list(&mut self) -> Result<Vec<String>, RBusError> {
-            Ok(Vec::new())
-        }
-        fn describe(&mut self, _: &str) -> Result<ServiceDesc, RBusError> {
-            Err(RBusError::NotFound)
-        }
-        fn grant_issue(&mut self, _: &GrantIssuePayload) -> Result<GrantId, RBusError> {
-            Err(RBusError::Unsupported)
-        }
-        fn grant_revoke(&mut self, _: GrantId) -> Result<(), RBusError> {
-            Err(RBusError::Unsupported)
-        }
-        fn revoke_subject(&mut self, _: SubjectId) -> Result<u64, RBusError> {
-            Err(RBusError::Unsupported)
-        }
-        fn grant_list(&mut self) -> Result<Vec<GrantRecord>, RBusError> {
-            Ok(Vec::new())
-        }
-        fn audit_tail(&mut self, _: usize) -> Result<Vec<AuditEntry>, RBusError> {
-            Ok(Vec::new())
-        }
+        stub_rbus_methods!();
         fn call(&mut self, req: &CallRequest) -> Result<CallResponse, RBusError> {
             assert_eq!(req.service, "sys");
             assert_eq!(req.resource, "service:sys");
@@ -798,36 +1059,7 @@ mod tests {
     }
 
     impl ShellRBus for MockDriversBus {
-        fn available(&self) -> bool {
-            self.available
-        }
-        fn mcp_pid(&self) -> u64 {
-            1
-        }
-        fn clock_ticks(&self) -> u64 {
-            100
-        }
-        fn list(&mut self) -> Result<Vec<String>, RBusError> {
-            Ok(Vec::new())
-        }
-        fn describe(&mut self, _: &str) -> Result<ServiceDesc, RBusError> {
-            Err(RBusError::NotFound)
-        }
-        fn grant_issue(&mut self, _: &GrantIssuePayload) -> Result<GrantId, RBusError> {
-            Err(RBusError::Unsupported)
-        }
-        fn grant_revoke(&mut self, _: GrantId) -> Result<(), RBusError> {
-            Err(RBusError::Unsupported)
-        }
-        fn revoke_subject(&mut self, _: SubjectId) -> Result<u64, RBusError> {
-            Err(RBusError::Unsupported)
-        }
-        fn grant_list(&mut self) -> Result<Vec<GrantRecord>, RBusError> {
-            Ok(Vec::new())
-        }
-        fn audit_tail(&mut self, _: usize) -> Result<Vec<AuditEntry>, RBusError> {
-            Ok(Vec::new())
-        }
+        stub_rbus_methods!();
         fn call(&mut self, req: &CallRequest) -> Result<CallResponse, RBusError> {
             if self.force_denied {
                 return Ok(CallResponse {
@@ -1028,6 +1260,225 @@ mod tests {
         assert_eq!(
             cmd_drivers(&[], &mut bus, &mut out),
             Err(String::from("error: rbus service unavailable"))
+        );
+    }
+
+    struct MockAppsBus {
+        available: bool,
+        linux_running: bool,
+        firefox_available: bool,
+        bundle_present: bool,
+        default_browser: String,
+        launched: Vec<(String, String, String)>,
+        stopped: Vec<(u64, bool)>,
+        fallback_apps: Vec<String>,
+        next_req: u64,
+    }
+
+    impl MockAppsBus {
+        fn ready() -> Self {
+            Self {
+                available: true,
+                linux_running: true,
+                firefox_available: true,
+                bundle_present: true,
+                default_browser: String::from("auto"),
+                launched: Vec::new(),
+                stopped: Vec::new(),
+                fallback_apps: Vec::new(),
+                next_req: 1,
+            }
+        }
+    }
+
+    impl ShellRBus for MockAppsBus {
+        stub_rbus_methods!();
+        fn call(&mut self, req: &CallRequest) -> Result<CallResponse, RBusError> {
+            let payload = match (req.service.as_str(), req.action.as_str()) {
+                ("apps", "status") => {
+                    assert_eq!(req.resource, "service:apps");
+                    let eff = if self.default_browser != "browser-tab"
+                        && self.linux_running
+                        && self.firefox_available
+                    {
+                        "firefox"
+                    } else {
+                        "browser-tab"
+                    };
+                    Value::Map(vec![
+                        (s("linux_running"), Value::Bool(self.linux_running)),
+                        (s("windows_running"), Value::Bool(false)),
+                        (s("distro"), Value::Str(s("alpine-3.21"))),
+                        (s("wayland_ready"), Value::Bool(self.linux_running)),
+                        (s("firefox_available"), Value::Bool(self.firefox_available)),
+                        (s("wine_available"), Value::Bool(false)),
+                        (s("home_mounted"), Value::Bool(self.linux_running)),
+                        (s("bundle_present"), Value::Bool(self.bundle_present)),
+                        (
+                            s("default_browser"),
+                            Value::Str(self.default_browser.clone()),
+                        ),
+                        (s("effective_browser"), Value::Str(s(eff))),
+                        (s("installed_count"), Value::U64(2)),
+                        (s("running_count"), Value::U64(1)),
+                    ])
+                }
+                ("apps", "list") => Value::Map(vec![
+                    (s("count"), Value::U64(2)),
+                    (
+                        s("apps"),
+                        Value::Str(s(
+                            "firefox\tFirefox\t/usr/bin/firefox\tlinux\tfirefox\tNetwork\n\
+                             gimp\tGIMP\t/usr/bin/gimp\tlinux\tgimp\tGraphics\n",
+                        )),
+                    ),
+                    (s("procs"), Value::Str(s("42\tfirefox\tlinux\trunning\n"))),
+                ]),
+                ("apps", "launch") => {
+                    let id = self.next_req;
+                    self.next_req += 1;
+                    let app_id = s(req.arg("app_id").and_then(Value::as_str).unwrap_or(""));
+                    let url = s(req.arg("url").and_then(Value::as_str).unwrap_or(""));
+                    let dom = s(req.arg("domain").and_then(Value::as_str).unwrap_or("linux"));
+                    self.launched.push((app_id.clone(), url, dom.clone()));
+                    Value::Map(vec![
+                        (s("ok"), Value::Bool(true)),
+                        (s("queued"), Value::Bool(true)),
+                        (s("request_id"), Value::U64(id)),
+                        (s("app_id"), Value::Str(app_id)),
+                        (s("domain"), Value::Str(dom)),
+                    ])
+                }
+                ("apps", "stop") => {
+                    let id = self.next_req;
+                    self.next_req += 1;
+                    let pid = req.arg("pid").and_then(Value::as_u64).unwrap_or(0);
+                    let force = req.arg("force").and_then(Value::as_bool).unwrap_or(false);
+                    self.stopped.push((pid, force));
+                    Value::Map(vec![
+                        (s("ok"), Value::Bool(true)),
+                        (s("queued"), Value::Bool(true)),
+                        (s("request_id"), Value::U64(id)),
+                    ])
+                }
+                ("apps", "set_config") => {
+                    if let Some(db) = req.arg("default_browser").and_then(Value::as_str) {
+                        self.default_browser = s(db);
+                    }
+                    Value::Map(vec![
+                        (s("ok"), Value::Bool(true)),
+                        (s("config_path"), Value::Str(s("/etc/sys/app-domains.cfg"))),
+                        (
+                            s("default_browser"),
+                            Value::Str(self.default_browser.clone()),
+                        ),
+                    ])
+                }
+                ("sys", "launch_app") => {
+                    let app = s(req.arg("app").and_then(Value::as_str).unwrap_or(""));
+                    self.fallback_apps.push(app);
+                    Value::Map(vec![(s("queued"), Value::Bool(true))])
+                }
+                _ => return Err(RBusError::NotFound),
+            };
+            Ok(CallResponse {
+                status: Ok(()),
+                new_version: None,
+                payload,
+                audit_seq: 1,
+            })
+        }
+    }
+
+    #[test]
+    fn firefox_and_apps_shell_commands_cover_full_contract() {
+        let mut bus = MockAppsBus::ready();
+        let mut out = Vec::new();
+
+        // 1. `firefox` and `firefox <url>`.
+        cmd_firefox(&[], &mut bus, &mut out).unwrap();
+        assert!(String::from_utf8_lossy(&out).contains("firefox: queued launch request_id=1"));
+        out.clear();
+        cmd_firefox(&[s("https://example.com")], &mut bus, &mut out).unwrap();
+        assert!(String::from_utf8_lossy(&out).contains("url=https://example.com"));
+        assert_eq!(
+            bus.launched,
+            vec![
+                (s("firefox"), String::new(), s("linux")),
+                (s("firefox"), s("https://example.com"), s("linux")),
+            ]
+        );
+
+        // Offline fallback when Linux bundle is not loaded.
+        bus.linux_running = false;
+        bus.firefox_available = false;
+        bus.bundle_present = false;
+        out.clear();
+        cmd_firefox(&[], &mut bus, &mut out).unwrap();
+        let fb_text = String::from_utf8_lossy(&out);
+        assert!(fb_text.contains("bundle is not loaded"));
+        assert!(fb_text.contains("sys.launch_app(\"browser\")"));
+        assert_eq!(bus.fallback_apps, vec![s("browser")]);
+
+        // 2. `apps` / `apps status`.
+        bus.linux_running = true;
+        bus.firefox_available = true;
+        bus.bundle_present = true;
+        out.clear();
+        cmd_apps(&[], &mut bus, &mut out).unwrap();
+        let st = String::from_utf8_lossy(&out);
+        assert!(st.contains("linux=running windows=stopped distro=alpine-3.21 bundle=1"));
+        assert!(st.contains("wayland=1 firefox=1 wine=0 home_mounted=1"));
+        assert!(st.contains("default=auto effective=firefox installed=2 running=1"));
+
+        // 3. `apps list`, `apps launch`, `apps stop`, `apps browser`.
+        out.clear();
+        cmd_apps(&[s("list"), s("linux")], &mut bus, &mut out).unwrap();
+        let ls = String::from_utf8_lossy(&out);
+        assert!(ls.contains("gimp [linux] GIMP (/usr/bin/gimp)"));
+        assert!(ls.contains("pid=42 firefox [linux] running"));
+
+        out.clear();
+        cmd_apps(
+            &[s("launch"), s("gimp"), s("https://rust-lang.org")],
+            &mut bus,
+            &mut out,
+        )
+        .unwrap();
+        assert!(
+            String::from_utf8_lossy(&out)
+                .contains("app_id=gimp domain=linux url=https://rust-lang.org")
+        );
+
+        out.clear();
+        cmd_apps(&[s("stop"), s("42"), s("--force")], &mut bus, &mut out).unwrap();
+        assert_eq!(bus.stopped, vec![(42, true)]);
+        assert!(String::from_utf8_lossy(&out).contains("pid=42 force=1"));
+
+        out.clear();
+        cmd_apps(&[s("browser"), s("browser-tab")], &mut bus, &mut out).unwrap();
+        assert_eq!(bus.default_browser, "browser-tab");
+        assert!(String::from_utf8_lossy(&out).contains("apps browser default=browser-tab"));
+
+        // Usage errors and help output.
+        assert_eq!(
+            cmd_firefox(&[s("a"), s("b")], &mut bus, &mut out),
+            Err(s(FIREFOX_USAGE))
+        );
+        assert_eq!(
+            cmd_apps(&[s("browser"), s("safari")], &mut bus, &mut out),
+            Err(s(APPS_USAGE))
+        );
+        assert_eq!(
+            cmd_apps(&[s("stop"), s("1")], &mut bus, &mut out),
+            Err(s(APPS_USAGE))
+        );
+        out.clear();
+        write_apps_help_lines(&mut out);
+        let help = String::from_utf8_lossy(&out);
+        assert!(
+            help.contains("firefox [url]")
+                && help.contains("apps [status|list|launch|stop|browser]")
         );
     }
 }
