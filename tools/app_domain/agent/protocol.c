@@ -319,6 +319,10 @@ bool app_opcode_is_known(uint16_t opcode) {
         case APP_OP_WINE_PREFIX_LIST_RESP:
         case APP_OP_WINE_PREFIX_RESET_REQ:
         case APP_OP_WINE_PREFIX_RESET_RESP:
+        case APP_OP_MAC_PREFIX_LIST_REQ:
+        case APP_OP_MAC_PREFIX_LIST_RESP:
+        case APP_OP_MAC_PREFIX_RESET_REQ:
+        case APP_OP_MAC_PREFIX_RESET_RESP:
         case APP_OP_PING:
         case APP_OP_PONG:
         case APP_OP_SHUTDOWN_REQ:
@@ -419,4 +423,19 @@ size_t app_ctrl_format_wine_prefix_reset_resp(bool ok,
         return 0u;
     }
     return (size_t)n;
+}
+
+int app_ctrl_parse_mac_prefix_reset_req(const char *payload,
+                                        size_t len,
+                                        char *out_prefix,
+                                        size_t out_cap) {
+    return app_ctrl_parse_wine_prefix_reset_req(payload, len, out_prefix, out_cap);
+}
+
+size_t app_ctrl_format_mac_prefix_reset_resp(bool ok,
+                                             const char *prefix,
+                                             const char *error,
+                                             char *out,
+                                             size_t cap) {
+    return app_ctrl_format_wine_prefix_reset_resp(ok, prefix, error, out, cap);
 }

@@ -3,6 +3,7 @@
 //! capability enforcement, optimistic file versioning, bounded idempotency cache,
 //! and append-only audit logging persisted to `/var/audit.log`.
 
+pub(crate) mod app_domain_mac;
 pub(crate) mod app_domain_ops;
 pub(crate) mod app_domain_wine;
 mod audio_approval_ops;
@@ -1266,6 +1267,8 @@ impl<F: BrokerFs> BrokerEngine<F> {
             ("run", _) => self.exec_run_action(caller, req, tick),
             ("apps", "wine_prefixes") => self.exec_apps_wine_prefixes(),
             ("apps", "wine_reset_prefix") => self.exec_apps_wine_reset_prefix(req),
+            ("apps", "mac_prefixes") => self.exec_apps_mac_prefixes(),
+            ("apps", "mac_reset_prefix") => self.exec_apps_mac_reset_prefix(req),
             ("apps", _) => self.exec_app_domain_action(caller, req),
             _ => Err(ExecFailure::simple(RBusError::NotFound, "unknown_action")),
         }

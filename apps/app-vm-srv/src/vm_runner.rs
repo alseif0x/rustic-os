@@ -34,6 +34,7 @@ use rustic_sdk::{
 };
 
 use crate::{
+    mac_domain,
     vfs_fs_backend::{gpr_mut, handle_fs_mmio_exit, validate_home_root},
     wine_domain,
     wl_bridge::{HostUiBus, WaylandHostState, WlBridgeMsg, WlBridgeStream, encode_frame},
@@ -57,6 +58,7 @@ pub enum AppDomainKind {
     #[default]
     Linux,
     Windows,
+    MacOs,
 }
 
 impl AppDomainKind {
@@ -64,6 +66,7 @@ impl AppDomainKind {
         match self {
             Self::Linux => "linux",
             Self::Windows => "windows",
+            Self::MacOs => "macos",
         }
     }
 
@@ -71,6 +74,7 @@ impl AppDomainKind {
         match self {
             Self::Linux => (LINUX_BZIMAGE_PATH, LINUX_INITRD_PATH),
             Self::Windows => (WINDOWS_BZIMAGE_PATH, WINDOWS_INITRD_PATH),
+            Self::MacOs => (mac_domain::MAC_BZIMAGE_PATH, mac_domain::MAC_INITRD_PATH),
         }
     }
 }
@@ -104,6 +108,7 @@ impl AppVmArgs {
                 args.domain = match val {
                     "linux" => AppDomainKind::Linux,
                     "windows" => AppDomainKind::Windows,
+                    "macos" => AppDomainKind::MacOs,
                     _ => return Err("invalid_domain"),
                 };
             } else if let Some(val) = tok.strip_prefix("ram_mib=") {
@@ -162,7 +167,7 @@ pub fn build_standby_state_request(
     bundle_present: bool,
     domain: AppDomainKind,
 ) -> CallRequest {
-    wine_domain::build_standby_state_request(vm_pid, bundle_present, domain)
+    mac_domain::build_standby_state_request(vm_pid, bundle_present, domain)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -186,6 +191,10 @@ pub enum HostAppCommand {
         request_id: u64,
         prefix: String,
     },
+    ResetMacPrefix {
+        request_id: u64,
+        prefix: String,
+    },
 }
 
 pub fn parse_pending_commands(payload: &Value) -> Vec<HostAppCommand> {
@@ -194,7 +203,7 @@ pub fn parse_pending_commands(payload: &Value) -> Vec<HostAppCommand> {
     };
     let mut out = Vec::with_capacity(items.len());
     for item in items {
-        if let Some(cmd) = wine_domain::parse_pending_reset_item(item) {
+        if let Some(cmd) = mac_domain::parse_pending_reset_item(item) {
             out.push(cmd);
             continue;
         }
@@ -274,6 +283,7 @@ pub struct AppDomainVm<B: VirtioFsBackend> {
     pub apps: Vec<DesktopAppEntry>,
     pub procs: Vec<GuestProcEntry>,
     pub wine: wine_domain::WineVmState,
+    pub mac: mac_domain::MacVmState,
     pub(crate) pending_guest_clipboard: Option<String>,
     next_ctrl_seq: u32,
     pub halted: bool,
@@ -310,6 +320,7 @@ impl<B: VirtioFsBackend> AppDomainVm<B> {
             apps: Vec::new(),
             procs: Vec::new(),
             wine: wine_domain::WineVmState::default(),
+            mac: mac_domain::MacVmState::default(),
             pending_guest_clipboard: None,
             next_ctrl_seq: 1,
             halted: false,
@@ -350,17 +361,21 @@ impl<B: VirtioFsBackend> AppDomainVm<B> {
                         } else {
                             domain.clone()
                         },
-                        prefix: wine_domain::resolve_launch_prefix(
+                        prefix: mac_domain::resolve_launch_prefix(
                             domain,
                             self.domain,
                             app_id,
                             url,
+                            args,
                             prefix,
                         ),
                     }));
                 }
                 HostAppCommand::ResetPrefix { prefix, .. } => {
                     self.queue_app_ctrl(&AppCtrlMsg::WinePrefixResetReq(prefix.clone()));
+                }
+                HostAppCommand::ResetMacPrefix { prefix, .. } => {
+                    self.queue_app_ctrl(&AppCtrlMsg::MacPrefixResetReq(prefix.clone()));
                 }
                 HostAppCommand::Stop { pid, force } => {
                     self.queue_app_ctrl(&AppCtrlMsg::KillReq(KillRequest {
@@ -389,7 +404,7 @@ impl<B: VirtioFsBackend> AppDomainVm<B> {
         running: bool,
         bundle_present: bool,
     ) -> CallRequest {
-        wine_domain::build_set_state_request(self, vm_pid, running, bundle_present)
+        mac_domain::build_set_state_request(self, vm_pid, running, bundle_present)
     }
 
     pub fn tick_timers(&mut self, delta_ns: u64, tsc_now: u64) {
@@ -467,6 +482,9 @@ impl<B: VirtioFsBackend> AppDomainVm<B> {
                     if self.ready_info.wine || self.domain == AppDomainKind::Windows {
                         self.queue_app_ctrl(&AppCtrlMsg::WinePrefixListReq);
                     }
+                    if self.ready_info.mac || self.domain == AppDomainKind::MacOs {
+                        self.queue_app_ctrl(&AppCtrlMsg::MacPrefixListReq);
+                    }
                 }
                 AppCtrlMsg::ListAppsResp(apps) => {
                     self.apps = apps;
@@ -492,9 +510,12 @@ impl<B: VirtioFsBackend> AppDomainVm<B> {
                     );
                 }
                 other => {
-                    if let Some(m) =
-                        wine_domain::handle_ctrl_msg(&mut self.wine, other, &mut self.state_dirty)
-                    {
+                    if let Some(m) = mac_domain::handle_ctrl_msg(
+                        &mut self.wine,
+                        &mut self.mac,
+                        other,
+                        &mut self.state_dirty,
+                    ) {
                         self.queue_app_ctrl(&m);
                     }
                 }

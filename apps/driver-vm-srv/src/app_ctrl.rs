@@ -25,6 +25,8 @@ pub const MAX_APP_CTRL_PAYLOAD: usize = 65_536;
 pub const MAX_APP_CTRL_STREAM_BUF: usize = 131_072;
 pub const MAX_WINE_PREFIX_NAME_LEN: usize = 48;
 pub const MAX_WINE_PREFIXES: usize = 64;
+pub const MAX_MAC_PREFIX_NAME_LEN: usize = MAX_WINE_PREFIX_NAME_LEN;
+pub const MAX_MAC_PREFIXES: usize = MAX_WINE_PREFIXES;
 
 pub const APP_OP_HELLO: u16 = 0x0001;
 pub const APP_OP_READY: u16 = 0x0002;
@@ -41,6 +43,10 @@ pub const APP_OP_WINE_PREFIX_LIST_REQ: u16 = 0x0030;
 pub const APP_OP_WINE_PREFIX_LIST_RESP: u16 = 0x0031;
 pub const APP_OP_WINE_PREFIX_RESET_REQ: u16 = 0x0032;
 pub const APP_OP_WINE_PREFIX_RESET_RESP: u16 = 0x0033;
+pub const APP_OP_MAC_PREFIX_LIST_REQ: u16 = 0x0040;
+pub const APP_OP_MAC_PREFIX_LIST_RESP: u16 = 0x0041;
+pub const APP_OP_MAC_PREFIX_RESET_REQ: u16 = 0x0042;
+pub const APP_OP_MAC_PREFIX_RESET_RESP: u16 = 0x0043;
 pub const APP_OP_PING: u16 = 0x00FE;
 pub const APP_OP_PONG: u16 = 0x00FF;
 pub const APP_OP_SHUTDOWN_REQ: u16 = 0x0100;
@@ -79,6 +85,10 @@ pub struct ReadyInfo {
     pub wine_runtime: String,
     pub dxvk: bool,
     pub wine_prefixes: u32,
+    pub mac: bool,
+    pub mac_runtime: String,
+    pub mac_gui: bool,
+    pub mac_prefixes: u32,
 }
 
 impl ReadyInfo {
@@ -100,6 +110,15 @@ impl ReadyInfo {
                 self.wine_runtime,
                 b(self.dxvk),
                 self.wine_prefixes
+            ));
+        }
+        if self.mac || !self.mac_runtime.is_empty() || self.mac_gui || self.mac_prefixes > 0 {
+            out.push_str(&format!(
+                "mac={}\nmac_runtime={}\nmac_gui={}\nmac_prefixes={}\n",
+                b(self.mac),
+                self.mac_runtime,
+                b(self.mac_gui),
+                self.mac_prefixes
             ));
         }
         out
@@ -134,6 +153,34 @@ impl WinePrefixResetResult {
     }
 }
 
+/// Isolated macOS/Darling prefix inventory entry (`prefix\truntime\tgui\tapp_count\tstatus\n`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MacPrefixEntry {
+    pub prefix: String,
+    pub runtime: String,
+    pub gui: bool,
+    pub app_count: u32,
+    pub status: String,
+}
+
+/// Guest-to-host macOS/Darling prefix reset outcome (`APP_OP_MAC_PREFIX_RESET_RESP`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MacPrefixResetResult {
+    pub ok: bool,
+    pub prefix: String,
+    pub error: String,
+}
+
+impl MacPrefixResetResult {
+    pub fn to_payload(&self) -> String {
+        let status = if self.ok { "ok" } else { "err" };
+        format!(
+            "status={status}\nprefix={}\nerror={}\n",
+            self.prefix, self.error
+        )
+    }
+}
+
 /// Validates an isolated Wine prefix name: 1..=48 ASCII `[a-zA-Z0-9._-]`,
 /// not starting with `.`, and containing neither `..` nor `/`.
 pub fn is_valid_wine_prefix_name(name: &str) -> bool {
@@ -146,6 +193,12 @@ pub fn is_valid_wine_prefix_name(name: &str) -> bool {
         && bytes
             .iter()
             .all(|&b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+/// Validates an isolated macOS/Darling prefix name: 1..=48 ASCII `[a-zA-Z0-9._-]`,
+/// not starting with `.`, and containing neither `..` nor `/`.
+pub fn is_valid_mac_prefix_name(name: &str) -> bool {
+    is_valid_wine_prefix_name(name)
 }
 
 /// Discovered guest `.desktop` application entry (`id\tname\texec\ticon\tcategories\n`).
@@ -314,6 +367,10 @@ pub enum AppCtrlMsg {
     WinePrefixListResp(Vec<WinePrefixEntry>),
     WinePrefixResetReq(String),
     WinePrefixResetResp(WinePrefixResetResult),
+    MacPrefixListReq,
+    MacPrefixListResp(Vec<MacPrefixEntry>),
+    MacPrefixResetReq(String),
+    MacPrefixResetResp(MacPrefixResetResult),
     Ping,
     Pong,
     ShutdownReq,
@@ -349,6 +406,10 @@ pub fn parse_ready_info(payload: &str) -> ReadyInfo {
         "wine_runtime" => info.wine_runtime = String::from(v),
         "dxvk" => info.dxvk = on(v),
         "wine_prefixes" => info.wine_prefixes = v.parse().unwrap_or(0),
+        "mac" => info.mac = on(v),
+        "mac_runtime" => info.mac_runtime = String::from(v),
+        "mac_gui" => info.mac_gui = on(v),
+        "mac_prefixes" => info.mac_prefixes = v.parse().unwrap_or(0),
         _ => {}
     });
     info
@@ -605,6 +666,96 @@ pub fn parse_wine_prefix_reset_result(payload: &str) -> WinePrefixResetResult {
     res
 }
 
+/// Parses UTF-8 TSV `APP_OP_MAC_PREFIX_LIST_RESP` lines (`prefix\truntime\tgui\tapp_count\tstatus\n`).
+pub fn parse_mac_prefix_list(payload: &str) -> Vec<MacPrefixEntry> {
+    let mut out = Vec::new();
+    for raw in payload.lines() {
+        if out.len() >= MAX_MAC_PREFIXES {
+            break;
+        }
+        let line = raw.trim_end_matches('\r');
+        if line.is_empty() {
+            continue;
+        }
+        let mut cols = line.split('\t');
+        let (Some(prefix), Some(runtime)) = (cols.next(), cols.next()) else {
+            continue;
+        };
+        let prefix = prefix.trim();
+        if !is_valid_mac_prefix_name(prefix) {
+            continue;
+        }
+        let gui = cols
+            .next()
+            .is_some_and(|v| matches!(v.trim(), "1" | "true"));
+        let app_count = cols
+            .next()
+            .and_then(|v| v.trim().parse::<u32>().ok())
+            .unwrap_or(0);
+        let status = match cols.next().map(str::trim) {
+            Some(s) if !s.is_empty() => s,
+            _ => "ready",
+        };
+        out.push(MacPrefixEntry {
+            prefix: String::from(prefix),
+            runtime: String::from(runtime.trim()),
+            gui,
+            app_count,
+            status: String::from(status),
+        });
+    }
+    out
+}
+
+/// Encodes isolated macOS/Darling prefix entries as UTF-8 TSV (`prefix\truntime\tgui\tapp_count\tstatus\n`).
+pub fn encode_mac_prefix_list(entries: &[MacPrefixEntry]) -> String {
+    let mut out = String::new();
+    for e in entries.iter().take(MAX_MAC_PREFIXES) {
+        if !is_valid_mac_prefix_name(&e.prefix) {
+            continue;
+        }
+        let status = if e.status.is_empty() {
+            "ready"
+        } else {
+            e.status.as_str()
+        };
+        out.push_str(&format!(
+            "{}\t{}\t{}\t{}\t{}\n",
+            e.prefix,
+            e.runtime,
+            u8::from(e.gui),
+            e.app_count,
+            status
+        ));
+    }
+    out
+}
+
+/// Encodes a validated `APP_OP_MAC_PREFIX_RESET_REQ` payload (`prefix=<name>\n`).
+pub fn encode_mac_prefix_reset_req(prefix: &str) -> Result<String, AppCtrlError> {
+    if !is_valid_mac_prefix_name(prefix) {
+        return Err(AppCtrlError::InvalidPayload);
+    }
+    Ok(format!("prefix={prefix}\n"))
+}
+
+/// Parses and validates an `APP_OP_MAC_PREFIX_RESET_REQ` payload (`prefix=<name>\n`).
+pub fn parse_mac_prefix_reset_req(payload: &str) -> Result<String, AppCtrlError> {
+    parse_wine_prefix_reset_req(payload)
+}
+
+/// Parses an `APP_OP_MAC_PREFIX_RESET_RESP` payload (`status=ok|err\nprefix=<name>\nerror=<detail>\n`).
+pub fn parse_mac_prefix_reset_result(payload: &str) -> MacPrefixResetResult {
+    let mut res = MacPrefixResetResult::default();
+    parse_kv(payload, |k, v| match k {
+        "status" => res.ok = v == "ok",
+        "prefix" => res.prefix = String::from(v),
+        "error" => res.error = String::from(v),
+        _ => {}
+    });
+    res
+}
+
 fn truncate_utf8(s: &str, max_bytes: usize) -> &[u8] {
     let mut end = s.len().min(max_bytes);
     while end > 0 && !s.is_char_boundary(end) {
@@ -692,6 +843,10 @@ pub fn encode_frame(seq: u32, msg: &AppCtrlMsg) -> Vec<u8> {
             (APP_OP_WINE_PREFIX_RESET_REQ, format!("prefix={prefix}\n"))
         }
         M::WinePrefixResetResp(res) => (APP_OP_WINE_PREFIX_RESET_RESP, res.to_payload()),
+        M::MacPrefixListReq => (APP_OP_MAC_PREFIX_LIST_REQ, String::new()),
+        M::MacPrefixListResp(list) => (APP_OP_MAC_PREFIX_LIST_RESP, encode_mac_prefix_list(list)),
+        M::MacPrefixResetReq(prefix) => (APP_OP_MAC_PREFIX_RESET_REQ, format!("prefix={prefix}\n")),
+        M::MacPrefixResetResp(res) => (APP_OP_MAC_PREFIX_RESET_RESP, res.to_payload()),
         M::Ping => (APP_OP_PING, String::new()),
         M::Pong => (APP_OP_PONG, String::new()),
         M::ShutdownReq => (APP_OP_SHUTDOWN_REQ, String::new()),
@@ -735,6 +890,14 @@ fn decode_msg(opcode: u16, p: &[u8]) -> Result<AppCtrlMsg, AppCtrlError> {
         APP_OP_WINE_PREFIX_RESET_RESP => Ok(M::WinePrefixResetResp(
             parse_wine_prefix_reset_result(text()?),
         )),
+        APP_OP_MAC_PREFIX_LIST_REQ => empty(M::MacPrefixListReq),
+        APP_OP_MAC_PREFIX_LIST_RESP => Ok(M::MacPrefixListResp(parse_mac_prefix_list(text()?))),
+        APP_OP_MAC_PREFIX_RESET_REQ => {
+            Ok(M::MacPrefixResetReq(parse_mac_prefix_reset_req(text()?)?))
+        }
+        APP_OP_MAC_PREFIX_RESET_RESP => Ok(M::MacPrefixResetResp(parse_mac_prefix_reset_result(
+            text()?,
+        ))),
         APP_OP_PING => empty(M::Ping),
         APP_OP_PONG => empty(M::Pong),
         APP_OP_SHUTDOWN_REQ => empty(M::ShutdownReq),
@@ -849,6 +1012,7 @@ mod tests {
             wine_runtime: String::new(),
             dxvk: false,
             wine_prefixes: 0,
+            ..ReadyInfo::default()
         };
         let apps = vec![
             DesktopAppEntry {
@@ -1026,6 +1190,7 @@ mod tests {
             wine_runtime: String::from("wine-wow64"),
             dxvk: true,
             wine_prefixes: 2,
+            ..ReadyInfo::default()
         };
         let ready_wire = encode_frame(30, &AppCtrlMsg::Ready(win_ready.clone()));
         assert_eq!(
@@ -1118,6 +1283,135 @@ mod tests {
         assert_eq!(decode_frame(&bad_reset), Err(AppCtrlError::InvalidPayload));
         let nonempty_list_req =
             encode_raw_frame(APP_OP_WINE_PREFIX_LIST_REQ, 100, b"unexpected").unwrap();
+        assert_eq!(
+            decode_frame(&nonempty_list_req),
+            Err(AppCtrlError::InvalidPayload)
+        );
+    }
+
+    #[test]
+    fn mac_prefix_opcodes_and_ready_mac_fields_roundtrip_and_reject_bad_payloads() {
+        let legacy_ready = parse_ready_info(
+            "kernel=6.12.10\ndistro=alpine-3.21\nwayland=1\nfirefox=1\nwine=0\nhome_mounted=1\napp_count=3\n",
+        );
+        assert!(!legacy_ready.mac);
+        assert_eq!(legacy_ready.mac_runtime, "");
+        assert!(!legacy_ready.mac_gui);
+        assert_eq!(legacy_ready.mac_prefixes, 0);
+
+        let mac_ready = ReadyInfo {
+            kernel: String::from("6.12.24-mac"),
+            distro: String::from("debian-12"),
+            wayland: true,
+            firefox: false,
+            wine: false,
+            home_mounted: true,
+            app_count: 2,
+            mac: true,
+            mac_runtime: String::from("darling"),
+            mac_gui: true,
+            mac_prefixes: 2,
+            ..ReadyInfo::default()
+        };
+        let ready_wire = encode_frame(40, &AppCtrlMsg::Ready(mac_ready.clone()));
+        assert_eq!(
+            decode_frame(&ready_wire),
+            Ok(AppCtrlFrame {
+                seq: 40,
+                msg: AppCtrlMsg::Ready(mac_ready),
+            })
+        );
+
+        assert!(is_valid_mac_prefix_name("homebrew"));
+        assert!(is_valid_mac_prefix_name("Demo_Tool-v1.2"));
+        for bad in ["", ".", "..", ".hidden", "../home", "a..b", "foo/bar"] {
+            assert!(!is_valid_mac_prefix_name(bad), "expected invalid `{bad}`");
+        }
+
+        let prefixes = vec![
+            MacPrefixEntry {
+                prefix: String::from("homebrew"),
+                runtime: String::from("darling"),
+                gui: true,
+                app_count: 2,
+                status: String::from("ready"),
+            },
+            MacPrefixEntry {
+                prefix: String::from("cli-tools"),
+                runtime: String::from("darling"),
+                gui: false,
+                app_count: 1,
+                status: String::from("ready"),
+            },
+        ];
+        assert_eq!(
+            encode_mac_prefix_list(&prefixes),
+            "homebrew\tdarling\t1\t2\tready\ncli-tools\tdarling\t0\t1\tready\n"
+        );
+        let parsed = parse_mac_prefix_list(
+            "../evil\tdarling\t1\t9\tready\n.dot\tdarling\t0\t0\tready\nhomebrew\tdarling\t1\t2\tready\n",
+        );
+        assert_eq!(parsed, vec![prefixes[0].clone()]);
+
+        assert_eq!(
+            encode_mac_prefix_reset_req("homebrew"),
+            Ok(String::from("prefix=homebrew\n"))
+        );
+        assert_eq!(
+            encode_mac_prefix_reset_req("../home"),
+            Err(AppCtrlError::InvalidPayload)
+        );
+        assert_eq!(
+            parse_mac_prefix_reset_req("prefix=homebrew\n"),
+            Ok(String::from("homebrew"))
+        );
+        assert_eq!(
+            parse_mac_prefix_reset_req("prefix=.hidden\n"),
+            Err(AppCtrlError::InvalidPayload)
+        );
+
+        let reset_ok = MacPrefixResetResult {
+            ok: true,
+            prefix: String::from("homebrew"),
+            error: String::new(),
+        };
+        let reset_err = MacPrefixResetResult {
+            ok: false,
+            prefix: String::from("missing"),
+            error: String::from("not_found"),
+        };
+
+        let cases = [
+            (APP_OP_MAC_PREFIX_LIST_REQ, AppCtrlMsg::MacPrefixListReq),
+            (
+                APP_OP_MAC_PREFIX_LIST_RESP,
+                AppCtrlMsg::MacPrefixListResp(prefixes),
+            ),
+            (
+                APP_OP_MAC_PREFIX_RESET_REQ,
+                AppCtrlMsg::MacPrefixResetReq(String::from("homebrew")),
+            ),
+            (
+                APP_OP_MAC_PREFIX_RESET_RESP,
+                AppCtrlMsg::MacPrefixResetResp(reset_ok),
+            ),
+            (
+                APP_OP_MAC_PREFIX_RESET_RESP,
+                AppCtrlMsg::MacPrefixResetResp(reset_err),
+            ),
+        ];
+        for (idx, (expected_op, msg)) in cases.into_iter().enumerate() {
+            let seq = 70 + idx as u32;
+            let wire = encode_frame(seq, &msg);
+            let raw = decode_raw_frame(&wire).unwrap();
+            assert_eq!(raw.opcode, expected_op);
+            assert_eq!(decode_frame(&wire), Ok(AppCtrlFrame { seq, msg }));
+        }
+
+        let bad_reset = encode_frame(110, &AppCtrlMsg::MacPrefixResetReq(String::from("../home")));
+        assert_eq!(decode_frame(&bad_reset), Err(AppCtrlError::InvalidPayload));
+        let nonempty_list_req =
+            encode_raw_frame(APP_OP_MAC_PREFIX_LIST_REQ, 111, b"unexpected").unwrap();
         assert_eq!(
             decode_frame(&nonempty_list_req),
             Err(AppCtrlError::InvalidPayload)

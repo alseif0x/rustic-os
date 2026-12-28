@@ -192,6 +192,10 @@ pub enum PendingAppCommand {
         request_id: u64,
         prefix: String,
     },
+    ResetMacPrefix {
+        request_id: u64,
+        prefix: String,
+    },
 }
 
 impl PendingAppCommand {
@@ -236,6 +240,9 @@ impl PendingAppCommand {
             Self::ResetPrefix { request_id, prefix } => {
                 super::app_domain_wine::reset_prefix_cmd_value(*request_id, prefix)
             }
+            Self::ResetMacPrefix { request_id, prefix } => {
+                super::app_domain_mac::reset_mac_prefix_cmd_value(*request_id, prefix)
+            }
         }
     }
 }
@@ -262,6 +269,7 @@ pub(crate) struct AppDomainState {
     pub pending: Vec<PendingAppCommand>,
     pub next_request_id: u64,
     pub wine: super::app_domain_wine::WineDomainMeta,
+    pub mac: super::app_domain_mac::MacDomainMeta,
 }
 
 impl AppDomainState {
@@ -286,6 +294,7 @@ impl AppDomainState {
             pending: Vec::new(),
             next_request_id: 1,
             wine: super::app_domain_wine::WineDomainMeta::default(),
+            mac: super::app_domain_mac::MacDomainMeta::default(),
         }
     }
 
@@ -548,11 +557,7 @@ fn parse_apps_tsv(tsv: &str) -> Vec<GuestAppEntry> {
             continue;
         }
         let (domain, icon, categories) = if cols.len() >= 6 {
-            let dom = if cols[3].trim() == "windows" {
-                "windows"
-            } else {
-                "linux"
-            };
+            let dom = super::app_domain_mac::normalize_tsv_domain(cols[3]);
             (
                 String::from(dom),
                 sanitize_tsv_cell(cols[4], 128),
@@ -597,7 +602,7 @@ fn parse_procs_tsv(tsv: &str) -> Vec<GuestProcEntry> {
             continue;
         }
         let (domain, raw_state) =
-            if cols.len() >= 4 && matches!(cols[2].trim(), "linux" | "windows") {
+            if cols.len() >= 4 && matches!(cols[2].trim(), "linux" | "windows" | "macos") {
                 (cols[2].trim(), cols[3].trim())
             } else {
                 ("linux", cols[2].trim())
@@ -638,6 +643,7 @@ impl<F: BrokerFs> BrokerEngine<F> {
     fn load_app_domain_config(&mut self) {
         if let Ok(bytes) = self.fs.read_file(APP_DOMAINS_CONFIG_PATH) {
             self.app_domain.config = AppDomainConfig::parse_bytes(&bytes);
+            super::app_domain_mac::load_config_mac(&mut self.app_domain.mac, &bytes);
         }
     }
 
@@ -678,6 +684,7 @@ impl<F: BrokerFs> BrokerEngine<F> {
             ku("pending_count", st.pending.len() as u64),
         ];
         super::app_domain_wine::append_status_fields(&mut fields, &st.wine);
+        super::app_domain_mac::append_status_fields(&mut fields, &st.mac);
         ok_apps(Value::Map(fields))
     }
 
@@ -686,6 +693,7 @@ impl<F: BrokerFs> BrokerEngine<F> {
             None | Some("") | Some("all") => "all",
             Some("linux") => "linux",
             Some("windows") => "windows",
+            Some("macos") => "macos",
             Some(_) => return Err(invalid("invalid_domain")),
         };
 
@@ -730,6 +738,7 @@ impl<F: BrokerFs> BrokerEngine<F> {
         let domain = match opt_str(req, "domain")? {
             None | Some("") | Some("linux") => "linux",
             Some("windows") => "windows",
+            Some("macos") => "macos",
             Some(_) => return Err(invalid("invalid_domain")),
         };
         let url = opt_str(req, "url")?.unwrap_or("");
@@ -740,7 +749,7 @@ impl<F: BrokerFs> BrokerEngine<F> {
         if !validate_launch_args(args) {
             return Err(invalid("invalid_args"));
         }
-        let prefix = super::app_domain_wine::parse_opt_launch_prefix(req)?;
+        let prefix = super::app_domain_mac::parse_opt_launch_prefix(domain, req)?;
         if self.app_domain.pending.len() >= MAX_PENDING_COMMANDS {
             return Err(full("launch_queue_full"));
         }
@@ -871,12 +880,15 @@ impl<F: BrokerFs> BrokerEngine<F> {
             next.ram_mib = ram.clamp(MIN_RAM_MIB, MAX_RAM_MIB);
         }
 
+        let mac_en = super::app_domain_mac::next_macos_enabled(&self.app_domain.mac, req)?;
+
         self.ensure_sys_config_dir()?;
-        let serialized = next.serialize();
+        let serialized = super::app_domain_mac::append_serialized_mac(next.serialize(), mac_en);
         self.fs
             .write_file(APP_DOMAINS_CONFIG_PATH, serialized.as_bytes(), false)
             .map_err(ExecFailure::from_vfs)?;
         self.app_domain.config = next.clone();
+        self.app_domain.mac.macos_enabled = mac_en;
 
         ok_apps(Value::Map(vec![
             kb("ok", true),
@@ -884,6 +896,7 @@ impl<F: BrokerFs> BrokerEngine<F> {
             ks("default_browser", next.default_browser.as_str()),
             kb("linux_enabled", next.linux_enabled),
             kb("windows_enabled", next.windows_enabled),
+            kb("macos_enabled", mac_en),
             ku("ram_mib", next.ram_mib),
         ]))
     }
@@ -934,6 +947,7 @@ impl<F: BrokerFs> BrokerEngine<F> {
             self.app_domain.clipboard_seq = self.app_domain.clipboard_seq.saturating_add(1);
         }
         super::app_domain_wine::apply_set_state_wine(&mut self.app_domain.wine, req)?;
+        super::app_domain_mac::apply_set_state_mac(&mut self.app_domain.mac, req)?;
 
         let drained: Vec<Value> = self
             .app_domain
@@ -1148,7 +1162,7 @@ mod tests {
                 &mut engine,
                 ADMIN,
                 "launch",
-                vec![ks("app_id", "ff"), ks("domain", "macos")],
+                vec![ks("app_id", "ff"), ks("domain", "bsd")],
                 4
             )
             .status,
@@ -1409,83 +1423,61 @@ mod tests {
             3,
         );
 
+        let st = |eng: &mut BrokerEngine<MockFs>, c, a, args, t| call(eng, c, a, args, t).status;
+        let ff = || vec![ks("app_id", "firefox")];
         assert_eq!(
-            call(&mut engine, UNGRANTED, "status", vec![], 4).status,
+            st(&mut engine, UNGRANTED, "status", vec![], 4),
+            Err(RBusError::Denied)
+        );
+        assert_eq!(st(&mut engine, READER, "status", vec![], 5), Ok(()));
+        assert_eq!(st(&mut engine, READER, "list", vec![], 6), Ok(()));
+        assert_eq!(
+            st(&mut engine, READER, "launch", ff(), 7),
             Err(RBusError::Denied)
         );
         assert_eq!(
-            call(&mut engine, READER, "status", vec![], 5).status,
-            Ok(())
-        );
-        assert_eq!(call(&mut engine, READER, "list", vec![], 6).status, Ok(()));
-        assert_eq!(
-            call(
-                &mut engine,
-                READER,
-                "launch",
-                vec![ks("app_id", "firefox")],
-                7
-            )
-            .status,
+            st(&mut engine, READER, "clipboard", vec![ks("text", "hi")], 8),
             Err(RBusError::Denied)
         );
         assert_eq!(
-            call(&mut engine, READER, "clipboard", vec![ks("text", "hi")], 8).status,
+            st(&mut engine, READER, "set_config", vec![], 9),
             Err(RBusError::Denied)
         );
         assert_eq!(
-            call(&mut engine, READER, "set_config", vec![], 9).status,
+            st(&mut engine, READER, "set_state", vec![], 10),
             Err(RBusError::Denied)
         );
+        assert_eq!(st(&mut engine, WRITER, "launch", ff(), 11), Ok(()));
         assert_eq!(
-            call(&mut engine, READER, "set_state", vec![], 10).status,
-            Err(RBusError::Denied)
-        );
-
-        assert_eq!(
-            call(
-                &mut engine,
-                WRITER,
-                "launch",
-                vec![ks("app_id", "firefox")],
-                11
-            )
-            .status,
-            Ok(())
-        );
-        assert_eq!(
-            call(
+            st(
                 &mut engine,
                 WRITER,
                 "clipboard",
                 vec![ks("text", "hello")],
                 12
-            )
-            .status,
+            ),
             Ok(())
         );
         assert_eq!(
-            call(&mut engine, WRITER, "set_config", vec![], 13).status,
+            st(&mut engine, WRITER, "set_config", vec![], 13),
             Err(RBusError::Denied)
         );
         assert_eq!(
-            call(&mut engine, WRITER, "set_state", vec![], 14).status,
+            st(&mut engine, WRITER, "set_state", vec![], 14),
             Err(RBusError::Denied)
         );
-
         assert_eq!(
-            call(
+            st(
                 &mut engine,
                 DELEGATED_ADMIN,
                 "set_config",
                 vec![ku("ram_mib", 2048)],
                 15
-            )
-            .status,
+            ),
             Ok(())
         );
         assert_eq!(
-            call(&mut engine, DELEGATED_ADMIN, "set_state", vec![], 16).status,
+            st(&mut engine, DELEGATED_ADMIN, "set_state", vec![], 16),
             Ok(())
         );
     }

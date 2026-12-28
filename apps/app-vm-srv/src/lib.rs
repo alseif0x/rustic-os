@@ -10,6 +10,7 @@
 
 extern crate alloc;
 
+pub mod mac_domain;
 pub mod vfs_fs_backend;
 pub mod vm_runner;
 pub mod wine_domain;
