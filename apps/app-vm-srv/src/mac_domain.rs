@@ -33,9 +33,13 @@ pub struct MacVmState {
     pub prefixes: Vec<MacPrefixEntry>,
 }
 
-/// Returns `(bzImage, initramfs)` bundle paths for `"android"`, `"macos"`, `"windows"`, or `"linux"`.
+/// Returns `(bzImage, initramfs)` bundle paths for `"ios"`, `"android"`, `"macos"`, `"windows"`, or `"linux"`.
 pub fn bundle_paths_for_domain(domain: &str) -> (&'static str, &'static str) {
     match domain {
+        "ios" => (
+            crate::ios_domain::IOS_BZIMAGE_PATH,
+            crate::ios_domain::IOS_INITRD_PATH,
+        ),
         "android" => (
             crate::android_domain::ANDROID_BZIMAGE_PATH,
             crate::android_domain::ANDROID_INITRD_PATH,

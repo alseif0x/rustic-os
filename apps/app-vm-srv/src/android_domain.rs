@@ -42,6 +42,7 @@ pub(crate) fn parse_domain_kind(raw: &str) -> Option<AppDomainKind> {
         "windows" => Some(AppDomainKind::Windows),
         "macos" => Some(AppDomainKind::MacOs),
         "android" => Some(AppDomainKind::Android),
+        "ios" => Some(AppDomainKind::Ios),
         _ => None,
     }
 }
@@ -53,12 +54,20 @@ pub const fn bundle_paths_for_kind(kind: AppDomainKind) -> (&'static str, &'stat
         AppDomainKind::Windows => (WINDOWS_BZIMAGE_PATH, WINDOWS_INITRD_PATH),
         AppDomainKind::MacOs => (mac_domain::MAC_BZIMAGE_PATH, mac_domain::MAC_INITRD_PATH),
         AppDomainKind::Android => (ANDROID_BZIMAGE_PATH, ANDROID_INITRD_PATH),
+        AppDomainKind::Ios => (
+            crate::ios_domain::IOS_BZIMAGE_PATH,
+            crate::ios_domain::IOS_INITRD_PATH,
+        ),
     }
 }
 
-/// Returns `(bzImage, initramfs)` bundle paths for `"android"`, `"macos"`, `"windows"`, or `"linux"`.
+/// Returns `(bzImage, initramfs)` bundle paths for `"ios"`, `"android"`, `"macos"`, `"windows"`, or `"linux"`.
 pub fn bundle_paths_for_domain(domain: &str) -> (&'static str, &'static str) {
     match domain {
+        "ios" => (
+            crate::ios_domain::IOS_BZIMAGE_PATH,
+            crate::ios_domain::IOS_INITRD_PATH,
+        ),
         "android" => (ANDROID_BZIMAGE_PATH, ANDROID_INITRD_PATH),
         "macos" => (mac_domain::MAC_BZIMAGE_PATH, mac_domain::MAC_INITRD_PATH),
         "windows" => (WINDOWS_BZIMAGE_PATH, WINDOWS_INITRD_PATH),

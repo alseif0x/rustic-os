@@ -39,6 +39,7 @@
 
 /* App-Domain capability bitflags */
 #define APP_CAP_WAYDROID_ANDROID (1u << 6) /* 0x40 */
+#define APP_CAP_IOS_COMPAT       (1u << 7) /* 0x80 */
 
 /* Opcodes (u16 LE) */
 enum app_opcode {
@@ -65,6 +66,10 @@ enum app_opcode {
     APP_OP_ANDROID_PROFILE_LIST_RESP  = 0x0051u,
     APP_OP_ANDROID_PROFILE_RESET_REQ  = 0x0052u,
     APP_OP_ANDROID_PROFILE_RESET_RESP = 0x0053u,
+    APP_OP_IOS_PREFIX_LIST_REQ        = 0x0060u,
+    APP_OP_IOS_PREFIX_LIST_RESP       = 0x0061u,
+    APP_OP_IOS_PREFIX_RESET_REQ       = 0x0062u,
+    APP_OP_IOS_PREFIX_RESET_RESP      = 0x0063u,
     APP_OP_PING                  = 0x00FEu,
     APP_OP_PONG                  = 0x00FFu,
     APP_OP_SHUTDOWN_REQ          = 0x0100u
@@ -154,6 +159,17 @@ size_t app_ctrl_format_android_profile_reset_resp(bool ok,
                                                   char *out,
                                                   size_t cap);
 
+int app_ctrl_parse_ios_prefix_reset_req(const char *payload,
+                                        size_t len,
+                                        char *out_prefix,
+                                        size_t out_cap);
+
+size_t app_ctrl_format_ios_prefix_reset_resp(bool ok,
+                                             const char *prefix,
+                                             const char *error,
+                                             char *out,
+                                             size_t cap);
+
 /* =========================================================================
  * XDG `.desktop` Scanner (`desktop_scan.c`)
  * ========================================================================= */
@@ -203,6 +219,7 @@ typedef struct proc_entry {
 typedef struct wine_mgr wine_mgr_t;
 typedef struct mac_mgr mac_mgr_t;
 typedef struct android_mgr android_mgr_t;
+typedef struct ios_mgr ios_mgr_t;
 
 typedef struct proc_mgr {
     proc_entry_t entries[APP_MAX_PROCS];
@@ -212,6 +229,7 @@ typedef struct proc_mgr {
     wine_mgr_t *wine;
     mac_mgr_t *mac;
     android_mgr_t *android;
+    ios_mgr_t *ios;
 } proc_mgr_t;
 
 typedef struct app_launch_req {
@@ -230,6 +248,8 @@ void proc_mgr_set_wine(proc_mgr_t *pm, wine_mgr_t *wm);
 void proc_mgr_set_mac(proc_mgr_t *pm, mac_mgr_t *mm);
 
 void proc_mgr_set_android(proc_mgr_t *pm, android_mgr_t *am);
+
+void proc_mgr_set_ios(proc_mgr_t *pm, ios_mgr_t *im);
 
 int proc_mgr_parse_launch_req(const char *payload, size_t len, app_launch_req_t *out);
 
@@ -618,5 +638,167 @@ int android_prepare_launch(android_mgr_t *am,
                            size_t err_cap);
 
 size_t android_scan_desktop_apps(const android_mgr_t *am, desktop_catalog_t *cat);
+
+/* =========================================================================
+ * Experimental Honest iOS App-Domain Manager (`.ipa` ZIP + `Info.plist` +
+ * Mach-O + FairPlay DRM `LC_ENCRYPTION_INFO(_64)`, `touchHLE` & `Darling`)
+ * (`ios_mgr.c`)
+ * ========================================================================= */
+#define IOS_MAX_PREFIXES    64u
+#define IOS_PREFIX_NAME_MAX 48u
+#define IOS_DEFAULT_ROOT    "/var/apps/ios"
+
+typedef enum ios_ipa_class {
+    IOS_IPA_INVALID            = 0,
+    IOS_IPA_ARMV7_TOUCHHLE     = 1,
+    IOS_IPA_X86_64_SIMULATOR   = 2,
+    IOS_IPA_ARM64_UNSUPPORTED  = 3,
+    IOS_IPA_FAIRPLAY_ENCRYPTED = 4
+} ios_ipa_class_t;
+
+typedef enum ios_launch_backend {
+    IOS_BACKEND_NONE     = 0,
+    IOS_BACKEND_TOUCHHLE = 1,
+    IOS_BACKEND_DARLING  = 2
+} ios_launch_backend_t;
+
+typedef struct ios_ipa_info {
+    bool valid_zip;
+    bool path_traversal;
+    bool has_info_plist;
+    bool plist_is_binary;
+    bool has_macho;
+    bool fairplay_encrypted;
+    bool has_armv7;
+    bool has_x86_64;
+    bool has_i386;
+    bool has_arm64;
+    uint32_t entry_count;
+    uint32_t cryptid;
+    ios_ipa_class_t ipa_class;
+    char bundle_dir[160];
+    char bundle_executable[128];
+    char bundle_name[128];
+    char bundle_identifier[128];
+    char macho_entry[256];
+    char arch[32];
+} ios_ipa_info_t;
+
+typedef struct ios_runtime_info {
+    bool available;
+    bool touchhle_available;
+    bool sim_darling_available;
+    char runtime[32];      /* "touchhle+darling", "touchhle", "darling", or "none" */
+    char touchhle_bin[512];
+    char darling_bin[512];
+} ios_runtime_info_t;
+
+typedef struct ios_prefix_entry {
+    char prefix[IOS_PREFIX_NAME_MAX + 1u];
+    char runtime[32];
+    char arch[32];
+    uint32_t app_count;
+    char status[16];
+} ios_prefix_entry_t;
+
+typedef struct ios_prefix_list {
+    size_t count;
+    ios_prefix_entry_t entries[IOS_MAX_PREFIXES];
+} ios_prefix_list_t;
+
+struct ios_mgr {
+    char sysroot[512];
+    char ios_root[512];
+    char home_dir[512];
+    ios_runtime_info_t info;
+};
+
+typedef struct ios_launch_plan {
+    char prefix_name[IOS_PREFIX_NAME_MAX + 1u];
+    char prefix_path[768];
+    char touchhle_usr_dir[800];
+    char darling_dprefix[800];
+    char bin_path[512];
+    char target_path[1024];
+    ios_launch_backend_t backend;
+    ios_ipa_info_t ipa_info;
+} ios_launch_plan_t;
+
+bool ios_prefix_name_valid(const char *name);
+
+void ios_derive_prefix_name(const char *app_id,
+                            const char *target_path,
+                            char *out,
+                            size_t cap);
+
+bool ios_is_ipa_path(const char *path);
+
+ios_ipa_class_t ios_inspect_macho_buf(const uint8_t *buf,
+                                      size_t len,
+                                      ios_ipa_info_t *out,
+                                      char *err_buf,
+                                      size_t err_cap);
+
+ios_ipa_class_t ios_inspect_ipa_buf(const uint8_t *buf,
+                                    size_t len,
+                                    ios_ipa_info_t *out,
+                                    char *err_buf,
+                                    size_t err_cap);
+
+ios_ipa_class_t ios_inspect_ipa_file(const char *path,
+                                     ios_ipa_info_t *out,
+                                     char *err_buf,
+                                     size_t err_cap);
+
+int ios_select_launch_backend(const ios_ipa_info_t *info,
+                              const ios_runtime_info_t *rt,
+                              ios_launch_backend_t *out_backend,
+                              char *err_buf,
+                              size_t err_cap);
+
+void ios_detect_runtime(const char *sysroot,
+                        const char *path_override,
+                        ios_runtime_info_t *out);
+
+void ios_mgr_init(ios_mgr_t *im,
+                  const char *sysroot,
+                  const char *ios_root,
+                  const char *home_dir);
+
+void ios_mgr_refresh(ios_mgr_t *im);
+
+int ios_prefix_ensure(ios_mgr_t *im,
+                      const char *prefix_name,
+                      const char *runtime_tag,
+                      const char *arch_tag,
+                      char *out_prefix_path,
+                      size_t prefix_cap,
+                      char *err_buf,
+                      size_t err_cap);
+
+int ios_prefix_list(const ios_mgr_t *im, ios_prefix_list_t *out);
+
+size_t ios_prefix_list_format_tsv(const ios_prefix_list_t *list,
+                                  char *out,
+                                  size_t cap);
+
+int ios_prefix_reset(const ios_mgr_t *im,
+                     const char *prefix_name,
+                     char *err_buf,
+                     size_t err_cap);
+
+int ios_prepare_launch(ios_mgr_t *im,
+                       const app_launch_req_t *req,
+                       const char *exec_cmd,
+                       ios_launch_plan_t *out_plan,
+                       char *storage,
+                       size_t storage_cap,
+                       char **argv,
+                       size_t max_argv,
+                       size_t *out_argc,
+                       char *err_buf,
+                       size_t err_cap);
+
+size_t ios_scan_desktop_apps(const ios_mgr_t *im, desktop_catalog_t *cat);
 
 #endif /* RUSTIC_APP_PROTOCOL_H */

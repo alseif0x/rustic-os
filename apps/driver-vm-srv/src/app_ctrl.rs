@@ -95,6 +95,11 @@ pub struct ReadyInfo {
     pub android_abi: String,
     pub android_binder: bool,
     pub android_profiles: u32,
+    pub ios: bool,
+    pub ios_runtime: String,
+    pub ios_touchhle: bool,
+    pub ios_sim_darling: bool,
+    pub ios_prefixes: u32,
 }
 
 impl ReadyInfo {
@@ -127,7 +132,7 @@ impl ReadyInfo {
                 self.mac_prefixes
             ));
         }
-        crate::app_ctrl_mobile::append_ready_android_fields(self, &mut out);
+        crate::app_ctrl_mobile::append_ready_mobile_fields(self, &mut out);
         out
     }
 }
@@ -382,6 +387,10 @@ pub enum AppCtrlMsg {
     AndroidProfileListResp(Vec<AndroidProfileEntry>),
     AndroidProfileResetReq(String),
     AndroidProfileResetResp(AndroidProfileResetResult),
+    IosPrefixListReq,
+    IosPrefixListResp(Vec<IosPrefixEntry>),
+    IosPrefixResetReq(String),
+    IosPrefixResetResp(IosPrefixResetResult),
     Ping,
     Pong,
     ShutdownReq,
@@ -421,7 +430,7 @@ pub fn parse_ready_info(payload: &str) -> ReadyInfo {
         "mac_runtime" => info.mac_runtime = String::from(v),
         "mac_gui" => info.mac_gui = on(v),
         "mac_prefixes" => info.mac_prefixes = v.parse().unwrap_or(0),
-        _ => crate::app_ctrl_mobile::apply_ready_android_kv(&mut info, k, v),
+        _ => crate::app_ctrl_mobile::apply_ready_mobile_kv(&mut info, k, v),
     });
     info
 }
@@ -868,6 +877,10 @@ pub fn encode_frame(seq: u32, msg: &AppCtrlMsg) -> Vec<u8> {
             format!("profile={profile}\n"),
         ),
         M::AndroidProfileResetResp(res) => (APP_OP_ANDROID_PROFILE_RESET_RESP, res.to_payload()),
+        M::IosPrefixListReq => (APP_OP_IOS_PREFIX_LIST_REQ, String::new()),
+        M::IosPrefixListResp(list) => (APP_OP_IOS_PREFIX_LIST_RESP, encode_ios_prefix_list(list)),
+        M::IosPrefixResetReq(prefix) => (APP_OP_IOS_PREFIX_RESET_REQ, format!("prefix={prefix}\n")),
+        M::IosPrefixResetResp(res) => (APP_OP_IOS_PREFIX_RESET_RESP, res.to_payload()),
         M::Ping => (APP_OP_PING, String::new()),
         M::Pong => (APP_OP_PONG, String::new()),
         M::ShutdownReq => (APP_OP_SHUTDOWN_REQ, String::new()),
@@ -922,7 +935,7 @@ fn decode_msg(opcode: u16, p: &[u8]) -> Result<AppCtrlMsg, AppCtrlError> {
         APP_OP_PING => empty(M::Ping),
         APP_OP_PONG => empty(M::Pong),
         APP_OP_SHUTDOWN_REQ => empty(M::ShutdownReq),
-        other => crate::app_ctrl_mobile::decode_android_msg(other, p),
+        other => crate::app_ctrl_mobile::decode_mobile_msg(other, p),
     }
 }
 

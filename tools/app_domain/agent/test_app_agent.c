@@ -27,6 +27,7 @@ static int g_tests_run = 0;
 static int g_wine_tests_run = 0;
 static int g_mac_tests_run = 0;
 static int g_android_tests_run = 0;
+static int g_ios_tests_run = 0;
 
 #define RUN_TEST(fn)                                    \
     do {                                                \
@@ -53,6 +54,13 @@ static int g_android_tests_run = 0;
     do {                                                \
         fn();                                           \
         g_android_tests_run++;                          \
+        printf("[PASS] %s\n", #fn);                     \
+    } while (0)
+
+#define RUN_IOS_TEST(fn)                                \
+    do {                                                \
+        fn();                                           \
+        g_ios_tests_run++;                              \
         printf("[PASS] %s\n", #fn);                     \
     } while (0)
 
@@ -109,6 +117,8 @@ static void test_app_ctrl_roundtrip_all_opcodes(void) {
         APP_OP_MAC_PREFIX_RESET_REQ, APP_OP_MAC_PREFIX_RESET_RESP,
         APP_OP_ANDROID_PROFILE_LIST_REQ, APP_OP_ANDROID_PROFILE_LIST_RESP,
         APP_OP_ANDROID_PROFILE_RESET_REQ, APP_OP_ANDROID_PROFILE_RESET_RESP,
+        APP_OP_IOS_PREFIX_LIST_REQ, APP_OP_IOS_PREFIX_LIST_RESP,
+        APP_OP_IOS_PREFIX_RESET_REQ, APP_OP_IOS_PREFIX_RESET_RESP,
         APP_OP_PING, APP_OP_PONG,
         APP_OP_SHUTDOWN_REQ
     };
@@ -1923,6 +1933,646 @@ static void test_android_apk_xapk_pkg_launch_translation(void) {
     rmdir(root);
 }
 
+/* =========================================================================
+ * Experimental Honest iOS App-Domain (`ios_mgr.c`) C11 Unit Tests
+ * ========================================================================= */
+static void put_u32_be(uint8_t *p, uint32_t v) {
+    p[0] = (uint8_t)((v >> 24u) & 0xFFu);
+    p[1] = (uint8_t)((v >> 16u) & 0xFFu);
+    p[2] = (uint8_t)((v >> 8u) & 0xFFu);
+    p[3] = (uint8_t)(v & 0xFFu);
+}
+
+static size_t build_test_macho_thin(uint8_t *out,
+                                    size_t cap,
+                                    bool is_64,
+                                    uint32_t cputype,
+                                    bool add_enc_cmd,
+                                    uint32_t cryptid) {
+    const size_t hdr_sz = is_64 ? 32u : 28u;
+    const size_t enc_sz = add_enc_cmd ? (is_64 ? 24u : 20u) : 0u;
+    const size_t total = hdr_sz + enc_sz;
+    assert(total <= cap);
+    memset(out, 0, total);
+    put_u32_le(out + 0u, is_64 ? 0xFEEDFACFu : 0xFEEDFACEu);
+    put_u32_le(out + 4u, cputype);
+    put_u32_le(out + 8u, 3u);
+    put_u32_le(out + 12u, 2u); /* MH_EXECUTE */
+    put_u32_le(out + 16u, add_enc_cmd ? 1u : 0u);
+    put_u32_le(out + 20u, (uint32_t)enc_sz);
+    if (add_enc_cmd) {
+        uint8_t *lc = out + hdr_sz;
+        put_u32_le(lc + 0u, is_64 ? 0x2Cu : 0x21u);
+        put_u32_le(lc + 4u, (uint32_t)enc_sz);
+        put_u32_le(lc + 8u, 0x4000u);
+        put_u32_le(lc + 12u, 0x1000u);
+        put_u32_le(lc + 16u, cryptid);
+    }
+    return total;
+}
+
+static size_t build_test_macho_fat(uint8_t *out,
+                                   size_t cap,
+                                   const uint8_t *slice0,
+                                   size_t len0,
+                                   uint32_t cpu0,
+                                   const uint8_t *slice1,
+                                   size_t len1,
+                                   uint32_t cpu1) {
+    const size_t nfat = slice1 ? 2u : 1u;
+    const size_t hdr_end = 8u + nfat * 20u;
+    const size_t off0 = (hdr_end + 15u) & ~((size_t)15u);
+    const size_t off1 = (off0 + len0 + 15u) & ~((size_t)15u);
+    const size_t total = slice1 ? (off1 + len1) : (off0 + len0);
+    assert(total <= cap);
+    memset(out, 0, total);
+    put_u32_be(out + 0u, 0xCAFEBABEu);
+    put_u32_be(out + 4u, (uint32_t)nfat);
+
+    put_u32_be(out + 8u, cpu0);
+    put_u32_be(out + 12u, 3u);
+    put_u32_be(out + 16u, (uint32_t)off0);
+    put_u32_be(out + 20u, (uint32_t)len0);
+    put_u32_be(out + 24u, 4u);
+    memcpy(out + off0, slice0, len0);
+
+    if (slice1) {
+        put_u32_be(out + 28u, cpu1);
+        put_u32_be(out + 32u, 3u);
+        put_u32_be(out + 36u, (uint32_t)off1);
+        put_u32_be(out + 40u, (uint32_t)len1);
+        put_u32_be(out + 44u, 4u);
+        memcpy(out + off1, slice1, len1);
+    }
+    return total;
+}
+
+static void test_ios_codec_and_prefix_validation(void) {
+    assert(APP_CAP_IOS_COMPAT == 0x80u);
+    assert(app_opcode_is_known(APP_OP_IOS_PREFIX_LIST_REQ));
+    assert(app_opcode_is_known(APP_OP_IOS_PREFIX_LIST_RESP));
+    assert(app_opcode_is_known(APP_OP_IOS_PREFIX_RESET_REQ));
+    assert(app_opcode_is_known(APP_OP_IOS_PREFIX_RESET_RESP));
+
+    static uint8_t wire[APP_CTRL_MAX_FRAME];
+    static app_frame_t frame;
+    size_t wlen = 0u;
+
+    const char *req_payload = "prefix=classic-game\n";
+    assert(app_ctrl_encode(APP_OP_IOS_PREFIX_RESET_REQ, 1001u,
+                           (const uint8_t *)req_payload, (uint32_t)strlen(req_payload),
+                           wire, sizeof(wire), &wlen) == APP_OK);
+    assert(app_ctrl_decode(wire, wlen, &frame) == APP_OK);
+    assert(frame.opcode == APP_OP_IOS_PREFIX_RESET_REQ);
+
+    char parsed[64];
+    assert(app_ctrl_parse_ios_prefix_reset_req((const char *)frame.payload,
+                                               frame.payload_len,
+                                               parsed, sizeof(parsed)) == APP_OK);
+    assert(strcmp(parsed, "classic-game") == 0);
+
+    char resp_buf[256];
+    size_t rlen = app_ctrl_format_ios_prefix_reset_resp(true, "classic-game", "ignored",
+                                                        resp_buf, sizeof(resp_buf));
+    assert(rlen > 0u);
+    assert(strcmp(resp_buf, "ok=1\nprefix=classic-game\n") == 0);
+
+    rlen = app_ctrl_format_ios_prefix_reset_resp(false, "../home", "invalid_prefix",
+                                                 resp_buf, sizeof(resp_buf));
+    assert(strcmp(resp_buf, "ok=0\nprefix=../home\nerror=invalid_prefix\n") == 0);
+    assert(app_ctrl_encode(APP_OP_IOS_PREFIX_RESET_RESP, 1002u,
+                           (const uint8_t *)resp_buf, (uint32_t)rlen,
+                           wire, sizeof(wire), &wlen) == APP_OK);
+    assert(app_ctrl_decode(wire, wlen, &frame) == APP_OK);
+    assert(frame.opcode == APP_OP_IOS_PREFIX_RESET_RESP);
+
+    assert(ios_prefix_name_valid("classic-game"));
+    assert(ios_prefix_name_valid("sim_demo-1.0"));
+    assert(!ios_prefix_name_valid(""));
+    assert(!ios_prefix_name_valid("."));
+    assert(!ios_prefix_name_valid(".."));
+    assert(!ios_prefix_name_valid("../home"));
+    assert(!ios_prefix_name_valid("a/b"));
+    assert(!ios_prefix_name_valid(".hidden"));
+    assert(!ios_prefix_name_valid("has space"));
+    assert(!ios_prefix_name_valid("0123456789012345678901234567890123456789012345678"));
+    assert(ios_prefix_name_valid("012345678901234567890123456789012345678901234567"));
+
+    char derived[64];
+    ios_derive_prefix_name("", "/home/alice/Downloads/Classic Game.ipa", derived, sizeof(derived));
+    assert(strcmp(derived, "classic-game") == 0);
+    ios_derive_prefix_name("touchhle", "/home/alice/Downloads/SimDemo.IPA", derived, sizeof(derived));
+    assert(strcmp(derived, "simdemo") == 0);
+    ios_derive_prefix_name("..", "...", derived, sizeof(derived));
+    assert(strcmp(derived, "ios-app") == 0);
+}
+
+static void test_ios_ipa_zip_macho_fairplay_and_arch_classifier(void) {
+    static const char xml_plist[] =
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+        "<plist version=\"1.0\"><dict>\n"
+        "  <key>CFBundleExecutable</key><string>RetroBin</string>\n"
+        "  <key>CFBundleName</key><string>Retro Game</string>\n"
+        "  <key>CFBundleIdentifier</key><string>org.rusticos.retro</string>\n"
+        "</dict></plist>\n";
+    static const uint8_t bplist_hdr[] = "bplist00mock-binary-plist";
+
+    uint8_t m_armv7_plain[128];
+    uint8_t m_armv7_drm[128];
+    uint8_t m_x64_plain[128];
+    uint8_t m_i386_plain[128];
+    uint8_t m_arm64_plain[128];
+    uint8_t m_arm64_drm[128];
+    uint8_t m_fat_plain[512];
+    uint8_t m_fat_drm[512];
+
+    size_t l_armv7_plain = build_test_macho_thin(m_armv7_plain, sizeof(m_armv7_plain), false, 12u, true, 0u);
+    size_t l_armv7_drm   = build_test_macho_thin(m_armv7_drm, sizeof(m_armv7_drm), false, 12u, true, 1u);
+    size_t l_x64_plain   = build_test_macho_thin(m_x64_plain, sizeof(m_x64_plain), true, 0x01000007u, true, 0u);
+    size_t l_i386_plain  = build_test_macho_thin(m_i386_plain, sizeof(m_i386_plain), false, 7u, false, 0u);
+    size_t l_arm64_plain = build_test_macho_thin(m_arm64_plain, sizeof(m_arm64_plain), true, 0x0100000Cu, true, 0u);
+    size_t l_arm64_drm   = build_test_macho_thin(m_arm64_drm, sizeof(m_arm64_drm), true, 0x0100000Cu, true, 1u);
+
+    size_t l_fat_plain = build_test_macho_fat(m_fat_plain, sizeof(m_fat_plain),
+                                              m_armv7_plain, l_armv7_plain, 12u,
+                                              m_arm64_plain, l_arm64_plain, 0x0100000Cu);
+    size_t l_fat_drm   = build_test_macho_fat(m_fat_drm, sizeof(m_fat_drm),
+                                              m_armv7_plain, l_armv7_plain, 12u,
+                                              m_arm64_drm, l_arm64_drm, 0x0100000Cu);
+
+    uint8_t zip_buf[8192];
+    ios_ipa_info_t info;
+    char err[64];
+
+    /* 1. Unencrypted armv7 .ipa -> IOS_IPA_ARMV7_TOUCHHLE + XML Info.plist parsed. */
+    const test_zip_item_t armv7_items[] = {
+        { "Payload/RetroGame.app/Info.plist", (const uint8_t *)xml_plist, sizeof(xml_plist) - 1u },
+        { "Payload/RetroGame.app/RetroBin", m_armv7_plain, l_armv7_plain },
+    };
+    size_t zlen = build_test_zip(armv7_items, 2u, zip_buf, sizeof(zip_buf));
+    assert(ios_inspect_ipa_buf(zip_buf, zlen, &info, err, sizeof(err)) == IOS_IPA_ARMV7_TOUCHHLE);
+    assert(info.valid_zip && info.has_info_plist && !info.plist_is_binary && info.has_macho);
+    assert(info.has_armv7 && !info.fairplay_encrypted);
+    assert(strcmp(info.bundle_executable, "RetroBin") == 0);
+    assert(strcmp(info.bundle_name, "Retro Game") == 0);
+    assert(strcmp(info.bundle_identifier, "org.rusticos.retro") == 0);
+    assert(strcmp(info.arch, "armv7") == 0);
+
+    /* 2. FairPlay DRM 32-bit LC_ENCRYPTION_INFO (cryptid=1) -> ipa_fairplay_drm_encrypted. */
+    const test_zip_item_t armv7_drm_items[] = {
+        { "Payload/RetroGame.app/Info.plist", (const uint8_t *)xml_plist, sizeof(xml_plist) - 1u },
+        { "Payload/RetroGame.app/RetroBin", m_armv7_drm, l_armv7_drm },
+    };
+    zlen = build_test_zip(armv7_drm_items, 2u, zip_buf, sizeof(zip_buf));
+    assert(ios_inspect_ipa_buf(zip_buf, zlen, &info, err, sizeof(err)) == IOS_IPA_FAIRPLAY_ENCRYPTED);
+    assert(info.fairplay_encrypted && info.cryptid == 1u);
+    assert(strcmp(err, "ipa_fairplay_drm_encrypted") == 0);
+
+    /* 3. Unencrypted x86_64 Simulator .ipa -> IOS_IPA_X86_64_SIMULATOR. */
+    const test_zip_item_t x64_items[] = {
+        { "Payload/SimApp.app/Info.plist", (const uint8_t *)xml_plist, sizeof(xml_plist) - 1u },
+        { "Payload/SimApp.app/RetroBin", m_x64_plain, l_x64_plain },
+    };
+    zlen = build_test_zip(x64_items, 2u, zip_buf, sizeof(zip_buf));
+    assert(ios_inspect_ipa_buf(zip_buf, zlen, &info, err, sizeof(err)) == IOS_IPA_X86_64_SIMULATOR);
+    assert(info.has_x86_64 && strcmp(info.arch, "x86_64") == 0);
+
+    /* 4. Unencrypted i386 Simulator .ipa + binary bplist00 detection -> stem fallback. */
+    const test_zip_item_t i386_items[] = {
+        { "Payload/OldSim.app/Info.plist", bplist_hdr, sizeof(bplist_hdr) - 1u },
+        { "Payload/OldSim.app/OldSim", m_i386_plain, l_i386_plain },
+    };
+    zlen = build_test_zip(i386_items, 2u, zip_buf, sizeof(zip_buf));
+    assert(ios_inspect_ipa_buf(zip_buf, zlen, &info, err, sizeof(err)) == IOS_IPA_X86_64_SIMULATOR);
+    assert(info.plist_is_binary && info.has_i386 && strcmp(info.arch, "i386") == 0);
+
+    /* 5. Modern arm64-only unencrypted .ipa -> ios_arm64_uikit_unsupported. */
+    const test_zip_item_t arm64_items[] = {
+        { "Payload/ModernApp.app/Info.plist", (const uint8_t *)xml_plist, sizeof(xml_plist) - 1u },
+        { "Payload/ModernApp.app/RetroBin", m_arm64_plain, l_arm64_plain },
+    };
+    zlen = build_test_zip(arm64_items, 2u, zip_buf, sizeof(zip_buf));
+    assert(ios_inspect_ipa_buf(zip_buf, zlen, &info, err, sizeof(err)) == IOS_IPA_ARM64_UNSUPPORTED);
+    assert(info.has_arm64 && !info.fairplay_encrypted);
+    assert(strcmp(err, "ios_arm64_uikit_unsupported") == 0);
+
+    /* 6. FairPlay DRM 64-bit LC_ENCRYPTION_INFO_64 (cryptid=1) -> ipa_fairplay_drm_encrypted. */
+    const test_zip_item_t arm64_drm_items[] = {
+        { "Payload/StoreApp.app/Info.plist", (const uint8_t *)xml_plist, sizeof(xml_plist) - 1u },
+        { "Payload/StoreApp.app/RetroBin", m_arm64_drm, l_arm64_drm },
+    };
+    zlen = build_test_zip(arm64_drm_items, 2u, zip_buf, sizeof(zip_buf));
+    assert(ios_inspect_ipa_buf(zip_buf, zlen, &info, err, sizeof(err)) == IOS_IPA_FAIRPLAY_ENCRYPTED);
+    assert(info.fairplay_encrypted && info.cryptid == 1u);
+    assert(strcmp(err, "ipa_fairplay_drm_encrypted") == 0);
+
+    /* 7. Universal Fat unencrypted (armv7 + arm64) -> IOS_IPA_ARMV7_TOUCHHLE;
+     *    Universal Fat with ANY encrypted slice -> IOS_IPA_FAIRPLAY_ENCRYPTED! */
+    const test_zip_item_t fat_plain_items[] = {
+        { "Payload/UniGame.app/Info.plist", (const uint8_t *)xml_plist, sizeof(xml_plist) - 1u },
+        { "Payload/UniGame.app/RetroBin", m_fat_plain, l_fat_plain },
+    };
+    zlen = build_test_zip(fat_plain_items, 2u, zip_buf, sizeof(zip_buf));
+    assert(ios_inspect_ipa_buf(zip_buf, zlen, &info, err, sizeof(err)) == IOS_IPA_ARMV7_TOUCHHLE);
+    assert(info.has_armv7 && info.has_arm64 && !info.fairplay_encrypted);
+
+    const test_zip_item_t fat_drm_items[] = {
+        { "Payload/UniDrm.app/Info.plist", (const uint8_t *)xml_plist, sizeof(xml_plist) - 1u },
+        { "Payload/UniDrm.app/RetroBin", m_fat_drm, l_fat_drm },
+    };
+    zlen = build_test_zip(fat_drm_items, 2u, zip_buf, sizeof(zip_buf));
+    assert(ios_inspect_ipa_buf(zip_buf, zlen, &info, err, sizeof(err)) == IOS_IPA_FAIRPLAY_ENCRYPTED);
+    assert(strcmp(err, "ipa_fairplay_drm_encrypted") == 0);
+
+    /* 8. ZIP traversal (`..` and leading `/`), non-Mach-O, and >64k entry limit. */
+    const test_zip_item_t trav_items[] = {
+        { "Payload/RetroGame.app/Info.plist", (const uint8_t *)xml_plist, sizeof(xml_plist) - 1u },
+        { "../evil.dylib", m_armv7_plain, l_armv7_plain },
+    };
+    zlen = build_test_zip(trav_items, 2u, zip_buf, sizeof(zip_buf));
+    assert(ios_inspect_ipa_buf(zip_buf, zlen, &info, err, sizeof(err)) == IOS_IPA_INVALID);
+    assert(info.path_traversal && strcmp(err, "ipa_zip_path_traversal") == 0);
+
+    const test_zip_item_t abs_items[] = {
+        { "/etc/passwd", m_armv7_plain, l_armv7_plain },
+    };
+    zlen = build_test_zip(abs_items, 1u, zip_buf, sizeof(zip_buf));
+    assert(ios_inspect_ipa_buf(zip_buf, zlen, &info, err, sizeof(err)) == IOS_IPA_INVALID);
+    assert(info.path_traversal && strcmp(err, "ipa_zip_path_traversal") == 0);
+
+    static const uint8_t bad_bin[] = "NOT_A_MACHO_EXECUTABLE_PADDING_BYTES_0123456789";
+    const test_zip_item_t bad_macho_items[] = {
+        { "Payload/Broken.app/Info.plist", (const uint8_t *)xml_plist, sizeof(xml_plist) - 1u },
+        { "Payload/Broken.app/RetroBin", bad_bin, sizeof(bad_bin) - 1u },
+    };
+    zlen = build_test_zip(bad_macho_items, 2u, zip_buf, sizeof(zip_buf));
+    assert(ios_inspect_ipa_buf(zip_buf, zlen, &info, err, sizeof(err)) == IOS_IPA_INVALID);
+    assert(strcmp(err, "ipa_invalid_macho") == 0);
+
+    /* Tamper EOCD total_entries to 0xFFFF (>64k sentinel). */
+    zlen = build_test_zip(armv7_items, 2u, zip_buf, sizeof(zip_buf));
+    put_u16_le(zip_buf + zlen - 14u, 0xFFFFu);
+    put_u16_le(zip_buf + zlen - 12u, 0xFFFFu);
+    assert(ios_inspect_ipa_buf(zip_buf, zlen, &info, err, sizeof(err)) == IOS_IPA_INVALID);
+    assert(strcmp(err, "ipa_zip_entry_limit") == 0);
+}
+
+static void test_ios_runtime_desktop_scan_and_safe_reset(void) {
+    char tmp_tmpl[] = "/tmp/rustic-ios-pfx-XXXXXX";
+    char *root = mkdtemp(tmp_tmpl);
+    assert(root != NULL);
+
+    unsetenv("RUSTIC_IOS_PATH");
+    unsetenv("RUSTIC_IOS_ROOT");
+
+    char sysroot[256];
+    char ios_root[256];
+    char home_dir[256];
+    char path[PATH_MAX];
+    snprintf(sysroot, sizeof(sysroot), "%s/sysroot", root);
+    snprintf(ios_root, sizeof(ios_root), "%s/ios", root);
+    snprintf(home_dir, sizeof(home_dir), "%s/home", root);
+    mkdir_p(sysroot);
+    mkdir_p(ios_root);
+    mkdir_p(home_dir);
+
+    /* 1. Empty sysroot -> none. */
+    ios_runtime_info_t rt;
+    ios_detect_runtime(sysroot, NULL, &rt);
+    assert(!rt.available && !rt.touchhle_available && !rt.sim_darling_available);
+    assert(strcmp(rt.runtime, "none") == 0);
+
+    /* 2. Add touchHLE -> touchhle. */
+    snprintf(path, sizeof(path), "%s/usr/bin", sysroot);
+    mkdir_p(path);
+    snprintf(path, sizeof(path), "%s/usr/bin/touchHLE", sysroot);
+    write_file_mode(path, "#!/bin/sh\nexit 0\n", 0755);
+    ios_detect_runtime(sysroot, NULL, &rt);
+    assert(rt.available && rt.touchhle_available && !rt.sim_darling_available);
+    assert(strcmp(rt.runtime, "touchhle") == 0);
+
+    /* 3. Add darling -> touchhle+darling. */
+    snprintf(path, sizeof(path), "%s/usr/bin/darling", sysroot);
+    write_file_mode(path, "#!/bin/sh\nexit 0\n", 0755);
+    ios_detect_runtime(sysroot, NULL, &rt);
+    assert(rt.available && rt.touchhle_available && rt.sim_darling_available);
+    assert(strcmp(rt.runtime, "touchhle+darling") == 0);
+
+    /* 4. Remove touchHLE -> darling only. */
+    snprintf(path, sizeof(path), "%s/usr/bin/touchHLE", sysroot);
+    unlink(path);
+    ios_detect_runtime(sysroot, NULL, &rt);
+    assert(rt.available && !rt.touchhle_available && rt.sim_darling_available);
+    assert(strcmp(rt.runtime, "darling") == 0);
+
+    /* Restore touchHLE via lowercase `touchhle` in RUSTIC_IOS_PATH override. */
+    char extra_bin[256];
+    snprintf(extra_bin, sizeof(extra_bin), "%s/extra_bin", root);
+    mkdir_p(extra_bin);
+    snprintf(path, sizeof(path), "%s/touchhle", extra_bin);
+    write_file_mode(path, "#!/bin/sh\nexit 0\n", 0755);
+    setenv("RUSTIC_IOS_PATH", extra_bin, 1);
+    ios_detect_runtime(sysroot, NULL, &rt);
+    assert(rt.available && rt.touchhle_available && rt.sim_darling_available);
+    assert(strcmp(rt.runtime, "touchhle+darling") == 0);
+    unsetenv("RUSTIC_IOS_PATH");
+
+    /* Precious file in /home that MUST survive every reset / symlink attack. */
+    char home_secret[PATH_MAX];
+    snprintf(home_secret, sizeof(home_secret), "%s/important.txt", home_dir);
+    write_file_mode(home_secret, "do-not-delete-ios\n", 0644);
+
+    ios_mgr_t im;
+    ios_mgr_init(&im, sysroot, ios_root, home_dir);
+
+    char pfx_path[768];
+    char err[64];
+    assert(ios_prefix_ensure(&im, "classic-game", "touchhle", "armv7",
+                             pfx_path, sizeof(pfx_path), err, sizeof(err)) == 0);
+    assert(ios_prefix_ensure(&im, "sim-demo", "darling", "x86_64",
+                             pfx_path, sizeof(pfx_path), err, sizeof(err)) == 0);
+
+    struct stat st;
+    snprintf(path, sizeof(path), "%s/classic-game", ios_root);
+    assert(lstat(path, &st) == 0 && S_ISDIR(st.st_mode));
+    assert((st.st_mode & 0777) == 0700);
+    snprintf(path, sizeof(path), "%s/classic-game/touchhle", ios_root);
+    assert(lstat(path, &st) == 0 && S_ISDIR(st.st_mode));
+    snprintf(path, sizeof(path), "%s/classic-game/apps", ios_root);
+    assert(lstat(path, &st) == 0 && S_ISDIR(st.st_mode));
+
+    /* Populate `<prefix>/apps/retro.desktop` + hidden entry + internal symlink to /home. */
+    snprintf(path, sizeof(path), "%s/classic-game/apps/retro.desktop", ios_root);
+    write_file_mode(path,
+                    "[Desktop Entry]\n"
+                    "Type=Application\n"
+                    "Name=Retro Game\n"
+                    "Exec=/usr/bin/touchHLE /home/RetroGame.ipa %u\n"
+                    "Icon=ios\n"
+                    "Categories=iOS;Game;\n",
+                    0644);
+    snprintf(path, sizeof(path), "%s/classic-game/apps/hidden.desktop", ios_root);
+    write_file_mode(path,
+                    "[Desktop Entry]\n"
+                    "Type=Application\n"
+                    "Name=Hidden\n"
+                    "Exec=/usr/bin/touchHLE /home/Hidden.ipa\n"
+                    "NoDisplay=true\n",
+                    0644);
+    snprintf(path, sizeof(path), "%s/classic-game/touchhle/home-link", ios_root);
+    assert(symlink(home_dir, path) == 0);
+
+    char evil_link[PATH_MAX];
+    snprintf(evil_link, sizeof(evil_link), "%s/evil-link", ios_root);
+    assert(symlink(home_dir, evil_link) == 0);
+
+    ios_prefix_list_t list;
+    assert(ios_prefix_list(&im, &list) == 0);
+    assert(list.count == 2u);
+    assert(strcmp(list.entries[0].prefix, "classic-game") == 0);
+    assert(strcmp(list.entries[0].runtime, "touchhle") == 0);
+    assert(strcmp(list.entries[0].arch, "armv7") == 0);
+    assert(list.entries[0].app_count == 1u);
+    assert(strcmp(list.entries[0].status, "ready") == 0);
+    assert(strcmp(list.entries[1].prefix, "sim-demo") == 0);
+    assert(strcmp(list.entries[1].runtime, "darling") == 0);
+    assert(strcmp(list.entries[1].arch, "x86_64") == 0);
+
+    char tsv[1024];
+    size_t tlen = ios_prefix_list_format_tsv(&list, tsv, sizeof(tsv));
+    assert(tlen > 0u);
+    assert(strstr(tsv, "classic-game\ttouchhle\tarmv7\t1\tready\n") != NULL);
+    assert(strstr(tsv, "sim-demo\tdarling\tx86_64\t0\tready\n") != NULL);
+
+    desktop_catalog_t cat;
+    memset(&cat, 0, sizeof(cat));
+    assert(ios_scan_desktop_apps(&im, &cat) == 1u);
+    assert(strcmp(cat.apps[0].id, "retro") == 0);
+    assert(strcmp(cat.apps[0].name, "Retro Game") == 0);
+    assert(strcmp(cat.apps[0].domain, "ios") == 0);
+
+    /* Reject traversal, symlink escape, and missing prefix. */
+    assert(ios_prefix_reset(&im, "../home", err, sizeof(err)) != 0);
+    assert(strcmp(err, "invalid_prefix") == 0);
+    assert(ios_prefix_reset(&im, "evil-link", err, sizeof(err)) != 0);
+    assert(strcmp(err, "symlink_rejected") == 0);
+    assert(ios_prefix_reset(&im, "missing-pfx", err, sizeof(err)) != 0);
+    assert(strcmp(err, "prefix_not_found") == 0);
+
+    /* Safe reset removes classic-game without touching /home or sim-demo. */
+    assert(ios_prefix_reset(&im, "classic-game", err, sizeof(err)) == 0);
+    snprintf(path, sizeof(path), "%s/classic-game", ios_root);
+    assert(lstat(path, &st) != 0 && errno == ENOENT);
+    assert(stat(home_secret, &st) == 0 && S_ISREG(st.st_mode));
+    assert(ios_prefix_list(&im, &list) == 0);
+    assert(list.count == 1u);
+    assert(strcmp(list.entries[0].prefix, "sim-demo") == 0);
+
+    /* Cleanup. */
+    assert(ios_prefix_reset(&im, "sim-demo", err, sizeof(err)) == 0);
+    unlink(evil_link);
+    rmdir(ios_root);
+    unlink(home_secret);
+    rmdir(home_dir);
+    snprintf(path, sizeof(path), "%s/touchhle", extra_bin);
+    unlink(path);
+    rmdir(extra_bin);
+    snprintf(path, sizeof(path), "%s/usr/bin/darling", sysroot);
+    unlink(path);
+    snprintf(path, sizeof(path), "%s/usr/bin", sysroot);
+    rmdir(path);
+    snprintf(path, sizeof(path), "%s/usr", sysroot);
+    rmdir(path);
+    rmdir(sysroot);
+    rmdir(root);
+}
+
+static void test_ios_dual_backend_touchhle_darling_launch(void) {
+    char tmp_tmpl[] = "/tmp/rustic-ios-launch-XXXXXX";
+    char *root = mkdtemp(tmp_tmpl);
+    assert(root != NULL);
+
+    unsetenv("RUSTIC_IOS_PATH");
+    unsetenv("RUSTIC_IOS_ROOT");
+
+    char sysroot[256];
+    char ios_root[256];
+    char home_dir[256];
+    char path[PATH_MAX];
+    snprintf(sysroot, sizeof(sysroot), "%s/sysroot", root);
+    snprintf(ios_root, sizeof(ios_root), "%s/ios", root);
+    snprintf(home_dir, sizeof(home_dir), "%s/home", root);
+    snprintf(path, sizeof(path), "%s/usr/bin", sysroot);
+    mkdir_p(path);
+    mkdir_p(home_dir);
+
+    char touchhle_path[PATH_MAX];
+    char darling_path[PATH_MAX];
+    snprintf(touchhle_path, sizeof(touchhle_path), "%s/usr/bin/touchHLE", sysroot);
+    snprintf(darling_path, sizeof(darling_path), "%s/usr/bin/darling", sysroot);
+    write_file_mode(touchhle_path, "#!/bin/sh\nexit 0\n", 0755);
+    write_file_mode(darling_path, "#!/bin/sh\nexit 0\n", 0755);
+
+    static const char xml_plist[] =
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+        "<plist version=\"1.0\"><dict>\n"
+        "  <key>CFBundleExecutable</key><string>AppBin</string>\n"
+        "  <key>CFBundleName</key><string>Demo iOS</string>\n"
+        "</dict></plist>\n";
+
+    uint8_t m_armv7[128], m_x64[128], m_arm64[128], m_drm[128];
+    size_t l_armv7 = build_test_macho_thin(m_armv7, sizeof(m_armv7), false, 12u, true, 0u);
+    size_t l_x64   = build_test_macho_thin(m_x64, sizeof(m_x64), true, 0x01000007u, true, 0u);
+    size_t l_arm64 = build_test_macho_thin(m_arm64, sizeof(m_arm64), true, 0x0100000Cu, true, 0u);
+    size_t l_drm   = build_test_macho_thin(m_drm, sizeof(m_drm), true, 0x0100000Cu, true, 1u);
+
+    char ipa_armv7[512], ipa_x64[512], ipa_arm64[512], ipa_drm[512];
+    snprintf(ipa_armv7, sizeof(ipa_armv7), "%s/ClassicGame.ipa", home_dir);
+    snprintf(ipa_x64,   sizeof(ipa_x64),   "%s/SimDemo.ipa", home_dir);
+    snprintf(ipa_arm64, sizeof(ipa_arm64), "%s/ModernUIKit.ipa", home_dir);
+    snprintf(ipa_drm,   sizeof(ipa_drm),   "%s/FairPlayStore.ipa", home_dir);
+
+    uint8_t zip_buf[8192];
+    size_t zlen = 0u;
+    const test_zip_item_t i1[] = {
+        { "Payload/ClassicGame.app/Info.plist", (const uint8_t *)xml_plist, sizeof(xml_plist) - 1u },
+        { "Payload/ClassicGame.app/AppBin", m_armv7, l_armv7 },
+    };
+    zlen = build_test_zip(i1, 2u, zip_buf, sizeof(zip_buf));
+    write_bytes_mode(ipa_armv7, zip_buf, zlen, 0644);
+
+    const test_zip_item_t i2[] = {
+        { "Payload/SimDemo.app/Info.plist", (const uint8_t *)xml_plist, sizeof(xml_plist) - 1u },
+        { "Payload/SimDemo.app/AppBin", m_x64, l_x64 },
+    };
+    zlen = build_test_zip(i2, 2u, zip_buf, sizeof(zip_buf));
+    write_bytes_mode(ipa_x64, zip_buf, zlen, 0644);
+
+    const test_zip_item_t i3[] = {
+        { "Payload/ModernUIKit.app/Info.plist", (const uint8_t *)xml_plist, sizeof(xml_plist) - 1u },
+        { "Payload/ModernUIKit.app/AppBin", m_arm64, l_arm64 },
+    };
+    zlen = build_test_zip(i3, 2u, zip_buf, sizeof(zip_buf));
+    write_bytes_mode(ipa_arm64, zip_buf, zlen, 0644);
+
+    const test_zip_item_t i4[] = {
+        { "Payload/FairPlayStore.app/Info.plist", (const uint8_t *)xml_plist, sizeof(xml_plist) - 1u },
+        { "Payload/FairPlayStore.app/AppBin", m_drm, l_drm },
+    };
+    zlen = build_test_zip(i4, 2u, zip_buf, sizeof(zip_buf));
+    write_bytes_mode(ipa_drm, zip_buf, zlen, 0644);
+
+    ios_mgr_t im;
+    ios_mgr_init(&im, sysroot, ios_root, home_dir);
+
+    char storage[2048];
+    char *argv[APP_MAX_LAUNCH_ARGV];
+    size_t argc = 0u;
+    ios_launch_plan_t plan;
+    char err[64];
+    char payload[1024];
+    app_launch_req_t req;
+    struct stat st;
+
+    /* 1. armv7 .ipa -> touchHLE <ipa_path> */
+    snprintf(payload, sizeof(payload),
+             "app_id=classic-game\nexec=%s\ndomain=ios\nprefix=classic-game\n", ipa_armv7);
+    assert(proc_mgr_parse_launch_req(payload, strlen(payload), &req) == 0);
+    assert(ios_prepare_launch(&im, &req, req.exec, &plan,
+                              storage, sizeof(storage), argv, APP_MAX_LAUNCH_ARGV,
+                              &argc, err, sizeof(err)) == 0);
+    assert(plan.backend == IOS_BACKEND_TOUCHHLE);
+    assert(argc == 2u);
+    assert(strstr(argv[0], "/usr/bin/touchHLE") != NULL);
+    assert(strcmp(argv[1], ipa_armv7) == 0);
+    assert(argv[2] == NULL);
+    assert(strstr(plan.touchhle_usr_dir, "/classic-game/touchhle") != NULL);
+
+    /* 2. x86_64 Simulator .ipa -> darling shell <ipa_path> */
+    snprintf(payload, sizeof(payload),
+             "app_id=sim-demo\nexec=%s\ndomain=ios\nprefix=sim-demo\n", ipa_x64);
+    assert(proc_mgr_parse_launch_req(payload, strlen(payload), &req) == 0);
+    assert(ios_prepare_launch(&im, &req, req.exec, &plan,
+                              storage, sizeof(storage), argv, APP_MAX_LAUNCH_ARGV,
+                              &argc, err, sizeof(err)) == 0);
+    assert(plan.backend == IOS_BACKEND_DARLING);
+    assert(argc == 3u);
+    assert(strstr(argv[0], "/usr/bin/darling") != NULL);
+    assert(strcmp(argv[1], "shell") == 0);
+    assert(strcmp(argv[2], ipa_x64) == 0);
+    assert(argv[3] == NULL);
+    assert(strstr(plan.darling_dprefix, "/sim-demo/darling") != NULL);
+
+    /* 3. FairPlay DRM .ipa rejected cleanly with no orphan prefix. */
+    snprintf(payload, sizeof(payload),
+             "app_id=drmapp\nexec=%s\ndomain=ios\nprefix=drmapp\n", ipa_drm);
+    assert(proc_mgr_parse_launch_req(payload, strlen(payload), &req) == 0);
+    assert(ios_prepare_launch(&im, &req, req.exec, &plan,
+                              storage, sizeof(storage), argv, APP_MAX_LAUNCH_ARGV,
+                              &argc, err, sizeof(err)) != 0);
+    assert(strcmp(err, "ipa_fairplay_drm_encrypted") == 0);
+    snprintf(path, sizeof(path), "%s/drmapp", ios_root);
+    assert(lstat(path, &st) != 0 && errno == ENOENT);
+
+    /* 4. arm64-only .ipa rejected cleanly with no orphan prefix. */
+    snprintf(payload, sizeof(payload),
+             "app_id=modern\nexec=%s\ndomain=ios\nprefix=modern\n", ipa_arm64);
+    assert(proc_mgr_parse_launch_req(payload, strlen(payload), &req) == 0);
+    assert(ios_prepare_launch(&im, &req, req.exec, &plan,
+                              storage, sizeof(storage), argv, APP_MAX_LAUNCH_ARGV,
+                              &argc, err, sizeof(err)) != 0);
+    assert(strcmp(err, "ios_arm64_uikit_unsupported") == 0);
+    snprintf(path, sizeof(path), "%s/modern", ios_root);
+    assert(lstat(path, &st) != 0 && errno == ENOENT);
+
+    /* 5. Missing backend errors: remove touchHLE -> ios_touchhle_unavailable;
+     *    restore touchHLE & remove darling -> ios_darling_unavailable. */
+    unlink(touchhle_path);
+    snprintf(payload, sizeof(payload),
+             "app_id=no-thle\nexec=%s\ndomain=ios\nprefix=no-thle\n", ipa_armv7);
+    assert(proc_mgr_parse_launch_req(payload, strlen(payload), &req) == 0);
+    assert(ios_prepare_launch(&im, &req, req.exec, &plan,
+                              storage, sizeof(storage), argv, APP_MAX_LAUNCH_ARGV,
+                              &argc, err, sizeof(err)) != 0);
+    assert(strcmp(err, "ios_touchhle_unavailable") == 0);
+
+    write_file_mode(touchhle_path, "#!/bin/sh\nexit 0\n", 0755);
+    unlink(darling_path);
+    snprintf(payload, sizeof(payload),
+             "app_id=no-darling\nexec=%s\ndomain=ios\nprefix=no-darling\n", ipa_x64);
+    assert(proc_mgr_parse_launch_req(payload, strlen(payload), &req) == 0);
+    assert(ios_prepare_launch(&im, &req, req.exec, &plan,
+                              storage, sizeof(storage), argv, APP_MAX_LAUNCH_ARGV,
+                              &argc, err, sizeof(err)) != 0);
+    assert(strcmp(err, "ios_darling_unavailable") == 0);
+
+    /* 6. Traversal prefix rejected. */
+    snprintf(payload, sizeof(payload),
+             "app_id=evil\nexec=%s\ndomain=ios\nprefix=../home\n", ipa_armv7);
+    assert(proc_mgr_parse_launch_req(payload, strlen(payload), &req) == 0);
+    assert(ios_prepare_launch(&im, &req, req.exec, &plan,
+                              storage, sizeof(storage), argv, APP_MAX_LAUNCH_ARGV,
+                              &argc, err, sizeof(err)) != 0);
+    assert(strcmp(err, "invalid_prefix") == 0);
+
+    /* Cleanup. */
+    assert(ios_prefix_reset(&im, "classic-game", err, sizeof(err)) == 0);
+    assert(ios_prefix_reset(&im, "sim-demo", err, sizeof(err)) == 0);
+    rmdir(ios_root);
+    unlink(ipa_armv7);
+    unlink(ipa_x64);
+    unlink(ipa_arm64);
+    unlink(ipa_drm);
+    rmdir(home_dir);
+    unlink(touchhle_path);
+    snprintf(path, sizeof(path), "%s/usr/bin", sysroot);
+    rmdir(path);
+    snprintf(path, sizeof(path), "%s/usr", sysroot);
+    rmdir(path);
+    rmdir(sysroot);
+    rmdir(root);
+}
+
 static int verify_app_ctrl_stdin(void) {
     static app_stream_t s;
     static app_frame_t f;
@@ -1984,5 +2634,14 @@ int main(int argc, char **argv) {
     printf("ALL %d C ANDROID-MGR UNIT TESTS PASSED (TOTAL %d)\n",
            g_android_tests_run,
            g_tests_run + g_wine_tests_run + g_mac_tests_run + g_android_tests_run);
+
+    RUN_IOS_TEST(test_ios_codec_and_prefix_validation);
+    RUN_IOS_TEST(test_ios_ipa_zip_macho_fairplay_and_arch_classifier);
+    RUN_IOS_TEST(test_ios_runtime_desktop_scan_and_safe_reset);
+    RUN_IOS_TEST(test_ios_dual_backend_touchhle_darling_launch);
+
+    printf("ALL %d C IOS-MGR UNIT TESTS PASSED (TOTAL %d)\n",
+           g_ios_tests_run,
+           g_tests_run + g_wine_tests_run + g_mac_tests_run + g_android_tests_run + g_ios_tests_run);
     return 0;
 }

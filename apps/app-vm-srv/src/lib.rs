@@ -11,6 +11,7 @@
 extern crate alloc;
 
 pub mod android_domain;
+pub mod ios_domain;
 pub mod mac_domain;
 pub mod vfs_fs_backend;
 pub mod vm_runner;
