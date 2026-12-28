@@ -3,9 +3,14 @@
 for RusticOS `driver-vm-srv` (`/var/pkg/`) from the local Linux host without committing
 any GPL kernel binaries or proprietary Wi-Fi firmware blobs into the repository.
 
+Backwards-compatible Wi-Fi-focused CLI/API wrapper built on `tools/build_driver_domain.py`.
+For full multi-subsystem profiles (`storage`, `audio`, `input`, `universal`), `--source lts-mini`,
+and embedded static `rustic-dd-agent` PID-1 `/init` by default, see `tools/build_driver_domain.py`.
+
 Supported hardware profiles:
 - `intel-ax211` (default): Intel 10th-14th Gen CNVi & PCIe Wi-Fi (`AX201`/`AX211`/`AX210`/`AX200`,
   including ASUS Zenbook 14 OLED UX3402Z `0x8086:0x51F0`/`0x51F1`).
+- `ux3402z`: ASUS UX3402Z Intel AX211 Wi-Fi + Intel BT firmware subset.
 - `intel-all`: All locally installed `iwlwifi-*` firmware families.
 - `broad`: Intel (`iwlwifi-*`) + Realtek (`rtw89/*`, `rtw88/*`) + MediaTek (`mediatek/WIFI_*`)
   + Qualcomm (`ath11k/*`).
@@ -13,51 +18,32 @@ Supported hardware profiles:
 from __future__ import annotations
 
 import argparse
-import gzip
-import hashlib
 import json
-import os
 from pathlib import Path
-import platform
-import re
-import shutil
-import struct
 import sys
 
-# Linux x86 Boot Protocol constants (Documentation/arch/x86/boot.rst)
-BOOT_SECTOR_SIG = 0xAA55
-BOOT_HDR_MAGIC = 0x5372_6448  # "HdrS"
-MIN_PROTOCOL_VERSION = 0x0206
+_TOOLS_DIR = Path(__file__).resolve().parent
+if str(_TOOLS_DIR) not in sys.path:
+    sys.path.insert(0, str(_TOOLS_DIR))
 
-# Hard ceiling so `bzImage + initramfs.cpio.gz` always fits inside the kernel's
-# 128 MiB `live_rootfs` Limine module ceiling alongside RusticOS apps & RusticFS metadata.
-MAX_COMBINED_PAYLOAD_BYTES = 96 * 1024 * 1024
+import build_driver_domain as _dd  # noqa: E402
+
+# Re-exported Linux x86 Boot Protocol & payload sizing constants for 100% API compatibility.
+BOOT_SECTOR_SIG = _dd.BOOT_SECTOR_SIG
+BOOT_HDR_MAGIC = _dd.BOOT_HDR_MAGIC
+MIN_PROTOCOL_VERSION = _dd.MIN_PROTOCOL_VERSION
+MAX_COMBINED_PAYLOAD_BYTES = _dd.MAX_COMBINED_PAYLOAD_BYTES
+
+validate_bzimage = _dd.validate_bzimage
+sha256_bytes = _dd.sha256_bytes
+discover_host_kernel = _dd.discover_host_kernel
+infer_kernel_version = _dd.infer_kernel_version
 
 PROFILE_FIRMWARE_PREFIXES: dict[str, tuple[str, ...]] = {
-    "intel-ax211": (
-        "iwlwifi-so-a0-gf-a0",
-        "iwlwifi-so-a0-hr-b0",
-        "iwlwifi-so-a0-jf-b0",
-        "iwlwifi-ty-a0-gf-a0",
-        "iwlwifi-QuZ-a0-hr-b0",
-        "iwlwifi-cc-a0",
-        "intel/ibt-0040-0041",
-        "intel/ibt-0041-0041",
-        "intel/ibt-1040-0041",
-    ),
-    "ux3402z": (
-        "iwlwifi-so-a0-gf-a0",
-        "iwlwifi-so-a0-hr-b0",
-        "iwlwifi-so-a0-jf-b0",
-        "iwlwifi-ty-a0-gf-a0",
-        "iwlwifi-QuZ-a0-hr-b0",
-        "iwlwifi-cc-a0",
-        "intel/ibt-0040-0041",
-        "intel/ibt-0041-0041",
-        "intel/ibt-1040-0041",
-    ),
+    "intel-ax211": _dd.FW_INTEL_AX211,
+    "ux3402z": _dd.FW_INTEL_AX211,
     "intel-all": ("iwlwifi-", "intel/ibt-"),
-    "broad": ("iwlwifi-", "intel/ibt-", "rtw89/", "rtw88/", "mediatek/WIFI_", "ath11k/"),
+    "broad": _dd.FW_BROAD_WIFI,
 }
 
 # Kernel modules (relative suffixes under `<modules_dir>/kernel/`) relevant to Wi-Fi & BT driver domains.
@@ -102,73 +88,6 @@ exec /bin/sh 2>/dev/null || sleep 1
 """
 
 
-def validate_bzimage(blob: bytes) -> dict[str, int]:
-    """Validate an x86 Linux Boot Protocol `bzImage` header."""
-    if len(blob) < 1024:
-        raise ValueError(f"bzImage too short ({len(blob)} bytes; need >= 1024)")
-    boot_sig = struct.unpack_from("<H", blob, 0x1FE)[0]
-    hdr_magic = struct.unpack_from("<I", blob, 0x202)[0]
-    if boot_sig != BOOT_SECTOR_SIG or hdr_magic != BOOT_HDR_MAGIC:
-        raise ValueError(
-            f"invalid Linux bzImage signature (boot_sig=0x{boot_sig:04x}, magic=0x{hdr_magic:08x})"
-        )
-    protocol_version = struct.unpack_from("<H", blob, 0x206)[0]
-    if protocol_version < MIN_PROTOCOL_VERSION:
-        raise ValueError(
-            f"unsupported Linux boot protocol 0x{protocol_version:04x} (need >= 0x{MIN_PROTOCOL_VERSION:04x})"
-        )
-    setup_sects = blob[0x1F1] or 4
-    payload_offset = (setup_sects + 1) * 512
-    if payload_offset >= len(blob):
-        raise ValueError("bzImage setup_sects exceeds image length")
-    return {
-        "protocol_version": protocol_version,
-        "setup_sects": setup_sects,
-        "payload_offset": payload_offset,
-        "payload_bytes": len(blob) - payload_offset,
-    }
-
-
-def sha256_bytes(data: bytes) -> str:
-    return hashlib.sha256(data).hexdigest()
-
-
-def discover_host_kernel(boot_dir: Path = Path("/boot")) -> Path:
-    """Locate the newest x86 Linux `vmlinuz-*` kernel in `/boot`."""
-    preferred = boot_dir / f"vmlinuz-{platform.release()}"
-    if preferred.is_file():
-        return preferred
-    candidates = sorted(
-        (p for p in boot_dir.glob("vmlinuz-*") if p.is_file()),
-        key=lambda p: p.stat().st_mtime,
-        reverse=True,
-    )
-    if not candidates:
-        raise FileNotFoundError(
-            f"no vmlinuz-* kernel found in {boot_dir}; pass --kernel /path/to/bzImage"
-        )
-    return candidates[0]
-
-
-def infer_kernel_version(kernel_path: Path) -> str:
-    name = kernel_path.name
-    if name.startswith("vmlinuz-"):
-        return name[len("vmlinuz-") :]
-    return platform.release()
-
-
-def _firmware_api_sort_key(path: Path) -> tuple[str, int, str]:
-    """Group firmware files by family stem and extract trailing numeric API revision."""
-    name = path.name
-    for ext in (".zst", ".xz", ".gz"):
-        if name.endswith(ext):
-            name = name[: -len(ext)]
-    m = re.match(r"^(.+?)-(\d+)\.ucode$", name)
-    if m:
-        return (m.group(1), int(m.group(2)), path.name)
-    return (name, 10**9, path.name)
-
-
 def collect_firmware_files(
     firmware_dir: Path,
     profile: str = "intel-ax211",
@@ -178,108 +97,17 @@ def collect_firmware_files(
     """Select Wi-Fi firmware files matching `profile` as `(initrd_relpath, resolved_host_path)`."""
     if profile not in PROFILE_FIRMWARE_PREFIXES:
         raise ValueError(f"unknown Wi-Fi firmware profile: {profile!r}")
-    if not firmware_dir.is_dir():
-        return []
-
-    prefixes = PROFILE_FIRMWARE_PREFIXES[profile]
-    matched: list[tuple[str, Path]] = []
-    seen_rel: set[str] = set()
-
-    for prefix in prefixes:
-        if "/" in prefix:
-            sub_dir = firmware_dir / Path(prefix).parent
-            name_prefix = Path(prefix).name
-            if not sub_dir.is_dir():
-                continue
-            for entry in sorted(sub_dir.rglob("*")):
-                if not entry.is_file():
-                    continue
-                rel = entry.relative_to(firmware_dir).as_posix()
-                if rel.startswith(prefix) and rel not in seen_rel:
-                    resolved = entry.resolve()
-                    if resolved.is_file():
-                        seen_rel.add(rel)
-                        matched.append((rel, resolved))
-        else:
-            for entry in sorted(firmware_dir.glob(f"{prefix}*")):
-                try:
-                    resolved = entry.resolve(strict=True)
-                except OSError:
-                    continue
-                if not resolved.is_file():
-                    continue
-                rel = entry.name
-                if rel not in seen_rel:
-                    seen_rel.add(rel)
-                    matched.append((rel, resolved))
-
-    if all_versions or max_versions_per_family <= 0:
-        return matched
-
-    # Keep all non-versioned files (e.g. `.pnvm`) plus the newest `max_versions_per_family`
-    # `.ucode` revisions per firmware family so the initramfs remains compact.
-    by_family: dict[str, list[tuple[int, str, Path]]] = {}
-    kept: list[tuple[str, Path]] = []
-    for rel, host_path in matched:
-        family, rev, _ = _firmware_api_sort_key(Path(rel))
-        if rev == 10**9:
-            kept.append((rel, host_path))
-        else:
-            by_family.setdefault(family, []).append((rev, rel, host_path))
-
-    for family in sorted(by_family):
-        revs = sorted(by_family[family], key=lambda item: item[0], reverse=True)
-        for _rev, rel, host_path in revs[:max_versions_per_family]:
-            kept.append((rel, host_path))
-
-    kept.sort(key=lambda item: item[0])
-    return kept
+    return _dd.collect_firmware_files_for_prefixes(
+        firmware_dir,
+        PROFILE_FIRMWARE_PREFIXES[profile],
+        max_versions_per_family=max_versions_per_family,
+        all_versions=all_versions,
+    )
 
 
 def collect_kernel_modules(modules_dir: Path | None) -> list[tuple[str, Path]]:
     """Collect Wi-Fi & VirtIO kernel modules from `<modules_dir>/kernel/...`."""
-    if modules_dir is None or not modules_dir.is_dir():
-        return []
-    kernel_root = modules_dir / "kernel"
-    if not kernel_root.is_dir():
-        return []
-
-    found: list[tuple[str, Path]] = []
-    seen: set[str] = set()
-    for pattern in DRIVER_MODULE_PATTERNS:
-        for entry in sorted(kernel_root.glob(pattern)):
-            if not entry.is_file():
-                continue
-            rel = entry.relative_to(modules_dir).as_posix()
-            if rel not in seen:
-                seen.add(rel)
-                found.append((rel, entry.resolve()))
-    return found
-
-
-def _cpio_pad4(length: int) -> bytes:
-    rem = length & 3
-    return b"" if rem == 0 else b"\x00" * (4 - rem)
-
-
-def _encode_cpio_entry(
-    ino: int, mode: int, nlink: int, name: str, data: bytes = b""
-) -> bytes:
-    name_bytes = name.encode("utf-8") + b"\x00"
-    header = (
-        f"070701"
-        f"{ino:08X}{mode:08X}{0:08X}{0:08X}{nlink:08X}{0:08X}"
-        f"{len(data):08X}{0:08X}{0:08X}{0:08X}{0:08X}"
-        f"{len(name_bytes):08X}{0:08X}"
-    ).encode("ascii")
-    out = bytearray()
-    out.extend(header)
-    out.extend(name_bytes)
-    out.extend(_cpio_pad4(len(header) + len(name_bytes)))
-    if data:
-        out.extend(data)
-        out.extend(_cpio_pad4(len(data)))
-    return bytes(out)
+    return _dd.collect_kernel_modules_for_patterns(modules_dir, DRIVER_MODULE_PATTERNS)
 
 
 def build_initramfs_cpio_gz(
@@ -288,59 +116,25 @@ def build_initramfs_cpio_gz(
     profile: str,
     firmware_files: list[tuple[str, Path]],
     module_files: list[tuple[str, Path]],
+    embed_agent: bool = False,
 ) -> bytes:
     """Build a deterministic SVR4 `newc` gzipped `initramfs.cpio.gz` in pure Python."""
-    dirs: set[str] = {
-        "dev",
-        "etc",
-        "lib",
-        "lib/firmware",
-        "lib/modules",
-        f"lib/modules/{kernel_version}",
-        "proc",
-        "run",
-        "sys",
-        "tmp",
-    }
-    files: list[tuple[str, int, bytes]] = []
-
-    def _register_parents(rel_path: str) -> None:
-        parts = rel_path.split("/")[:-1]
-        for idx in range(1, len(parts) + 1):
-            dirs.add("/".join(parts[:idx]))
-
-    files.append(("init", 0o100755, INIT_SCRIPT.encode("utf-8")))
-
-    conf_lines = [
-        f"profile={profile}",
-        f"kernel_version={kernel_version}",
-        f"firmware_count={len(firmware_files)}",
-        f"module_count={len(module_files)}",
-    ]
-    files.append(
-        ("etc/rustic-wifi-domain.conf", 0o100644, ("\n".join(conf_lines) + "\n").encode("utf-8"))
+    if embed_agent:
+        init_bytes = _dd.compile_rustic_dd_agent()
+        init_kind = "rustic-dd-agent-elf"
+    else:
+        init_bytes = INIT_SCRIPT.encode("utf-8")
+        init_kind = "wifi-init-script"
+    return _dd.build_initramfs_cpio_gz(
+        kernel_version=kernel_version,
+        profile=profile,
+        firmware_files=firmware_files,
+        module_files=module_files,
+        init_bytes=init_bytes,
+        source="host",
+        init_kind=init_kind,
+        conf_path="etc/rustic-wifi-domain.conf",
     )
-
-    for rel, host_path in firmware_files:
-        target = f"lib/firmware/{rel.lstrip('/')}"
-        _register_parents(target)
-        files.append((target, 0o100644, host_path.read_bytes()))
-
-    for rel, host_path in module_files:
-        target = f"lib/modules/{kernel_version}/{rel.lstrip('/')}"
-        _register_parents(target)
-        files.append((target, 0o100644, host_path.read_bytes()))
-
-    archive = bytearray()
-    ino = 1
-    for directory in sorted(dirs):
-        archive.extend(_encode_cpio_entry(ino, 0o040755, 2, directory))
-        ino += 1
-    for rel_path, mode, data in sorted(files, key=lambda item: item[0]):
-        archive.extend(_encode_cpio_entry(ino, mode, 1, rel_path, data))
-        ino += 1
-    archive.extend(_encode_cpio_entry(0, 0, 1, "TRAILER!!!"))
-    return gzip.compress(bytes(archive), compresslevel=6, mtime=0)
 
 
 def build_wifi_driver_domain(
@@ -353,6 +147,7 @@ def build_wifi_driver_domain(
     profile: str = "intel-ax211",
     max_versions_per_family: int = 2,
     all_versions: bool = False,
+    embed_agent: bool = False,
 ) -> dict[str, object]:
     """Assemble `<out_dir>/{bzImage,initramfs.cpio.gz,driver-domain.rpkg,manifest.json}`."""
     src_kernel = Path(kernel_path) if kernel_path is not None else discover_host_kernel()
@@ -390,6 +185,7 @@ def build_wifi_driver_domain(
             profile=profile,
             firmware_files=firmware_files,
             module_files=module_files,
+            embed_agent=embed_agent,
         )
         initrd_source = "generated-newc-cpio-gz"
 
@@ -421,6 +217,7 @@ def build_wifi_driver_domain(
         "kernel_version": kver,
         "kernel_source": str(src_kernel),
         "initrd_source": initrd_source,
+        "init_kind": "rustic-dd-agent-elf" if embed_agent else "wifi-init-script",
         "bzimage_bytes": len(bz_bytes),
         "bzimage_sha256": sha256_bytes(bz_bytes),
         "bzimage_protocol": f"0x{bz_info['protocol_version']:04x}",
@@ -492,6 +289,11 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="keep every matching firmware revision instead of capping per family",
     )
+    parser.add_argument(
+        "--with-agent",
+        action="store_true",
+        help="compile and embed the static rustic-dd-agent ELF as /init (same as tools/build_driver_domain.py)",
+    )
     return parser
 
 
@@ -507,8 +309,9 @@ def main(argv: list[str] | None = None) -> int:
             profile=args.profile,
             max_versions_per_family=args.max_firmware_versions,
             all_versions=args.all_versions,
+            embed_agent=args.with_agent,
         )
-    except (OSError, ValueError) as exc:
+    except (OSError, ValueError, RuntimeError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
 

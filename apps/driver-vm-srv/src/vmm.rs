@@ -1117,10 +1117,17 @@ mod guest_hw {
                     let mut last_serial_total = rt.devices.serial_total_bytes;
                     let mut last_net = rt.report.networks_encoded.clone();
                     let mut last_bt = rt.report.bt_devices_encoded.clone();
+                    let mut last_dd_ready = rt.report.dd_agent_ready;
                     let mut wait_tokens = Vec::with_capacity(4);
 
                     loop {
                         if poll_ctrl_exit(&ctrl_ep) {
+                            let _ = rt.request_graceful_shutdown(
+                                &mut runner,
+                                &mut mem,
+                                &mut forwarder,
+                                64,
+                            );
                             break;
                         }
                         let now_ns = time::monotonic_ns();
@@ -1172,7 +1179,8 @@ mod guest_hw {
                         }
 
                         let net_bt_changed = rt.report.networks_encoded != last_net
-                            || rt.report.bt_devices_encoded != last_bt;
+                            || rt.report.bt_devices_encoded != last_bt
+                            || rt.report.dd_agent_ready != last_dd_ready;
                         let serial_changed = rt.devices.serial_total_bytes != last_serial_total
                             && now_ns.saturating_sub(last_report_ns) >= REPORT_REFRESH_NS;
                         if net_bt_changed || serial_changed {
@@ -1182,6 +1190,7 @@ mod guest_hw {
                             last_serial_total = rt.devices.serial_total_bytes;
                             last_net = rt.report.networks_encoded.clone();
                             last_bt = rt.report.bt_devices_encoded.clone();
+                            last_dd_ready = rt.report.dd_agent_ready;
                         }
                     }
                 }

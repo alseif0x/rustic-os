@@ -1,0 +1,510 @@
+/* SPDX-License-Identifier: Apache-2.0 */
+/*
+ * RusticOS Driver-Domain PID-1 `/init` Daemon (`rustic-dd-agent`).
+ *
+ * Lifecycle:
+ *   1. Mount `/proc`, `/sys`, `/dev`, `/run`, `/tmp` (when running as PID 1).
+ *   2. Load driver `.ko` modules via `SYS_finit_module` / `SYS_init_module`.
+ *   3. Discover VirtIO-net, passthrough NIC, Bluetooth HCI, PCI, block, audio,
+ *      and input devices; initialize raw L2 & HCI bridges.
+ *   4. Log `RUSTIC-DD:READY` to `/dev/console`.
+ *   5. Open `/dev/hvc0` (`virtio-console`) in raw non-blocking mode and emit
+ *      `DD-CTRL v1` `EVENT_READY`.
+ *   6. Run a `poll()` event loop over `hvc0`, `AF_PACKET` bridge sockets,
+ *      Bluetooth HCI socket, and `SIGCHLD` reaping until `SHUTDOWN_REQ`.
+ */
+#include "protocol.h"
+
+#include <errno.h>
+#include <fcntl.h>
+#include <limits.h>
+#include <poll.h>
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/reboot.h>
+#include <sys/wait.h>
+#include <termios.h>
+#include <unistd.h>
+
+#define HVC_TX_CAP 65536u
+
+typedef struct tx_ring {
+    uint8_t buf[HVC_TX_CAP];
+    size_t head;
+    size_t len;
+} tx_ring_t;
+
+static volatile sig_atomic_t g_sigchld = 0;
+static volatile sig_atomic_t g_shutdown = 0;
+
+static void on_sigchld(int signo) {
+    (void)signo;
+    g_sigchld = 1;
+}
+
+static void on_shutdown_sig(int signo) {
+    (void)signo;
+    g_shutdown = 1;
+}
+
+static void console_log(const char *msg) {
+    if (!msg) {
+        return;
+    }
+    const size_t len = strlen(msg);
+    int fd = open("/dev/console", O_WRONLY | O_NOCTTY | O_NONBLOCK | O_CLOEXEC);
+    if (fd >= 0) {
+        ssize_t w = write(fd, msg, len);
+        (void)w;
+        close(fd);
+    } else {
+        ssize_t w = write(STDERR_FILENO, msg, len);
+        (void)w;
+    }
+}
+
+static void tx_ring_push(tx_ring_t *r, const uint8_t *data, size_t len) {
+    if (!r || !data || len == 0u || len > HVC_TX_CAP - r->len) {
+        return;
+    }
+    size_t tail = (r->head + r->len) & (HVC_TX_CAP - 1u);
+    size_t first = HVC_TX_CAP - tail;
+    if (len <= first) {
+        memcpy(r->buf + tail, data, len);
+    } else {
+        memcpy(r->buf + tail, data, first);
+        memcpy(r->buf, data + first, len - first);
+    }
+    r->len += len;
+}
+
+static int tx_ring_flush(tx_ring_t *r, int fd) {
+    if (!r || fd < 0) {
+        return 0;
+    }
+    while (r->len > 0u) {
+        size_t chunk = HVC_TX_CAP - r->head;
+        if (chunk > r->len) {
+            chunk = r->len;
+        }
+        ssize_t w = write(fd, r->buf + r->head, chunk);
+        if (w < 0) {
+            if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) {
+                return 0;
+            }
+            return -1;
+        }
+        if (w == 0) {
+            return 0;
+        }
+        r->head = (r->head + (size_t)w) & (HVC_TX_CAP - 1u);
+        r->len -= (size_t)w;
+    }
+    return 0;
+}
+
+static void send_dd_frame(tx_ring_t *tx,
+                          int hvc_fd,
+                          uint16_t opcode,
+                          uint32_t seq,
+                          const uint8_t *payload,
+                          uint32_t payload_len) {
+    uint8_t wire[DD_CTRL_MAX_FRAME];
+    size_t wire_len = 0u;
+    if (payload_len > DD_CTRL_MAX_PAYLOAD) {
+        payload_len = DD_CTRL_MAX_PAYLOAD;
+    }
+    if (dd_ctrl_encode(opcode, seq, payload, payload_len, wire, sizeof(wire), &wire_len) == DD_OK) {
+        tx_ring_push(tx, wire, wire_len);
+        (void)tx_ring_flush(tx, hvc_fd);
+    }
+}
+
+static int open_hvc_device(const char *path) {
+    int fd = open(path, O_RDWR | O_NOCTTY | O_NONBLOCK | O_CLOEXEC);
+    if (fd < 0) {
+        return -1;
+    }
+    if (isatty(fd)) {
+        struct termios tio;
+        if (tcgetattr(fd, &tio) == 0) {
+            cfmakeraw(&tio);
+            (void)tcsetattr(fd, TCSANOW, &tio);
+        }
+    }
+    return fd;
+}
+
+typedef struct agent_state {
+    sys_paths_t paths;
+    net_bridge_t net;
+    bt_bridge_t bt;
+    dd_stream_t rx_stream;
+    tx_ring_t tx;
+    int hvc_fd;
+    int modules_loaded_initial;
+    uint32_t next_event_seq;
+    bool ready_sent;
+} agent_state_t;
+
+static void emit_event_ready(agent_state_t *st) {
+    char kver[128];
+    char scratch[DD_CTRL_MAX_PAYLOAD];
+    int pci_count = 0, blk_count = 0, audio_count = 0, input_count = 0;
+
+    (void)sys_read_kernel_version(&st->paths, kver, sizeof(kver));
+    (void)sys_list_pci(&st->paths, scratch, sizeof(scratch), &pci_count);
+    (void)sys_list_block(&st->paths, scratch, sizeof(scratch), &blk_count);
+    (void)sys_list_audio(&st->paths, scratch, sizeof(scratch), &audio_count);
+    (void)sys_list_input(&st->paths, scratch, sizeof(scratch), &input_count);
+
+    char payload[512];
+    size_t plen = sys_format_event_ready(
+        kver,
+        pci_count,
+        st->net.has_virtio || st->net.has_nic,
+        st->bt.has_bt,
+        blk_count > 0,
+        audio_count > 0,
+        input_count > 0,
+        payload,
+        sizeof(payload));
+
+    send_dd_frame(&st->tx, st->hvc_fd, DD_OP_EVENT_READY,
+                  st->next_event_seq++, (const uint8_t *)payload, (uint32_t)plen);
+    st->ready_sent = true;
+}
+
+static void handle_dd_frame(agent_state_t *st, const dd_frame_t *f) {
+    char out[DD_CTRL_MAX_PAYLOAD + 1u];
+    int count = 0;
+
+    switch (f->opcode) {
+        case DD_OP_PING:
+            send_dd_frame(&st->tx, st->hvc_fd, DD_OP_PONG, f->seq,
+                          f->payload, f->payload_len);
+            break;
+
+        case DD_OP_HEALTH_REQ: {
+            char kver[128];
+            (void)sys_read_kernel_version(&st->paths, kver, sizeof(kver));
+            uint64_t up_ms = sys_read_uptime_ms(&st->paths);
+            uint64_t mem_kb = sys_read_mem_free_kb(&st->paths);
+            int mods = sys_count_loaded_modules(&st->paths, st->modules_loaded_initial);
+            size_t n = sys_format_health_resp(up_ms, kver, mods, st->net.links_csv,
+                                              mem_kb, out, sizeof(out));
+            send_dd_frame(&st->tx, st->hvc_fd, DD_OP_HEALTH_RESP, f->seq,
+                          (const uint8_t *)out, (uint32_t)n);
+            break;
+        }
+
+        case DD_OP_PCI_LIST_REQ: {
+            size_t n = sys_list_pci(&st->paths, out, sizeof(out), &count);
+            send_dd_frame(&st->tx, st->hvc_fd, DD_OP_PCI_LIST_RESP, f->seq,
+                          (const uint8_t *)out, (uint32_t)n);
+            break;
+        }
+
+        case DD_OP_DMESG_TAIL_REQ: {
+            size_t n = sys_read_dmesg_tail(&st->paths, out, sizeof(out));
+            send_dd_frame(&st->tx, st->hvc_fd, DD_OP_DMESG_TAIL_RESP, f->seq,
+                          (const uint8_t *)out, (uint32_t)n);
+            break;
+        }
+
+        case DD_OP_NET_SCAN_REQ: {
+            size_t n = net_bridge_scan(&st->net, out, sizeof(out));
+            send_dd_frame(&st->tx, st->hvc_fd, DD_OP_NET_SCAN_RESP, f->seq,
+                          (const uint8_t *)out, (uint32_t)n);
+            break;
+        }
+
+        case DD_OP_NET_CONNECT_REQ: {
+            char ssid[64] = "";
+            char psk[128] = "";
+            const char *raw = (const char *)f->payload;
+            const char *nl = strchr(raw, '\n');
+            if (nl) {
+                size_t slen = (size_t)(nl - raw);
+                if (slen >= sizeof(ssid)) {
+                    slen = sizeof(ssid) - 1u;
+                }
+                memcpy(ssid, raw, slen);
+                ssid[slen] = '\0';
+                size_t plen = strlen(nl + 1);
+                if (plen >= sizeof(psk)) {
+                    plen = sizeof(psk) - 1u;
+                }
+                memcpy(psk, nl + 1, plen);
+                psk[plen] = '\0';
+                while (plen > 0u && (psk[plen - 1u] == '\r' || psk[plen - 1u] == '\n')) {
+                    psk[--plen] = '\0';
+                }
+            } else {
+                size_t slen = strlen(raw);
+                if (slen >= sizeof(ssid)) {
+                    slen = sizeof(ssid) - 1u;
+                }
+                memcpy(ssid, raw, slen);
+                ssid[slen] = '\0';
+            }
+            uint8_t status = 0u;
+            char detail[256];
+            net_bridge_connect(&st->net, ssid, psk, &status, detail, sizeof(detail));
+            out[0] = (char)status;
+            size_t dlen = strlen(detail);
+            memcpy(out + 1, detail, dlen);
+            send_dd_frame(&st->tx, st->hvc_fd, DD_OP_NET_CONNECT_RESP, f->seq,
+                          (const uint8_t *)out, (uint32_t)(1u + dlen));
+            break;
+        }
+
+        case DD_OP_NET_DISCONNECT_REQ:
+            net_bridge_disconnect(&st->net);
+            break;
+
+        case DD_OP_NET_STATUS_REQ: {
+            size_t n = net_bridge_status(&st->net, &st->paths, out, sizeof(out));
+            send_dd_frame(&st->tx, st->hvc_fd, DD_OP_NET_STATUS_RESP, f->seq,
+                          (const uint8_t *)out, (uint32_t)n);
+            break;
+        }
+
+        case DD_OP_BT_SCAN_REQ: {
+            size_t n = bt_bridge_scan(&st->bt, out, sizeof(out));
+            send_dd_frame(&st->tx, st->hvc_fd, DD_OP_BT_SCAN_RESP, f->seq,
+                          (const uint8_t *)out, (uint32_t)n);
+            break;
+        }
+
+        case DD_OP_BT_HCI_TX:
+            (void)bt_bridge_hci_tx(&st->bt, f->payload, f->payload_len);
+            break;
+
+        case DD_OP_BLOCK_LIST_REQ: {
+            size_t n = sys_list_block(&st->paths, out, sizeof(out), &count);
+            send_dd_frame(&st->tx, st->hvc_fd, DD_OP_BLOCK_LIST_RESP, f->seq,
+                          (const uint8_t *)out, (uint32_t)n);
+            break;
+        }
+
+        case DD_OP_AUDIO_LIST_REQ: {
+            size_t n = sys_list_audio(&st->paths, out, sizeof(out), &count);
+            send_dd_frame(&st->tx, st->hvc_fd, DD_OP_AUDIO_LIST_RESP, f->seq,
+                          (const uint8_t *)out, (uint32_t)n);
+            break;
+        }
+
+        case DD_OP_INPUT_LIST_REQ: {
+            size_t n = sys_list_input(&st->paths, out, sizeof(out), &count);
+            send_dd_frame(&st->tx, st->hvc_fd, DD_OP_INPUT_LIST_RESP, f->seq,
+                          (const uint8_t *)out, (uint32_t)n);
+            break;
+        }
+
+        case DD_OP_SHUTDOWN_REQ:
+            g_shutdown = 1;
+            break;
+
+        default:
+            break;
+    }
+}
+
+int main(int argc, char **argv) {
+    const bool is_pid1 = (getpid() == 1);
+    const char *hvc_path = "/dev/hvc0";
+    char sys_buf[PATH_MAX];
+    char proc_buf[PATH_MAX];
+    char dev_buf[PATH_MAX];
+    char mod_buf[PATH_MAX];
+    bool custom_root = false;
+
+    if (!is_pid1) {
+        for (int i = 1; i < argc; i++) {
+            if (strcmp(argv[i], "--hvc") == 0 && i + 1 < argc) {
+                hvc_path = argv[++i];
+            } else if (strcmp(argv[i], "--sysroot") == 0 && i + 1 < argc) {
+                const char *root = argv[++i];
+                (void)snprintf(sys_buf, sizeof(sys_buf), "%s/sys", root);
+                (void)snprintf(proc_buf, sizeof(proc_buf), "%s/proc", root);
+                (void)snprintf(dev_buf, sizeof(dev_buf), "%s/dev", root);
+                (void)snprintf(mod_buf, sizeof(mod_buf), "%s/lib/modules", root);
+                custom_root = true;
+            }
+        }
+    }
+
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = on_sigchld;
+    sa.sa_flags = SA_RESTART | SA_NOCLDSTOP;
+    (void)sigaction(SIGCHLD, &sa, NULL);
+
+    sa.sa_handler = on_shutdown_sig;
+    sa.sa_flags = 0;
+    (void)sigaction(SIGTERM, &sa, NULL);
+    (void)sigaction(SIGINT, &sa, NULL);
+    (void)signal(SIGPIPE, SIG_IGN);
+
+    static agent_state_t st;
+    memset(&st, 0, sizeof(st));
+    st.hvc_fd = -1;
+    st.next_event_seq = 1u;
+    dd_stream_init(&st.rx_stream);
+
+    if (custom_root) {
+        st.paths.sys_root = sys_buf;
+        st.paths.proc_root = proc_buf;
+        st.paths.dev_root = dev_buf;
+        st.paths.modules_root = mod_buf;
+    } else {
+        sys_paths_default(&st.paths);
+    }
+
+    if (is_pid1) {
+        (void)sys_mount_filesystems();
+    }
+    console_log("RUSTIC-DD:INIT\n");
+
+    if (is_pid1) {
+        st.modules_loaded_initial = sys_load_modules(&st.paths);
+    }
+
+    net_bridge_init(&st.net, &st.paths, is_pid1);
+    bt_bridge_init(&st.bt, &st.paths, is_pid1);
+
+    console_log("RUSTIC-DD:READY\n");
+
+    st.hvc_fd = open_hvc_device(hvc_path);
+    if (st.hvc_fd >= 0) {
+        emit_event_ready(&st);
+    }
+
+    static dd_frame_t frame;
+    while (!g_shutdown) {
+        if (g_sigchld) {
+            g_sigchld = 0;
+            while (waitpid(-1, NULL, WNOHANG) > 0) {
+            }
+        }
+
+        if (st.hvc_fd < 0) {
+            st.hvc_fd = open_hvc_device(hvc_path);
+            if (st.hvc_fd >= 0 && !st.ready_sent) {
+                emit_event_ready(&st);
+            }
+        }
+
+        struct pollfd pfds[4];
+        nfds_t nfds = 0;
+        int idx_hvc = -1, idx_virtio = -1, idx_nic = -1, idx_bt = -1;
+
+        if (st.hvc_fd >= 0) {
+            idx_hvc = (int)nfds;
+            pfds[nfds].fd = st.hvc_fd;
+            pfds[nfds].events = POLLIN | (st.tx.len > 0u ? POLLOUT : 0);
+            pfds[nfds].revents = 0;
+            nfds++;
+        }
+        if (st.net.virtio_fd >= 0) {
+            idx_virtio = (int)nfds;
+            pfds[nfds].fd = st.net.virtio_fd;
+            pfds[nfds].events = POLLIN;
+            pfds[nfds].revents = 0;
+            nfds++;
+        }
+        if (st.net.nic_fd >= 0) {
+            idx_nic = (int)nfds;
+            pfds[nfds].fd = st.net.nic_fd;
+            pfds[nfds].events = POLLIN;
+            pfds[nfds].revents = 0;
+            nfds++;
+        }
+        if (st.bt.hci_fd >= 0) {
+            idx_bt = (int)nfds;
+            pfds[nfds].fd = st.bt.hci_fd;
+            pfds[nfds].events = POLLIN;
+            pfds[nfds].revents = 0;
+            nfds++;
+        }
+
+        int rc = poll(pfds, nfds, 250);
+        if (rc < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            break;
+        }
+        if (rc == 0) {
+            continue;
+        }
+
+        if (idx_hvc >= 0) {
+            short ev = pfds[idx_hvc].revents;
+            if (ev & POLLOUT) {
+                if (tx_ring_flush(&st.tx, st.hvc_fd) < 0) {
+                    close(st.hvc_fd);
+                    st.hvc_fd = -1;
+                    continue;
+                }
+            }
+            if (ev & POLLIN) {
+                uint8_t rbuf[1024];
+                ssize_t nr = read(st.hvc_fd, rbuf, sizeof(rbuf));
+                if (nr > 0) {
+                    dd_stream_push(&st.rx_stream, rbuf, (size_t)nr);
+                    while (!g_shutdown && dd_stream_pop(&st.rx_stream, &frame)) {
+                        handle_dd_frame(&st, &frame);
+                    }
+                } else if (nr == 0 || (nr < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) {
+                    close(st.hvc_fd);
+                    st.hvc_fd = -1;
+                    if (!is_pid1) {
+                        break;
+                    }
+                }
+            } else if (ev & (POLLHUP | POLLERR | POLLNVAL)) {
+                close(st.hvc_fd);
+                st.hvc_fd = -1;
+                if (!is_pid1) {
+                    break;
+                }
+            }
+        }
+
+        if (idx_virtio >= 0 && (pfds[idx_virtio].revents & POLLIN)) {
+            net_bridge_handle_virtio_rx(&st.net, &st.bt);
+        }
+        if (idx_nic >= 0 && (pfds[idx_nic].revents & POLLIN)) {
+            net_bridge_handle_nic_rx(&st.net);
+        }
+        if (idx_bt >= 0 && (pfds[idx_bt].revents & POLLIN)) {
+            uint8_t hci_buf[1024];
+            ssize_t hn = bt_bridge_poll_hci_rx(&st.bt, hci_buf, sizeof(hci_buf));
+            if (hn > 0 && st.hvc_fd >= 0) {
+                send_dd_frame(&st.tx, st.hvc_fd, DD_OP_BT_HCI_RX,
+                              st.next_event_seq++, hci_buf, (uint32_t)hn);
+            }
+        }
+    }
+
+    if (st.hvc_fd >= 0) {
+        (void)tx_ring_flush(&st.tx, st.hvc_fd);
+        close(st.hvc_fd);
+    }
+    net_bridge_close(&st.net);
+    bt_bridge_close(&st.bt);
+    sync();
+    console_log("RUSTIC-DD:SHUTDOWN\n");
+
+    if (is_pid1) {
+        (void)reboot(RB_POWER_OFF);
+        for (;;) {
+            pause();
+        }
+    }
+    return 0;
+}

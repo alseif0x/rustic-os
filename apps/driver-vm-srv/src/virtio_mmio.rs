@@ -30,7 +30,8 @@ const VIRTQ_DESC_F_WRITE: u16 = 2;
 const VIRTIO_STATUS_DRIVER_OK: u32 = 0x04;
 const VIRTIO_NET_F_LO: u32 = (1 << 5) | (1 << 16); // F_MAC | F_STATUS
 const MAX_PACKET_BYTES: usize = 2048;
-const MAX_CONSOLE_LOG: usize = 4096;
+const MAX_CONSOLE_BUF: usize = 32 * 1024;
+const MAX_CONSOLE_RX_CHUNK: usize = 512;
 
 /// Summary counters and link metadata exposed by [`VirtioMmioBus::stats`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -336,8 +337,33 @@ impl VirtioMmioConsole {
     }
 
     pub fn push_rx_bytes(&mut self, bytes: &[u8]) {
-        let cap = MAX_CONSOLE_LOG.saturating_sub(self.rx_pending.len());
+        let cap = MAX_CONSOLE_BUF.saturating_sub(self.rx_pending.len());
         self.rx_pending.extend(bytes.iter().copied().take(cap));
+    }
+
+    /// Delivers pending host-to-guest console bytes into Queue 0 descriptors (up to 512
+    /// bytes per descriptor chain), sets `interrupt_status |= 1`, and returns total bytes written.
+    pub fn flush_rx_to_guest(&mut self, mem: &mut dyn GuestMem) -> usize {
+        let mut delivered = 0usize;
+        while !self.rx_pending.is_empty() {
+            let chunk: Vec<u8> = self
+                .rx_pending
+                .iter()
+                .copied()
+                .take(MAX_CONSOLE_RX_CHUNK)
+                .collect();
+            let Some(written) = self.transport.queues[0].deliver_rx(mem, &chunk) else {
+                break;
+            };
+            let n = (written as usize).min(chunk.len());
+            if n == 0 {
+                break;
+            }
+            self.rx_pending.drain(..n);
+            self.transport.interrupt_status |= 1;
+            delivered = delivered.saturating_add(n);
+        }
+        delivered
     }
 
     pub fn mmio_read(&self, offset: u64, size: u8) -> u32 {
@@ -351,17 +377,10 @@ impl VirtioMmioConsole {
             return;
         };
         if q == 0 {
-            while !self.rx_pending.is_empty() {
-                let chunk: Vec<u8> = self.rx_pending.iter().copied().take(64).collect();
-                if self.transport.queues[0].deliver_rx(mem, &chunk).is_none() {
-                    break;
-                }
-                self.rx_pending.drain(..chunk.len());
-                self.transport.interrupt_status |= 1;
-            }
+            let _ = self.flush_rx_to_guest(mem);
         } else if q == 1 {
-            while let Some(d) = self.transport.queues[1].consume_tx(mem, MAX_CONSOLE_LOG) {
-                let cap = MAX_CONSOLE_LOG.saturating_sub(self.tx_bytes.len());
+            while let Some(d) = self.transport.queues[1].consume_tx(mem, MAX_CONSOLE_BUF) {
+                let cap = MAX_CONSOLE_BUF.saturating_sub(self.tx_bytes.len());
                 self.tx_bytes.extend_from_slice(&d[..d.len().min(cap)]);
                 self.transport.interrupt_status |= 1;
             }
@@ -401,6 +420,18 @@ impl VirtioMmioBus {
 
     pub fn take_tx_frames(&mut self) -> Vec<Vec<u8>> {
         self.net.take_tx_frames()
+    }
+
+    pub fn push_console_rx(&mut self, bytes: &[u8]) {
+        self.console.push_rx_bytes(bytes);
+    }
+
+    pub fn flush_console_rx_to_guest(&mut self, mem: &mut dyn GuestMem) -> usize {
+        self.console.flush_rx_to_guest(mem)
+    }
+
+    pub fn take_console_tx(&mut self) -> Vec<u8> {
+        self.console.take_tx_bytes()
     }
 
     pub fn set_auto_loopback_reply(&mut self, en: bool) {
@@ -681,5 +712,68 @@ mod tests {
         assert!(mem.write_u16(desc_gpa + 0x1002, 1));
         assert!(bus.mmio_write(VIRTIO_MMIO_CONSOLE_BASE + 0x50, 4, 1, &mut mem));
         assert_eq!(bus.console.take_tx_bytes(), b"SCATTER-GATHER-OK");
+    }
+
+    #[test]
+    fn console_flush_rx_to_guest_handles_512b_chunks_partial_descs_and_notify() {
+        let mut ram = vec![0u8; 0x3_0000];
+        let mut mem = SliceGuestMem::new(&mut ram);
+        let mut bus = VirtioMmioBus::new();
+        let cb = VIRTIO_MMIO_CONSOLE_BASE;
+        setup_q(&mut bus, &mut mem, cb, 0, 0x4000);
+        setup_q(&mut bus, &mut mem, cb, 1, 0x8000);
+
+        // Post two RX descriptors: 512 bytes + 128 bytes, then flush 600 host->guest bytes.
+        set_desc(&mut mem, 0x4000, 0x1_0000, 512, 2);
+        set_desc(&mut mem, 0x4010, 0x1_0400, 128, 2);
+        assert!(mem.write_u16(0x5004, 0));
+        assert!(mem.write_u16(0x5006, 1));
+        assert!(mem.write_u16(0x5002, 2));
+
+        let payload: Vec<u8> = (0..600u32).map(|i| (i & 0xFF) as u8).collect();
+        bus.push_console_rx(&payload);
+        assert_eq!(bus.flush_console_rx_to_guest(&mut mem), 600);
+        assert!(bus.console_irq_pending());
+        assert_eq!(mem.read_u16(0x6002), Some(2));
+        assert_eq!(mem.read_u32(0x6008), Some(512));
+        assert_eq!(mem.read_u32(0x6010), Some(88));
+        let mut rx0 = [0u8; 512];
+        let mut rx1 = [0u8; 88];
+        assert!(mem.read_bytes(0x1_0000, &mut rx0));
+        assert!(mem.read_bytes(0x1_0400, &mut rx1));
+        assert_eq!(&rx0[..], &payload[..512]);
+        assert_eq!(&rx1[..], &payload[512..600]);
+
+        // Acknowledge IRQ, then test a small 20-byte RX descriptor preserving remaining 30 bytes.
+        assert!(bus.mmio_write(cb + 0x64, 4, 1, &mut mem));
+        assert!(!bus.console_irq_pending());
+        set_desc(&mut mem, 0x4020, 0x1_0800, 20, 2);
+        assert!(mem.write_u16(0x5008, 2));
+        assert!(mem.write_u16(0x5002, 3));
+        let msg = b"0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMN";
+        assert_eq!(msg.len(), 50);
+        bus.push_console_rx(msg);
+        assert_eq!(bus.flush_console_rx_to_guest(&mut mem), 20);
+        let mut part1 = [0u8; 20];
+        assert!(mem.read_bytes(0x1_0800, &mut part1));
+        assert_eq!(&part1[..], &msg[..20]);
+
+        // Guest posts another descriptor and notifies Queue 0 -> remaining 30 bytes delivered.
+        set_desc(&mut mem, 0x4030, 0x1_0900, 64, 2);
+        assert!(mem.write_u16(0x500A, 3));
+        assert!(mem.write_u16(0x5002, 4));
+        assert!(bus.mmio_write(cb + 0x50, 4, 0, &mut mem));
+        assert_eq!(mem.read_u16(0x6002), Some(4));
+        assert_eq!(mem.read_u32(0x6020), Some(30));
+        let mut part2 = [0u8; 30];
+        assert!(mem.read_bytes(0x1_0900, &mut part2));
+        assert_eq!(&part2[..], &msg[20..50]);
+
+        // Verify VirtioMmioBus::take_console_tx wrapper.
+        assert!(mem.write_bytes(0x1_1000, b"tx-ok"));
+        set_desc(&mut mem, 0x8000, 0x1_1000, 5, 0);
+        assert!(mem.write_u16(0x9002, 1));
+        assert!(bus.mmio_write(cb + 0x50, 4, 1, &mut mem));
+        assert_eq!(bus.take_console_tx(), b"tx-ok");
     }
 }

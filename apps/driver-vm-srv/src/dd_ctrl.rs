@@ -1,0 +1,599 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Pure `#![no_std]` `#![forbid(unsafe_code)]` `DD-CTRL v1` binary framing codec,
+//! IEEE 802.3 CRC-32, and bounded `virtio-console` stream reassembler (`M96`).
+
+use alloc::{format, string::String, vec::Vec};
+
+pub const DD_MAGIC: [u8; 4] = *b"RDDC";
+pub const DD_VERSION: u8 = 1;
+pub const DD_HDR_LEN: usize = 16;
+pub const DD_CRC_LEN: usize = 4;
+pub const DD_MIN_FRAME_LEN: usize = DD_HDR_LEN + DD_CRC_LEN;
+pub const MAX_DD_PAYLOAD: usize = 8192;
+pub const MAX_STREAM_BUF: usize = 32 * 1024;
+
+pub const OP_PING: u16 = 0x0001;
+pub const OP_PONG: u16 = 0x0002;
+pub const OP_EVENT_READY: u16 = 0x0003;
+pub const OP_HEALTH_REQ: u16 = 0x0010;
+pub const OP_HEALTH_RESP: u16 = 0x0011;
+pub const OP_PCI_LIST_REQ: u16 = 0x0012;
+pub const OP_PCI_LIST_RESP: u16 = 0x0013;
+pub const OP_DMESG_TAIL_REQ: u16 = 0x0014;
+pub const OP_DMESG_TAIL_RESP: u16 = 0x0015;
+pub const OP_NET_SCAN_REQ: u16 = 0x0020;
+pub const OP_NET_SCAN_RESP: u16 = 0x0021;
+pub const OP_NET_CONNECT_REQ: u16 = 0x0022;
+pub const OP_NET_CONNECT_RESP: u16 = 0x0023;
+pub const OP_NET_DISCONNECT_REQ: u16 = 0x0024;
+pub const OP_NET_STATUS_REQ: u16 = 0x0025;
+pub const OP_NET_STATUS_RESP: u16 = 0x0026;
+pub const OP_BT_SCAN_REQ: u16 = 0x0030;
+pub const OP_BT_SCAN_RESP: u16 = 0x0031;
+pub const OP_BT_HCI_TX: u16 = 0x0032;
+pub const OP_BT_HCI_RX: u16 = 0x0033;
+pub const OP_BLOCK_LIST_REQ: u16 = 0x0040;
+pub const OP_BLOCK_LIST_RESP: u16 = 0x0041;
+pub const OP_AUDIO_LIST_REQ: u16 = 0x0050;
+pub const OP_AUDIO_LIST_RESP: u16 = 0x0051;
+pub const OP_INPUT_LIST_REQ: u16 = 0x0060;
+pub const OP_INPUT_LIST_RESP: u16 = 0x0061;
+pub const OP_SHUTDOWN_REQ: u16 = 0x00FF;
+
+/// Standard IEEE 802.3 CRC-32 (`0xEDB88320` reflected poly; `crc32(b"123456789") == 0xCBF43926`).
+pub fn crc32(data: &[u8]) -> u32 {
+    let mut crc = 0xFFFF_FFFFu32;
+    for &b in data {
+        crc ^= u32::from(b);
+        for _ in 0..8 {
+            crc = (crc >> 1) ^ (0xEDB8_8320 * (crc & 1));
+        }
+    }
+    !crc
+}
+
+/// Guest Driver-Domain agent capability and health metadata (`EVENT_READY` + `HEALTH_RESP`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DdAgentInfo {
+    pub kernel_ver: String,
+    pub pci_count: u32,
+    pub has_net: bool,
+    pub has_bt: bool,
+    pub has_blk: bool,
+    pub has_audio: bool,
+    pub has_input: bool,
+    pub uptime_ms: u64,
+    pub modules_loaded: u32,
+    pub links: String,
+    pub mem_free_kb: u64,
+}
+
+impl DdAgentInfo {
+    pub fn parse_event_ready(payload: &str) -> Self {
+        parse_event_ready(payload)
+    }
+    pub fn parse_health_resp(payload: &str) -> Self {
+        parse_health_resp(payload)
+    }
+    /// Merges live `HEALTH_RESP` counters while preserving `EVENT_READY` capability flags.
+    pub fn merge_health(&mut self, h: &Self) {
+        self.uptime_ms = h.uptime_ms;
+        self.modules_loaded = h.modules_loaded;
+        self.links = h.links.clone();
+        self.mem_free_kb = h.mem_free_kb;
+        if !h.kernel_ver.is_empty() {
+            self.kernel_ver = h.kernel_ver.clone();
+        }
+    }
+}
+
+fn parse_kv(payload: &str, mut f: impl FnMut(&str, &str)) {
+    for l in payload.lines() {
+        if let Some((k, v)) = l.trim_end_matches('\r').split_once('=') {
+            f(k, v);
+        }
+    }
+}
+
+fn parse_agent_kv(payload: &str) -> DdAgentInfo {
+    let (mut i, on) = (DdAgentInfo::default(), |v: &str| v == "1" || v == "true");
+    parse_kv(payload, |k, v| match k {
+        "kernel" => i.kernel_ver = String::from(v),
+        "pci" => i.pci_count = v.parse().unwrap_or(0),
+        "net" => i.has_net = on(v),
+        "bt" => i.has_bt = on(v),
+        "blk" => i.has_blk = on(v),
+        "audio" => i.has_audio = on(v),
+        "input" => i.has_input = on(v),
+        "uptime_ms" => i.uptime_ms = v.parse().unwrap_or(0),
+        "modules" => i.modules_loaded = v.parse().unwrap_or(0),
+        "links" => i.links = String::from(v),
+        "mem_free_kb" => i.mem_free_kb = v.parse().unwrap_or(0),
+        _ => {}
+    });
+    i
+}
+
+/// Parses an `EVENT_READY` key-value payload into [`DdAgentInfo`].
+pub fn parse_event_ready(payload: &str) -> DdAgentInfo {
+    parse_agent_kv(payload)
+}
+
+/// Parses a `HEALTH_RESP` key-value payload into [`DdAgentInfo`].
+pub fn parse_health_resp(payload: &str) -> DdAgentInfo {
+    parse_agent_kv(payload)
+}
+
+/// Active network link status parsed from `NET_STATUS_RESP`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DdNetStatus {
+    pub connected: bool,
+    pub ssid: String,
+    pub ifname: String,
+    pub mac: String,
+}
+
+/// Parses a `NET_STATUS_RESP` key-value payload into [`DdNetStatus`].
+pub fn parse_net_status(payload: &str) -> DdNetStatus {
+    let mut st = DdNetStatus::default();
+    parse_kv(payload, |k, v| match k {
+        "connected" => st.connected = v == "1" || v == "true",
+        "ssid" => st.ssid = String::from(v),
+        "ifname" => st.ifname = String::from(v),
+        "mac" => st.mac = String::from(v),
+        _ => {}
+    });
+    st
+}
+
+/// Validation failure returned by [`decode_frame`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DdCtrlError {
+    TooShort,
+    BadMagic,
+    UnsupportedVersion(u8),
+    NonZeroFlags(u8),
+    PayloadTooLarge(u32),
+    TruncatedPayload,
+    CrcMismatch { expected: u32, actual: u32 },
+    UnknownOpcode(u16),
+    InvalidPayload,
+}
+
+/// Typed `DD-CTRL v1` control-plane messages exchanged over `virtio-console`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DdCtrlMsg {
+    Ping,
+    Pong,
+    EventReady(DdAgentInfo),
+    HealthReq,
+    HealthResp(DdAgentInfo),
+    PciListReq,
+    PciListResp(String),
+    DmesgTailReq,
+    DmesgTailResp(String),
+    NetScanReq,
+    NetScanResp(String),
+    NetConnectReq { ssid: String, psk: String },
+    NetConnectResp { ok: bool, detail: String },
+    NetDisconnectReq,
+    NetStatusReq,
+    NetStatusResp(DdNetStatus),
+    BtScanReq,
+    BtScanResp(String),
+    BtHciTx(Vec<u8>),
+    BtHciRx(Vec<u8>),
+    BlockListReq,
+    BlockListResp(String),
+    AudioListReq,
+    AudioListResp(String),
+    InputListReq,
+    InputListResp(String),
+    ShutdownReq,
+}
+
+/// Decoded `DD-CTRL v1` frame pairing sequence number with typed message.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DdCtrlFrame {
+    pub seq: u32,
+    pub msg: DdCtrlMsg,
+}
+
+fn truncate_utf8(s: &str, max_bytes: usize) -> &[u8] {
+    let mut end = s.len().min(max_bytes);
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s.as_bytes()[..end]
+}
+
+fn le_u32(b: &[u8]) -> u32 {
+    u32::from_le_bytes([b[0], b[1], b[2], b[3]])
+}
+
+fn encode_payload(msg: &DdCtrlMsg) -> (u16, Vec<u8>) {
+    use DdCtrlMsg as M;
+    let utf8 = |s: &str| truncate_utf8(s, MAX_DD_PAYLOAD).to_vec();
+    let b = u8::from;
+    match msg {
+        M::Ping => (OP_PING, Vec::new()),
+        M::Pong => (OP_PONG, Vec::new()),
+        M::EventReady(i) => {
+            let [n, t, bk, a, p] =
+                [i.has_net, i.has_bt, i.has_blk, i.has_audio, i.has_input].map(b);
+            let s = format!(
+                "kernel={}\npci={}\nnet={n}\nbt={t}\nblk={bk}\naudio={a}\ninput={p}",
+                i.kernel_ver, i.pci_count
+            );
+            (OP_EVENT_READY, utf8(&s))
+        }
+        M::HealthReq => (OP_HEALTH_REQ, Vec::new()),
+        M::HealthResp(i) => {
+            let s = format!(
+                "uptime_ms={}\nkernel={}\nmodules={}\nlinks={}\nmem_free_kb={}",
+                i.uptime_ms, i.kernel_ver, i.modules_loaded, i.links, i.mem_free_kb
+            );
+            (OP_HEALTH_RESP, utf8(&s))
+        }
+        M::PciListReq => (OP_PCI_LIST_REQ, Vec::new()),
+        M::PciListResp(s) => (OP_PCI_LIST_RESP, utf8(s)),
+        M::DmesgTailReq => (OP_DMESG_TAIL_REQ, Vec::new()),
+        M::DmesgTailResp(s) => (OP_DMESG_TAIL_RESP, utf8(s)),
+        M::NetScanReq => (OP_NET_SCAN_REQ, Vec::new()),
+        M::NetScanResp(s) => (OP_NET_SCAN_RESP, utf8(s)),
+        M::NetConnectReq { ssid, psk } => (OP_NET_CONNECT_REQ, utf8(&format!("{ssid}\n{psk}"))),
+        M::NetConnectResp { ok, detail } => {
+            let mut p = Vec::with_capacity(1 + detail.len().min(MAX_DD_PAYLOAD - 1));
+            p.push(b(*ok));
+            p.extend_from_slice(truncate_utf8(detail, MAX_DD_PAYLOAD - 1));
+            (OP_NET_CONNECT_RESP, p)
+        }
+        M::NetDisconnectReq => (OP_NET_DISCONNECT_REQ, Vec::new()),
+        M::NetStatusReq => (OP_NET_STATUS_REQ, Vec::new()),
+        M::NetStatusResp(st) => {
+            let (c, ss, ifn, mc) = (b(st.connected), &st.ssid, &st.ifname, &st.mac);
+            let s = format!("connected={c}\nssid={ss}\nifname={ifn}\nmac={mc}");
+            (OP_NET_STATUS_RESP, utf8(&s))
+        }
+        M::BtScanReq => (OP_BT_SCAN_REQ, Vec::new()),
+        M::BtScanResp(s) => (OP_BT_SCAN_RESP, utf8(s)),
+        M::BtHciTx(d) => (OP_BT_HCI_TX, d[..d.len().min(MAX_DD_PAYLOAD)].to_vec()),
+        M::BtHciRx(d) => (OP_BT_HCI_RX, d[..d.len().min(MAX_DD_PAYLOAD)].to_vec()),
+        M::BlockListReq => (OP_BLOCK_LIST_REQ, Vec::new()),
+        M::BlockListResp(s) => (OP_BLOCK_LIST_RESP, utf8(s)),
+        M::AudioListReq => (OP_AUDIO_LIST_REQ, Vec::new()),
+        M::AudioListResp(s) => (OP_AUDIO_LIST_RESP, utf8(s)),
+        M::InputListReq => (OP_INPUT_LIST_REQ, Vec::new()),
+        M::InputListResp(s) => (OP_INPUT_LIST_RESP, utf8(s)),
+        M::ShutdownReq => (OP_SHUTDOWN_REQ, Vec::new()),
+    }
+}
+
+/// Encodes `(seq, msg)` into a CRC-32-protected `DD-CTRL v1` binary frame.
+pub fn encode_frame(seq: u32, msg: &DdCtrlMsg) -> Vec<u8> {
+    let (opcode, payload) = encode_payload(msg);
+    let mut out = Vec::with_capacity(DD_MIN_FRAME_LEN + payload.len());
+    out.extend_from_slice(&DD_MAGIC);
+    out.extend_from_slice(&[DD_VERSION, 0]);
+    out.extend_from_slice(&opcode.to_le_bytes());
+    out.extend_from_slice(&seq.to_le_bytes());
+    out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+    out.extend_from_slice(&payload);
+    out.extend_from_slice(&crc32(&out).to_le_bytes());
+    out
+}
+
+fn decode_msg(opcode: u16, p: &[u8]) -> Result<DdCtrlMsg, DdCtrlError> {
+    use DdCtrlMsg as M;
+    fn text(b: &[u8]) -> Result<&str, DdCtrlError> {
+        core::str::from_utf8(b).map_err(|_| DdCtrlError::InvalidPayload)
+    }
+    let empty = |m| p.is_empty().then_some(m).ok_or(DdCtrlError::InvalidPayload);
+    let owned = || text(p).map(String::from);
+    match opcode {
+        OP_PING => empty(M::Ping),
+        OP_PONG => empty(M::Pong),
+        OP_EVENT_READY => Ok(M::EventReady(parse_event_ready(text(p)?))),
+        OP_HEALTH_REQ => empty(M::HealthReq),
+        OP_HEALTH_RESP => Ok(M::HealthResp(parse_health_resp(text(p)?))),
+        OP_PCI_LIST_REQ => empty(M::PciListReq),
+        OP_PCI_LIST_RESP => Ok(M::PciListResp(owned()?)),
+        OP_DMESG_TAIL_REQ => empty(M::DmesgTailReq),
+        OP_DMESG_TAIL_RESP => Ok(M::DmesgTailResp(owned()?)),
+        OP_NET_SCAN_REQ => empty(M::NetScanReq),
+        OP_NET_SCAN_RESP => Ok(M::NetScanResp(owned()?)),
+        OP_NET_CONNECT_REQ => {
+            let s = text(p)?;
+            let (ssid, psk) = s.split_once('\n').unwrap_or((s, ""));
+            Ok(M::NetConnectReq {
+                ssid: String::from(ssid),
+                psk: String::from(psk),
+            })
+        }
+        OP_NET_CONNECT_RESP => {
+            let (&st, rest) = p.split_first().ok_or(DdCtrlError::InvalidPayload)?;
+            if st > 1 {
+                return Err(DdCtrlError::InvalidPayload);
+            }
+            Ok(M::NetConnectResp {
+                ok: st == 1,
+                detail: String::from(text(rest)?),
+            })
+        }
+        OP_NET_DISCONNECT_REQ => empty(M::NetDisconnectReq),
+        OP_NET_STATUS_REQ => empty(M::NetStatusReq),
+        OP_NET_STATUS_RESP => Ok(M::NetStatusResp(parse_net_status(text(p)?))),
+        OP_BT_SCAN_REQ => empty(M::BtScanReq),
+        OP_BT_SCAN_RESP => Ok(M::BtScanResp(owned()?)),
+        OP_BT_HCI_TX => Ok(M::BtHciTx(p.to_vec())),
+        OP_BT_HCI_RX => Ok(M::BtHciRx(p.to_vec())),
+        OP_BLOCK_LIST_REQ => empty(M::BlockListReq),
+        OP_BLOCK_LIST_RESP => Ok(M::BlockListResp(owned()?)),
+        OP_AUDIO_LIST_REQ => empty(M::AudioListReq),
+        OP_AUDIO_LIST_RESP => Ok(M::AudioListResp(owned()?)),
+        OP_INPUT_LIST_REQ => empty(M::InputListReq),
+        OP_INPUT_LIST_RESP => Ok(M::InputListResp(owned()?)),
+        OP_SHUTDOWN_REQ => empty(M::ShutdownReq),
+        other => Err(DdCtrlError::UnknownOpcode(other)),
+    }
+}
+
+/// Validates and decodes one `DD-CTRL v1` binary frame starting at `bytes[0]`.
+pub fn decode_frame(bytes: &[u8]) -> Result<DdCtrlFrame, DdCtrlError> {
+    if bytes.len() < DD_MIN_FRAME_LEN {
+        return Err(DdCtrlError::TooShort);
+    }
+    match (bytes[0..4] == DD_MAGIC, bytes[4], bytes[5]) {
+        (false, _, _) => return Err(DdCtrlError::BadMagic),
+        (_, v, _) if v != DD_VERSION => return Err(DdCtrlError::UnsupportedVersion(v)),
+        (_, _, f) if f != 0 => return Err(DdCtrlError::NonZeroFlags(f)),
+        _ => {}
+    }
+    let (opcode, seq, plen_u32) = (
+        u16::from_le_bytes([bytes[6], bytes[7]]),
+        le_u32(&bytes[8..12]),
+        le_u32(&bytes[12..16]),
+    );
+    let plen = plen_u32 as usize;
+    if plen > MAX_DD_PAYLOAD {
+        return Err(DdCtrlError::PayloadTooLarge(plen_u32));
+    }
+    let crc_off = DD_HDR_LEN + plen;
+    if bytes.len() < crc_off + DD_CRC_LEN {
+        return Err(DdCtrlError::TruncatedPayload);
+    }
+    let (actual, expected) = (crc32(&bytes[..crc_off]), le_u32(&bytes[crc_off..]));
+    if actual != expected {
+        return Err(DdCtrlError::CrcMismatch { expected, actual });
+    }
+    Ok(DdCtrlFrame {
+        seq,
+        msg: decode_msg(opcode, &bytes[DD_HDR_LEN..crc_off])?,
+    })
+}
+
+/// Bounded streaming parser for `DD-CTRL v1` frames over `virtio-console` byte streams.
+#[derive(Clone, Debug, Default)]
+pub struct DdCtrlStream {
+    buf: Vec<u8>,
+}
+
+impl DdCtrlStream {
+    pub fn new() -> Self {
+        Self::default()
+    }
+    pub fn buffered_len(&self) -> usize {
+        self.buf.len()
+    }
+
+    /// Appends raw console bytes, dropping oldest bytes if [`MAX_STREAM_BUF`] (`32 KiB`) is exceeded.
+    pub fn push_bytes(&mut self, bytes: &[u8]) {
+        if bytes.len() >= MAX_STREAM_BUF {
+            self.buf = bytes[bytes.len() - MAX_STREAM_BUF..].to_vec();
+            return;
+        }
+        let excess = self
+            .buf
+            .len()
+            .saturating_add(bytes.len())
+            .saturating_sub(MAX_STREAM_BUF);
+        self.buf.drain(..excess);
+        self.buf.extend_from_slice(bytes);
+    }
+
+    /// Extracts the next valid [`DdCtrlFrame`], resyncing past non-protocol text or corrupt headers.
+    pub fn pop_frame(&mut self) -> Option<DdCtrlFrame> {
+        loop {
+            let Some(pos) = self.buf.windows(4).position(|w| w == DD_MAGIC) else {
+                let keep = (1..4)
+                    .rev()
+                    .find(|&n| self.buf.ends_with(&DD_MAGIC[..n]))
+                    .unwrap_or(0);
+                self.buf.drain(..self.buf.len().saturating_sub(keep));
+                return None;
+            };
+            self.buf.drain(..pos);
+            if self.buf.len() < DD_HDR_LEN {
+                return None;
+            }
+            let plen = le_u32(&self.buf[12..16]) as usize;
+            if self.buf[4] != DD_VERSION || self.buf[5] != 0 || plen > MAX_DD_PAYLOAD {
+                self.buf.drain(..1);
+                continue;
+            }
+            let total = DD_HDR_LEN + plen + DD_CRC_LEN;
+            if self.buf.len() < total {
+                return None;
+            }
+            if let Ok(frame) = decode_frame(&self.buf[..total]) {
+                self.buf.drain(..total);
+                return Some(frame);
+            }
+            self.buf.drain(..1);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{DdCtrlError as E, DdCtrlMsg as M, *};
+    use alloc::vec;
+
+    fn fr(seq: u32, msg: M) -> DdCtrlFrame {
+        DdCtrlFrame { seq, msg }
+    }
+    fn resign(b: &mut [u8]) {
+        let off = b.len() - DD_CRC_LEN;
+        let c = crc32(&b[..off]).to_le_bytes();
+        b[off..].copy_from_slice(&c);
+    }
+
+    #[test]
+    fn crc32_and_raw_wire_vector_match_ieee_802_3_and_python_zlib() {
+        assert_eq!(
+            (crc32(b""), crc32(b"123456789"), crc32(b"RDDC")),
+            (0, 0xCBF4_3926, 0x4C13_A702)
+        );
+        // Matches Python: struct.pack("<4sBBHII", b"RDDC", 1, 0, 1, 1, 0) + zlib.crc32(...)
+        assert_eq!(
+            encode_frame(1, &M::Ping),
+            b"RDDC\x01\x00\x01\x00\x01\x00\x00\x00\x00\x00\x00\x00\x0c\x1a\x5a\x03"
+        );
+    }
+
+    #[test]
+    fn encode_decode_roundtrips_all_dd_ctrl_msg_variants() {
+        let (s, mut q) = (String::from, 100u32);
+        let mut rt = |msg: M| {
+            let seq = q;
+            q += 1;
+            assert_eq!(decode_frame(&encode_frame(seq, &msg)), Ok(fr(seq, msg)));
+        };
+        let ready = "kernel=6.12\npci=3\nnet=1\nbt=1\nblk=1\naudio=0\ninput=1";
+        let health = "uptime_ms=42123\nkernel=6.12\nmodules=9\nlinks=eth0\nmem_free_kb=4096";
+        let net_st = "connected=1\nssid=Home5G\nifname=wlan0\nmac=02:52:55:53:44:01";
+        rt(M::Ping);
+        rt(M::Pong);
+        rt(M::EventReady(parse_event_ready(ready)));
+        rt(M::HealthReq);
+        rt(M::HealthResp(parse_health_resp(health)));
+        rt(M::PciListReq);
+        rt(M::PciListResp(s("0000:00:02.0 8086:51f0 028000 iwlwifi")));
+        rt(M::DmesgTailReq);
+        rt(M::DmesgTailResp(s("[0.12] iwlwifi: loaded")));
+        rt(M::NetScanReq);
+        rt(M::NetScanResp(s(
+            "Home5G\t02:52:55:53:05:01\t36\t-48\tWPA3",
+        )));
+        let conn = |a, b| M::NetConnectReq {
+            ssid: s(a),
+            psk: s(b),
+        };
+        let resp = |ok, d| M::NetConnectResp { ok, detail: s(d) };
+        rt(conn("Home5G", "secret"));
+        rt(resp(true, "associated"));
+        rt(resp(false, "auth_failed"));
+        rt(M::NetDisconnectReq);
+        rt(M::NetStatusReq);
+        rt(M::NetStatusResp(parse_net_status(net_st)));
+        rt(M::BtScanReq);
+        rt(M::BtScanResp(s("AA:BB:CC:DD:EE:FF\tHeadset\t-52")));
+        rt(M::BtHciTx(vec![1, 3, 12, 0]));
+        rt(M::BtHciRx(vec![4, 14, 4, 1, 3, 12, 0]));
+        rt(M::BlockListReq);
+        rt(M::BlockListResp(s("nvme0n1\t1000215216\t512\tNVMe")));
+        rt(M::AudioListReq);
+        rt(M::AudioListResp(s("0\tsof-hda-dsp\tsnd_sof_pci")));
+        rt(M::InputListReq);
+        rt(M::InputListResp(s("event0\tKeyboard\tisa0060/input0")));
+        rt(M::ShutdownReq);
+    }
+
+    #[test]
+    fn decode_rejects_bad_headers_crc_bitflips_flags_and_oversized_payload() {
+        assert_eq!(decode_frame(&[0u8; 19]), Err(E::TooShort));
+        let v = encode_frame(7, &M::PciListResp(String::from("00:02.0")));
+        assert_eq!(decode_frame(&v[..v.len() - 1]), Err(E::TruncatedPayload));
+        let checks = [
+            (0, b'X', E::BadMagic),
+            (4, 2, E::UnsupportedVersion(2)),
+            (5, 1, E::NonZeroFlags(1)),
+        ];
+        for (o, val, err) in checks {
+            let mut b = v.clone();
+            b[o] = val;
+            assert_eq!(decode_frame(&b), Err(err));
+        }
+        let (mut big, over) = (v.clone(), (MAX_DD_PAYLOAD as u32) + 1);
+        big[12..16].copy_from_slice(&over.to_le_bytes());
+        assert_eq!(decode_frame(&big), Err(E::PayloadTooLarge(over)));
+        let mut flip = v;
+        flip[17] ^= 0x04;
+        assert!(matches!(decode_frame(&flip), Err(E::CrcMismatch { .. })));
+
+        let mut bad_op = encode_frame(9, &M::Ping);
+        bad_op[6..8].copy_from_slice(&0x9999u16.to_le_bytes());
+        resign(&mut bad_op);
+        assert_eq!(decode_frame(&bad_op), Err(E::UnknownOpcode(0x9999)));
+
+        let mut bad_st = encode_frame(
+            10,
+            &M::NetConnectResp {
+                ok: true,
+                detail: String::new(),
+            },
+        );
+        bad_st[DD_HDR_LEN] = 2;
+        resign(&mut bad_st);
+        assert_eq!(decode_frame(&bad_st), Err(E::InvalidPayload));
+    }
+
+    #[test]
+    fn stream_reassembles_1byte_7byte_resyncs_caps_32kib_and_merges_health() {
+        let ap = String::from("Lab5G\t02:52:55:53:05:01\t36\t-44\tWPA3");
+        let f1 = encode_frame(1, &M::Ping);
+        let f2 = encode_frame(2, &M::NetScanResp(ap.clone()));
+        let f3 = encode_frame(4, &M::ShutdownReq);
+        let mut bad = encode_frame(3, &M::AudioListResp(String::from("card0")));
+        bad[16] ^= 0xFF;
+        let mut wire = b"[0.42] boot RDD".to_vec();
+        for seg in [&f1[..], b"RDDC\x09\x00noise", &bad, &f2, b"tail\n", &f3] {
+            wire.extend_from_slice(seg);
+        }
+        let want = [
+            fr(1, M::Ping),
+            fr(2, M::NetScanResp(ap)),
+            fr(4, M::ShutdownReq),
+        ];
+        for sz in [1usize, 7usize] {
+            let (mut st, mut got) = (DdCtrlStream::new(), Vec::new());
+            for chunk in wire.chunks(sz) {
+                st.push_bytes(chunk);
+                while let Some(f) = st.pop_frame() {
+                    got.push(f);
+                }
+            }
+            assert_eq!(got, want);
+        }
+        let mut cap = DdCtrlStream::new();
+        cap.push_bytes(&vec![b'A'; 40 * 1024]);
+        cap.push_bytes(&encode_frame(55, &M::Ping));
+        assert_eq!(cap.buffered_len(), MAX_STREAM_BUF);
+        assert_eq!(cap.pop_frame(), Some(fr(55, M::Ping)));
+
+        let mut i = parse_event_ready("kernel=6.12\npci=4\nnet=1\nbt=1\nblk=1\naudio=1\ninput=0");
+        let h = parse_health_resp(
+            "uptime_ms=9876\nkernel=6.12\nmodules=12\nlinks=eth0\nmem_free_kb=32768",
+        );
+        i.merge_health(&h);
+        assert_eq!(
+            (&i.kernel_ver[..], i.pci_count, &i.links[..]),
+            ("6.12", 4, "eth0")
+        );
+        assert_eq!(
+            (i.uptime_ms, i.modules_loaded, i.mem_free_kb),
+            (9876, 12, 32768)
+        );
+        assert!(i.has_net && i.has_bt && i.has_blk && i.has_audio && !i.has_input);
+    }
+}
