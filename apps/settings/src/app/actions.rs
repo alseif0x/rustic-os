@@ -8,8 +8,11 @@ use rustic_sdk::{
 };
 
 use super::{
-    SettingsBus, SettingsState, apply_bt_scan_payload, apply_bt_status_payload, rbus_req,
-    refresh_bt, refresh_network, refresh_ssh, refresh_users, refresh_wifi,
+    NODE_BTN_HW_FB_AUDIO, NODE_BTN_HW_FB_INPUT, NODE_BTN_HW_FB_NET, NODE_BTN_HW_FB_STORAGE,
+    NODE_BTN_HW_MODE_CONSOLIDATED, NODE_BTN_HW_MODE_STRICT, NODE_BTN_HW_PCI_NEXT,
+    NODE_BTN_HW_PCI_PREV, NODE_BTN_HW_REFRESH, NODE_BTN_HW_RESTART, SettingsBus, SettingsState,
+    apply_bt_scan_payload, apply_bt_status_payload, apply_hardware_payload, rbus_req, refresh_bt,
+    refresh_hardware, refresh_network, refresh_ssh, refresh_users, refresh_wifi,
 };
 
 pub(super) fn set_keymap(bus: &mut impl SettingsBus, state: &mut SettingsState, layout: &str) {
@@ -999,4 +1002,202 @@ pub(super) fn bt_disconnect(bus: &mut impl SettingsBus, state: &mut SettingsStat
             state.status_line = String::from("BT disconnect IPC error");
         }
     }
+}
+
+pub(super) fn set_hw_mode(bus: &mut impl SettingsBus, state: &mut SettingsState, mode: &str) {
+    match bus.call(&rbus_req(
+        "sys",
+        "set_driver_domain_policy",
+        "service:sys",
+        vec![(String::from("mode"), Value::Str(String::from(mode)))],
+    )) {
+        Ok(r) if r.status.is_ok() => {
+            apply_hardware_payload(state, &r.payload);
+            if r.payload.get("mode").and_then(Value::as_str).is_none() {
+                state.hardware.mode = String::from(mode);
+            }
+            let reboot = r
+                .payload
+                .get("reboot_required")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            state.hardware.reboot_required = reboot;
+            state.status_line = if reboot {
+                format!(
+                    "Driver-domain mode set to {} (effective: {}; reboot required)",
+                    state.hardware.mode, state.hardware.effective_mode
+                )
+            } else {
+                format!(
+                    "Driver-domain mode set to {} (effective: {})",
+                    state.hardware.mode, state.hardware.effective_mode
+                )
+            };
+        }
+        Ok(r) => {
+            let detail = r
+                .payload
+                .get("error")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| r.status.err().map_or("denied", |e| e.as_str()));
+            state.status_line = format!("Driver-domain mode rejected: {detail}");
+        }
+        Err(_) => {
+            state.status_line = String::from("Driver-domain mode IPC error");
+        }
+    }
+}
+
+pub(super) fn cycle_hw_fallback(
+    bus: &mut impl SettingsBus,
+    state: &mut SettingsState,
+    subsys: &str,
+) {
+    let (current, arg_key, label) = match subsys {
+        "net" => (state.hardware.net_fallback.as_str(), "net_fallback", "Net"),
+        "storage" => (
+            state.hardware.storage_fallback.as_str(),
+            "storage_fallback",
+            "Storage",
+        ),
+        "audio" => (
+            state.hardware.audio_fallback.as_str(),
+            "audio_fallback",
+            "Audio",
+        ),
+        "input" => (
+            state.hardware.input_fallback.as_str(),
+            "input_fallback",
+            "Touchpad",
+        ),
+        _ => return,
+    };
+    let next = match current {
+        "auto" => "always",
+        "always" => "off",
+        _ => "auto",
+    };
+    match bus.call(&rbus_req(
+        "sys",
+        "set_driver_domain_policy",
+        "service:sys",
+        vec![(String::from(arg_key), Value::Str(String::from(next)))],
+    )) {
+        Ok(r) if r.status.is_ok() => {
+            apply_hardware_payload(state, &r.payload);
+            match subsys {
+                "net" if r.payload.get("net_fallback").is_none() => {
+                    state.hardware.net_fallback = String::from(next);
+                }
+                "storage" if r.payload.get("storage_fallback").is_none() => {
+                    state.hardware.storage_fallback = String::from(next);
+                }
+                "audio" if r.payload.get("audio_fallback").is_none() => {
+                    state.hardware.audio_fallback = String::from(next);
+                }
+                "input" if r.payload.get("input_fallback").is_none() => {
+                    state.hardware.input_fallback = String::from(next);
+                }
+                _ => {}
+            }
+            let reboot = r
+                .payload
+                .get("reboot_required")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            state.hardware.reboot_required = reboot;
+            state.status_line = if reboot {
+                format!("{label} fallback set to {next} (reboot required)")
+            } else {
+                format!("{label} fallback set to {next}")
+            };
+        }
+        Ok(r) => {
+            let detail = r
+                .payload
+                .get("error")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| r.status.err().map_or("denied", |e| e.as_str()));
+            state.status_line = format!("{label} fallback rejected: {detail}");
+        }
+        Err(_) => {
+            state.status_line = format!("{label} fallback IPC error");
+        }
+    }
+}
+
+pub(super) fn hw_restart_vm(bus: &mut impl SettingsBus, state: &mut SettingsState) {
+    match bus.call(&rbus_req("net", "wifi_restart", "service:net", Vec::new())) {
+        Ok(r) if r.status.is_ok() => {
+            let flr = r
+                .payload
+                .get("flr_performed")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let count = r
+                .payload
+                .get("restart_count")
+                .and_then(Value::as_u64)
+                .unwrap_or(state.hardware.restart_count.saturating_add(1));
+            refresh_hardware(bus, state);
+            state.hardware.restart_count = state.hardware.restart_count.max(count);
+            state.status_line = format!(
+                "Driver-domain VM restarted (FLR: {}, restarts: {})",
+                if flr { "OK" } else { "skipped" },
+                state.hardware.restart_count
+            );
+        }
+        Ok(r) => {
+            let detail = r
+                .payload
+                .get("error")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| r.status.err().map_or("denied", |e| e.as_str()));
+            state.status_line = format!("Driver-domain VM restart rejected: {detail}");
+        }
+        Err(_) => {
+            state.status_line = String::from("Driver-domain VM restart IPC error");
+        }
+    }
+}
+
+pub(super) fn handle_hardware_click(
+    node_id: u64,
+    bus: &mut impl SettingsBus,
+    state: &mut SettingsState,
+) -> bool {
+    match node_id {
+        NODE_BTN_HW_MODE_CONSOLIDATED => set_hw_mode(bus, state, "consolidated"),
+        NODE_BTN_HW_MODE_STRICT => set_hw_mode(bus, state, "strict"),
+        NODE_BTN_HW_RESTART => hw_restart_vm(bus, state),
+        NODE_BTN_HW_REFRESH => {
+            refresh_hardware(bus, state);
+            state.status_line = String::from("Refreshed hardware & driver domains");
+        }
+        NODE_BTN_HW_FB_NET => cycle_hw_fallback(bus, state, "net"),
+        NODE_BTN_HW_FB_STORAGE => cycle_hw_fallback(bus, state, "storage"),
+        NODE_BTN_HW_FB_AUDIO => cycle_hw_fallback(bus, state, "audio"),
+        NODE_BTN_HW_FB_INPUT => cycle_hw_fallback(bus, state, "input"),
+        NODE_BTN_HW_PCI_PREV => {
+            state.hardware.prev_page();
+            state.status_line = format!(
+                "PCIe inventory page {}/{}",
+                state.hardware.pci_page + 1,
+                state.hardware.total_pages()
+            );
+        }
+        NODE_BTN_HW_PCI_NEXT => {
+            state.hardware.next_page();
+            state.status_line = format!(
+                "PCIe inventory page {}/{}",
+                state.hardware.pci_page + 1,
+                state.hardware.total_pages()
+            );
+        }
+        _ => return false,
+    }
+    true
 }

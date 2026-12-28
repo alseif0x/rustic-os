@@ -756,12 +756,25 @@ pub fn run() -> u64 {
     let mut audio_started = rbus
         .as_mut()
         .and_then(|broker| start_native_audio_driver(me, broker));
-    let claim_audio = audio_started.is_none();
-    let claim_i2c_input = driver_vm::should_claim_i2c_input(touchpad_exit);
-    let mut driver_vm = rbus.as_mut().and_then(|broker| {
-        driver_vm::start_driver_vm(me, vfs.as_mut(), broker, claim_audio, claim_i2c_input)
-    });
-    if claim_i2c_input && let Some(vm_input) = driver_vm::take_driver_vm_input(&mut driver_vm) {
+    let dd_policy = driver_vm::load_driver_domain_policy(vfs.as_mut());
+    let dd_aux_flags = driver_vm::compute_driver_vm_aux_flags(
+        &dd_policy,
+        audio_started.is_some(),
+        touchpad_exit,
+        driver_vm::estimate_total_ram_mib(),
+    );
+    let mut driver_vm = rbus
+        .as_mut()
+        .and_then(|broker| driver_vm::start_driver_vm(me, vfs.as_mut(), broker, dd_aux_flags));
+    if !dd_policy.allows_storage_fallback() {
+        driver_vm::close_unused_driver_vm_blk(&mut driver_vm);
+    }
+    if !dd_policy.allows_net_fallback() {
+        driver_vm::close_unused_driver_vm_net(&mut driver_vm);
+    }
+    if dd_policy.should_take_input_fallback(touchpad_exit)
+        && let Some(vm_input) = driver_vm::take_driver_vm_input(&mut driver_vm)
+    {
         input_drvs.push(vm_input);
     } else {
         driver_vm::close_unused_driver_vm_input(&mut driver_vm);
@@ -821,6 +834,9 @@ pub fn run() -> u64 {
         close_unused_usb_audio(&mut usb_storage);
         driver_vm::close_unused_driver_vm_audio(&mut driver_vm);
     } else if let Some(broker) = rbus.as_mut() {
+        if !dd_policy.allows_audio_fallback() {
+            driver_vm::close_unused_driver_vm_audio(&mut driver_vm);
+        }
         audio_started = start_fallback_audio_driver(me, broker, &mut usb_storage, &mut driver_vm);
     }
     let mut audio_drv_pid = audio_started.map(|(pid, _)| pid);

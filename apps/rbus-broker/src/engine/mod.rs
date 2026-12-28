@@ -9,6 +9,7 @@ mod bt_ops;
 pub(crate) mod call_requirements;
 mod clients;
 pub(crate) mod diag_ops;
+pub(crate) mod driver_domain_ops;
 mod local_ai_ops;
 mod net_ops;
 mod net_policy;
@@ -323,6 +324,7 @@ pub struct BrokerEngine<F: BrokerFs> {
     pub(crate) app_firewall: AppFirewall,
     pub(crate) sys: SysState,
     pub(crate) diag: diag_ops::DiagState,
+    pub(crate) driver_domains: driver_domain_ops::DriverDomainPolicyState,
     pub(crate) power: PowerTelemetry,
     pub(crate) tpm: crate::tpm_ops::TpmTelemetry,
     pub(crate) pty: PtyManager,
@@ -389,6 +391,7 @@ impl<F: BrokerFs> BrokerEngine<F> {
             app_firewall: AppFirewall::new(),
             sys: SysState::new(),
             diag: diag_ops::DiagState::new(),
+            driver_domains: driver_domain_ops::DriverDomainPolicyState::new(),
             power: PowerTelemetry::new(),
             tpm: crate::tpm_ops::TpmTelemetry::new(),
             pty: PtyManager::new(),
@@ -1168,6 +1171,8 @@ impl<F: BrokerFs> BrokerEngine<F> {
             ("sys", "dmesg") => self.exec_sys_dmesg(req),
             ("sys", "lspci") => self.exec_sys_lspci(),
             ("sys", "set_diag") => self.exec_sys_set_diag(caller, req),
+            ("sys", "driver_domains") => self.exec_sys_driver_domains(),
+            ("sys", "set_driver_domain_policy") => self.exec_sys_set_driver_domain_policy(req),
             ("audio", "info") => self.exec_audio_info(),
             ("audio", "volume") => self.exec_audio_volume(req),
             ("audio", "mute") => self.exec_audio_mute(req),

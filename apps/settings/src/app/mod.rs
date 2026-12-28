@@ -116,6 +116,7 @@ pub enum SettingsTab {
     Users,
     Network,
     Wifi,
+    Hardware,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -146,6 +147,7 @@ pub struct UserAccount {
 mod actions;
 mod scene;
 mod scene_appearance;
+mod scene_hardware;
 mod scene_tabs;
 mod scene_wifi;
 #[cfg(test)]
@@ -153,13 +155,14 @@ mod tests;
 
 use actions::{
     add_net_rule, apply_static_net, bt_disconnect, bt_pair, bt_scan, clear_net_rules, create_user,
-    delete_selected_user, eject_usb, lock_vault, logout_session, play_test_tone, renew_dhcp_net,
-    set_display_mode, set_keymap, set_net_profile, set_shell_accent, set_shell_controls,
-    set_shell_layout, set_shell_topbar, set_shell_wallpaper, set_theme, set_timezone, set_volume,
-    sync_ntp_clock, toggle_ssh, unlock_vault, update_password, wifi_connect, wifi_disconnect,
-    wifi_restart, wifi_scan,
+    delete_selected_user, eject_usb, handle_hardware_click, lock_vault, logout_session,
+    play_test_tone, renew_dhcp_net, set_display_mode, set_keymap, set_net_profile,
+    set_shell_accent, set_shell_controls, set_shell_layout, set_shell_topbar, set_shell_wallpaper,
+    set_theme, set_timezone, set_volume, sync_ntp_clock, toggle_ssh, unlock_vault, update_password,
+    wifi_connect, wifi_disconnect, wifi_restart, wifi_scan,
 };
 pub use scene::build_scene;
+pub use scene_hardware::*;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SettingsConfig {
@@ -300,6 +303,7 @@ pub struct SettingsState {
     pub bt_paired_name: String,
     pub bt_devices: Vec<BtDeviceRow>,
     pub bt_selected_addr: String,
+    pub hardware: HardwareDomainState,
     pub focused_input: u64,
     pub status_line: String,
 }
@@ -397,6 +401,7 @@ impl Default for SettingsState {
             bt_paired_name: String::new(),
             bt_devices: Vec::new(),
             bt_selected_addr: String::new(),
+            hardware: HardwareDomainState::default(),
             focused_input: NODE_VAULT_INPUT,
             status_line: String::from("Ready"),
         }
@@ -505,6 +510,7 @@ pub fn refresh_state(bus: &mut impl SettingsBus, state: &mut SettingsState) {
     }
     refresh_network(bus, state);
     refresh_wifi(bus, state);
+    refresh_hardware(bus, state);
 }
 
 pub fn refresh_wifi(bus: &mut impl SettingsBus, state: &mut SettingsState) {
@@ -1188,6 +1194,11 @@ pub fn execute(bus: &mut impl SettingsBus, cfg: &SettingsConfig) -> Result<(), &
                     state.focused_input = NODE_WIFI_SSID_INPUT;
                     refresh_wifi(bus, &mut state);
                 }
+                (NODE_TAB_HARDWARE, "click") => {
+                    state.active_tab = SettingsTab::Hardware;
+                    refresh_hardware(bus, &mut state);
+                }
+                (id, "click") if handle_hardware_click(id, bus, &mut state) => {}
                 (NODE_BTN_WIFI_SCAN, "click") => wifi_scan(bus, &mut state),
                 (NODE_BTN_WIFI_DISCONNECT, "click") => wifi_disconnect(bus, &mut state),
                 (NODE_BTN_WIFI_RESTART, "click") => wifi_restart(bus, &mut state),

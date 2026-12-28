@@ -607,7 +607,9 @@ int main(int argc, char **argv) {
     blk_bridge_close(&st.blk);
     audio_bridge_close(&st.aud);
     input_bridge_close(&st.inp);
-    sync();
+    if (is_pid1) {
+        sync();
+    }
     console_log("RUSTIC-DD:SHUTDOWN\n");
 
     if (is_pid1) {
