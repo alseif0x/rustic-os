@@ -57,6 +57,14 @@ enum dd_opcode {
     DD_OP_BT_HCI_RX          = 0x0033u,
     DD_OP_BLOCK_LIST_REQ     = 0x0040u,
     DD_OP_BLOCK_LIST_RESP    = 0x0041u,
+    DD_OP_BLOCK_READ_REQ     = 0x0042u,
+    DD_OP_BLOCK_READ_RESP    = 0x0043u,
+    DD_OP_BLOCK_WRITE_REQ    = 0x0044u,
+    DD_OP_BLOCK_WRITE_RESP   = 0x0045u,
+    DD_OP_BLOCK_FLUSH_REQ    = 0x0046u,
+    DD_OP_BLOCK_FLUSH_RESP   = 0x0047u,
+    DD_OP_BLOCK_DISCARD_REQ  = 0x0048u,
+    DD_OP_BLOCK_DISCARD_RESP = 0x0049u,
     DD_OP_AUDIO_LIST_REQ     = 0x0050u,
     DD_OP_AUDIO_LIST_RESP    = 0x0051u,
     DD_OP_INPUT_LIST_REQ     = 0x0060u,
@@ -281,5 +289,68 @@ size_t net_bridge_status(net_bridge_t *net,
                          const sys_paths_t *paths,
                          char *out,
                          size_t cap);
+
+/* =========================================================================
+ * Linux block storage bridge (`blk_bridge.c`, M98)
+ * ========================================================================= */
+#define DD_BLK_SECTOR_BYTES 512u
+#define DD_BLK_MAX_SECTORS  8u
+#define DD_BLK_REQ_HDR_LEN  12u
+#define DD_BLK_MAX_DEVICES  16u
+
+enum dd_blk_status {
+    DD_BLK_STATUS_OK          = 0u,
+    DD_BLK_STATUS_INVALID     = 1u,
+    DD_BLK_STATUS_RANGE       = 2u,
+    DD_BLK_STATUS_IO          = 3u,
+    DD_BLK_STATUS_UNSUPPORTED = 4u
+};
+
+typedef struct blk_device {
+    char name[64];
+    char dev_path[256];
+    char model[128];
+    uint64_t sectors;
+    uint32_t sector_size;
+    int fd;
+    bool read_only;
+    bool is_blkdev;
+} blk_device_t;
+
+typedef struct blk_bridge {
+    sys_paths_t paths;
+    char backing_file[256];
+    size_t count;
+    blk_device_t devs[DD_BLK_MAX_DEVICES];
+} blk_bridge_t;
+
+void blk_bridge_init_with_file(blk_bridge_t *blk,
+                               const sys_paths_t *paths,
+                               const char *backing_file);
+void blk_bridge_init(blk_bridge_t *blk, const sys_paths_t *paths);
+void blk_bridge_rescan(blk_bridge_t *blk);
+void blk_bridge_close(blk_bridge_t *blk);
+
+size_t blk_bridge_list(blk_bridge_t *blk, char *out, size_t cap, int *count_out);
+size_t blk_bridge_handle_read(blk_bridge_t *blk,
+                              const uint8_t *req,
+                              size_t req_len,
+                              uint8_t *resp,
+                              size_t resp_cap);
+size_t blk_bridge_handle_write(blk_bridge_t *blk,
+                               const uint8_t *req,
+                               size_t req_len,
+                               uint8_t *resp,
+                               size_t resp_cap);
+size_t blk_bridge_handle_flush(blk_bridge_t *blk,
+                               const uint8_t *req,
+                               size_t req_len,
+                               uint8_t *resp,
+                               size_t resp_cap);
+size_t blk_bridge_handle_discard(blk_bridge_t *blk,
+                                 const uint8_t *req,
+                                 size_t req_len,
+                                 uint8_t *resp,
+                                 size_t resp_cap);
 
 #endif /* RUSTIC_DD_PROTOCOL_H */

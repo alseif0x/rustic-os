@@ -10,7 +10,7 @@ use rustic_driver_vm_srv::{
     persistent::{DriverVmEndpoints, VfsGuestImages, run_persistent_driver_domain_from_vfs},
     protocol::{
         DriverDomainReport, normalize_ap_lines_for_rbus, normalize_bt_lines_for_rbus,
-        unpack_driver_vm_endpoints,
+        unpack_driver_vm_endpoints4,
     },
     vmm::probe_and_boot_driver_domain,
 };
@@ -28,11 +28,11 @@ rustic_sdk::entry!(run);
 /// Bootstrap arguments provided by `supervisor`:
 /// - `rbus_ep`: scoped RBus endpoint granted `service:net` (`READ | WRITE | ADMIN`)
 /// - `vfs_ep`: optional read-only VFS endpoint scoped strictly to `/var/pkg`
-/// - `packed_ctrl`: packed `(ctrl_ep, net_ep, rpc_ep)` tokens (backwards-compatible with raw `ctrl_ep`)
+/// - `packed_ctrl`: packed `(ctrl_ep, net_ep, rpc_ep, blk_ep)` tokens (backwards-compatible with raw `ctrl_ep`)
 fn run(rbus_ep: u64, vfs_ep: u64, packed_ctrl: u64) -> u64 {
-    let (ctrl_ep, net_ep, rpc_ep) = unpack_driver_vm_endpoints(packed_ctrl);
+    let (ctrl_ep, net_ep, rpc_ep, blk_ep) = unpack_driver_vm_endpoints4(packed_ctrl);
     if rbus_ep == 0 {
-        close_raw_endpoints(ctrl_ep, net_ep, rpc_ep);
+        close_raw_endpoints(ctrl_ep, net_ep, rpc_ep, blk_ep);
         return 1;
     }
 
@@ -59,7 +59,7 @@ fn run(rbus_ep: u64, vfs_ep: u64, packed_ctrl: u64) -> u64 {
     }
 
     let Ok(mut rbus) = RBusClient::connect(rbus_ep) else {
-        close_raw_endpoints(ctrl_ep, net_ep, rpc_ep);
+        close_raw_endpoints(ctrl_ep, net_ep, rpc_ep, blk_ep);
         return 2;
     };
 
@@ -71,6 +71,7 @@ fn run(rbus_ep: u64, vfs_ep: u64, packed_ctrl: u64) -> u64 {
             ctrl_ep: Endpoint::from_bootstrap(ctrl_ep),
             net_ep: (net_ep != 0).then(|| Endpoint::from_bootstrap(net_ep)),
             rpc_ep: (rpc_ep != 0).then(|| Endpoint::from_bootstrap(rpc_ep)),
+            blk_ep: (blk_ep != 0).then(|| Endpoint::from_bootstrap(blk_ep)),
         };
         run_persistent_driver_domain_from_vfs(
             vfs,
@@ -90,12 +91,12 @@ fn run(rbus_ep: u64, vfs_ep: u64, packed_ctrl: u64) -> u64 {
     let report = probe_and_boot_driver_domain(None, driver_domain_pkg);
     publish_reports(&mut rbus, &report);
 
-    close_raw_endpoints(ctrl_ep, net_ep, rpc_ep);
+    close_raw_endpoints(ctrl_ep, net_ep, rpc_ep, blk_ep);
     0
 }
 
-fn close_raw_endpoints(ctrl_ep: u64, net_ep: u64, rpc_ep: u64) {
-    for raw in [ctrl_ep, net_ep, rpc_ep] {
+fn close_raw_endpoints(ctrl_ep: u64, net_ep: u64, rpc_ep: u64, blk_ep: u64) {
+    for raw in [ctrl_ep, net_ep, rpc_ep, blk_ep] {
         if raw != 0 {
             let _ = Endpoint::from_bootstrap(raw).close();
         }
@@ -181,6 +182,26 @@ fn publish_reports(rbus: &mut RBusClient, report: &DriverDomainReport) {
                     String::from("none")
                 } else {
                     head_utf8(&report.net_kind, 32)
+                }),
+            ),
+            (
+                String::from("storage_pci"),
+                Value::Str(if report.storage_pci.is_empty() {
+                    String::from("none")
+                } else {
+                    head_utf8(&report.storage_pci, 64)
+                }),
+            ),
+            (
+                String::from("storage_sectors"),
+                Value::U64(report.storage_sectors),
+            ),
+            (
+                String::from("storage_model"),
+                Value::Str(if report.storage_model.is_empty() {
+                    String::from("none")
+                } else {
+                    head_utf8(&report.storage_model, 64)
                 }),
             ),
         ],

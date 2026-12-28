@@ -30,10 +30,80 @@ pub const fn unpack_driver_vm_endpoints(packed: u64) -> (u64, u64, u64) {
     )
 }
 
-/// PCI class/subclasses for Ethernet (`0x02 / 0x00`) and Wireless (`0x02 / 0x80`) controllers.
+/// Packs up to four 16-bit bootstrap IPC endpoint tokens (`ctrl_ep`, `net_ep`, `rpc_ep`, `blk_ep`)
+/// into the single `u64` third `START` argument passed to `driver-vm-srv` (`M98`).
+///
+/// 100% backwards-compatible with [`pack_driver_vm_endpoints`] when `blk_ep == 0`.
+pub const fn pack_driver_vm_endpoints4(ctrl_ep: u64, net_ep: u64, rpc_ep: u64, blk_ep: u64) -> u64 {
+    (ctrl_ep & 0xFFFF)
+        | ((net_ep & 0xFFFF) << 16)
+        | ((rpc_ep & 0xFFFF) << 32)
+        | ((blk_ep & 0xFFFF) << 48)
+}
+
+/// Unpacks `(ctrl_ep, net_ep, rpc_ep, blk_ep)` from the packed third `START` argument (`M98`).
+pub const fn unpack_driver_vm_endpoints4(packed: u64) -> (u64, u64, u64, u64) {
+    (
+        packed & 0xFFFF,
+        (packed >> 16) & 0xFFFF,
+        (packed >> 32) & 0xFFFF,
+        (packed >> 48) & 0xFFFF,
+    )
+}
+
+/// PCI class/subclasses for Ethernet (`0x02 / 0x00`), Wireless (`0x02 / 0x80`),
+/// RAID (`0x01 / 0x04`), and Serial Attached SCSI (`0x01 / 0x07`) controllers.
+pub const PCI_CLASS_STORAGE: u8 = 0x01;
+pub const PCI_SUBCLASS_RAID: u8 = 0x04;
+pub const PCI_SUBCLASS_SAS: u8 = 0x07;
 pub const PCI_CLASS_NETWORK: u8 = 0x02;
 pub const PCI_SUBCLASS_ETHERNET: u8 = 0x00;
 pub const PCI_SUBCLASS_OTHER_NET: u8 = 0x80;
+
+/// Returns `true` for Intel VMD (`0x8086:467F/9A0B/A77F/7D0B/09AB/28C0/4C0F/B06F`)
+/// or exotic PCIe RAID (`0x01/0x04`) / SAS (`0x01/0x07`) controllers delegated to the
+/// isolated Linux Storage Driver-Domain VM (`M98`).
+pub const fn is_vmd_or_raid_storage_pci(
+    vendor_id: u16,
+    device_id: u16,
+    class: u8,
+    subclass: u8,
+) -> bool {
+    if class != PCI_CLASS_STORAGE {
+        return false;
+    }
+    if subclass == PCI_SUBCLASS_RAID || subclass == PCI_SUBCLASS_SAS {
+        return true;
+    }
+    matches!(
+        (vendor_id, device_id),
+        (
+            0x8086,
+            0x467F | 0x9A0B | 0xA77F | 0x7D0B | 0x09AB | 0x28C0 | 0x4C0F | 0xB06F
+        )
+    )
+}
+
+/// Identifies Intel VMD, Broadcom/LSI MegaRAID, Adaptec, Marvell, and other exotic PCIe
+/// RAID/SAS controllers supported by the Linux Storage Driver-Domain kernel (`M98`).
+pub const fn identify_storage_pci(vendor_id: u16, device_id: u16) -> (&'static str, &'static str) {
+    match (vendor_id, device_id) {
+        (0x8086, 0x467F) => ("Intel VMD Alder Lake", "vmd"),
+        (0x8086, 0x9A0B) => ("Intel VMD Tiger Lake", "vmd"),
+        (0x8086, 0xA77F) => ("Intel VMD Raptor Lake", "vmd"),
+        (0x8086, 0x7D0B) => ("Intel VMD Meteor Lake", "vmd"),
+        (0x8086, 0xB06F) => ("Intel VMD Arrow/Lunar Lake", "vmd"),
+        (0x8086, 0x4C0F) => ("Intel VMD Rocket Lake", "vmd"),
+        (0x8086, 0x09AB | 0x28C0) => ("Intel VMD Xeon", "vmd"),
+        (0x8086, _) => ("Intel RAID / VMD Storage", "vmd"),
+        (0x1000, _) => ("Broadcom/LSI MegaRAID", "megaraid_sas"),
+        (0x9005, _) => ("Adaptec RAID/SAS", "aacraid"),
+        (0x1B4B, _) => ("Marvell RAID Storage", "ahci"),
+        (0x1022, _) => ("AMD RAID Storage", "ahci"),
+        (0x103C, _) => ("HPE Smart Array RAID", "smartpqi"),
+        _ => ("Generic PCIe RAID/SAS Storage", "scsi_mod"),
+    }
+}
 
 /// Returns `true` for PCIe Ethernet NICs already handled natively by RusticOS Ring-3 drivers
 /// (`virtio-net-drv`, `e1000e-drv`, and `rtl8169-drv`) so `driver-vm-srv` skips them during
@@ -178,6 +248,9 @@ pub struct DriverDomainReport {
     pub dd_kernel_ver: String,
     pub restart_count: u64,
     pub net_kind: String,
+    pub storage_pci: String,
+    pub storage_sectors: u64,
+    pub storage_model: String,
 }
 
 /// Encodes one AP row in the line-delimited wire format parsed by `rbus-broker`.
@@ -351,6 +424,71 @@ mod tests {
         // Upper bits beyond 16-bit slots are masked cleanly.
         let masked = pack_driver_vm_endpoints(0x1_0001, 0x2_0002, 0x3_0003);
         assert_eq!(unpack_driver_vm_endpoints(masked), (1, 2, 3));
+
+        // 4-slot packing with blk_ep in bits 48..64 stays 100% compatible with 3-slot helper.
+        assert_eq!(
+            pack_driver_vm_endpoints4(7, 8, 9, 0),
+            pack_driver_vm_endpoints(7, 8, 9)
+        );
+        let packed4 = pack_driver_vm_endpoints4(0x1111, 0x2222, 0x3333, 0x4444);
+        assert_eq!(
+            unpack_driver_vm_endpoints4(packed4),
+            (0x1111, 0x2222, 0x3333, 0x4444)
+        );
+        assert_eq!(
+            unpack_driver_vm_endpoints(packed4),
+            (0x1111, 0x2222, 0x3333)
+        );
+    }
+
+    #[test]
+    fn classifies_intel_vmd_and_exotic_raid_sas_storage_controllers() {
+        for dev in [
+            0x467F, 0x9A0B, 0xA77F, 0x7D0B, 0x09AB, 0x28C0, 0x4C0F, 0xB06F,
+        ] {
+            assert!(is_vmd_or_raid_storage_pci(
+                0x8086,
+                dev,
+                PCI_CLASS_STORAGE,
+                PCI_SUBCLASS_RAID
+            ));
+            assert_eq!(identify_storage_pci(0x8086, dev).1, "vmd");
+        }
+        assert!(is_vmd_or_raid_storage_pci(
+            0x1000,
+            0x005B,
+            PCI_CLASS_STORAGE,
+            PCI_SUBCLASS_RAID
+        ));
+        assert_eq!(identify_storage_pci(0x1000, 0x005B).1, "megaraid_sas");
+        assert!(is_vmd_or_raid_storage_pci(
+            0x9005,
+            0x028F,
+            PCI_CLASS_STORAGE,
+            PCI_SUBCLASS_SAS
+        ));
+        assert_eq!(identify_storage_pci(0x9005, 0x028F).1, "aacraid");
+        assert_eq!(identify_storage_pci(0x1B4B, 0x9230).1, "ahci");
+
+        // Native AHCI (0x01/0x06) and NVMe (0x01/0x08) controllers are NOT claimed as VMD/RAID.
+        assert!(!is_vmd_or_raid_storage_pci(
+            0x8086,
+            0x51D3,
+            PCI_CLASS_STORAGE,
+            0x06
+        ));
+        assert!(!is_vmd_or_raid_storage_pci(
+            0x144D,
+            0xA80A,
+            PCI_CLASS_STORAGE,
+            0x08
+        ));
+        assert!(!is_vmd_or_raid_storage_pci(
+            0x8086,
+            0x467F,
+            PCI_CLASS_NETWORK,
+            PCI_SUBCLASS_RAID
+        ));
     }
 
     #[test]

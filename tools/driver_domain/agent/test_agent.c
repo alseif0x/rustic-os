@@ -75,6 +75,10 @@ static void test_dd_ctrl_roundtrip_all_opcodes(void) {
         DD_OP_BT_SCAN_REQ, DD_OP_BT_SCAN_RESP,
         DD_OP_BT_HCI_TX, DD_OP_BT_HCI_RX,
         DD_OP_BLOCK_LIST_REQ, DD_OP_BLOCK_LIST_RESP,
+        DD_OP_BLOCK_READ_REQ, DD_OP_BLOCK_READ_RESP,
+        DD_OP_BLOCK_WRITE_REQ, DD_OP_BLOCK_WRITE_RESP,
+        DD_OP_BLOCK_FLUSH_REQ, DD_OP_BLOCK_FLUSH_RESP,
+        DD_OP_BLOCK_DISCARD_REQ, DD_OP_BLOCK_DISCARD_RESP,
         DD_OP_AUDIO_LIST_REQ, DD_OP_AUDIO_LIST_RESP,
         DD_OP_INPUT_LIST_REQ, DD_OP_INPUT_LIST_RESP,
         DD_OP_SHUTDOWN_REQ
@@ -472,6 +476,127 @@ static void test_iw_scan_parser(void) {
                   "CafeGuest\t11:22:33:44:55:66\t6\t-62\tOPEN\n") == 0);
 }
 
+static void test_blk_bridge_rw_flush_discard_and_bounds(void) {
+    char tmpl[] = "/tmp/rustic-dd-blk-XXXXXX";
+    char *dir = mkdtemp(tmpl);
+    assert(dir != NULL);
+
+    char img_path[PATH_MAX];
+    (void)snprintf(img_path, sizeof(img_path), "%s/vmd-disk.img", dir);
+    int fd = open(img_path, O_RDWR | O_CREAT | O_TRUNC, 0644);
+    assert(fd >= 0);
+    /* 16 sectors = 8 KiB deterministic backing image */
+    uint8_t init_buf[16u * DD_BLK_SECTOR_BYTES];
+    for (size_t i = 0u; i < sizeof(init_buf); i++) {
+        init_buf[i] = (uint8_t)(i & 0xFFu);
+    }
+    assert(write(fd, init_buf, sizeof(init_buf)) == (ssize_t)sizeof(init_buf));
+    close(fd);
+
+    blk_bridge_t blk;
+    blk_bridge_init_with_file(&blk, NULL, img_path);
+    assert(blk.count == 1u);
+    assert(blk.devs[0].sectors == 16u);
+    assert(!blk.devs[0].read_only);
+
+    char list_buf[512];
+    int list_cnt = 0;
+    size_t list_len = blk_bridge_list(&blk, list_buf, sizeof(list_buf), &list_cnt);
+    assert(list_len > 0u && list_cnt == 1);
+    assert(strcmp(list_buf, "vmd-disk.img\t16\t512\tRustic-DD-Backing\n") == 0);
+
+    /* Write 2 sectors at LBA 4 */
+    uint8_t wreq[DD_BLK_REQ_HDR_LEN + 2u * DD_BLK_SECTOR_BYTES];
+    memset(wreq, 0, sizeof(wreq));
+    wreq[0] = 0u; /* dev_idx */
+    wreq[2] = 2u; /* count = 2 LE */
+    wreq[4] = 4u; /* sector = 4 LE */
+    for (size_t i = 0u; i < 2u * DD_BLK_SECTOR_BYTES; i++) {
+        wreq[DD_BLK_REQ_HDR_LEN + i] = (uint8_t)(0xA5u ^ (i & 0xFFu));
+    }
+    uint8_t resp[DD_CTRL_MAX_PAYLOAD];
+    size_t rlen = blk_bridge_handle_write(&blk, wreq, sizeof(wreq), resp, sizeof(resp));
+    assert(rlen == DD_BLK_REQ_HDR_LEN);
+    assert(resp[0] == DD_BLK_STATUS_OK);
+    assert(resp[2] == 2u && resp[3] == 0u);
+    assert(resp[4] == 4u);
+
+    /* Flush */
+    uint8_t freq[1] = { 0u };
+    rlen = blk_bridge_handle_flush(&blk, freq, sizeof(freq), resp, sizeof(resp));
+    assert(rlen == 1u && resp[0] == DD_BLK_STATUS_OK);
+
+    /* Read back 2 sectors at LBA 4 and verify exact byte match */
+    uint8_t rreq[DD_BLK_REQ_HDR_LEN];
+    memset(rreq, 0, sizeof(rreq));
+    rreq[0] = 0u;
+    rreq[2] = 2u;
+    rreq[4] = 4u;
+    rlen = blk_bridge_handle_read(&blk, rreq, sizeof(rreq), resp, sizeof(resp));
+    assert(rlen == DD_BLK_REQ_HDR_LEN + 2u * DD_BLK_SECTOR_BYTES);
+    assert(resp[0] == DD_BLK_STATUS_OK);
+    assert(memcmp(resp + DD_BLK_REQ_HDR_LEN, wreq + DD_BLK_REQ_HDR_LEN,
+                  2u * DD_BLK_SECTOR_BYTES) == 0);
+
+    /* Discard 2 sectors at LBA 4 and verify they read back as zeros */
+    rlen = blk_bridge_handle_discard(&blk, rreq, sizeof(rreq), resp, sizeof(resp));
+    assert(rlen == 1u && resp[0] == DD_BLK_STATUS_OK);
+    rlen = blk_bridge_handle_read(&blk, rreq, sizeof(rreq), resp, sizeof(resp));
+    assert(rlen == DD_BLK_REQ_HDR_LEN + 2u * DD_BLK_SECTOR_BYTES);
+    assert(resp[0] == DD_BLK_STATUS_OK);
+    for (size_t i = 0u; i < 2u * DD_BLK_SECTOR_BYTES; i++) {
+        assert(resp[DD_BLK_REQ_HDR_LEN + i] == 0u);
+    }
+
+    /* Bounds & validation rejections */
+    /* count == 0 */
+    rreq[2] = 0u;
+    rlen = blk_bridge_handle_read(&blk, rreq, sizeof(rreq), resp, sizeof(resp));
+    assert(rlen == DD_BLK_REQ_HDR_LEN && resp[0] == DD_BLK_STATUS_RANGE);
+    /* count == 9 (> 8) */
+    rreq[2] = 9u;
+    rlen = blk_bridge_handle_read(&blk, rreq, sizeof(rreq), resp, sizeof(resp));
+    assert(rlen == DD_BLK_REQ_HDR_LEN && resp[0] == DD_BLK_STATUS_RANGE);
+    /* sector + count > 16 */
+    rreq[2] = 2u;
+    rreq[4] = 15u;
+    rlen = blk_bridge_handle_read(&blk, rreq, sizeof(rreq), resp, sizeof(resp));
+    assert(rlen == DD_BLK_REQ_HDR_LEN && resp[0] == DD_BLK_STATUS_RANGE);
+    /* bad dev_idx */
+    rreq[0] = 3u;
+    rreq[4] = 0u;
+    rlen = blk_bridge_handle_read(&blk, rreq, sizeof(rreq), resp, sizeof(resp));
+    assert(rlen == DD_BLK_REQ_HDR_LEN && resp[0] == DD_BLK_STATUS_INVALID);
+    /* short write payload */
+    assert(blk_bridge_handle_write(&blk, wreq, DD_BLK_REQ_HDR_LEN + 10u, resp, sizeof(resp)) ==
+           DD_BLK_REQ_HDR_LEN);
+    assert(resp[0] == DD_BLK_STATUS_INVALID);
+
+    blk_bridge_close(&blk);
+
+    /* Read-only backing file rejects write & discard with UNSUPPORTED and lists `\t1` */
+    assert(chmod(img_path, 0444) == 0);
+    blk_bridge_init_with_file(&blk, NULL, img_path);
+    assert(blk.count == 1u && blk.devs[0].read_only);
+    list_len = blk_bridge_list(&blk, list_buf, sizeof(list_buf), &list_cnt);
+    assert(list_len > 0u && strcmp(list_buf, "vmd-disk.img\t16\t512\tRustic-DD-Backing\t1\n") == 0);
+    rlen = blk_bridge_handle_write(&blk, wreq, sizeof(wreq), resp, sizeof(resp));
+    assert(rlen == DD_BLK_REQ_HDR_LEN && resp[0] == DD_BLK_STATUS_UNSUPPORTED);
+    rreq[0] = 0u;
+    rreq[2] = 1u;
+    rreq[4] = 0u;
+    rlen = blk_bridge_handle_discard(&blk, rreq, sizeof(rreq), resp, sizeof(resp));
+    assert(rlen == 1u && resp[0] == DD_BLK_STATUS_UNSUPPORTED);
+    /* Read on RO disk still succeeds */
+    rlen = blk_bridge_handle_read(&blk, rreq, sizeof(rreq), resp, sizeof(resp));
+    assert(rlen == DD_BLK_REQ_HDR_LEN + DD_BLK_SECTOR_BYTES && resp[0] == DD_BLK_STATUS_OK);
+    blk_bridge_close(&blk);
+
+    (void)chmod(img_path, 0644);
+    (void)unlink(img_path);
+    (void)rmdir(dir);
+}
+
 static int verify_dd_ctrl_stdin(void) {
     dd_stream_t s;
     dd_stream_init(&s);
@@ -506,6 +631,7 @@ int main(int argc, char **argv) {
     RUN_TEST(test_rdrv_ethernet_codec);
     RUN_TEST(test_sysfs_enumeration_mock_tree);
     RUN_TEST(test_iw_scan_parser);
+    RUN_TEST(test_blk_bridge_rw_flush_discard_and_bounds);
 
     printf("ALL %d C AGENT UNIT TESTS PASSED\n", g_tests_run);
     return 0;

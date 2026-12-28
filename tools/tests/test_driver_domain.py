@@ -41,11 +41,25 @@ DD_OP_NET_STATUS_REQ = 0x0025
 DD_OP_NET_STATUS_RESP = 0x0026
 DD_OP_BLOCK_LIST_REQ = 0x0040
 DD_OP_BLOCK_LIST_RESP = 0x0041
+DD_OP_BLOCK_READ_REQ = 0x0042
+DD_OP_BLOCK_READ_RESP = 0x0043
+DD_OP_BLOCK_WRITE_REQ = 0x0044
+DD_OP_BLOCK_WRITE_RESP = 0x0045
+DD_OP_BLOCK_FLUSH_REQ = 0x0046
+DD_OP_BLOCK_FLUSH_RESP = 0x0047
+DD_OP_BLOCK_DISCARD_REQ = 0x0048
+DD_OP_BLOCK_DISCARD_RESP = 0x0049
 DD_OP_AUDIO_LIST_REQ = 0x0050
 DD_OP_AUDIO_LIST_RESP = 0x0051
 DD_OP_INPUT_LIST_REQ = 0x0060
 DD_OP_INPUT_LIST_RESP = 0x0061
 DD_OP_SHUTDOWN_REQ = 0x00FF
+
+DD_BLK_STATUS_OK = 0
+DD_BLK_STATUS_INVALID = 1
+DD_BLK_STATUS_RANGE = 2
+DD_BLK_STATUS_IO = 3
+DD_BLK_STATUS_UNSUPPORTED = 4
 
 
 def encode_dd_ctrl(opcode: int, seq: int, payload: bytes = b"") -> bytes:
@@ -285,7 +299,7 @@ class DriverDomainTests(unittest.TestCase):
                 0,
                 f"make all test failed:\nSTDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}",
             )
-            self.assertIn("ALL 7 C AGENT UNIT TESTS PASSED", res.stdout)
+            self.assertIn("ALL 8 C AGENT UNIT TESTS PASSED", res.stdout)
 
             agent_bin = build_dir / "rustic-dd-agent"
             test_bin = build_dir / "test_agent"
@@ -436,6 +450,137 @@ class DriverDomainTests(unittest.TestCase):
 
                 # 5. SHUTDOWN_REQ -> clean exit(0).
                 os.write(master_fd, encode_dd_ctrl(DD_OP_SHUTDOWN_REQ, 84))
+                rc = proc.wait(timeout=3.0)
+                self.assertEqual(rc, 0)
+            finally:
+                if proc.poll() is None:
+                    proc.terminate()
+                    proc.wait(timeout=2.0)
+                if proc.stdout:
+                    proc.stdout.close()
+                if proc.stderr:
+                    proc.stderr.close()
+                os.close(master_fd)
+                os.close(slave_fd)
+
+    def test_static_agent_live_pty_block_rw_flush_discard(self):
+        """Spawn the static `rustic-dd-agent` against a temp backing disk and verify READ/WRITE/FLUSH/DISCARD over PTY."""
+        with tempfile.TemporaryDirectory(prefix="rustic-dd-blk-pty-") as tmp:
+            root = Path(tmp)
+            agent_bin = root / "rustic-dd-agent"
+            agent_bin.write_bytes(dd_builder.compile_rustic_dd_agent())
+            agent_bin.chmod(0o755)
+
+            mock_sysroot = root / "sysroot"
+            _build_mock_sysroot(mock_sysroot)
+
+            disk_path = root / "vmd-backing.img"
+            disk_sectors = 32
+            disk_path.write_bytes(bytes((i & 0xFF) for i in range(disk_sectors * 512)))
+
+            master_fd, slave_fd = pty.openpty()
+            slave_path = os.ttyname(slave_fd)
+            tty.setraw(master_fd, termios.TCSANOW)
+            tty.setraw(slave_fd, termios.TCSANOW)
+
+            env = dict(os.environ)
+            env["RUSTIC_DD_BLK_FILE"] = str(disk_path)
+            proc = subprocess.Popen(
+                [str(agent_bin), "--hvc", slave_path, "--sysroot", str(mock_sysroot)],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                env=env,
+            )
+            rx_buf = bytearray()
+
+            def _read_next_frame(timeout_s: float = 3.0) -> tuple[int, int, bytes]:
+                deadline = os.times().elapsed + timeout_s
+                while True:
+                    frames = decode_dd_ctrl_stream(rx_buf)
+                    if frames:
+                        return frames[0]
+                    rem = deadline - os.times().elapsed
+                    if rem <= 0:
+                        raise TimeoutError("timed out waiting for DD-CTRL v1 block frame")
+                    r, _, _ = select.select([master_fd], [], [], min(rem, 0.2))
+                    if r:
+                        chunk = os.read(master_fd, 8192)
+                        if chunk:
+                            rx_buf.extend(chunk)
+
+            try:
+                # 1. EVENT_READY reports blk=1.
+                op, _seq, payload = _read_next_frame()
+                self.assertEqual(op, DD_OP_EVENT_READY)
+                self.assertIn("blk=1", payload.decode("utf-8"))
+
+                # 2. BLOCK_LIST_REQ lists our backing disk image.
+                os.write(master_fd, encode_dd_ctrl(DD_OP_BLOCK_LIST_REQ, 200))
+                op, seq, payload = _read_next_frame()
+                self.assertEqual((op, seq), (DD_OP_BLOCK_LIST_RESP, 200))
+                self.assertEqual(
+                    payload.decode("utf-8"),
+                    "vmd-backing.img\t32\t512\tRustic-DD-Backing\n",
+                )
+
+                # 3. WRITE 2 sectors at LBA 5 (1024B).
+                pattern = bytes(((i * 29 + 7) & 0xFF) for i in range(1024))
+                wreq = struct.pack("<BBHQ", 0, 0, 2, 5) + pattern
+                os.write(master_fd, encode_dd_ctrl(DD_OP_BLOCK_WRITE_REQ, 201, wreq))
+                op, seq, payload = _read_next_frame()
+                self.assertEqual((op, seq), (DD_OP_BLOCK_WRITE_RESP, 201))
+                self.assertEqual(
+                    struct.unpack("<BBHQ", payload),
+                    (DD_BLK_STATUS_OK, 0, 2, 5),
+                )
+
+                # 4. FLUSH device 0.
+                os.write(master_fd, encode_dd_ctrl(DD_OP_BLOCK_FLUSH_REQ, 202, b"\x00"))
+                op, seq, payload = _read_next_frame()
+                self.assertEqual((op, seq), (DD_OP_BLOCK_FLUSH_RESP, 202))
+                self.assertEqual(payload, bytes([DD_BLK_STATUS_OK]))
+
+                # Confirm bytes persisted directly on disk image!
+                raw_disk = disk_path.read_bytes()
+                self.assertEqual(raw_disk[5 * 512 : 7 * 512], pattern)
+
+                # 5. READ back 2 sectors at LBA 5 and verify byte-for-byte match.
+                rreq = struct.pack("<BBHQ", 0, 0, 2, 5)
+                os.write(master_fd, encode_dd_ctrl(DD_OP_BLOCK_READ_REQ, 203, rreq))
+                op, seq, payload = _read_next_frame()
+                self.assertEqual((op, seq), (DD_OP_BLOCK_READ_RESP, 203))
+                self.assertEqual(len(payload), 12 + 1024)
+                self.assertEqual(
+                    struct.unpack("<BBHQ", payload[:12]),
+                    (DD_BLK_STATUS_OK, 0, 2, 5),
+                )
+                self.assertEqual(payload[12:], pattern)
+
+                # 6. DISCARD 2 sectors at LBA 5 and verify READ returns all zeros.
+                dreq = struct.pack("<BBHQ", 0, 0, 2, 5)
+                os.write(master_fd, encode_dd_ctrl(DD_OP_BLOCK_DISCARD_REQ, 204, dreq))
+                op, seq, payload = _read_next_frame()
+                self.assertEqual((op, seq), (DD_OP_BLOCK_DISCARD_RESP, 204))
+                self.assertEqual(payload, bytes([DD_BLK_STATUS_OK]))
+
+                os.write(master_fd, encode_dd_ctrl(DD_OP_BLOCK_READ_REQ, 205, rreq))
+                op, seq, payload = _read_next_frame()
+                self.assertEqual((op, seq), (DD_OP_BLOCK_READ_RESP, 205))
+                self.assertEqual(payload[12:], b"\x00" * 1024)
+
+                # 7. Out-of-bounds READ returns DD_BLK_STATUS_RANGE (12-byte header only).
+                oob_req = struct.pack("<BBHQ", 0, 0, 4, 30)
+                os.write(master_fd, encode_dd_ctrl(DD_OP_BLOCK_READ_REQ, 206, oob_req))
+                op, seq, payload = _read_next_frame()
+                self.assertEqual((op, seq), (DD_OP_BLOCK_READ_RESP, 206))
+                self.assertEqual(len(payload), 12)
+                self.assertEqual(
+                    struct.unpack("<BBHQ", payload),
+                    (DD_BLK_STATUS_RANGE, 0, 0, 30),
+                )
+
+                # 8. SHUTDOWN_REQ -> clean exit(0).
+                os.write(master_fd, encode_dd_ctrl(DD_OP_SHUTDOWN_REQ, 207))
                 rc = proc.wait(timeout=3.0)
                 self.assertEqual(rc, 0)
             finally:

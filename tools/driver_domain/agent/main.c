@@ -141,6 +141,7 @@ typedef struct agent_state {
     sys_paths_t paths;
     net_bridge_t net;
     bt_bridge_t bt;
+    blk_bridge_t blk;
     dd_stream_t rx_stream;
     tx_ring_t tx;
     int hvc_fd;
@@ -156,7 +157,7 @@ static void emit_event_ready(agent_state_t *st) {
 
     (void)sys_read_kernel_version(&st->paths, kver, sizeof(kver));
     (void)sys_list_pci(&st->paths, scratch, sizeof(scratch), &pci_count);
-    (void)sys_list_block(&st->paths, scratch, sizeof(scratch), &blk_count);
+    (void)blk_bridge_list(&st->blk, scratch, sizeof(scratch), &blk_count);
     (void)sys_list_audio(&st->paths, scratch, sizeof(scratch), &audio_count);
     (void)sys_list_input(&st->paths, scratch, sizeof(scratch), &input_count);
 
@@ -284,8 +285,40 @@ static void handle_dd_frame(agent_state_t *st, const dd_frame_t *f) {
             break;
 
         case DD_OP_BLOCK_LIST_REQ: {
-            size_t n = sys_list_block(&st->paths, out, sizeof(out), &count);
+            size_t n = blk_bridge_list(&st->blk, out, sizeof(out), &count);
             send_dd_frame(&st->tx, st->hvc_fd, DD_OP_BLOCK_LIST_RESP, f->seq,
+                          (const uint8_t *)out, (uint32_t)n);
+            break;
+        }
+
+        case DD_OP_BLOCK_READ_REQ: {
+            size_t n = blk_bridge_handle_read(&st->blk, f->payload, f->payload_len,
+                                              (uint8_t *)out, DD_CTRL_MAX_PAYLOAD);
+            send_dd_frame(&st->tx, st->hvc_fd, DD_OP_BLOCK_READ_RESP, f->seq,
+                          (const uint8_t *)out, (uint32_t)n);
+            break;
+        }
+
+        case DD_OP_BLOCK_WRITE_REQ: {
+            size_t n = blk_bridge_handle_write(&st->blk, f->payload, f->payload_len,
+                                               (uint8_t *)out, DD_CTRL_MAX_PAYLOAD);
+            send_dd_frame(&st->tx, st->hvc_fd, DD_OP_BLOCK_WRITE_RESP, f->seq,
+                          (const uint8_t *)out, (uint32_t)n);
+            break;
+        }
+
+        case DD_OP_BLOCK_FLUSH_REQ: {
+            size_t n = blk_bridge_handle_flush(&st->blk, f->payload, f->payload_len,
+                                               (uint8_t *)out, DD_CTRL_MAX_PAYLOAD);
+            send_dd_frame(&st->tx, st->hvc_fd, DD_OP_BLOCK_FLUSH_RESP, f->seq,
+                          (const uint8_t *)out, (uint32_t)n);
+            break;
+        }
+
+        case DD_OP_BLOCK_DISCARD_REQ: {
+            size_t n = blk_bridge_handle_discard(&st->blk, f->payload, f->payload_len,
+                                                 (uint8_t *)out, DD_CTRL_MAX_PAYLOAD);
+            send_dd_frame(&st->tx, st->hvc_fd, DD_OP_BLOCK_DISCARD_RESP, f->seq,
                           (const uint8_t *)out, (uint32_t)n);
             break;
         }
@@ -375,6 +408,7 @@ int main(int argc, char **argv) {
 
     net_bridge_init(&st.net, &st.paths, is_pid1);
     bt_bridge_init(&st.bt, &st.paths, is_pid1);
+    blk_bridge_init(&st.blk, &st.paths);
 
     console_log("RUSTIC-DD:READY\n");
 
@@ -497,6 +531,7 @@ int main(int argc, char **argv) {
     }
     net_bridge_close(&st.net);
     bt_bridge_close(&st.bt);
+    blk_bridge_close(&st.blk);
     sync();
     console_log("RUSTIC-DD:SHUTDOWN\n");
 

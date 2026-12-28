@@ -7,6 +7,7 @@ use rustic_sdk::vm::VmVcpuState;
 
 use crate::guest_mem::{GuestMem, SliceGuestMem};
 pub use crate::mmio_decode::MmioError;
+pub use crate::virtio_blk::{VIRTIO_BLK_GSI, VIRTIO_DEV_BLK, VIRTIO_MMIO_BLK_BASE, VirtioMmioBlk};
 
 pub const VIRTIO_MMIO_NET_BASE: u64 = 0xD000_0000;
 pub const VIRTIO_MMIO_CONSOLE_BASE: u64 = 0xD000_1000;
@@ -24,9 +25,9 @@ pub const VIRTIO_NET_HDR_LEN: usize = 12;
 pub const DEFAULT_VIRTIO_MAC: [u8; 6] = [0x02, 0x52, 0x55, 0x53, 0x44, 0x01];
 
 const HOST_BRIDGE_MAC: [u8; 6] = [0x02, 0x52, 0x55, 0x53, 0x00, 0x01];
-const VIRTQ_MAX_SIZE: u16 = 256;
-const VIRTQ_DESC_F_NEXT: u16 = 1;
-const VIRTQ_DESC_F_WRITE: u16 = 2;
+pub(crate) const VIRTQ_MAX_SIZE: u16 = 256;
+pub(crate) const VIRTQ_DESC_F_NEXT: u16 = 1;
+pub(crate) const VIRTQ_DESC_F_WRITE: u16 = 2;
 const VIRTIO_STATUS_DRIVER_OK: u32 = 0x04;
 const VIRTIO_NET_F_LO: u32 = (1 << 5) | (1 << 16); // F_MAC | F_STATUS
 const MAX_PACKET_BYTES: usize = 2048;
@@ -57,7 +58,7 @@ pub struct VirtQueueState {
 }
 
 impl VirtQueueState {
-    fn pop_avail(&mut self, mem: &dyn GuestMem) -> Option<u16> {
+    pub(crate) fn pop_avail(&mut self, mem: &dyn GuestMem) -> Option<u16> {
         if !self.ready || self.num == 0 || self.num > VIRTQ_MAX_SIZE {
             return None;
         }
@@ -71,7 +72,7 @@ impl VirtQueueState {
         })
     }
 
-    fn read_desc(&self, mem: &dyn GuestMem, idx: u16) -> Option<(u64, u32, u16, u16)> {
+    pub(crate) fn read_desc(&self, mem: &dyn GuestMem, idx: u16) -> Option<(u64, u32, u16, u16)> {
         if idx >= self.num {
             return None;
         }
@@ -88,7 +89,7 @@ impl VirtQueueState {
         ))
     }
 
-    fn push_used(&mut self, mem: &mut dyn GuestMem, head: u16, len: u32) -> Option<()> {
+    pub(crate) fn push_used(&mut self, mem: &mut dyn GuestMem, head: u16, len: u32) -> Option<()> {
         let off = 4 + u64::from(self.used_idx % self.num) * 8;
         let (e, idx) = (
             self.device_gpa.checked_add(off)?,
@@ -341,6 +342,11 @@ impl VirtioMmioConsole {
         self.rx_pending.extend(bytes.iter().copied().take(cap));
     }
 
+    #[cfg(test)]
+    pub(crate) fn take_rx_pending_for_test(&mut self) -> Vec<u8> {
+        self.rx_pending.drain(..).collect()
+    }
+
     /// Delivers pending host-to-guest console bytes into Queue 0 descriptors (up to 512
     /// bytes per descriptor chain), sets `interrupt_status |= 1`, and returns total bytes written.
     pub fn flush_rx_to_guest(&mut self, mem: &mut dyn GuestMem) -> usize {
@@ -388,11 +394,13 @@ impl VirtioMmioConsole {
     }
 }
 
-/// Combined VirtIO-MMIO bus hosting `virtio-net` (`0xD000_0000`) and `virtio-console` (`0xD000_1000`).
+/// Combined VirtIO-MMIO bus hosting `virtio-net` (`0xD000_0000`), `virtio-console` (`0xD000_1000`),
+/// and `virtio-blk` (`0xD000_2000`).
 #[derive(Clone, Debug, Default)]
 pub struct VirtioMmioBus {
     pub net: VirtioMmioNet,
     pub console: VirtioMmioConsole,
+    pub blk: VirtioMmioBlk,
     mmio_reads: u64,
     mmio_writes: u64,
 }
@@ -408,6 +416,10 @@ impl VirtioMmioBus {
 
     pub const fn console_irq_pending(&self) -> bool {
         self.console.interrupt_pending()
+    }
+
+    pub const fn blk_irq_pending(&self) -> bool {
+        self.blk.interrupt_pending()
     }
 
     pub fn push_rx_frame(&mut self, frame: Vec<u8>) {
@@ -444,6 +456,7 @@ impl VirtioMmioBus {
         let val = match rel / VIRTIO_MMIO_SLOT_SIZE {
             0 => self.net.mmio_read(off, size),
             1 => self.console.mmio_read(off, size),
+            2 => self.blk.mmio_read(off, size),
             _ => return None,
         };
         self.mmio_reads = self.mmio_reads.saturating_add(1);
@@ -458,6 +471,7 @@ impl VirtioMmioBus {
         match rel / VIRTIO_MMIO_SLOT_SIZE {
             0 => self.net.mmio_write(off, size, val, mem),
             1 => self.console.mmio_write(off, size, val, mem),
+            2 => self.blk.mmio_write(off, size, val, mem),
             _ => return false,
         }
         self.mmio_writes = self.mmio_writes.saturating_add(1);

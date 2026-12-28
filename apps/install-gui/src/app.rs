@@ -92,6 +92,20 @@ impl DetectedDisk {
     }
 }
 
+/// Returns `true` when `disk` is exposed via the Ring-3 VT-d Intel VMD Driver-Domain VM.
+pub fn is_vmd_driver_domain_disk(disk: &DetectedDisk) -> bool {
+    disk.driver == "driver-vm"
+}
+
+/// Formats a user-facing disk label for summaries and status lines.
+pub fn disk_display_name(disk: &DetectedDisk, _lang: Lang) -> String {
+    if is_vmd_driver_domain_disk(disk) {
+        String::from("NVMe / RAID (Intel VMD Driver-Domain)")
+    } else {
+        disk.driver.to_ascii_uppercase()
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WizardConfig {
     pub x: u64,
@@ -351,10 +365,15 @@ pub fn parse_hw_summary(summary: &str, state: &mut WizardState) {
         if let Some(csv) = line.strip_prefix("disks=") {
             for entry in csv.split(',').map(str::trim).filter(|s| !s.is_empty()) {
                 let mut parts = entry.split(':');
-                if let (Some(drv), Some(sec_s), Some(mib_s)) =
+                if let (Some(drv_raw), Some(sec_s), Some(mib_s)) =
                     (parts.next(), parts.next(), parts.next())
                     && let (Ok(sectors), Ok(mib)) = (sec_s.parse::<u64>(), mib_s.parse::<u64>())
                 {
+                    let drv = if drv_raw == "driver-vm-srv" {
+                        "driver-vm"
+                    } else {
+                        drv_raw
+                    };
                     state.disks.push(DetectedDisk {
                         driver: String::from(drv),
                         sectors,
@@ -398,8 +417,14 @@ pub fn parse_hw_summary(summary: &str, state: &mut WizardState) {
                 parts.next(),
                 parts.next(),
                 parts.next(),
-            ) && let Some(disk) = state.disks.iter_mut().find(|d| d.driver == drv)
-                && let (Ok(cnt), Ok(free_mib)) = (cnt_s.parse::<u32>(), free_s.parse::<u64>())
+            ) && let Some(disk) = state.disks.iter_mut().find(|d| {
+                d.driver
+                    == if drv == "driver-vm-srv" {
+                        "driver-vm"
+                    } else {
+                        drv
+                    }
+            }) && let (Ok(cnt), Ok(free_mib)) = (cnt_s.parse::<u32>(), free_s.parse::<u64>())
             {
                 disk.has_gpt = has_gpt_s == "1";
                 disk.has_esp = has_esp_s == "1";
@@ -943,13 +968,14 @@ fn handle_event(
                 state.selected_disk = idx;
                 state.sync_default_install_mode();
                 let d = &state.disks[idx];
+                let dname = disk_display_name(d, state.lang);
                 state.status_line = if d.supports_dualboot() {
                     format!(
                         "Disk: {} ({} MiB, {}, {} MiB free -> Dual-Boot ready)",
-                        d.driver, d.mib, d.os_label, d.free_mib
+                        dname, d.mib, d.os_label, d.free_mib
                     )
                 } else {
-                    format!("Disk: {} ({} MiB)", d.driver, d.mib)
+                    format!("Disk: {} ({} MiB)", dname, d.mib)
                 };
             }
         }
@@ -1414,5 +1440,40 @@ mod tests {
         );
         let plan = InstallPlan::parse(bus.queued_plan.as_deref().expect("install plan queued"));
         assert_eq!(plan.vault_passphrase, "secret123");
+    }
+
+    #[test]
+    fn vmd_driver_domain_disk_is_parsed_and_selected() {
+        let mut state = WizardState::default();
+        parse_hw_summary(
+            "live=1\n\
+             disks=driver-vm:1048576:512\n\
+             disk_gpt=driver-vm:1:1:3:256000:Windows\n\
+             vmd=1\n",
+            &mut state,
+        );
+        assert!(state.vmd_active);
+        assert_eq!(state.disks.len(), 1);
+        assert_eq!(state.selected_disk, 0);
+        let disk = &state.disks[0];
+        assert!(is_vmd_driver_domain_disk(disk));
+        assert_eq!(disk.sectors, 1_048_576);
+        assert_eq!(disk.mib, 512);
+        assert!(disk.has_gpt && disk.has_esp);
+        assert_eq!(disk.part_count, 3);
+        assert_eq!(disk.free_mib, 256_000);
+        assert_eq!(disk.os_label, "Windows");
+        assert_eq!(
+            disk_display_name(disk, Lang::Es),
+            "NVMe / RAID (Intel VMD Driver-Domain)"
+        );
+        assert_eq!(
+            disk_display_name(disk, Lang::En),
+            "NVMe / RAID (Intel VMD Driver-Domain)"
+        );
+        assert_eq!(state.install_mode, "dualboot");
+        let plan = state.build_install_plan();
+        assert_eq!(plan.disk_driver, "driver-vm");
+        assert_eq!(plan.install_mode, "dualboot");
     }
 }
