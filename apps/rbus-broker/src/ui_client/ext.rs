@@ -23,6 +23,18 @@ pub const UI_OP_GET_SHELL_CONFIG: u64 = 33;
 /// M92 live shell telemetry and overlay/tiling control opcodes (`34..=35`).
 pub const UI_OP_SET_TELEMETRY: u64 = 34;
 pub const UI_OP_SHELL_CONTROL: u64 = 35;
+/// M102 full-resolution 1:1 dirty-tile surface presentation opcode (lockstep with `apps/compositor/src/wire/ext.rs`).
+pub const UI_OP_PRESENT_SURFACE_RECT: u64 = 39;
+
+/// Flag bits packed into word 3 of `UI_OP_PRESENT_SURFACE_RECT` (opcode 39).
+pub const PRESENT_RECT_FLAG_IS_ADMIN: u64 = 1 << 0;
+pub const PRESENT_RECT_FLAG_RESET: u64 = 1 << 1;
+pub const PRESENT_RECT_FLAG_COMMIT: u64 = 1 << 2;
+
+/// Packs `(is_admin, reset, commit)` into word 3 of `UI_OP_PRESENT_SURFACE_RECT`.
+pub const fn pack_present_rect_flags(is_admin: bool, reset: bool, commit: bool) -> u64 {
+    (is_admin as u64) | ((reset as u64) << 1) | ((commit as u64) << 2)
+}
 
 /// Sub-opcodes in word 1 of `UI_OP_SHELL_CONTROL` (opcode 35).
 pub const SHELL_CTRL_QUERY: u64 = 0;

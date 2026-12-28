@@ -460,6 +460,25 @@ pub trait UiBackend {
             "trusted_prompt_unsupported",
         ))
     }
+    #[allow(clippy::too_many_arguments)]
+    fn present_surface_rect(
+        &mut self,
+        _window_id: u32,
+        _caller_pid: u64,
+        _is_admin: bool,
+        _dst_x: u32,
+        _dst_y: u32,
+        _width: u32,
+        _height: u32,
+        _reset: bool,
+        _commit: bool,
+        _argb_bytes: &[u8],
+    ) -> Result<u64, UiCallError> {
+        Err(UiCallError::new(
+            RBusError::Unsupported,
+            "present_surface_rect_unsupported",
+        ))
+    }
 }
 
 /// `compositor` 64-byte IPC wire opcodes (must stay in lockstep with `apps/compositor/src/wire.rs`).

@@ -14,7 +14,7 @@ use crate::surface::{Rect, Surface};
 
 use super::{
     Desktop, UiError, WIN_FLAG_ALWAYS_ON_TOP, WIN_FLAG_CENTERED, WIN_FLAG_FRAMELESS,
-    WIN_FLAG_FULLSCREEN, WIN_FLAG_OVERLAY, Window, WindowChrome,
+    WIN_FLAG_FULLSCREEN, WIN_FLAG_OVERLAY, Window, WindowChrome, WindowId,
 };
 
 /// Saved pixel rectangle beneath the active software pointer cursor.
@@ -415,5 +415,193 @@ impl Desktop {
         self.full_dirty = false;
         self.cursor_only_dirty = false;
         self.full_renders = self.full_renders.saturating_add(1);
+    }
+
+    /// Blits a full-resolution 1:1 `0xAARRGGBB` dirty tile into `id`'s persistent client
+    /// [`Surface`] at `(dst_x, dst_y)` without clearing prior pixels (`M102`).
+    ///
+    /// Re-allocates the window's client surface to match `client_rect` when `reset` is `true`
+    /// or when the surface is missing or resized, copies `(width x height)` pixels 1:1, and
+    /// marks only the damaged rectangle (or full window bounds on allocation/reset) dirty.
+    #[allow(clippy::too_many_arguments)]
+    pub fn blit_window_surface_rect(
+        &mut self,
+        id: WindowId,
+        dst_x: u32,
+        dst_y: u32,
+        width: u32,
+        height: u32,
+        argb: &[u32],
+        reset: bool,
+    ) -> Result<(), UiError> {
+        let pos = self
+            .windows
+            .iter()
+            .position(|w| w.id == id)
+            .ok_or(UiError::WindowNotFound)?;
+        let client_rect = self.windows[pos].client_rect();
+        let win_bounds = self.windows[pos].bounds;
+        if client_rect.is_empty() || width == 0 || height == 0 {
+            return Err(UiError::InvalidGeometry);
+        }
+        let end_x = dst_x.checked_add(width).ok_or(UiError::OutOfBounds)?;
+        let end_y = dst_y.checked_add(height).ok_or(UiError::OutOfBounds)?;
+        if end_x > client_rect.w || end_y > client_rect.h {
+            return Err(UiError::OutOfBounds);
+        }
+        let expected_pixels = (width as usize)
+            .checked_mul(height as usize)
+            .ok_or(UiError::OutOfBounds)?;
+        if argb.len() < expected_pixels {
+            return Err(UiError::OutOfBounds);
+        }
+
+        let bg = Color::from_argb_u32(0xFF14_1922);
+        let needs_alloc = reset
+            || self.windows[pos]
+                .client_surface
+                .as_ref()
+                .is_none_or(|s| s.width() != client_rect.w || s.height() != client_rect.h);
+        if needs_alloc {
+            self.windows[pos].client_surface = Some(Surface::new(client_rect.w, client_rect.h, bg));
+        }
+
+        let surf_w = client_rect.w as usize;
+        let tile_w = width as usize;
+        let tile_h = height as usize;
+        let dx0 = dst_x as usize;
+        let dy0 = dst_y as usize;
+        if let Some(ref mut surf) = self.windows[pos].client_surface {
+            let dst_pixels = surf.pixels_mut();
+            for row in 0..tile_h {
+                let src_start = row * tile_w;
+                let dst_start = (dy0 + row) * surf_w + dx0;
+                dst_pixels[dst_start..dst_start + tile_w]
+                    .copy_from_slice(&argb[src_start..src_start + tile_w]);
+            }
+        }
+
+        if needs_alloc {
+            self.mark_clamped_dirty(win_bounds);
+        } else {
+            let dirty = Rect::new(
+                client_rect.x.saturating_add(dst_x as i32),
+                client_rect.y.saturating_add(dst_y as i32),
+                width,
+                height,
+            );
+            if let Some(in_win) = dirty.intersect(win_bounds) {
+                self.mark_clamped_dirty(in_win);
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use alloc::{string::String, vec};
+
+    use super::*;
+
+    #[test]
+    fn blit_window_surface_rect_preserves_disjoint_tiles_resets_and_checks_bounds() {
+        let mut desktop = Desktop::new(640, 480);
+        let wid = desktop
+            .open_window(7, String::from("Wayland"), Rect::new(20, 40, 200, 160))
+            .unwrap();
+        let client = desktop.window(wid).unwrap().client_rect();
+        let _ = desktop.render();
+
+        let red = 0xFFFF_1122u32;
+        let blue = 0xFF33_44FFu32;
+        let tile_a = vec![red; 16 * 12];
+        let tile_b = vec![blue; 20 * 10];
+
+        desktop
+            .blit_window_surface_rect(wid, 4, 6, 16, 12, &tile_a, true)
+            .unwrap();
+        desktop
+            .blit_window_surface_rect(wid, 40, 30, 20, 10, &tile_b, false)
+            .unwrap();
+
+        let surf = desktop
+            .window(wid)
+            .unwrap()
+            .client_surface
+            .as_ref()
+            .unwrap();
+        assert_eq!((surf.width(), surf.height()), (client.w, client.h));
+        assert_eq!(surf.get_pixel(4, 6), Some(Color::from_argb_u32(red)));
+        assert_eq!(surf.get_pixel(19, 17), Some(Color::from_argb_u32(red)));
+        assert_eq!(surf.get_pixel(40, 30), Some(Color::from_argb_u32(blue)));
+        assert_eq!(surf.get_pixel(59, 39), Some(Color::from_argb_u32(blue)));
+        assert_eq!(
+            surf.get_pixel(0, 0),
+            Some(Color::from_argb_u32(0xFF14_1922))
+        );
+
+        // Drain damage, then blit one tile with reset=false and check exact dirty rect.
+        let _ = desktop.render();
+        let green = 0xFF11_CC55u32;
+        desktop
+            .blit_window_surface_rect(wid, 10, 10, 8, 6, &[green; 48], false)
+            .unwrap();
+        assert!(
+            desktop
+                .damage()
+                .rects()
+                .contains(&Rect::new(client.x + 10, client.y + 10, 8, 6))
+        );
+        let surf2 = desktop
+            .window(wid)
+            .unwrap()
+            .client_surface
+            .as_ref()
+            .unwrap();
+        assert_eq!(surf2.get_pixel(10, 10), Some(Color::from_argb_u32(green)));
+        assert_eq!(surf2.get_pixel(40, 30), Some(Color::from_argb_u32(blue)));
+
+        // Reset clears prior tiles.
+        desktop
+            .blit_window_surface_rect(wid, 0, 0, 4, 4, &[red; 16], true)
+            .unwrap();
+        let surf3 = desktop
+            .window(wid)
+            .unwrap()
+            .client_surface
+            .as_ref()
+            .unwrap();
+        assert_eq!(surf3.get_pixel(0, 0), Some(Color::from_argb_u32(red)));
+        assert_eq!(
+            surf3.get_pixel(40, 30),
+            Some(Color::from_argb_u32(0xFF14_1922))
+        );
+
+        // Reject invalid geometry, out-of-bounds rects, truncated slices, and missing windows.
+        assert_eq!(
+            desktop.blit_window_surface_rect(wid, 0, 0, 0, 4, &tile_a, false),
+            Err(UiError::InvalidGeometry)
+        );
+        assert_eq!(
+            desktop.blit_window_surface_rect(wid, client.w, 0, 1, 1, &[red], false),
+            Err(UiError::OutOfBounds)
+        );
+        assert_eq!(
+            desktop.blit_window_surface_rect(wid, 0, client.h - 2, 4, 4, &tile_a, false),
+            Err(UiError::OutOfBounds)
+        );
+        assert_eq!(
+            desktop.blit_window_surface_rect(wid, u32::MAX, 0, 2, 1, &[red, red], false),
+            Err(UiError::OutOfBounds)
+        );
+        assert_eq!(
+            desktop.blit_window_surface_rect(wid, 0, 0, 4, 4, &[red; 15], false),
+            Err(UiError::OutOfBounds)
+        );
+        assert_eq!(
+            desktop.blit_window_surface_rect(999, 0, 0, 1, 1, &[red], false),
+            Err(UiError::WindowNotFound)
+        );
     }
 }

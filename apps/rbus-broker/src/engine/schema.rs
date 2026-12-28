@@ -1105,6 +1105,48 @@ pub fn default_schema_registry() -> SchemaRegistry {
             ],
         },
         ActionDesc {
+            name: String::from("present_surface_rect"),
+            description: String::from(
+                "Blit a 1:1 dirty tile (0xAARRGGBB) into an owned window's persistent surface and optionally commit",
+            ),
+            required_action: ActionMask::WRITE,
+            params: vec![
+                param("window_id", ParamType::U64, true, "Target window ID"),
+                param(
+                    "dst_x",
+                    ParamType::U64,
+                    true,
+                    "Destination X offset in client pixels",
+                ),
+                param(
+                    "dst_y",
+                    ParamType::U64,
+                    true,
+                    "Destination Y offset in client pixels",
+                ),
+                param("width", ParamType::U64, true, "Tile width in pixels"),
+                param("height", ParamType::U64, true, "Tile height in pixels"),
+                param(
+                    "argb",
+                    ParamType::Bytes,
+                    true,
+                    "Little-endian 0xAARRGGBB pixel bytes (width * height * 4, <= 65536)",
+                ),
+                param(
+                    "reset",
+                    ParamType::Bool,
+                    false,
+                    "Re-allocate/clear persistent surface before blitting (default false)",
+                ),
+                param(
+                    "commit",
+                    ParamType::Bool,
+                    false,
+                    "Trigger compositor render_and_blit after blitting (default true)",
+                ),
+            ],
+        },
+        ActionDesc {
             name: String::from("keymap"),
             description: String::from(
                 "Query or switch active desktop keyboard layout ('us' or 'es')",

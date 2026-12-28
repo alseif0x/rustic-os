@@ -260,6 +260,73 @@ static int connect_vsock_host(uint32_t port) {
     return fd;
 }
 
+static bool wayland_socket_exists(const char *sysroot) {
+    const char *disp = getenv("WAYLAND_DISPLAY");
+    const char *xdg = getenv("XDG_RUNTIME_DIR");
+    if (!disp || disp[0] == '\0') {
+        disp = "wayland-rustic";
+    }
+    if (!xdg || xdg[0] == '\0') {
+        xdg = "/run";
+    }
+
+    char path[PATH_MAX];
+    struct stat st;
+    if (disp[0] == '/') {
+        if (stat(disp, &st) == 0 && S_ISSOCK(st.st_mode)) {
+            return true;
+        }
+    } else {
+        int n = snprintf(path, sizeof(path), "%s/%s", xdg, disp);
+        if (n > 0 && (size_t)n < sizeof(path) &&
+            stat(path, &st) == 0 && S_ISSOCK(st.st_mode)) {
+            return true;
+        }
+    }
+
+    if (sysroot && sysroot[0] != '\0' && strcmp(sysroot, "/") != 0) {
+        int n = snprintf(path, sizeof(path), "%s/run/wayland-rustic", sysroot);
+        if (n > 0 && (size_t)n < sizeof(path) &&
+            stat(path, &st) == 0 && S_ISSOCK(st.st_mode)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static pid_t spawn_wayland_bridge_pid1(void) {
+    const char *bridge_bin = "/usr/bin/rustic-wayland-bridge";
+    if (access(bridge_bin, X_OK) != 0) {
+        return 0;
+    }
+    pid_t pid = fork();
+    if (pid < 0) {
+        return 0;
+    }
+    if (pid == 0) {
+        (void)setenv("XDG_RUNTIME_DIR", "/run", 1);
+        (void)setenv("WAYLAND_DISPLAY", "wayland-rustic", 1);
+        int devnull = open("/dev/null", O_RDWR);
+        if (devnull >= 0) {
+            (void)dup2(devnull, STDIN_FILENO);
+            if (devnull > STDERR_FILENO) {
+                close(devnull);
+            }
+        }
+        execl(bridge_bin, "rustic-wayland-bridge", (char *)NULL);
+        _exit(127);
+    }
+    /* Wait briefly for `/run/wayland-rustic` listener socket to come up. */
+    for (int i = 0; i < 50; i++) {
+        if (wayland_socket_exists("/")) {
+            break;
+        }
+        struct pollfd dummy;
+        (void)poll(&dummy, 0, 10);
+    }
+    return pid;
+}
+
 typedef struct app_agent_state {
     char sysroot[PATH_MAX];
     char home_dir[PATH_MAX];
@@ -268,6 +335,7 @@ typedef struct app_agent_state {
     bool is_pid1;
     bool home_mounted;
     bool wayland_ready;
+    pid_t wayland_bridge_pid;
     desktop_catalog_t catalog;
     proc_mgr_t procs;
     app_stream_t rx_stream;
@@ -281,6 +349,7 @@ typedef struct app_agent_state {
 
 static void send_ready_frame(app_agent_state_t *st, uint32_t seq) {
     desktop_scan_all(&st->catalog, st->sysroot, st->home_dir, NULL);
+    st->wayland_ready = wayland_socket_exists(st->sysroot);
     char payload[512];
     int n = snprintf(payload, sizeof(payload),
                      "kernel=%s\n"
@@ -552,6 +621,9 @@ int main(int argc, char **argv) {
 
     if (is_pid1) {
         st.home_mounted = mount_pid1_filesystems();
+        (void)setenv("XDG_RUNTIME_DIR", "/run", 0);
+        (void)setenv("WAYLAND_DISPLAY", "wayland-rustic", 0);
+        st.wayland_bridge_pid = spawn_wayland_bridge_pid1();
     } else {
         struct stat hst;
         st.home_mounted = (stat(st.home_dir, &hst) == 0 && S_ISDIR(hst.st_mode));
@@ -559,7 +631,7 @@ int main(int argc, char **argv) {
 
     read_kernel_version(st.sysroot, st.kernel_ver, sizeof(st.kernel_ver));
     detect_distro(st.sysroot, distro_arg, st.distro, sizeof(st.distro));
-    st.wayland_ready = (getenv("WAYLAND_DISPLAY") != NULL) || is_pid1;
+    st.wayland_ready = wayland_socket_exists(st.sysroot);
 
     if (unix_sock) {
         st.ctrl_fd = connect_unix_socket(unix_sock);
@@ -651,6 +723,9 @@ int main(int argc, char **argv) {
         close(st.ctrl_fd);
     }
     proc_mgr_terminate_all(&st.procs);
+    if (st.wayland_bridge_pid > 1) {
+        (void)kill(st.wayland_bridge_pid, SIGTERM);
+    }
 
     if (is_pid1) {
         sync();

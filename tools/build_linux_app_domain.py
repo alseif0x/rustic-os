@@ -1,8 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 """Assemble an offline RusticOS Linux App-Domain bundle (`bzImage`,
 `initramfs-app.cpio.gz` with embedded static `/init` `rustic-app-agent`,
-Wayland Firefox wrapper, and SPDX-2.3 `manifest.json`) without committing any
-GPL/MPL binaries, rootfs tarballs, or compiled ELFs into Git.
+static `/usr/bin/rustic-wayland-bridge` proxy compositor, Wayland Firefox
+wrapper, and SPDX-2.3 `manifest.json`) without committing any GPL/MPL
+binaries, rootfs tarballs, or compiled ELFs into Git.
 
 Supported distros:
 - `alpine` (default): Lightweight musl userspace + Wayland + Firefox/dev/Wine profiles.
@@ -34,6 +35,7 @@ import build_driver_domain as dd_builder  # noqa: E402
 
 APP_DOMAIN_DIR = TOOLS_DIR / "app_domain"
 AGENT_SRC_DIR = APP_DOMAIN_DIR / "agent"
+WAYLAND_BRIDGE_SRC_DIR = APP_DOMAIN_DIR / "wayland_bridge"
 DEFAULT_APP_KCONFIG = APP_DOMAIN_DIR / "rustic_app.config"
 DEFAULT_OUT_DIR = Path("artifacts/app-domain")
 
@@ -246,6 +248,48 @@ def compile_rustic_app_agent(
     return elf_bytes
 
 
+def compile_rustic_wayland_bridge(
+    bridge_dir: Path = WAYLAND_BRIDGE_SRC_DIR,
+    cc: str | None = None,
+) -> bytes:
+    """Compile static x86-64 `rustic-wayland-bridge` in a temp directory (never touching Git)."""
+    src_dir = Path(bridge_dir).resolve()
+    if not (src_dir / "Makefile").is_file():
+        raise FileNotFoundError(f"missing wayland_bridge Makefile at {src_dir / 'Makefile'}")
+    if shutil.which("make") is None:
+        raise RuntimeError(
+            "`make` is required to build rustic-wayland-bridge (or pass --no-agent)"
+        )
+    compiler = cc or os.environ.get("CC") or "gcc"
+    if shutil.which(compiler) is None:
+        raise RuntimeError(
+            f"C compiler `{compiler}` not found to build rustic-wayland-bridge"
+        )
+
+    with tempfile.TemporaryDirectory(prefix="rustic-wl-bridge-build-") as tmp:
+        build_dir = Path(tmp)
+        out_bin = build_dir / "rustic-wayland-bridge"
+        cmd = [
+            "make",
+            "-C",
+            str(src_dir),
+            f"CC={compiler}",
+            f"BUILD_DIR={build_dir}",
+            f"OUT={out_bin}",
+            "all",
+        ]
+        res = subprocess.run(cmd, capture_output=True, text=True, check=False)
+        if res.returncode != 0:
+            raise RuntimeError(
+                f"failed to compile rustic-wayland-bridge (rc={res.returncode}):\n"
+                f"{res.stdout}\n{res.stderr}".strip()
+            )
+        elf_bytes = out_bin.read_bytes()
+
+    dd_builder.validate_static_x86_64_elf(elf_bytes)
+    return elf_bytes
+
+
 def plan_app_domain_build(
     *,
     distro: str = "alpine",
@@ -281,6 +325,7 @@ def plan_app_domain_build(
         "vsock_ports": dict(VSOCK_PORTS),
         "firefox_wayland_wrapper_path": "/usr/bin/rustic-firefox-launch",
         "firefox_wayland_wrapper": FIREFOX_WAYLAND_WRAPPER,
+        "wayland_bridge_path": "/usr/bin/rustic-wayland-bridge",
         "spdx": spdx_provenance(distro, resolved_profiles),
     }
     if source == "lts-mini":
@@ -307,7 +352,12 @@ def _collect_rootfs_tree(rootfs_dir: Path) -> tuple[set[str], list[tuple[str, in
         rel = entry.relative_to(root).as_posix().lstrip("/")
         if not rel or ".." in Path(rel).parts:
             continue
-        if rel in ("init", "etc/rustic-app-domain.conf", "usr/bin/rustic-firefox-launch"):
+        if rel in (
+            "init",
+            "etc/rustic-app-domain.conf",
+            "usr/bin/rustic-firefox-launch",
+            "usr/bin/rustic-wayland-bridge",
+        ):
             # Reserved agent-owned paths are always emitted authoritatively by the builder.
             continue
         st = entry.lstat()
@@ -330,6 +380,7 @@ def build_app_initramfs_cpio_gz(
     source: str,
     init_bytes: bytes,
     init_kind: str = "rustic-app-agent-elf",
+    wayland_bridge_bytes: bytes | None = None,
     mock_rootfs: Path | None = None,
 ) -> tuple[bytes, int]:
     """Build a deterministic SVR4 `newc` gzipped `initramfs-app.cpio.gz`."""
@@ -357,6 +408,8 @@ def build_app_initramfs_cpio_gz(
         rootfs_count = len(extra_files)
 
     files.append(("init", 0o100755, init_bytes))
+    if wayland_bridge_bytes is not None:
+        files.append(("usr/bin/rustic-wayland-bridge", 0o100755, wayland_bridge_bytes))
     files.append(
         (
             "usr/bin/rustic-firefox-launch",
@@ -371,6 +424,7 @@ def build_app_initramfs_cpio_gz(
         f"source={source}\n"
         f"kernel_version={kernel_version}\n"
         f"init_kind={init_kind}\n"
+        f"wayland_bridge={'/usr/bin/rustic-wayland-bridge' if wayland_bridge_bytes is not None else 'none'}\n"
         f"virtiofs_home_tag={VIRTIOFS_HOME_TAG}\n"
         f"vsock_app_ctrl_port={VSOCK_PORTS['app_ctrl']}\n"
         f"vsock_clipboard_port={VSOCK_PORTS['clipboard']}\n"
@@ -401,6 +455,7 @@ def build_linux_app_domain(
     mock_rootfs: Path | None = None,
     embed_agent: bool = True,
     agent_dir: Path = AGENT_SRC_DIR,
+    bridge_dir: Path = WAYLAND_BRIDGE_SRC_DIR,
     kconfig_fragment: Path = DEFAULT_APP_KCONFIG,
     lts_version: str = dd_builder.DEFAULT_LTS_VERSION,
     lts_sha256: str | None = None,
@@ -433,8 +488,10 @@ def build_linux_app_domain(
     bz_info = dd_builder.validate_bzimage(bz_bytes)
 
     agent_bytes: bytes | None = None
+    wayland_bridge_bytes: bytes | None = None
     if embed_agent:
         agent_bytes = compile_rustic_app_agent(agent_dir=agent_dir)
+        wayland_bridge_bytes = compile_rustic_wayland_bridge(bridge_dir=bridge_dir)
         init_bytes = agent_bytes
         init_kind = "rustic-app-agent-elf"
     else:
@@ -448,6 +505,7 @@ def build_linux_app_domain(
         source=source,
         init_bytes=init_bytes,
         init_kind=init_kind,
+        wayland_bridge_bytes=wayland_bridge_bytes,
         mock_rootfs=mock_rootfs,
     )
 
@@ -474,6 +532,17 @@ def build_linux_app_domain(
         "virtiofs_home_tag": VIRTIOFS_HOME_TAG,
         "vsock_ports": dict(VSOCK_PORTS),
         "firefox_wayland_wrapper": "/usr/bin/rustic-firefox-launch",
+        "wayland_bridge": (
+            "/usr/bin/rustic-wayland-bridge" if wayland_bridge_bytes is not None else None
+        ),
+        "wayland_bridge_bytes": (
+            len(wayland_bridge_bytes) if wayland_bridge_bytes is not None else 0
+        ),
+        "wayland_bridge_sha256": (
+            dd_builder.sha256_bytes(wayland_bridge_bytes)
+            if wayland_bridge_bytes is not None
+            else None
+        ),
         "agent_bytes": len(agent_bytes) if agent_bytes is not None else 0,
         "agent_sha256": dd_builder.sha256_bytes(agent_bytes) if agent_bytes is not None else None,
         "bzimage_bytes": len(bz_bytes),

@@ -18,11 +18,11 @@ use rustic_ui::{
 };
 
 use crate::wire::{
-    MAX_TITLE_BYTES, Reply, Request, SceneCmd, UI_STATUS_BOUNDS, UI_STATUS_DENIED, UI_STATUS_FULL,
-    UI_STATUS_INVALID, UI_STATUS_NO_VMO, UI_STATUS_NOT_FOUND, UI_STATUS_OUT_OF_BOUNDS,
-    UI_STATUS_UNAUTHORIZED, UI_STATUS_UNSUPPORTED, decode_action_payload, decode_scene,
-    encode_action_payload, encode_tree, encode_windows, pack_event_origin_flags,
-    validate_vmo_range,
+    MAX_TITLE_BYTES, PresentRectArgs, Reply, Request, SceneCmd, UI_STATUS_BOUNDS, UI_STATUS_DENIED,
+    UI_STATUS_FULL, UI_STATUS_INVALID, UI_STATUS_NO_VMO, UI_STATUS_NOT_FOUND,
+    UI_STATUS_OUT_OF_BOUNDS, UI_STATUS_UNAUTHORIZED, UI_STATUS_UNSUPPORTED, decode_action_payload,
+    decode_scene, encode_action_payload, encode_tree, encode_windows, pack_event_origin_flags,
+    reply_present_rect, validate_vmo_range,
 };
 
 /// Maximum queued semantic action events retained per open window.
@@ -827,6 +827,7 @@ impl<S: BlitSink> CompositorService<S> {
                     Err(status) => Reply::error(status),
                 }
             }
+            Request::PresentSurfaceRect(args) => self.handle_present_surface_rect(args, vmo),
             Request::Ext(ext) => self.dispatch_ext(ext, vmo),
             Request::AttachVmo { .. } | Request::Exit => Reply::error(UI_STATUS_INVALID),
         }
@@ -1150,6 +1151,68 @@ impl<S: BlitSink> CompositorService<S> {
         }
         self.render_and_blit();
         Reply::scene_ok(pixel_count as u64, self.blits)
+    }
+
+    /// Blits a VMO-backed 1:1 `0xAARRGGBB` dirty tile into `args.window_id`'s persistent client
+    /// surface, committing and blitting the desktop only when `args.commit` (flag bit 2) is set.
+    fn handle_present_surface_rect(
+        &mut self,
+        args: PresentRectArgs,
+        vmo: Option<&mut [u8]>,
+    ) -> Reply {
+        let Some(win) = self.desktop.window(args.window_id) else {
+            return Reply::error(UI_STATUS_NOT_FOUND);
+        };
+        if !args.is_admin && win.owner_pid != args.caller_pid {
+            return Reply::error(UI_STATUS_UNAUTHORIZED);
+        }
+        if win.client_rect().is_empty()
+            || args.width == 0
+            || args.height == 0
+            || args.width > MAX_DESKTOP_WIDTH
+            || args.height > MAX_DESKTOP_HEIGHT
+        {
+            return Reply::error(UI_STATUS_INVALID);
+        }
+        let Some(buf) = vmo else {
+            return Reply::error(UI_STATUS_NO_VMO);
+        };
+        let (start, len) = match validate_vmo_range(args.in_offset, args.in_len, buf.len()) {
+            Ok(r) => r,
+            Err(status) => return Reply::error(status),
+        };
+        let Some(pixel_count) = (args.width as usize).checked_mul(args.height as usize) else {
+            return Reply::error(UI_STATUS_BOUNDS);
+        };
+        let Some(required_bytes) = pixel_count.checked_mul(4) else {
+            return Reply::error(UI_STATUS_BOUNDS);
+        };
+        if len < required_bytes {
+            return Reply::error(UI_STATUS_BOUNDS);
+        }
+        let raw = &buf[start..start + required_bytes];
+        let mut argb = Vec::with_capacity(pixel_count);
+        for chunk in raw.as_chunks::<4>().0 {
+            argb.push(u32::from_le_bytes(*chunk));
+        }
+        match self.desktop.blit_window_surface_rect(
+            args.window_id,
+            args.dst_x,
+            args.dst_y,
+            args.width,
+            args.height,
+            &argb,
+            args.reset,
+        ) {
+            Ok(()) => {}
+            Err(UiError::WindowNotFound) => return Reply::error(UI_STATUS_NOT_FOUND),
+            Err(UiError::OutOfBounds) => return Reply::error(UI_STATUS_OUT_OF_BOUNDS),
+            Err(_) => return Reply::error(UI_STATUS_INVALID),
+        }
+        if args.commit {
+            self.render_and_blit();
+        }
+        reply_present_rect(pixel_count as u64, self.blits)
     }
 
     fn handle_dispatch_action(

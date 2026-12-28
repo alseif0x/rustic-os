@@ -1123,6 +1123,39 @@ impl UiBackend for CompositorClient {
             blits: reply[3],
         })
     }
+
+    fn present_surface_rect(
+        &mut self,
+        window_id: u32,
+        caller_pid: u64,
+        is_admin: bool,
+        dst_x: u32,
+        dst_y: u32,
+        width: u32,
+        height: u32,
+        reset: bool,
+        commit: bool,
+        argb_bytes: &[u8],
+    ) -> Result<u64, UiCallError> {
+        let (off, len) = self.write_in(argb_bytes)?;
+        let reply = self.rpc(
+            [
+                UI_OP_PRESENT_SURFACE_RECT,
+                u64::from(window_id),
+                caller_pid,
+                pack_present_rect_flags(is_admin, reset, commit),
+                off,
+                len,
+                pack_u32_pair(dst_x, dst_y),
+                pack_u32_pair(width, height),
+            ],
+            RPC_TIMEOUT_TICKS,
+        )?;
+        if reply[0] != UI_STATUS_OK {
+            return Err(map_ui_status(reply[0]));
+        }
+        Ok(reply[2])
+    }
 }
 
 impl Drop for CompositorClient {
