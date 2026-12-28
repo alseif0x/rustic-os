@@ -9,12 +9,17 @@
 extern crate alloc;
 
 pub mod approval;
+pub mod autonomy_presets;
 mod context_cursor;
 pub mod context_deltas;
+pub mod contract;
+mod contract_render;
 pub mod diff;
 pub mod limits;
 pub mod mission;
 pub mod policy;
+mod receipt_render;
+pub mod receipts;
 pub mod reconcile;
 pub mod run;
 pub mod session;
@@ -38,6 +43,15 @@ pub use context_deltas::{
     SnapshotObject, compute_object_ref, fnv1a_64, is_vault_context_path, sanitize_context_summary,
 };
 
+pub use contract::{
+    AgentContract, CONTRACT_SCHEMA_VERSION, CancelMidwayReport, CompletedEffectRecord,
+    ContractAmendment, ContractAmendmentRequest, ContractError, ContractStatus,
+    DispatchAuthorization, DispatchRequest, MAX_CONTRACT_AMENDMENTS, MAX_CONTRACT_TEXT_LEN,
+    MAX_CONTRACT_TIME_LIMIT_MS, NewAgentContractParams, SubagentContractParams, authorize_dispatch,
+    compute_plan_digest, derive_subagent_contract, format_money_minor, render_contract_preview,
+    render_contract_vs_receipts,
+};
+
 pub use diff::{
     MAX_DIFF_LINE_LEN, MAX_DIFF_LINES, SideBySideDiff, SideBySideRow, compute_side_by_side_diff,
 };
@@ -57,6 +71,14 @@ pub use policy::{
     AGENT_POLICY_FORMAT, AGENT_POLICY_PATH, AgentPolicy, MAX_POLICY_BYTES, MAX_POLICY_RULES,
     PolicyError, PolicyRule, PolicyScope, format_action_mask, parse_policy, parse_policy_bytes,
     render_policy,
+};
+pub use receipts::{
+    BuildExitCheck, DestinationObservation, FileChangeCheck, MAX_RECEIPT_TEXT_LEN,
+    MAX_RETAINED_RECEIPTS, MAX_SKIPPED_STEPS, MockDeployTarget, NewProofReceiptParams,
+    ProofReceipt, RECEIPT_SCHEMA_VERSION, ReceiptError, ReceiptLedger, ReceiptState,
+    SkippedStepRecord, TestResultCheck, VerificationMethod, export_redacted_receipts,
+    redact_receipt, redact_sensitive_text, render_receipt_summary, verify_build_exit_status,
+    verify_file_change, verify_test_result,
 };
 pub use reconcile::{
     MismatchKind, MissionMismatch, OrphanBranch, ReconcileReport, ReconcileTrigger,
