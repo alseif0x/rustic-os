@@ -883,12 +883,8 @@ pub(super) fn start_usb_storage_driver(me: u64) -> Option<UsbStorageHandle> {
     if runtime::control([abi::START, xhci_pid, drv_ctrl_ep, 0, packed_aux, 0, 0, 0]).is_err() {
         let _ = Endpoint::from_bootstrap(sup_ctrl_ep).close();
         let _ = Endpoint::from_bootstrap(sup_blk_ep).close();
-        if let Some(nep) = sup_net_ep {
-            let _ = Endpoint::from_bootstrap(nep).close();
-        }
-        if let Some(aep) = sup_audio_ep {
-            let _ = Endpoint::from_bootstrap(aep).close();
-        }
+        close_opt_ep(sup_net_ep);
+        close_opt_ep(sup_audio_ep);
         kill_and_reap(xhci_pid);
         return None;
     }
@@ -906,12 +902,8 @@ pub(super) fn start_usb_storage_driver(me: u64) -> Option<UsbStorageHandle> {
     }
     let _ = ctrl_ep.close();
     let _ = Endpoint::from_bootstrap(sup_blk_ep).close();
-    if let Some(nep) = sup_net_ep {
-        let _ = Endpoint::from_bootstrap(nep).close();
-    }
-    if let Some(aep) = sup_audio_ep {
-        let _ = Endpoint::from_bootstrap(aep).close();
-    }
+    close_opt_ep(sup_net_ep);
+    close_opt_ep(sup_audio_ep);
     reap_with_grace(xhci_pid, SHUTDOWN_GRACE_TICKS);
     None
 }
@@ -988,16 +980,31 @@ pub(super) fn teardown_input_probe(probe: InputDriverProbe) {
     let ep = Endpoint::from_bootstrap(probe.sup_ep);
     send_driver_exit(&ep, INPUT_OP_EXIT);
     let _ = ep.close();
-    if let Some(bep) = probe.usb_block_ep {
-        let _ = Endpoint::from_bootstrap(bep).close();
+    close_opt_ep(probe.usb_block_ep);
+    close_opt_ep(probe.usb_net_ep);
+    close_opt_ep(probe.usb_audio_ep);
+    if probe.driver_id != abi::DRIVER_VM_SRV {
+        reap_with_grace(probe.pid, SHUTDOWN_GRACE_TICKS);
     }
-    if let Some(nep) = probe.usb_net_ep {
-        let _ = Endpoint::from_bootstrap(nep).close();
+}
+
+fn cleanup_failed_compositor(
+    rbus_pid: u64,
+    rbus_ui_ep: u64,
+    comp_pid: u64,
+    gpu_drv_pid: Option<u64>,
+    input_drivers: Vec<ActiveInputDriver>,
+) {
+    let _ = runtime::control([abi::CLOSE_ENDPOINT, rbus_pid, rbus_ui_ep, 0, 0, 0, 0, 0]);
+    kill_and_reap(comp_pid);
+    if let Some(gpu_pid) = gpu_drv_pid {
+        reap_with_grace(gpu_pid, SHUTDOWN_GRACE_TICKS);
     }
-    if let Some(aep) = probe.usb_audio_ep {
-        let _ = Endpoint::from_bootstrap(aep).close();
+    for inp in input_drivers {
+        if inp.driver_id != abi::DRIVER_VM_SRV {
+            reap_with_grace(inp.pid, SHUTDOWN_GRACE_TICKS);
+        }
     }
-    reap_with_grace(probe.pid, SHUTDOWN_GRACE_TICKS);
 }
 
 pub(super) fn start_gpu_driver(me: u64) -> Option<(u64, u64)> {
@@ -1124,23 +1131,13 @@ pub(super) fn start_compositor(
     ])
     .is_err()
     {
-        let _ = runtime::control([
-            abi::CLOSE_ENDPOINT,
+        cleanup_failed_compositor(
             rbus.rbus_pid,
             rbus_ui_ep,
-            0,
-            0,
-            0,
-            0,
-            0,
-        ]);
-        kill_and_reap(comp_pid);
-        if let Some(gpu_pid) = gpu_drv_pid {
-            reap_with_grace(gpu_pid, SHUTDOWN_GRACE_TICKS);
-        }
-        for inp in input_drivers {
-            reap_with_grace(inp.pid, SHUTDOWN_GRACE_TICKS);
-        }
+            comp_pid,
+            gpu_drv_pid,
+            input_drivers,
+        );
         return None;
     }
 
@@ -1161,23 +1158,13 @@ pub(super) fn start_compositor(
         .call(&attach_req)
         .is_ok_and(|resp| resp.status.is_ok());
     if !attached {
-        let _ = runtime::control([
-            abi::CLOSE_ENDPOINT,
+        cleanup_failed_compositor(
             rbus.rbus_pid,
             rbus_ui_ep,
-            0,
-            0,
-            0,
-            0,
-            0,
-        ]);
-        kill_and_reap(comp_pid);
-        if let Some(gpu_pid) = gpu_drv_pid {
-            reap_with_grace(gpu_pid, SHUTDOWN_GRACE_TICKS);
-        }
-        for inp in input_drivers {
-            reap_with_grace(inp.pid, SHUTDOWN_GRACE_TICKS);
-        }
+            comp_pid,
+            gpu_drv_pid,
+            input_drivers,
+        );
         return None;
     }
 
@@ -1188,12 +1175,12 @@ pub(super) fn start_compositor(
     })
 }
 
-fn attach_audio_endpoint_to_rbus(
+pub(super) fn attach_audio_endpoint_to_rbus(
     me: u64,
     rbus: &mut RBusStack,
     sup_ep: u64,
     snd_pid: u64,
-    shared_usb: bool,
+    shared: bool,
 ) -> bool {
     let probe_ep = Endpoint::from_bootstrap(sup_ep);
     let Ok(moved) = runtime::control([
@@ -1208,7 +1195,7 @@ fn attach_audio_endpoint_to_rbus(
     ]) else {
         send_driver_exit(&probe_ep, SND_OP_EXIT);
         let _ = probe_ep.close();
-        if !shared_usb {
+        if !shared {
             reap_with_grace(snd_pid, SHUTDOWN_GRACE_TICKS);
         }
         return false;
@@ -1242,7 +1229,7 @@ fn attach_audio_endpoint_to_rbus(
             0,
             0,
         ]);
-        if !shared_usb {
+        if !shared {
             kill_and_reap(snd_pid);
         }
         return false;
@@ -1250,11 +1237,17 @@ fn attach_audio_endpoint_to_rbus(
     true
 }
 
-pub(super) fn start_audio_driver(
-    me: u64,
-    rbus: &mut RBusStack,
-    usb_storage: &mut Option<UsbStorageHandle>,
-) -> Option<(u64, u64)> {
+pub(super) fn close_unused_usb_audio(usb_storage: &mut Option<UsbStorageHandle>) {
+    if let Some(usb) = usb_storage.as_mut()
+        && let Some(unused_ep) = usb.audio_ep.take()
+    {
+        let ep = Endpoint::from_bootstrap(unused_ep);
+        send_driver_exit(&ep, SND_OP_EXIT);
+        let _ = ep.close();
+    }
+}
+
+pub(super) fn start_native_audio_driver(me: u64, rbus: &mut RBusStack) -> Option<(u64, u64)> {
     for driver_id in [abi::VIRTIO_SND_DRV, abi::HDA_DRV] {
         let Ok(spawned) = runtime::control([abi::SPAWN, driver_id, 0, 0, 0, 0, 0, 0]) else {
             continue;
@@ -1278,18 +1271,19 @@ pub(super) fn start_audio_driver(
             continue;
         }
         if attach_audio_endpoint_to_rbus(me, rbus, sup_ep, snd_pid, false) {
-            if let Some(usb) = usb_storage.as_mut()
-                && let Some(unused_ep) = usb.audio_ep.take()
-            {
-                let ep = Endpoint::from_bootstrap(unused_ep);
-                send_driver_exit(&ep, SND_OP_EXIT);
-                let _ = ep.close();
-            }
             return Some((snd_pid, driver_id));
         }
     }
+    None
+}
 
-    // Fallback: USB Audio Class 1.0 (`UAC 1.0`) endpoint hosted by `xhci-drv`.
+pub(super) fn start_fallback_audio_driver(
+    me: u64,
+    rbus: &mut RBusStack,
+    usb_storage: &mut Option<UsbStorageHandle>,
+    driver_vm: &mut Option<driver_vm::DriverVmHandle>,
+) -> Option<(u64, u64)> {
+    // Fallback 1: USB Audio Class 1.0 (`UAC 1.0`) endpoint hosted by `xhci-drv`.
     if let Some(usb) = usb_storage.as_mut()
         && let Some(sup_usb_audio_ep) = usb.audio_ep.take()
     {
@@ -1298,12 +1292,28 @@ pub(super) fn start_audio_driver(
             && words[1] > 0
             && attach_audio_endpoint_to_rbus(me, rbus, sup_usb_audio_ep, usb.pid, true)
         {
+            driver_vm::close_unused_driver_vm_audio(driver_vm);
             return Some((usb.pid, abi::XHCI_DRV));
         }
         send_driver_exit(&probe, SND_OP_EXIT);
         let _ = probe.close();
     }
-    None
+    // Fallback 2: Isolated Linux Audio-Domain endpoint hosted by `driver-vm-srv`.
+    driver_vm::take_driver_vm_audio(me, rbus, driver_vm)
+}
+
+pub(super) fn start_audio_driver(
+    me: u64,
+    rbus: &mut RBusStack,
+    usb_storage: &mut Option<UsbStorageHandle>,
+    driver_vm: &mut Option<driver_vm::DriverVmHandle>,
+) -> Option<(u64, u64)> {
+    if let Some(native) = start_native_audio_driver(me, rbus) {
+        close_unused_usb_audio(usb_storage);
+        driver_vm::close_unused_driver_vm_audio(driver_vm);
+        return Some(native);
+    }
+    start_fallback_audio_driver(me, rbus, usb_storage, driver_vm)
 }
 
 /// PCI RAID class (`01:04`) used by Intel VMD / RST storage remapping.

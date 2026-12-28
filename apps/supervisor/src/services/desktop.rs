@@ -515,6 +515,7 @@ pub(super) fn poll_sys_control(
     {
         if restart_drv == "audio"
             && *audio_drv_id != Some(abi::XHCI_DRV)
+            && *audio_drv_id != Some(abi::DRIVER_VM_SRV)
             && let Some(pid) = *audio_drv_pid
         {
             let _ = runtime::control([abi::KILL, pid, 0, 0, 0, 0, 0, 0]);

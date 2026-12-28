@@ -282,6 +282,7 @@ pub(super) fn shutdown_rbus_mcp_and_net(
     compositor_pid: Option<u64>,
     input_drv_pids: &[u64],
     shared_usb_pid: Option<u64>,
+    shared_driver_vm_pid: Option<u64>,
     gpu_drv_pid: Option<u64>,
     audio_drv_pid: Option<u64>,
     llm_drv_pid: Option<u64>,
@@ -291,8 +292,8 @@ pub(super) fn shutdown_rbus_mcp_and_net(
     // sends `OP_EXIT` to `net-srv` (cascading to `virtio-net-drv` & `virtio-rng-drv`),
     // sends `UI_OP_EXIT` to `compositor` (cascading `INPUT_OP_EXIT` to all input drivers
     // and `GPU_OP_EXIT`, releasing its GOP framebuffer cleanly), sends `SND_OP_EXIT` to
-    // `virtio-snd-drv`, sends `OP_EXIT` to the dedicated `virtio-vsock-drv` LLM bridge,
-    // drops its `VfsClient` while `vfs-srv` is still live, and exits 0 cleanly.
+    // the attached audio endpoint, sends `OP_EXIT` to the dedicated `virtio-vsock-drv`
+    // LLM bridge, drops its `VfsClient` while `vfs-srv` is still live, and exits 0 cleanly.
     if let Some(RBusStack { rbus_pid, client }) = rbus {
         drop(client);
         reap_with_grace(rbus_pid, VFS_SHUTDOWN_GRACE_TICKS);
@@ -302,6 +303,7 @@ pub(super) fn shutdown_rbus_mcp_and_net(
     }
     if let Some(snd_pid) = audio_drv_pid
         && Some(snd_pid) != shared_usb_pid
+        && Some(snd_pid) != shared_driver_vm_pid
     {
         reap_with_grace(snd_pid, VFS_SHUTDOWN_GRACE_TICKS);
     }
@@ -312,7 +314,7 @@ pub(super) fn shutdown_rbus_mcp_and_net(
         reap_with_grace(gpu_pid, VFS_SHUTDOWN_GRACE_TICKS);
     }
     for &inp_pid in input_drv_pids {
-        if Some(inp_pid) != shared_usb_pid {
+        if Some(inp_pid) != shared_usb_pid && Some(inp_pid) != shared_driver_vm_pid {
             reap_with_grace(inp_pid, VFS_SHUTDOWN_GRACE_TICKS);
         }
     }
@@ -329,7 +331,10 @@ pub(super) fn shutdown_rbus_mcp_and_net(
     }) = net
     {
         reap_with_grace(net_srv_pid, VFS_SHUTDOWN_GRACE_TICKS);
-        if Some(net_drv_pid) != shared_usb_pid && net_drv_id != abi::DRIVER_VM_SRV {
+        if Some(net_drv_pid) != shared_usb_pid
+            && Some(net_drv_pid) != shared_driver_vm_pid
+            && net_drv_id != abi::DRIVER_VM_SRV
+        {
             reap_with_grace(net_drv_pid, VFS_SHUTDOWN_GRACE_TICKS);
         }
         if rng_pid != 0 {
@@ -400,9 +405,13 @@ pub(super) fn shutdown_vfs_stack(vfs: Option<VfsStack>, usb_storage: Option<UsbS
 pub(super) fn reap_dead_input_drivers(
     input_drv_pids: &mut Vec<u64>,
     usb_storage: &Option<UsbStorageHandle>,
+    driver_vm: &Option<driver_vm::DriverVmHandle>,
 ) {
     let shared_usb_pid = usb_storage.as_ref().map(|u| u.pid);
-    input_drv_pids.retain(|&pid| Some(pid) == shared_usb_pid || !try_reap(pid));
+    let shared_driver_vm_pid = driver_vm.as_ref().map(|vm| vm.pid);
+    input_drv_pids.retain(|&pid| {
+        Some(pid) == shared_usb_pid || Some(pid) == shared_driver_vm_pid || !try_reap(pid)
+    });
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -426,11 +435,15 @@ pub(super) fn poll_driver_watchdog(
     // 1. Audio driver watchdog (`virtio-snd-drv` / `hda-drv` / USB `UAC 1.0`).
     if let Some(old_pid) = *audio_drv_pid
         && *audio_drv_id != Some(abi::XHCI_DRV)
+        && *audio_drv_id != Some(abi::DRIVER_VM_SRV)
         && try_reap(old_pid)
     {
         let prev_name = audio_drv_id.map_or("audio-drv", driver_short_name);
         *audio_drv_pid = None;
-        if let Some((new_pid, new_id)) = start_audio_driver(me, rbus_stack, usb_storage) {
+        let mut no_driver_vm = None;
+        if let Some((new_pid, new_id)) =
+            start_audio_driver(me, rbus_stack, usb_storage, &mut no_driver_vm)
+        {
             *audio_drv_pid = Some(new_pid);
             *audio_drv_id = Some(new_id);
             let new_name = driver_short_name(new_id);

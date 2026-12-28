@@ -97,6 +97,11 @@ pub fn is_vmd_driver_domain_disk(disk: &DetectedDisk) -> bool {
     disk.driver == "driver-vm"
 }
 
+/// Returns `true` when touchpad input is served by the Ring-3 VT-d Driver-Domain VM.
+pub fn has_driver_domain_touchpad(state: &WizardState) -> bool {
+    state.input_drv.contains("driver-vm")
+}
+
 /// Formats a user-facing disk label for summaries and status lines.
 pub fn disk_display_name(disk: &DetectedDisk, _lang: Lang) -> String {
     if is_vmd_driver_domain_disk(disk) {

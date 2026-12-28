@@ -80,7 +80,11 @@ static void test_dd_ctrl_roundtrip_all_opcodes(void) {
         DD_OP_BLOCK_FLUSH_REQ, DD_OP_BLOCK_FLUSH_RESP,
         DD_OP_BLOCK_DISCARD_REQ, DD_OP_BLOCK_DISCARD_RESP,
         DD_OP_AUDIO_LIST_REQ, DD_OP_AUDIO_LIST_RESP,
+        DD_OP_AUDIO_PCM_TX_REQ, DD_OP_AUDIO_PCM_TX_RESP,
+        DD_OP_AUDIO_SET_VOL_REQ, DD_OP_AUDIO_SET_VOL_RESP,
+        DD_OP_AUDIO_CAPTURE_REQ, DD_OP_AUDIO_CAPTURE_RESP,
         DD_OP_INPUT_LIST_REQ, DD_OP_INPUT_LIST_RESP,
+        DD_OP_INPUT_EVENTS_PUSH, DD_OP_INPUT_POLL_REQ,
         DD_OP_SHUTDOWN_REQ
     };
     const char *sample = "kernel=6.12.21-rustic\npci=3\nnet=1\nbt=1\nblk=1\naudio=1\ninput=1";
@@ -597,6 +601,174 @@ static void test_blk_bridge_rw_flush_discard_and_bounds(void) {
     (void)rmdir(dir);
 }
 
+static void test_audio_bridge_pcm_volume_and_loopback_capture(void) {
+    char tmpl[] = "/tmp/rustic-dd-aud-XXXXXX";
+    char *dir = mkdtemp(tmpl);
+    assert(dir != NULL);
+
+    char out_path[PATH_MAX];
+    (void)snprintf(out_path, sizeof(out_path), "%s/audio-out.pcm", dir);
+
+    audio_bridge_t aud;
+    audio_bridge_init_with_file(&aud, NULL, out_path);
+    assert(aud.has_audio);
+    assert(aud.playback_fd >= 0);
+    assert(aud.volume_pct == DD_AUDIO_DEFAULT_VOL_PCT);
+
+    char list_buf[256];
+    int list_cnt = 0;
+    assert(audio_bridge_list(&aud, list_buf, sizeof(list_buf), &list_cnt) > 0u);
+    assert(list_cnt == 1);
+    assert(strcmp(list_buf, "card0\tRustic-DD-Audio-Out\tfile-sink\n") == 0);
+
+    uint8_t resp[DD_CTRL_MAX_PAYLOAD];
+
+    /* Set volume to 50% */
+    uint8_t vreq[1] = { 50u };
+    size_t rlen = audio_bridge_handle_set_vol(&aud, vreq, sizeof(vreq), resp, sizeof(resp));
+    assert(rlen == 2u && resp[0] == DD_AUDIO_STATUS_OK && resp[1] == 50u);
+
+    /* Non-loopback capture start fails with UNSUPPORTED when no HW capture exists */
+    uint8_t creq[4] = { DD_AUDIO_CAP_CMD_START, 0u, 0u, 0u };
+    rlen = audio_bridge_handle_capture(&aud, creq, sizeof(creq), resp, sizeof(resp));
+    assert(rlen == 4u && resp[0] == DD_AUDIO_STATUS_UNSUPPORTED);
+
+    /* Loopback capture start succeeds */
+    creq[1] = 1u;
+    rlen = audio_bridge_handle_capture(&aud, creq, sizeof(creq), resp, sizeof(resp));
+    assert(rlen == 4u && resp[0] == DD_AUDIO_STATUS_OK);
+    assert((resp[1] & (DD_AUDIO_CAP_FLAG_CAPTURING | DD_AUDIO_CAP_FLAG_LOOPBACK)) ==
+           (DD_AUDIO_CAP_FLAG_CAPTURING | DD_AUDIO_CAP_FLAG_LOOPBACK));
+
+    /* Send 4 stereo S16_LE frames (16 bytes) at 50% volume: +16000, -16000 -> +8000, -8000 */
+    uint8_t tx_req[DD_AUDIO_PCM_TX_HDR_LEN + 16u];
+    memset(tx_req, 0, sizeof(tx_req));
+    tx_req[0] = 0u;   /* stream_id */
+    tx_req[1] = 50u;  /* volume_pct */
+    tx_req[2] = 2u;   /* channels */
+    tx_req[4] = 0x80u; /* 48000 = 0x0000BB80 LE */
+    tx_req[5] = 0xBBu;
+    for (size_t f = 0u; f < 4u; f++) {
+        int16_t l = 16000;
+        int16_t r = -16000;
+        size_t off = DD_AUDIO_PCM_TX_HDR_LEN + f * 4u;
+        tx_req[off + 0u] = (uint8_t)((uint16_t)l & 0xFFu);
+        tx_req[off + 1u] = (uint8_t)(((uint16_t)l >> 8u) & 0xFFu);
+        tx_req[off + 2u] = (uint8_t)((uint16_t)r & 0xFFu);
+        tx_req[off + 3u] = (uint8_t)(((uint16_t)r >> 8u) & 0xFFu);
+    }
+    rlen = audio_bridge_handle_pcm_tx(&aud, tx_req, sizeof(tx_req), resp, sizeof(resp));
+    assert(rlen == 8u && resp[0] == DD_AUDIO_STATUS_OK);
+    assert(resp[4] == 4u && resp[5] == 0u && resp[6] == 0u && resp[7] == 0u);
+
+    /* Capture READ drains the exact volume-scaled loopback PCM */
+    uint8_t rcap[4] = { DD_AUDIO_CAP_CMD_READ, 1u, 16u, 0u };
+    rlen = audio_bridge_handle_capture(&aud, rcap, sizeof(rcap), resp, sizeof(resp));
+    assert(rlen == 4u + 16u && resp[0] == DD_AUDIO_STATUS_OK);
+    assert(resp[2] == 16u && resp[3] == 0u);
+    for (size_t f = 0u; f < 4u; f++) {
+        size_t off = 4u + f * 4u;
+        int16_t l = (int16_t)((uint16_t)resp[off] | ((uint16_t)resp[off + 1u] << 8u));
+        int16_t r = (int16_t)((uint16_t)resp[off + 2u] | ((uint16_t)resp[off + 3u] << 8u));
+        assert(l == 8000);
+        assert(r == -8000);
+    }
+
+    /* Capture STOP clears capturing flag */
+    uint8_t scap[4] = { DD_AUDIO_CAP_CMD_STOP, 0u, 0u, 0u };
+    rlen = audio_bridge_handle_capture(&aud, scap, sizeof(scap), resp, sizeof(resp));
+    assert(rlen == 4u && resp[0] == DD_AUDIO_STATUS_OK && (resp[1] & DD_AUDIO_CAP_FLAG_CAPTURING) == 0u);
+
+    /* Invalid volume (>100) in PCM TX is rejected cleanly */
+    tx_req[1] = 105u;
+    rlen = audio_bridge_handle_pcm_tx(&aud, tx_req, sizeof(tx_req), resp, sizeof(resp));
+    assert(rlen == 8u && resp[0] == DD_AUDIO_STATUS_INVALID);
+
+    audio_bridge_close(&aud);
+
+    /* Verify exact scaled PCM landed on disk sink */
+    int fd = open(out_path, O_RDONLY);
+    assert(fd >= 0);
+    uint8_t disk_pcm[32];
+    ssize_t got = read(fd, disk_pcm, sizeof(disk_pcm));
+    close(fd);
+    assert(got == 16);
+    int16_t l0 = (int16_t)((uint16_t)disk_pcm[0] | ((uint16_t)disk_pcm[1] << 8u));
+    int16_t r0 = (int16_t)((uint16_t)disk_pcm[2] | ((uint16_t)disk_pcm[3] << 8u));
+    assert(l0 == 8000 && r0 == -8000);
+
+    (void)unlink(out_path);
+    (void)rmdir(dir);
+}
+
+static void write_evdev_record(uint8_t out[24], uint16_t type, uint16_t code, int32_t value) {
+    memset(out, 0, 24u);
+    out[16] = (uint8_t)(type & 0xFFu);
+    out[17] = (uint8_t)((type >> 8u) & 0xFFu);
+    out[18] = (uint8_t)(code & 0xFFu);
+    out[19] = (uint8_t)((code >> 8u) & 0xFFu);
+    uint32_t uv = (uint32_t)value;
+    out[20] = (uint8_t)(uv & 0xFFu);
+    out[21] = (uint8_t)((uv >> 8u) & 0xFFu);
+    out[22] = (uint8_t)((uv >> 16u) & 0xFFu);
+    out[23] = (uint8_t)((uv >> 24u) & 0xFFu);
+}
+
+static void test_input_bridge_evdev_packing_and_queue(void) {
+    char tmpl[] = "/tmp/rustic-dd-inp-XXXXXX";
+    char *dir = mkdtemp(tmpl);
+    assert(dir != NULL);
+
+    char ev_path[PATH_MAX];
+    (void)snprintf(ev_path, sizeof(ev_path), "%s/evdev.bin", dir);
+    int fd = open(ev_path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    assert(fd >= 0);
+
+    uint8_t recs[3u * 24u];
+    write_evdev_record(recs + 0u, 1u /* EV_KEY */, 30u /* KEY_A */, 1);
+    write_evdev_record(recs + 24u, 2u /* EV_REL */, 0u /* REL_X */, -12);
+    write_evdev_record(recs + 48u, 0u /* EV_SYN */, 0u, 0);
+    assert(write(fd, recs, sizeof(recs)) == (ssize_t)sizeof(recs));
+    close(fd);
+
+    input_bridge_t inp;
+    input_bridge_init_with_file(&inp, NULL, ev_path);
+    assert(inp.has_input && inp.fd_count == 1u);
+
+    /* Regular file is skipped from poll() fds so agent never busy-spins at EOF */
+    int pfds[DD_INPUT_MAX_DEVICES];
+    assert(input_bridge_get_poll_fds(&inp, pfds, DD_INPUT_MAX_DEVICES) == 0u);
+
+    char list_buf[256];
+    int list_cnt = 0;
+    assert(input_bridge_list(&inp, list_buf, sizeof(list_buf), &list_cnt) > 0u);
+    assert(list_cnt == 1);
+    assert(strcmp(list_buf, "event0\tRustic-DD-Input-File\tevdev-file\n") == 0);
+
+    assert(input_bridge_drain_sources(&inp) == 3u);
+    uint8_t wire[516];
+    uint16_t ev_cnt = 0u;
+    size_t wlen = input_bridge_pack_events(&inp, wire, sizeof(wire), &ev_cnt);
+    assert(ev_cnt == 3u);
+    assert(wlen == DD_INPUT_PUSH_HDR_LEN + 3u * DD_INPUT_EVENT_WIRE_LEN);
+    assert(wire[0] == 3u && wire[1] == 0u && wire[2] == 0u && wire[3] == 0u);
+    /* Event 0: EV_KEY(1), KEY_A(30), 1 */
+    assert(wire[4] == 1u && wire[6] == 30u && wire[8] == 1u);
+    /* Event 1: EV_REL(2), REL_X(0), -12 (0xFFFFFFF4 LE) */
+    assert(wire[12] == 2u && wire[14] == 0u);
+    assert(wire[16] == 0xF4u && wire[17] == 0xFFu && wire[18] == 0xFFu && wire[19] == 0xFFu);
+    /* Event 2: EV_SYN(0), 0, 0 */
+    assert(wire[20] == 0u && wire[22] == 0u && wire[24] == 0u);
+
+    /* Second pack returns 0 events cleanly */
+    wlen = input_bridge_pack_events(&inp, wire, sizeof(wire), &ev_cnt);
+    assert(ev_cnt == 0u && wlen == DD_INPUT_PUSH_HDR_LEN);
+
+    input_bridge_close(&inp);
+    (void)unlink(ev_path);
+    (void)rmdir(dir);
+}
+
 static int verify_dd_ctrl_stdin(void) {
     dd_stream_t s;
     dd_stream_init(&s);
@@ -632,6 +804,8 @@ int main(int argc, char **argv) {
     RUN_TEST(test_sysfs_enumeration_mock_tree);
     RUN_TEST(test_iw_scan_parser);
     RUN_TEST(test_blk_bridge_rw_flush_discard_and_bounds);
+    RUN_TEST(test_audio_bridge_pcm_volume_and_loopback_capture);
+    RUN_TEST(test_input_bridge_evdev_packing_and_queue);
 
     printf("ALL %d C AGENT UNIT TESTS PASSED\n", g_tests_run);
     return 0;

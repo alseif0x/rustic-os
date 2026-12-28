@@ -9,13 +9,14 @@ use alloc::{string::String, vec};
 use rustic_driver_vm_srv::{
     persistent::{DriverVmEndpoints, VfsGuestImages, run_persistent_driver_domain_from_vfs},
     protocol::{
-        DriverDomainReport, normalize_ap_lines_for_rbus, normalize_bt_lines_for_rbus,
-        unpack_driver_vm_endpoints4,
+        DRV_VM_OP_ATTACH_AUX, DriverDomainReport, normalize_ap_lines_for_rbus,
+        normalize_bt_lines_for_rbus, unpack_driver_vm_endpoints4,
     },
-    vmm::probe_and_boot_driver_domain,
+    vmm::probe_and_boot_driver_domain_with_aux,
 };
 use rustic_sdk::{
-    ipc::Endpoint,
+    abi::runtime as rt_abi,
+    ipc::{Endpoint, Message},
     process,
     rbus::{CallRequest, RBusClient, Value},
     vfs::VfsClient,
@@ -72,6 +73,8 @@ fn run(rbus_ep: u64, vfs_ep: u64, packed_ctrl: u64) -> u64 {
             net_ep: (net_ep != 0).then(|| Endpoint::from_bootstrap(net_ep)),
             rpc_ep: (rpc_ep != 0).then(|| Endpoint::from_bootstrap(rpc_ep)),
             blk_ep: (blk_ep != 0).then(|| Endpoint::from_bootstrap(blk_ep)),
+            snd_ep: None,
+            input_ep: None,
         };
         run_persistent_driver_domain_from_vfs(
             vfs,
@@ -88,11 +91,54 @@ fn run(rbus_ep: u64, vfs_ep: u64, packed_ctrl: u64) -> u64 {
         return 0;
     }
 
-    let report = probe_and_boot_driver_domain(None, driver_domain_pkg);
+    let (aux_flags, aux_corr) = drain_standby_aux(ctrl_ep);
+    let report = probe_and_boot_driver_domain_with_aux(None, driver_domain_pkg, aux_flags);
+    if ctrl_ep != 0
+        && let Some(corr) = aux_corr
+    {
+        let has_audio = !report.audio_pci.is_empty() && report.audio_pci != "none";
+        let has_input = !report.input_pci.is_empty() && report.input_pci != "none";
+        let payload = rt_abi::encode([
+            DRV_VM_OP_ATTACH_AUX,
+            0,
+            u64::from(has_audio),
+            u64::from(has_input),
+            0,
+            0,
+            0,
+            0,
+        ]);
+        if let Ok(msg) = Message::new(corr, &payload) {
+            let _ = Endpoint::from_bootstrap(ctrl_ep).send(&msg);
+        }
+    }
     publish_reports(&mut rbus, &report);
 
     close_raw_endpoints(ctrl_ep, net_ep, rpc_ep, blk_ep);
     0
+}
+
+fn drain_standby_aux(ctrl_ep: u64) -> (u64, Option<u64>) {
+    if ctrl_ep == 0 {
+        return (0, None);
+    }
+    let ep = Endpoint::from_bootstrap(ctrl_ep);
+    let mut aux_flags = 0u64;
+    let mut corr = None;
+    while let Ok(msg) = ep.receive() {
+        if let Ok(words) = rt_abi::decode(msg.payload())
+            && words[0] == DRV_VM_OP_ATTACH_AUX
+        {
+            for tok in [words[1], words[2]] {
+                if tok != 0 {
+                    let _ = Endpoint::from_bootstrap(tok).close();
+                }
+            }
+            aux_flags = words[3];
+            corr = Some(msg.correlation());
+        }
+    }
+    (aux_flags, corr)
 }
 
 fn close_raw_endpoints(ctrl_ep: u64, net_ep: u64, rpc_ep: u64, blk_ep: u64) {
@@ -203,6 +249,30 @@ fn publish_reports(rbus: &mut RBusClient, report: &DriverDomainReport) {
                 } else {
                     head_utf8(&report.storage_model, 64)
                 }),
+            ),
+            (
+                String::from("audio_pci"),
+                Value::Str(if report.audio_pci.is_empty() {
+                    String::from("none")
+                } else {
+                    head_utf8(&report.audio_pci, 64)
+                }),
+            ),
+            (
+                String::from("audio_streams"),
+                Value::U64(report.audio_streams),
+            ),
+            (
+                String::from("input_pci"),
+                Value::Str(if report.input_pci.is_empty() {
+                    String::from("none")
+                } else {
+                    head_utf8(&report.input_pci, 64)
+                }),
+            ),
+            (
+                String::from("input_devices"),
+                Value::U64(report.input_devices),
             ),
         ],
         expected_version: None,

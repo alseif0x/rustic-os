@@ -39,8 +39,8 @@ pub const E820_RAM: u32 = 1;
 /// E820 reserved memory entry type (EBDA / BIOS ROM).
 pub const E820_RESERVED: u32 = 2;
 
-/// Default kernel command line advertising COM1 UART and all three VirtIO-MMIO slots.
-pub const DEFAULT_CMDLINE: &str = "console=ttyS0 earlycon=uart,io,0x3f8 virtio_mmio.device=4K@0xd0000000:5 virtio_mmio.device=4K@0xd0001000:6 virtio_mmio.device=4K@0xd0002000:7 panic=-1";
+/// Default kernel command line advertising COM1 UART and all five VirtIO-MMIO slots.
+pub const DEFAULT_CMDLINE: &str = "console=ttyS0 earlycon=uart,io,0x3f8 virtio_mmio.device=4K@0xd0000000:5 virtio_mmio.device=4K@0xd0001000:6 virtio_mmio.device=4K@0xd0002000:7 virtio_mmio.device=4K@0xd0003000:8 virtio_mmio.device=4K@0xd0004000:9 panic=-1";
 
 const BOOT_SECTOR_SIG: u16 = 0xAA55;
 const MIN_PROTOCOL_VERSION: u16 = 0x0206;

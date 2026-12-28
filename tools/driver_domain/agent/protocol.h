@@ -67,8 +67,16 @@ enum dd_opcode {
     DD_OP_BLOCK_DISCARD_RESP = 0x0049u,
     DD_OP_AUDIO_LIST_REQ     = 0x0050u,
     DD_OP_AUDIO_LIST_RESP    = 0x0051u,
+    DD_OP_AUDIO_PCM_TX_REQ   = 0x0052u,
+    DD_OP_AUDIO_PCM_TX_RESP  = 0x0053u,
+    DD_OP_AUDIO_SET_VOL_REQ  = 0x0054u,
+    DD_OP_AUDIO_SET_VOL_RESP = 0x0055u,
+    DD_OP_AUDIO_CAPTURE_REQ  = 0x0056u,
+    DD_OP_AUDIO_CAPTURE_RESP = 0x0057u,
     DD_OP_INPUT_LIST_REQ     = 0x0060u,
     DD_OP_INPUT_LIST_RESP    = 0x0061u,
+    DD_OP_INPUT_EVENTS_PUSH  = 0x0062u,
+    DD_OP_INPUT_POLL_REQ     = 0x0063u,
     DD_OP_SHUTDOWN_REQ       = 0x00FFu
 };
 
@@ -352,5 +360,129 @@ size_t blk_bridge_handle_discard(blk_bridge_t *blk,
                                  size_t req_len,
                                  uint8_t *resp,
                                  size_t resp_cap);
+
+/* =========================================================================
+ * Linux ALSA / file-sink audio bridge (`audio_bridge.c`, M99)
+ * ========================================================================= */
+#define DD_AUDIO_MAX_PCM_BYTES   7680u
+#define DD_AUDIO_RING_BYTES      16384u
+#define DD_AUDIO_PCM_TX_HDR_LEN  8u
+#define DD_AUDIO_PCM_TX_RESP_LEN 8u
+#define DD_AUDIO_SET_VOL_RESP_LEN 2u
+#define DD_AUDIO_CAP_REQ_LEN     4u
+#define DD_AUDIO_CAP_RESP_HDR    4u
+#define DD_AUDIO_DEFAULT_VOL_PCT 80u
+
+enum dd_audio_status {
+    DD_AUDIO_STATUS_OK          = 0u,
+    DD_AUDIO_STATUS_INVALID     = 1u,
+    DD_AUDIO_STATUS_IO          = 2u,
+    DD_AUDIO_STATUS_UNSUPPORTED = 3u
+};
+
+enum dd_audio_cap_cmd {
+    DD_AUDIO_CAP_CMD_STOP  = 0u,
+    DD_AUDIO_CAP_CMD_START = 1u,
+    DD_AUDIO_CAP_CMD_READ  = 2u
+};
+
+#define DD_AUDIO_CAP_FLAG_HW_PRESENT (1u << 0u)
+#define DD_AUDIO_CAP_FLAG_CAPTURING  (1u << 1u)
+#define DD_AUDIO_CAP_FLAG_LOOPBACK   (1u << 2u)
+
+typedef struct audio_bridge {
+    sys_paths_t paths;
+    char out_file[256];
+    char playback_dev[256];
+    char capture_dev[256];
+    bool has_audio;
+    bool hw_capture_present;
+    bool is_alsa_playback;
+    bool is_alsa_capture;
+    bool alsa_play_prepared;
+    bool alsa_cap_prepared;
+    uint32_t alsa_rate;
+    uint8_t alsa_channels;
+    int playback_fd;
+    int capture_fd;
+    uint8_t volume_pct;
+    bool capturing;
+    bool loopback;
+    uint8_t ring[DD_AUDIO_RING_BYTES];
+    size_t ring_read_pos;
+    size_t ring_len;
+    uint64_t frames_written;
+    uint64_t frames_captured;
+} audio_bridge_t;
+
+void audio_bridge_init_with_file(audio_bridge_t *aud,
+                                 const sys_paths_t *paths,
+                                 const char *out_file);
+void audio_bridge_init(audio_bridge_t *aud, const sys_paths_t *paths);
+void audio_bridge_close(audio_bridge_t *aud);
+
+size_t audio_bridge_list(audio_bridge_t *aud, char *out, size_t cap, int *count_out);
+size_t audio_bridge_handle_pcm_tx(audio_bridge_t *aud,
+                                  const uint8_t *req,
+                                  size_t req_len,
+                                  uint8_t *resp,
+                                  size_t resp_cap);
+size_t audio_bridge_handle_set_vol(audio_bridge_t *aud,
+                                   const uint8_t *req,
+                                   size_t req_len,
+                                   uint8_t *resp,
+                                   size_t resp_cap);
+size_t audio_bridge_handle_capture(audio_bridge_t *aud,
+                                   const uint8_t *req,
+                                   size_t req_len,
+                                   uint8_t *resp,
+                                   size_t resp_cap);
+
+/* =========================================================================
+ * Linux evdev input bridge (`input_bridge.c`, M99)
+ * ========================================================================= */
+#define DD_INPUT_MAX_DEVICES     8u
+#define DD_INPUT_MAX_PUSH_EVENTS 64u
+#define DD_INPUT_PUSH_HDR_LEN    4u
+#define DD_INPUT_EVENT_WIRE_LEN  8u
+#define DD_INPUT_RAW_EVDEV_LEN   24u
+#define DD_INPUT_QUEUE_CAP       128u
+
+typedef struct dd_input_ev {
+    uint16_t type;
+    uint16_t code;
+    uint32_t value;
+} dd_input_ev_t;
+
+typedef struct input_bridge {
+    sys_paths_t paths;
+    char input_file[256];
+    int fds[DD_INPUT_MAX_DEVICES];
+    bool fd_is_reg[DD_INPUT_MAX_DEVICES];
+    uint8_t partial[DD_INPUT_MAX_DEVICES][DD_INPUT_RAW_EVDEV_LEN];
+    size_t partial_len[DD_INPUT_MAX_DEVICES];
+    size_t fd_count;
+    bool has_input;
+    dd_input_ev_t queue[DD_INPUT_QUEUE_CAP];
+    size_t q_head;
+    size_t q_len;
+} input_bridge_t;
+
+void input_bridge_init_with_file(input_bridge_t *inp,
+                                 const sys_paths_t *paths,
+                                 const char *input_file);
+void input_bridge_init(input_bridge_t *inp, const sys_paths_t *paths);
+void input_bridge_close(input_bridge_t *inp);
+
+size_t input_bridge_list(input_bridge_t *inp, char *out, size_t cap, int *count_out);
+/* Returns number of readable evdev/FIFO fds appended to `fds_out` (skips regular files). */
+size_t input_bridge_get_poll_fds(const input_bridge_t *inp, int *fds_out, size_t max_fds);
+/* Reads available 24-byte `struct input_event` records from all open sources into queue. */
+size_t input_bridge_drain_sources(input_bridge_t *inp);
+/* Packs up to 64 queued events into `DD_OP_INPUT_EVENTS_PUSH` wire format (`4 + count * 8`). */
+size_t input_bridge_pack_events(input_bridge_t *inp,
+                                uint8_t *resp,
+                                size_t resp_cap,
+                                uint16_t *count_out);
 
 #endif /* RUSTIC_DD_PROTOCOL_H */
