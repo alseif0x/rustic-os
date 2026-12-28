@@ -54,6 +54,10 @@ enum app_opcode {
     APP_OP_WINE_PREFIX_LIST_RESP = 0x0031u,
     APP_OP_WINE_PREFIX_RESET_REQ = 0x0032u,
     APP_OP_WINE_PREFIX_RESET_RESP = 0x0033u,
+    APP_OP_MAC_PREFIX_LIST_REQ   = 0x0040u,
+    APP_OP_MAC_PREFIX_LIST_RESP  = 0x0041u,
+    APP_OP_MAC_PREFIX_RESET_REQ  = 0x0042u,
+    APP_OP_MAC_PREFIX_RESET_RESP = 0x0043u,
     APP_OP_PING                  = 0x00FEu,
     APP_OP_PONG                  = 0x00FFu,
     APP_OP_SHUTDOWN_REQ          = 0x0100u
@@ -121,6 +125,17 @@ size_t app_ctrl_format_wine_prefix_reset_resp(bool ok,
                                               char *out,
                                               size_t cap);
 
+int app_ctrl_parse_mac_prefix_reset_req(const char *payload,
+                                        size_t len,
+                                        char *out_prefix,
+                                        size_t out_cap);
+
+size_t app_ctrl_format_mac_prefix_reset_resp(bool ok,
+                                             const char *prefix,
+                                             const char *error,
+                                             char *out,
+                                             size_t cap);
+
 /* =========================================================================
  * XDG `.desktop` Scanner (`desktop_scan.c`)
  * ========================================================================= */
@@ -167,6 +182,7 @@ typedef struct proc_entry {
 } proc_entry_t;
 
 typedef struct wine_mgr wine_mgr_t;
+typedef struct mac_mgr mac_mgr_t;
 
 typedef struct proc_mgr {
     proc_entry_t entries[APP_MAX_PROCS];
@@ -174,6 +190,7 @@ typedef struct proc_mgr {
     char home_dir[256];
     char wayland_display[64];
     wine_mgr_t *wine;
+    mac_mgr_t *mac;
 } proc_mgr_t;
 
 typedef struct app_launch_req {
@@ -188,6 +205,8 @@ typedef struct app_launch_req {
 void proc_mgr_init(proc_mgr_t *pm, const char *home_dir);
 
 void proc_mgr_set_wine(proc_mgr_t *pm, wine_mgr_t *wm);
+
+void proc_mgr_set_mac(proc_mgr_t *pm, mac_mgr_t *mm);
 
 int proc_mgr_parse_launch_req(const char *payload, size_t len, app_launch_req_t *out);
 
@@ -298,5 +317,136 @@ int wine_prepare_launch(wine_mgr_t *wm,
                         size_t err_cap);
 
 size_t wine_scan_desktop_apps(const wine_mgr_t *wm, desktop_catalog_t *cat);
+
+/* =========================================================================
+ * Isolated Darling/macOS Prefix, .app Bundle & Mach-O Manager (`mac_mgr.c`)
+ * ========================================================================= */
+#define MAC_MAX_PREFIXES    64u
+#define MAC_PREFIX_NAME_MAX 48u
+#define MAC_DEFAULT_ROOT    "/var/apps/mac"
+
+typedef enum mac_macho_kind {
+    MAC_MACHO_ERR_IO           = -1,
+    MAC_MACHO_NOT_MACHO        = 0,
+    MAC_MACHO_X86_64           = 1,
+    MAC_MACHO_I386             = 2,
+    MAC_MACHO_ARM64_ONLY       = 3,
+    MAC_MACHO_UNSUPPORTED_ARCH = 4
+} mac_macho_kind_t;
+
+typedef enum mac_launch_kind {
+    MAC_LAUNCH_BIN = 0,
+    MAC_LAUNCH_APP = 1,
+    MAC_LAUNCH_DMG = 2,
+    MAC_LAUNCH_PKG = 3
+} mac_launch_kind_t;
+
+typedef struct mac_plist_info {
+    char bundle_executable[128];
+    char bundle_name[128];
+    char bundle_identifier[128];
+} mac_plist_info_t;
+
+typedef struct mac_runtime_info {
+    bool available;
+    char runtime[32];      /* "darling" or "none" */
+    bool gui_available;    /* XWayland / AppKit / Wayland GUI support ready */
+    char darling_bin[512]; /* resolved darling executable */
+} mac_runtime_info_t;
+
+typedef struct mac_prefix_entry {
+    char prefix[MAC_PREFIX_NAME_MAX + 1u];
+    char runtime[32];
+    bool gui;
+    uint32_t app_count;
+    char status[16];
+} mac_prefix_entry_t;
+
+typedef struct mac_prefix_list {
+    size_t count;
+    mac_prefix_entry_t entries[MAC_MAX_PREFIXES];
+} mac_prefix_list_t;
+
+struct mac_mgr {
+    char sysroot[512];
+    char mac_root[512];
+    char home_dir[512];
+    mac_runtime_info_t info;
+};
+
+typedef struct mac_launch_plan {
+    char prefix_name[MAC_PREFIX_NAME_MAX + 1u];
+    char prefix_path[768];
+    char bin_path[512];
+    char resolved_target[1024];
+    mac_launch_kind_t kind;
+    mac_macho_kind_t macho_kind;
+} mac_launch_plan_t;
+
+bool mac_prefix_name_valid(const char *name);
+
+void mac_derive_prefix_name(const char *app_id,
+                            const char *target_path,
+                            char *out,
+                            size_t cap);
+
+bool mac_bundle_exec_name_valid(const char *name);
+
+int mac_plist_parse_buf(const char *xml, size_t len, mac_plist_info_t *out);
+
+int mac_plist_parse_file(const char *plist_path, mac_plist_info_t *out);
+
+int mac_resolve_app_bundle(const char *bundle_dir,
+                           char *out_exec_path,
+                           size_t exec_cap,
+                           char *out_name,
+                           size_t name_cap,
+                           char *err_buf,
+                           size_t err_cap);
+
+mac_macho_kind_t mac_inspect_macho_buf(const uint8_t *buf, size_t len);
+
+mac_macho_kind_t mac_inspect_macho_file(const char *path);
+
+void mac_detect_runtime(const char *sysroot,
+                        const char *path_override,
+                        mac_runtime_info_t *out);
+
+void mac_mgr_init(mac_mgr_t *mm,
+                  const char *sysroot,
+                  const char *mac_root,
+                  const char *home_dir);
+
+void mac_mgr_refresh(mac_mgr_t *mm);
+
+int mac_prefix_ensure(mac_mgr_t *mm,
+                      const char *prefix_name,
+                      char *out_prefix_path,
+                      size_t prefix_cap,
+                      char *err_buf,
+                      size_t err_cap);
+
+int mac_prefix_list(const mac_mgr_t *mm, mac_prefix_list_t *out);
+
+size_t mac_prefix_list_format_tsv(const mac_prefix_list_t *list, char *out, size_t cap);
+
+int mac_prefix_reset(const mac_mgr_t *mm,
+                     const char *prefix_name,
+                     char *err_buf,
+                     size_t err_cap);
+
+int mac_prepare_launch(mac_mgr_t *mm,
+                       const app_launch_req_t *req,
+                       const char *exec_cmd,
+                       mac_launch_plan_t *out_plan,
+                       char *storage,
+                       size_t storage_cap,
+                       char **argv,
+                       size_t max_argv,
+                       size_t *out_argc,
+                       char *err_buf,
+                       size_t err_cap);
+
+size_t mac_scan_desktop_apps(const mac_mgr_t *mm, desktop_catalog_t *cat);
 
 #endif /* RUSTIC_APP_PROTOCOL_H */

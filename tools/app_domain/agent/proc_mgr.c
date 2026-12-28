@@ -195,6 +195,13 @@ void proc_mgr_set_wine(proc_mgr_t *pm, wine_mgr_t *wm) {
     pm->wine = wm;
 }
 
+void proc_mgr_set_mac(proc_mgr_t *pm, mac_mgr_t *mm) {
+    if (!pm) {
+        return;
+    }
+    pm->mac = mm;
+}
+
 int proc_mgr_parse_launch_req(const char *payload, size_t len, app_launch_req_t *out) {
     if (!out) {
         return -1;
@@ -300,7 +307,8 @@ int proc_mgr_spawn(proc_mgr_t *pm,
     (void)proc_mgr_reap(pm);
 
     const bool is_windows = (strcmp(req->domain, "windows") == 0);
-    if (!is_windows && strcmp(req->domain, "linux") != 0) {
+    const bool is_macos = (strcmp(req->domain, "macos") == 0);
+    if (!is_windows && !is_macos && strcmp(req->domain, "linux") != 0) {
         copy_cstr(err_buf, err_cap, "invalid_domain");
         return -1;
     }
@@ -315,7 +323,7 @@ int proc_mgr_spawn(proc_mgr_t *pm,
         copy_cstr(err_buf, err_cap, "invalid_url");
         return -1;
     }
-    if (!is_windows && !is_valid_prefix(req->prefix)) {
+    if (!is_windows && !is_macos && !is_valid_prefix(req->prefix)) {
         copy_cstr(err_buf, err_cap, "invalid_prefix");
         return -1;
     }
@@ -331,7 +339,8 @@ int proc_mgr_spawn(proc_mgr_t *pm,
         copy_cstr(err_buf, err_cap, "missing_exec");
         return -1;
     }
-    if ((is_windows ? has_shell_metachar_win_path(exec_cmd) : has_shell_metachar_or_ctrl(exec_cmd)) ||
+    if (((is_windows || is_macos) ? has_shell_metachar_win_path(exec_cmd)
+                                  : has_shell_metachar_or_ctrl(exec_cmd)) ||
         has_shell_metachar_or_ctrl(req->args)) {
         copy_cstr(err_buf, err_cap, "forbidden_shell_chars");
         return -1;
@@ -343,6 +352,8 @@ int proc_mgr_spawn(proc_mgr_t *pm,
     size_t argc = 0u;
     wine_launch_plan_t win_plan;
     memset(&win_plan, 0, sizeof(win_plan));
+    mac_launch_plan_t mac_plan;
+    memset(&mac_plan, 0, sizeof(mac_plan));
 
     if (is_windows) {
         if (!pm->wine) {
@@ -362,6 +373,27 @@ int proc_mgr_spawn(proc_mgr_t *pm,
                                 err_cap) != 0 || argc == 0u) {
             if (err_buf && err_cap > 0u && err_buf[0] == '\0') {
                 copy_cstr(err_buf, err_cap, "wine_launch_prepare_failed");
+            }
+            return -1;
+        }
+    } else if (is_macos) {
+        if (!pm->mac) {
+            copy_cstr(err_buf, err_cap, "mac_mgr_not_configured");
+            return -1;
+        }
+        if (mac_prepare_launch(pm->mac,
+                               req,
+                               exec_cmd,
+                               &mac_plan,
+                               storage,
+                               sizeof(storage),
+                               argv,
+                               APP_MAX_LAUNCH_ARGV,
+                               &argc,
+                               err_buf,
+                               err_cap) != 0 || argc == 0u) {
+            if (err_buf && err_cap > 0u && err_buf[0] == '\0') {
+                copy_cstr(err_buf, err_cap, "mac_launch_prepare_failed");
             }
             return -1;
         }
@@ -419,6 +451,10 @@ int proc_mgr_spawn(proc_mgr_t *pm,
             (void)setenv("WINEDLLOVERRIDES", "mscoree,mshtml=", 1);
             (void)setenv("DXVK_STATE_CACHE_PATH", win_plan.dxvk_cache_path, 1);
             (void)setenv("DXVK_LOG_LEVEL", "none", 1);
+        } else if (is_macos) {
+            (void)setenv("DPREFIX", mac_plan.prefix_path, 1);
+            (void)setenv("GDK_BACKEND", "wayland", 1);
+            (void)setenv("RUSTIC_MAC_DOMAIN", "1", 1);
         } else {
             (void)setenv("MOZ_ENABLE_WAYLAND", "1", 1);
             (void)setenv("GDK_BACKEND", "wayland", 1);

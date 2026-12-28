@@ -443,6 +443,7 @@ mod tests {
             wine_runtime: String::from("wine-wow64"),
             dxvk: true,
             wine_prefixes: 1,
+            ..ReadyInfo::default()
         };
         let follow = handle_ctrl_msg(
             &mut vm.wine,
