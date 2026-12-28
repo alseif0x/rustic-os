@@ -118,7 +118,18 @@ impl<F: BrokerFs> BrokerEngine<F> {
             });
         }
 
-        if !caller.is_admin && self.runs.active_run_for_pid(caller.subject.pid).is_some() {
+        if !caller.is_admin
+            && let Some((run_id, _, _, _)) = self.runs.active_run_for_pid(caller.subject.pid)
+        {
+            if self.runs.get(run_id).is_some_and(|r| r.kill_requested) {
+                return Err(self.refuse_call(
+                    caller,
+                    req,
+                    &base_label,
+                    ExecFailure::with_detail(RBusError::Revoked, "run_stop_enforced"),
+                    tick,
+                ));
+            }
             let permitted = matches!(
                 (req.service.as_str(), req.action.as_str()),
                 ("run", "append_output")
@@ -508,6 +519,23 @@ impl<F: BrokerFs> BrokerEngine<F> {
             ("sys", "launch_app") => {
                 let app = require_str_arg(req, "app")?.trim();
                 Ok(base.labelled(format!("sys:launch:{app:?}")))
+            }
+            ("sys", "private_mode") => {
+                let mut reqs = base;
+                if [
+                    "enabled",
+                    "suppress_optional_index",
+                    "suppress_context_deltas",
+                ]
+                .iter()
+                .any(|key| arg_is_present(req, key))
+                {
+                    reqs.needed.push((
+                        ResourceScope::Service(String::from("sys")),
+                        ActionMask::ADMIN,
+                    ));
+                }
+                Ok(reqs)
             }
             ("pty", "spawn") => {
                 let (program, path) = pty_spawn_target(req)?;

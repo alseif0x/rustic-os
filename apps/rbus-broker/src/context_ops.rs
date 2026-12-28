@@ -35,6 +35,9 @@ impl<F: BrokerFs> BrokerEngine<F> {
         bytes: u64,
         tick: u64,
     ) {
+        if self.trust_center.suppress_context_deltas() {
+            return;
+        }
         let kind = if created {
             ContextEventKind::FileCreate
         } else {
@@ -54,6 +57,9 @@ impl<F: BrokerFs> BrokerEngine<F> {
         version: u64,
         tick: u64,
     ) {
+        if self.trust_center.suppress_context_deltas() {
+            return;
+        }
         let sum = format!("file_move v={version}");
         self.context_log.record(file_ctx_event(
             tick,
@@ -73,6 +79,9 @@ impl<F: BrokerFs> BrokerEngine<F> {
         version: u64,
         tick: u64,
     ) {
+        if self.trust_center.suppress_context_deltas() {
+            return;
+        }
         let sum = format!("file_delete prev_v={version}");
         self.context_log.record(file_ctx_event(
             tick,
@@ -93,6 +102,9 @@ impl<F: BrokerFs> BrokerEngine<F> {
         version: u64,
         tick: u64,
     ) {
+        if self.trust_center.suppress_context_deltas() {
+            return;
+        }
         self.context_log.record(mission_ctx_event(
             mission,
             state_label,
@@ -109,6 +121,9 @@ impl<F: BrokerFs> BrokerEngine<F> {
         changes: &[Change],
         tick: u64,
     ) {
+        if self.trust_center.suppress_context_deltas() {
+            return;
+        }
         for chg in changes {
             self.context_log
                 .record(merge_change_ctx_event(actor_pid, mission_id, chg, tick));
@@ -116,6 +131,9 @@ impl<F: BrokerFs> BrokerEngine<F> {
     }
 
     pub(crate) fn record_context_test_receipt(&mut self, run_id: u64, tick: u64) {
+        if self.trust_center.suppress_context_deltas() {
+            return;
+        }
         if let Some(rec) = self.runs.get(run_id).cloned() {
             self.context_log.record(receipt_ctx_event(&rec, tick));
         }

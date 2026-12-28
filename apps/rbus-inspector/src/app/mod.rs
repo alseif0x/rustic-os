@@ -276,6 +276,11 @@ pub fn execute(
                     let _ = push_scene(window_id, &state, bus);
                 }
             }
+            "key" => {
+                if state.handle_inspect_shortcut(arg, bus) {
+                    let _ = push_scene(window_id, &state, bus);
+                }
+            }
             "click" => {
                 handle_click(&mut state, node_id, bus);
                 let _ = push_scene(window_id, &state, bus);

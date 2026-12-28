@@ -903,6 +903,7 @@ pub fn default_schema_registry() -> SchemaRegistry {
     net_actions.extend(super::wifi_ops::wifi_action_descs());
     net_actions.extend(super::bt_ops::bt_action_descs());
     net_actions.extend(super::ssh_ops::net_listen_action_descs());
+    net_actions.extend(crate::trust_center_ops::net_isolation_action_descs());
     registry.register(ServiceDesc {
         name: String::from("net"),
         version: String::from("0.1.0"),

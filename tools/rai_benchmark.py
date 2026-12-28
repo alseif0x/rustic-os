@@ -12,9 +12,10 @@ Subcommands:
     per-category raw outcomes and summary.
   - `compare`: compares a baseline manifest against a candidate manifest with
     frozen predefined threshold verdicts and evidence freshness checks.
-  - `ablation`: runs paired Wave 1 (`#362`/`#363`) deterministic mock ablations
-    comparing `reference_mcp_v1` against `rai_session_only_v1` and
-    `rai_progressive_v1` with cold & warm breakdowns and threshold verdicts.
+  - `ablation`: runs all 5 paired Wave 1 (`#362`-`#365`) deterministic mock ablations
+    comparing `reference_mcp_v1` against `rai_session_only_v1`, `rai_progressive_v1`,
+    `rai_deltas_v1`, `rai_deterministic_v1`, and `rai_full_v1` with cold & warm
+    breakdowns and frozen threshold verdicts.
 
 Uses Python 3 standard library modules only. Makes zero network/API calls.
 """
@@ -23,6 +24,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 from pathlib import Path
 import sys
 from typing import Any
@@ -40,14 +42,29 @@ def _write_json(path: Path, payload: Any) -> None:
     path.write_text(rendered, encoding="utf-8")
 
 
+def _silence_broken_stdout() -> None:
+    try:
+        devnull = os.open(os.devnull, os.O_WRONLY)
+        try:
+            os.dup2(devnull, sys.stdout.fileno())
+        finally:
+            os.close(devnull)
+    except OSError:
+        pass
+
+
+def _print_text(text: str) -> None:
+    try:
+        print(text, flush=True)
+    except BrokenPipeError:
+        _silence_broken_stdout()
+
+
 def _print_json(payload: Any) -> None:
     try:
-        print(json.dumps(payload, indent=2, ensure_ascii=False, allow_nan=False))
+        print(json.dumps(payload, indent=2, ensure_ascii=False, allow_nan=False), flush=True)
     except BrokenPipeError:
-        try:
-            sys.stdout.close()
-        except OSError:
-            pass
+        _silence_broken_stdout()
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -148,7 +165,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_abl = sub.add_parser(
         "ablation",
-        help="Run paired Wave 1 (#362/#363) deterministic RAI ablations against reference_mcp_v1.",
+        help="Run all 5 paired Wave 1 (#362-#365) deterministic RAI ablations against reference_mcp_v1.",
     )
     p_abl.add_argument(
         "--seed",
@@ -181,10 +198,7 @@ def _cmd_baseline(args: argparse.Namespace) -> int:
         sys.stderr.write("rai_benchmark: --trials must be >= 1\n")
         return 2
     candidate_name = getattr(args, "candidate", "reference_mcp_v1")
-    ablation_map = {
-        "rai_session_only_v1": "session_summary",
-        "rai_progressive_v1": "session_summary+progressive_discovery",
-    }
+    ablation_map = dict(rb.RAI_CANDIDATE_ABLATION_MAP)
     platform_id = "rusticos_rai" if candidate_name in ablation_map else "rusticos_mcp"
     footprint = rb.measure_current_mcp_schema_footprint(rb.ROOT)
     manifest = rb.run_deterministic_suite(
@@ -316,21 +330,21 @@ def _cmd_ablation(args: argparse.Namespace) -> int:
         _print_json(report)
     else:
         wf = report["wire_footprint_summary"]
-        print(
+        lines = [
             f"RusticOS Wave 1 RAI Ablation Study ({report['format']}, "
-            f"accounting_source={report['accounting_source']}, seed={args.seed}, trials={args.trials})\n"
+            f"accounting_source={report['accounting_source']}, seed={args.seed}, trials={args.trials})",
             f"  Classic MCP tools/list: {wf['classic_mcp_tools_count']} tools, "
-            f"{wf['classic_mcp_wire_bytes']}B ({wf['classic_mcp_estimated_tokens']} est tokens)\n"
+            f"{wf['classic_mcp_wire_bytes']}B ({wf['classic_mcp_estimated_tokens']} est tokens)",
             f"  rai/v1 session summary: {wf['rai_session_summary_wire_bytes']}B "
-            f"({wf['rai_session_summary_estimated_tokens']} est tokens, cap {wf['rai_session_summary_max_bytes']}B)\n"
+            f"({wf['rai_session_summary_estimated_tokens']} est tokens, cap {wf['rai_session_summary_max_bytes']}B)",
             f"  rai/v1 progressive bootstrap: {wf['rai_progressive_bootstrap_tool_count']} tools, "
             f"{wf['rai_progressive_bootstrap_wire_bytes']}B "
             f"({wf['rai_progressive_bootstrap_estimated_tokens']} est tokens, "
-            f"-{wf['bootstrap_wire_reduction_pct']}% wire)"
-        )
+            f"-{wf['bootstrap_wire_reduction_pct']}% wire)",
+        ]
         for pair_key, pair in report["comparisons"].items():
             d = pair["comparison"]["deltas"]
-            print(
+            lines.append(
                 f"  - {pair_key} (ablation={pair['ablation_label']}): "
                 f"verdict={pair['verdict']} "
                 f"useful_token_reduction={d['useful_token_reduction_pct']}% "
@@ -339,9 +353,10 @@ def _cmd_ablation(args: argparse.Namespace) -> int:
                 f"round_trip_delta={pair['round_trip_delta_total']} "
                 f"wire_reduction={pair['serialized_wire_bytes_reduction_pct']}%"
             )
-        print(f"  Note: {report['client_implicit_catalog_note']}")
+        lines.append(f"  Note: {report['client_implicit_catalog_note']}")
         if args.output is not None:
-            print(f"  wrote ablation report: {args.output}")
+            lines.append(f"  wrote ablation report: {args.output}")
+        _print_text("\n".join(lines))
 
     all_passed = all(row["verdict"] == "pass" for row in report["candidates"].values())
     return 0 if all_passed and report["marker_containment_verified"] else 1

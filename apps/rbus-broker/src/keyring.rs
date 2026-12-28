@@ -552,6 +552,7 @@ impl<F: BrokerFs> BrokerEngine<F> {
 
     pub(crate) fn exec_session_lock(&mut self) -> Result<ExecSuccess, ExecFailure> {
         self.session_locked = true;
+        self.on_session_lock_trust_center();
         let _ = self.fs.vault_lock();
         if let Some(ui) = self.ui.as_deref_mut() {
             let _ = ui.notify("", "");

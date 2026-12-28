@@ -20,6 +20,7 @@ struct MockInspectorBus {
     revoked_pids: Vec<u64>,
     ran_workflows: Vec<String>,
     inspected_windows: Vec<u64>,
+    inspected_targets: Vec<(String, String)>,
     last_nodes: Vec<Value>,
     last_cmds: Vec<Value>,
     max_cmds_seen: usize,
@@ -34,6 +35,7 @@ impl MockInspectorBus {
             revoked_pids: Vec::new(),
             ran_workflows: Vec::new(),
             inspected_windows: Vec::new(),
+            inspected_targets: Vec::new(),
             last_nodes: Vec::new(),
             last_cmds: Vec::new(),
             max_cmds_seen: 0,
@@ -307,6 +309,35 @@ impl InspectorBus for MockInspectorBus {
                     ])]),
                 )])))
             }
+            ("sys", "inspect_target") => {
+                let kind = req.arg("target_kind").and_then(Value::as_str).unwrap_or("");
+                let id = req.arg("target_id").and_then(Value::as_str).unwrap_or("");
+                self.inspected_targets
+                    .push((String::from(kind), String::from(id)));
+                let holders = if kind == "volume" && id == "/mnt/usb" {
+                    1
+                } else {
+                    0
+                };
+                Ok(ok_resp(Value::Map(vec![
+                    (String::from("read_only"), Value::Bool(true)),
+                    (String::from("offline_capable"), Value::Bool(true)),
+                    (String::from("causation_asserted"), Value::Bool(false)),
+                    (String::from("redacted"), Value::Bool(false)),
+                    (String::from("open_holders_count"), Value::U64(holders)),
+                    (
+                        String::from("direct_evidence"),
+                        Value::List(vec![Value::Map(vec![(
+                            String::from("evidence_kind"),
+                            Value::Str(String::from("direct_handle")),
+                        )])]),
+                    ),
+                    (
+                        String::from("timing_proximity_events"),
+                        Value::List(Vec::new()),
+                    ),
+                ])))
+            }
             _ => Err(RBusError::NotFound),
         }
     }
@@ -421,5 +452,51 @@ fn inspector_syncs_light_theme_accent_sidebar_icons_filter_and_resize() {
         bus.max_cmds_seen < 160,
         "all frames including 320x240 and 4K must stay < 160 cmds, got {}",
         bus.max_cmds_seen
+    );
+}
+
+#[test]
+fn inspector_shortcuts_invoke_read_only_target_inspector_offline() {
+    let req = super::state::inspect_target_request("volume", "/mnt/usb");
+    assert_eq!(req.service, "sys");
+    assert_eq!(req.action, "inspect_target");
+    assert_eq!(
+        req.arg("target_kind").and_then(Value::as_str),
+        Some("volume")
+    );
+    assert_eq!(
+        req.arg("target_id").and_then(Value::as_str),
+        Some("/mnt/usb")
+    );
+
+    let cfg = InspectorConfig::parse("win_w=760 win_h=480").unwrap();
+    let mut bus = MockInspectorBus::new(vec![
+        (0, "key", "Super+?"),
+        (NODE_FILTER_INPUT, "set_value", "/mnt/usb"),
+        (NODE_FILTER_INPUT, "submit", "/mnt/usb"),
+        (0, "key", "I"),
+    ]);
+    let report = execute(&cfg, &mut bus).unwrap();
+    assert_eq!(report.actions, 0);
+    assert!(bus.revoked_pids.is_empty());
+    assert_eq!(
+        bus.inspected_targets,
+        vec![
+            (String::from("pid"), String::from("77")),
+            (String::from("volume"), String::from("/mnt/usb")),
+        ]
+    );
+    let status = bus
+        .last_nodes
+        .iter()
+        .find(|n| n.get("name").and_then(Value::as_str) == Some("inspector_status"))
+        .and_then(|n| n.get("text"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    assert!(
+        status.contains("Inspect volume:/mnt/usb")
+            && status.contains("read-only")
+            && status.contains("1 holder(s)"),
+        "expected read-only volume inspect summary in status_line, got: {status}"
     );
 }

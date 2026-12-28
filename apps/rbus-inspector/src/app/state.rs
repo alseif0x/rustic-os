@@ -91,6 +91,32 @@ pub(super) struct UiNodeRow {
     pub h: u64,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct TargetInspectSummary {
+    pub target_kind: String,
+    pub target_id: String,
+    pub read_only: bool,
+    pub offline_capable: bool,
+    pub causation_asserted: bool,
+    pub redacted: bool,
+    pub open_holders_count: u64,
+    pub direct_evidence_count: usize,
+    pub timing_proximity_count: usize,
+}
+
+/// Builds a strictly read-only `sys.inspect_target` `RBus` request (`#266`, `#296`).
+pub(crate) fn inspect_target_request(kind: &str, id: &str) -> CallRequest {
+    rbus_req(
+        "sys",
+        "inspect_target",
+        "service:sys",
+        vec![
+            (String::from("target_kind"), Value::Str(String::from(kind))),
+            (String::from("target_id"), Value::Str(String::from(id))),
+        ],
+    )
+}
+
 pub(super) struct InspectorState {
     pub client_w: u32,
     pub client_h: u32,
@@ -110,6 +136,7 @@ pub(super) struct InspectorState {
     pub windows: Vec<WindowRow>,
     pub selected_window: Option<u64>,
     pub tree_nodes: Vec<UiNodeRow>,
+    pub last_inspect: Option<TargetInspectSummary>,
     pub status_line: String,
     pub actions_performed: usize,
 }
@@ -135,6 +162,7 @@ impl InspectorState {
             windows: Vec::new(),
             selected_window: None,
             tree_nodes: Vec::new(),
+            last_inspect: None,
             status_line: String::from("Live RBus Inspector ready"),
             actions_performed: 0,
         }
@@ -737,6 +765,117 @@ impl InspectorState {
                 self.status_line = format!("Offline workflow '{name}' error: {}", err.as_str());
             }
         }
+    }
+
+    /// Invokes read-only `sys.inspect_target` without mutating broker/system state (`#266`, `#296`).
+    pub(super) fn inspect_target(
+        &mut self,
+        kind: &str,
+        id: &str,
+        bus: &mut impl InspectorBus,
+    ) -> bool {
+        let req = inspect_target_request(kind, id);
+        match bus.call(&req) {
+            Ok(resp) if resp.status.is_ok() => {
+                let read_only = resp
+                    .payload
+                    .get("read_only")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true);
+                let offline_capable = resp
+                    .payload
+                    .get("offline_capable")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true);
+                let causation_asserted = resp
+                    .payload
+                    .get("causation_asserted")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let redacted = resp
+                    .payload
+                    .get("redacted")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let holders = resp
+                    .payload
+                    .get("open_holders_count")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                let direct_cnt = resp
+                    .payload
+                    .get("direct_evidence")
+                    .and_then(Value::as_list)
+                    .map_or(0, <[Value]>::len);
+                let prox_cnt = resp
+                    .payload
+                    .get("timing_proximity_events")
+                    .and_then(Value::as_list)
+                    .map_or(0, <[Value]>::len);
+                self.last_inspect = Some(TargetInspectSummary {
+                    target_kind: String::from(kind),
+                    target_id: String::from(id),
+                    read_only,
+                    offline_capable,
+                    causation_asserted,
+                    redacted,
+                    open_holders_count: holders,
+                    direct_evidence_count: direct_cnt,
+                    timing_proximity_count: prox_cnt,
+                });
+                let red_tag = if redacted { " [redacted]" } else { "" };
+                self.status_line = format!(
+                    "Inspect {kind}:{id} [read-only{red_tag}]: {direct_cnt} direct, {holders} holder(s), {prox_cnt} timing-only"
+                );
+                true
+            }
+            Ok(resp) => {
+                let err = resp
+                    .status
+                    .err()
+                    .map_or("err", rustic_sdk::rbus::RBusError::as_str);
+                self.status_line = format!("Inspect {kind}:{id} failed: {err}");
+                true
+            }
+            Err(err) => {
+                self.status_line = format!("Inspect {kind}:{id} error: {}", err.as_str());
+                true
+            }
+        }
+    }
+
+    /// Handles `Super+?` / `I` read-only target inspection shortcuts when the filter box is unfocused.
+    pub(super) fn handle_inspect_shortcut(
+        &mut self,
+        key: &str,
+        bus: &mut impl InspectorBus,
+    ) -> bool {
+        if !matches!(key, "Super+?" | "Super+/" | "I" | "i") {
+            return false;
+        }
+        let q = self.filter_query.trim();
+        let (kind, id) = if q.starts_with("/mnt/") {
+            ("volume", String::from(q))
+        } else if q.starts_with('/') {
+            ("path", String::from(q))
+        } else if let Ok(pid) = q.parse::<u64>()
+            && pid > 0
+        {
+            ("pid", format!("{pid}"))
+        } else if self.tab == InspectorTab::Services
+            && let Some(svc) = self.filtered_services().first()
+        {
+            ("service", (*svc).clone())
+        } else if let Some(subj) = self.filtered_subjects().first() {
+            ("pid", format!("{}", subj.pid))
+        } else if let Some(wid) = self.selected_window
+            && let Some(win) = self.windows.iter().find(|w| w.id == wid)
+        {
+            ("pid", format!("{}", win.owner_pid))
+        } else {
+            ("service", String::from("sys"))
+        };
+        self.inspect_target(kind, &id, bus)
     }
 }
 

@@ -1382,6 +1382,7 @@ impl<F: BrokerFs> BrokerEngine<F> {
                         self.index.remove(old_p);
                     }
                     if chg.file_kind == FileKind::File
+                        && !self.trust_center.suppress_optional_index()
                         && crate::index::is_indexable_path(&chg.path)
                         && let Ok(bytes) = self.fs.read_file(&chg.path)
                     {

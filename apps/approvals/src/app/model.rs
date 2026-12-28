@@ -23,6 +23,7 @@ pub(super) enum PermSubview {
     Grants,
     Policy,
     Firewall,
+    TrustCenter,
 }
 
 /// Agent session entry returned by `agent.session_list`.
