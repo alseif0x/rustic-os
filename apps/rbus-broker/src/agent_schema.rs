@@ -22,214 +22,217 @@ fn p(name: &str, kind: ParamType, required: bool, description: &str) -> ParamDes
 
 /// Registers the first-party `agent` service (`service:agent`) in `registry`.
 pub(crate) fn register_agent_schema(registry: &mut SchemaRegistry) {
+    let mut actions = vec![
+        ActionDesc {
+            name: String::from("session_open"),
+            description: String::from(
+                "Open an authenticated agent session with mandatory finite TTL and /etc/agents/policy concrete grants",
+            ),
+            required_action: ActionMask::CREATE,
+            params: vec![
+                p(
+                    "name",
+                    ParamType::Str,
+                    true,
+                    "Agent name matched against /etc/agents/policy",
+                ),
+                p(
+                    "kind",
+                    ParamType::Str,
+                    false,
+                    "Agent kind: external_mcp, internal_assistant, or custom",
+                ),
+                p(
+                    "subject_pid",
+                    ParamType::U64,
+                    false,
+                    "Bound Ring-3 PID (defaults to caller; admin-only for other PIDs)",
+                ),
+                p(
+                    "ttl_ms",
+                    ParamType::U64,
+                    false,
+                    "Finite session TTL in ms (1..=28800000, converted to 100 Hz ticks, capped by policy max_ttl_ms)",
+                ),
+                p(
+                    "expires_tick",
+                    ParamType::U64,
+                    false,
+                    "Explicit finite expiry tick (alternative to ttl_ms)",
+                ),
+                p(
+                    "client_name",
+                    ParamType::Str,
+                    false,
+                    "Optional paired client display name",
+                ),
+                p(
+                    "pairing_code",
+                    ParamType::Str,
+                    false,
+                    "Optional pairing code identifier",
+                ),
+                p(
+                    "scopes",
+                    ParamType::Str,
+                    false,
+                    "Optional subset of policy-permitted scopes (list or comma-separated)",
+                ),
+            ],
+        },
+        ActionDesc {
+            name: String::from("session_info"),
+            description: String::from(
+                "Inspect own active agent session (admin may pass session_id to inspect any session)",
+            ),
+            required_action: ActionMask::READ,
+            params: vec![p(
+                "session_id",
+                ParamType::U64,
+                false,
+                "Session ID to inspect (admin for other sessions)",
+            )],
+        },
+        ActionDesc {
+            name: String::from("session_list"),
+            description: String::from(
+                "List agent sessions (admin sees all; non-admin sees only own active session)",
+            ),
+            required_action: ActionMask::READ,
+            params: Vec::new(),
+        },
+        ActionDesc {
+            name: String::from("session_stop"),
+            description: String::from(
+                "Initiate staged stop: immediately revoke grants/approvals, suspend missions, and wait for active runs",
+            ),
+            required_action: ActionMask::WRITE,
+            params: vec![
+                p(
+                    "session_id",
+                    ParamType::U64,
+                    false,
+                    "Session ID to stop (defaults to caller's active session)",
+                ),
+                p(
+                    "pending_run_ids",
+                    ParamType::Str,
+                    false,
+                    "Admin only: active run IDs awaiting stop confirmation (list or CSV)",
+                ),
+                p(
+                    "reason",
+                    ParamType::Str,
+                    false,
+                    "Optional stop reason attached to suspended missions",
+                ),
+            ],
+        },
+        ActionDesc {
+            name: String::from("session_confirm_run_stopped"),
+            description: String::from(
+                "Admin: confirm termination of a pending run so a stopping session can reach stopped",
+            ),
+            required_action: ActionMask::ADMIN,
+            params: vec![
+                p("session_id", ParamType::U64, true, "Stopping session ID"),
+                p("run_id", ParamType::U64, true, "Confirmed stopped run ID"),
+            ],
+        },
+        ActionDesc {
+            name: String::from("policy_show"),
+            description: String::from(
+                "Admin: inspect /etc/agents/policy status, parsed concrete rules, and pretty-formatted text",
+            ),
+            required_action: ActionMask::ADMIN,
+            params: Vec::new(),
+        },
+        ActionDesc {
+            name: String::from("policy_reload"),
+            description: String::from(
+                "Admin: reload and validate /etc/agents/policy (fail-closed on any syntax or tier error)",
+            ),
+            required_action: ActionMask::ADMIN,
+            params: Vec::new(),
+        },
+        ActionDesc {
+            name: String::from("grants"),
+            description: String::from(
+                "Inspect the caller's own live capability grants, broker tick, and compositor availability",
+            ),
+            required_action: ActionMask::READ,
+            params: Vec::new(),
+        },
+        ActionDesc {
+            name: String::from("pair_request"),
+            description: String::from(
+                "Request hardware-confirmed external agent pairing via the compositor Trusted System Prompt",
+            ),
+            required_action: ActionMask::CREATE,
+            params: vec![
+                p(
+                    "scope",
+                    ParamType::Str,
+                    true,
+                    "Requested workspace folder scope",
+                ),
+                p(
+                    "client_name",
+                    ParamType::Str,
+                    false,
+                    "External client identity shown in the Trusted System Prompt",
+                ),
+                p(
+                    "pairing_code",
+                    ParamType::Str,
+                    false,
+                    "Optional 6-char pairing verification code",
+                ),
+                p(
+                    "ttl_ms",
+                    ParamType::U64,
+                    false,
+                    "Optional finite session lifetime in ms (capped at 8h)",
+                ),
+            ],
+        },
+        ActionDesc {
+            name: String::from("pair_poll"),
+            description: String::from(
+                "Non-blocking poll of the caller's active external agent pairing Trusted System Prompt",
+            ),
+            required_action: ActionMask::READ,
+            params: vec![p(
+                "prompt_id",
+                ParamType::U64,
+                false,
+                "Pending Trusted System Prompt ID",
+            )],
+        },
+        ActionDesc {
+            name: String::from("pair_cancel"),
+            description: String::from(
+                "Cancel and dismiss the caller's active external agent pairing Trusted System Prompt",
+            ),
+            required_action: ActionMask::WRITE,
+            params: vec![p(
+                "prompt_id",
+                ParamType::U64,
+                false,
+                "Pending Trusted System Prompt ID",
+            )],
+        },
+        crate::trust_center_ops::agent_stop_all_action_desc(),
+    ];
+    actions.extend(crate::contract_schema::contract_and_receipt_action_descs());
+    actions.extend(crate::autonomy_ops::autonomy_preset_action_descs());
     registry.register(ServiceDesc {
         name: String::from("agent"),
         version: String::from("0.1.0"),
         description: String::from(
-            "Agent session identity, mandatory finite TTLs, fail-closed /etc/agents/policy, and staged stop control",
+            "Agent session identity, mandatory finite TTLs, fail-closed /etc/agents/policy, staged stop, pre-mission contracts, and proof receipts",
         ),
-        actions: vec![
-            ActionDesc {
-                name: String::from("session_open"),
-                description: String::from(
-                    "Open an authenticated agent session with mandatory finite TTL and /etc/agents/policy concrete grants",
-                ),
-                required_action: ActionMask::CREATE,
-                params: vec![
-                    p(
-                        "name",
-                        ParamType::Str,
-                        true,
-                        "Agent name matched against /etc/agents/policy",
-                    ),
-                    p(
-                        "kind",
-                        ParamType::Str,
-                        false,
-                        "Agent kind: external_mcp, internal_assistant, or custom",
-                    ),
-                    p(
-                        "subject_pid",
-                        ParamType::U64,
-                        false,
-                        "Bound Ring-3 PID (defaults to caller; admin-only for other PIDs)",
-                    ),
-                    p(
-                        "ttl_ms",
-                        ParamType::U64,
-                        false,
-                        "Finite session TTL in ms (1..=28800000, converted to 100 Hz ticks, capped by policy max_ttl_ms)",
-                    ),
-                    p(
-                        "expires_tick",
-                        ParamType::U64,
-                        false,
-                        "Explicit finite expiry tick (alternative to ttl_ms)",
-                    ),
-                    p(
-                        "client_name",
-                        ParamType::Str,
-                        false,
-                        "Optional paired client display name",
-                    ),
-                    p(
-                        "pairing_code",
-                        ParamType::Str,
-                        false,
-                        "Optional pairing code identifier",
-                    ),
-                    p(
-                        "scopes",
-                        ParamType::Str,
-                        false,
-                        "Optional subset of policy-permitted scopes (list or comma-separated)",
-                    ),
-                ],
-            },
-            ActionDesc {
-                name: String::from("session_info"),
-                description: String::from(
-                    "Inspect own active agent session (admin may pass session_id to inspect any session)",
-                ),
-                required_action: ActionMask::READ,
-                params: vec![p(
-                    "session_id",
-                    ParamType::U64,
-                    false,
-                    "Session ID to inspect (admin for other sessions)",
-                )],
-            },
-            ActionDesc {
-                name: String::from("session_list"),
-                description: String::from(
-                    "List agent sessions (admin sees all; non-admin sees only own active session)",
-                ),
-                required_action: ActionMask::READ,
-                params: Vec::new(),
-            },
-            ActionDesc {
-                name: String::from("session_stop"),
-                description: String::from(
-                    "Initiate staged stop: immediately revoke grants/approvals, suspend missions, and wait for active runs",
-                ),
-                required_action: ActionMask::WRITE,
-                params: vec![
-                    p(
-                        "session_id",
-                        ParamType::U64,
-                        false,
-                        "Session ID to stop (defaults to caller's active session)",
-                    ),
-                    p(
-                        "pending_run_ids",
-                        ParamType::Str,
-                        false,
-                        "Admin only: active run IDs awaiting stop confirmation (list or CSV)",
-                    ),
-                    p(
-                        "reason",
-                        ParamType::Str,
-                        false,
-                        "Optional stop reason attached to suspended missions",
-                    ),
-                ],
-            },
-            ActionDesc {
-                name: String::from("session_confirm_run_stopped"),
-                description: String::from(
-                    "Admin: confirm termination of a pending run so a stopping session can reach stopped",
-                ),
-                required_action: ActionMask::ADMIN,
-                params: vec![
-                    p("session_id", ParamType::U64, true, "Stopping session ID"),
-                    p("run_id", ParamType::U64, true, "Confirmed stopped run ID"),
-                ],
-            },
-            ActionDesc {
-                name: String::from("policy_show"),
-                description: String::from(
-                    "Admin: inspect /etc/agents/policy status, parsed concrete rules, and pretty-formatted text",
-                ),
-                required_action: ActionMask::ADMIN,
-                params: Vec::new(),
-            },
-            ActionDesc {
-                name: String::from("policy_reload"),
-                description: String::from(
-                    "Admin: reload and validate /etc/agents/policy (fail-closed on any syntax or tier error)",
-                ),
-                required_action: ActionMask::ADMIN,
-                params: Vec::new(),
-            },
-            ActionDesc {
-                name: String::from("grants"),
-                description: String::from(
-                    "Inspect the caller's own live capability grants, broker tick, and compositor availability",
-                ),
-                required_action: ActionMask::READ,
-                params: Vec::new(),
-            },
-            ActionDesc {
-                name: String::from("pair_request"),
-                description: String::from(
-                    "Request hardware-confirmed external agent pairing via the compositor Trusted System Prompt",
-                ),
-                required_action: ActionMask::CREATE,
-                params: vec![
-                    p(
-                        "scope",
-                        ParamType::Str,
-                        true,
-                        "Requested workspace folder scope",
-                    ),
-                    p(
-                        "client_name",
-                        ParamType::Str,
-                        false,
-                        "External client identity shown in the Trusted System Prompt",
-                    ),
-                    p(
-                        "pairing_code",
-                        ParamType::Str,
-                        false,
-                        "Optional 6-char pairing verification code",
-                    ),
-                    p(
-                        "ttl_ms",
-                        ParamType::U64,
-                        false,
-                        "Optional finite session lifetime in ms (capped at 8h)",
-                    ),
-                ],
-            },
-            ActionDesc {
-                name: String::from("pair_poll"),
-                description: String::from(
-                    "Non-blocking poll of the caller's active external agent pairing Trusted System Prompt",
-                ),
-                required_action: ActionMask::READ,
-                params: vec![p(
-                    "prompt_id",
-                    ParamType::U64,
-                    false,
-                    "Pending Trusted System Prompt ID",
-                )],
-            },
-            ActionDesc {
-                name: String::from("pair_cancel"),
-                description: String::from(
-                    "Cancel and dismiss the caller's active external agent pairing Trusted System Prompt",
-                ),
-                required_action: ActionMask::WRITE,
-                params: vec![p(
-                    "prompt_id",
-                    ParamType::U64,
-                    false,
-                    "Pending Trusted System Prompt ID",
-                )],
-            },
-            crate::trust_center_ops::agent_stop_all_action_desc(),
-        ],
+        actions,
     });
 }
 

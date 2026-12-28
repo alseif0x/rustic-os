@@ -45,6 +45,7 @@ impl<F: BrokerFs> BrokerEngine<F> {
             self.context_log.invalidate_for_rollback();
         }
         self.trust_center.on_session_lock();
+        self.contracts.reset_on_lock();
     }
 
     pub(crate) fn is_agent_subject(&self, subject: SubjectId) -> bool {
@@ -225,6 +226,7 @@ impl<F: BrokerFs> BrokerEngine<F> {
 
         self.trust_center.stop_all_count = self.trust_center.stop_all_count.saturating_add(1);
         self.trust_center.last_stop_all_tick = Some(tick);
+        let _ = self.contracts.cancel_all_active(reason, tick);
         let tok = sanitize_policy_token(reason);
         let detail = format!(
             "priority=high reason={tok} stopped={} revoked={} approvals={} runs={} effects={}",

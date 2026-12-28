@@ -360,6 +360,7 @@ pub struct BrokerEngine<F: BrokerFs> {
     pub(crate) shell_telemetry: crate::ui_client::UiShellTelemetry,
     pub(crate) context_log: rustic_agent::ContextDeltaLog,
     pub(crate) trust_center: crate::trust_center_ops::TrustCenterState,
+    pub(crate) contracts: crate::contract_schema::ContractRuntimeState,
 }
 
 impl<F: BrokerFs> BrokerEngine<F> {
@@ -436,6 +437,7 @@ impl<F: BrokerFs> BrokerEngine<F> {
                 crate::context_ops::derive_context_boot_salt(BOOT_GEN, resume_audit_seq),
             ),
             trust_center: crate::trust_center_ops::TrustCenterState::new(),
+            contracts: crate::contract_schema::ContractRuntimeState::new(),
         }
     }
 
