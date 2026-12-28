@@ -12,6 +12,7 @@ extern crate alloc;
 pub mod acpi_tables;
 pub mod apic;
 pub mod app_ctrl;
+pub mod app_ctrl_mobile;
 pub mod blk_ipc;
 pub mod bt_hci;
 pub mod dataplane;

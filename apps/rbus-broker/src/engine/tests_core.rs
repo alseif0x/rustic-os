@@ -284,6 +284,8 @@ fn default_schema_exposes_all_first_party_services_and_actions() {
             "wine_reset_prefix",
             "mac_prefixes",
             "mac_reset_prefix",
+            "android_profiles",
+            "android_reset_prefix",
         ]
     );
 }

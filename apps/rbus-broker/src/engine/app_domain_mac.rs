@@ -53,6 +53,7 @@ pub(super) fn normalize_tsv_domain(raw: &str) -> &'static str {
     match raw.trim() {
         "windows" => "windows",
         "macos" => "macos",
+        "android" => "android",
         _ => "linux",
     }
 }

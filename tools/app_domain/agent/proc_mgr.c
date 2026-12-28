@@ -202,6 +202,13 @@ void proc_mgr_set_mac(proc_mgr_t *pm, mac_mgr_t *mm) {
     pm->mac = mm;
 }
 
+void proc_mgr_set_android(proc_mgr_t *pm, android_mgr_t *am) {
+    if (!pm) {
+        return;
+    }
+    pm->android = am;
+}
+
 int proc_mgr_parse_launch_req(const char *payload, size_t len, app_launch_req_t *out) {
     if (!out) {
         return -1;
@@ -266,6 +273,8 @@ int proc_mgr_parse_launch_req(const char *payload, size_t len, app_launch_req_t 
             copy_cstr(out->domain, sizeof(out->domain), vbuf);
         } else if (klen == 6u && memcmp(line, "prefix", 6u) == 0) {
             copy_cstr(out->prefix, sizeof(out->prefix), vbuf);
+        } else if (klen == 7u && memcmp(line, "profile", 7u) == 0 && out->prefix[0] == '\0') {
+            copy_cstr(out->prefix, sizeof(out->prefix), vbuf);
         }
     }
 
@@ -308,7 +317,8 @@ int proc_mgr_spawn(proc_mgr_t *pm,
 
     const bool is_windows = (strcmp(req->domain, "windows") == 0);
     const bool is_macos = (strcmp(req->domain, "macos") == 0);
-    if (!is_windows && !is_macos && strcmp(req->domain, "linux") != 0) {
+    bool is_android = (strcmp(req->domain, "android") == 0);
+    if (!is_windows && !is_macos && !is_android && strcmp(req->domain, "linux") != 0) {
         copy_cstr(err_buf, err_cap, "invalid_domain");
         return -1;
     }
@@ -323,25 +333,46 @@ int proc_mgr_spawn(proc_mgr_t *pm,
         copy_cstr(err_buf, err_cap, "invalid_url");
         return -1;
     }
-    if (!is_windows && !is_macos && !is_valid_prefix(req->prefix)) {
-        copy_cstr(err_buf, err_cap, "invalid_prefix");
-        return -1;
-    }
 
     const char *exec_cmd = req->exec;
     if (exec_cmd[0] == '\0' && cat) {
         const desktop_app_t *found = desktop_catalog_find(cat, app_id);
         if (found) {
             exec_cmd = found->exec;
+            if (!is_windows && !is_macos && strcmp(found->domain, "android") == 0) {
+                is_android = true;
+            }
         }
+    }
+    if (!is_windows && !is_macos && !is_android) {
+        if ((exec_cmd[0] != '\0' && android_is_package_path(exec_cmd)) ||
+            (exec_cmd[0] == '\0' && req->args[0] != '\0' && android_is_package_path(req->args)) ||
+            (exec_cmd[0] == '\0' && req->url[0] != '\0' && android_is_package_path(req->url))) {
+            is_android = true;
+        }
+    }
+    if (is_android && exec_cmd[0] == '\0') {
+        if (req->args[0] != '\0') {
+            exec_cmd = req->args;
+        } else if (req->url[0] != '\0' && android_is_package_path(req->url)) {
+            exec_cmd = req->url;
+        } else if (req->app_id[0] != '\0') {
+            exec_cmd = req->app_id;
+        }
+    }
+
+    if (!is_windows && !is_macos && !is_android && !is_valid_prefix(req->prefix)) {
+        copy_cstr(err_buf, err_cap, "invalid_prefix");
+        return -1;
     }
     if (!exec_cmd || exec_cmd[0] == '\0') {
         copy_cstr(err_buf, err_cap, "missing_exec");
         return -1;
     }
-    if (((is_windows || is_macos) ? has_shell_metachar_win_path(exec_cmd)
-                                  : has_shell_metachar_or_ctrl(exec_cmd)) ||
-        has_shell_metachar_or_ctrl(req->args)) {
+    if (((is_windows || is_macos || is_android) ? has_shell_metachar_win_path(exec_cmd)
+                                                : has_shell_metachar_or_ctrl(exec_cmd)) ||
+        ((is_android && exec_cmd == req->args) ? has_shell_metachar_win_path(req->args)
+                                               : has_shell_metachar_or_ctrl(req->args))) {
         copy_cstr(err_buf, err_cap, "forbidden_shell_chars");
         return -1;
     }
@@ -354,6 +385,8 @@ int proc_mgr_spawn(proc_mgr_t *pm,
     memset(&win_plan, 0, sizeof(win_plan));
     mac_launch_plan_t mac_plan;
     memset(&mac_plan, 0, sizeof(mac_plan));
+    android_launch_plan_t android_plan;
+    memset(&android_plan, 0, sizeof(android_plan));
 
     if (is_windows) {
         if (!pm->wine) {
@@ -394,6 +427,27 @@ int proc_mgr_spawn(proc_mgr_t *pm,
                                err_cap) != 0 || argc == 0u) {
             if (err_buf && err_cap > 0u && err_buf[0] == '\0') {
                 copy_cstr(err_buf, err_cap, "mac_launch_prepare_failed");
+            }
+            return -1;
+        }
+    } else if (is_android) {
+        if (!pm->android) {
+            copy_cstr(err_buf, err_cap, "android_mgr_not_configured");
+            return -1;
+        }
+        if (android_prepare_launch(pm->android,
+                                   req,
+                                   exec_cmd,
+                                   &android_plan,
+                                   storage,
+                                   sizeof(storage),
+                                   argv,
+                                   APP_MAX_LAUNCH_ARGV,
+                                   &argc,
+                                   err_buf,
+                                   err_cap) != 0 || argc == 0u) {
+            if (err_buf && err_cap > 0u && err_buf[0] == '\0') {
+                copy_cstr(err_buf, err_cap, "android_launch_prepare_failed");
             }
             return -1;
         }
@@ -455,6 +509,15 @@ int proc_mgr_spawn(proc_mgr_t *pm,
             (void)setenv("DPREFIX", mac_plan.prefix_path, 1);
             (void)setenv("GDK_BACKEND", "wayland", 1);
             (void)setenv("RUSTIC_MAC_DOMAIN", "1", 1);
+        } else if (is_android) {
+            (void)setenv("ANDROID_DATA", android_plan.profile_path, 1);
+            (void)setenv("RUSTIC_ANDROID_PROFILE", android_plan.profile_name, 1);
+            if (android_plan.kind == ANDROID_LAUNCH_APK ||
+                android_plan.kind == ANDROID_LAUNCH_XAPK) {
+                (void)setenv("RUSTIC_ANDROID_APK", android_plan.target_path, 1);
+            } else {
+                (void)unsetenv("RUSTIC_ANDROID_APK");
+            }
         } else {
             (void)setenv("MOZ_ENABLE_WAYLAND", "1", 1);
             (void)setenv("GDK_BACKEND", "wayland", 1);

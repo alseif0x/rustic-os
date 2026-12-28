@@ -14,6 +14,7 @@
 
 use alloc::{format, string::String, vec::Vec};
 
+pub use crate::app_ctrl_mobile::*;
 pub use crate::dd_ctrl::crc32;
 
 pub const APP_CTRL_MAGIC: [u8; 4] = *b"RAPP";
@@ -89,6 +90,11 @@ pub struct ReadyInfo {
     pub mac_runtime: String,
     pub mac_gui: bool,
     pub mac_prefixes: u32,
+    pub android: bool,
+    pub android_runtime: String,
+    pub android_abi: String,
+    pub android_binder: bool,
+    pub android_profiles: u32,
 }
 
 impl ReadyInfo {
@@ -121,6 +127,7 @@ impl ReadyInfo {
                 self.mac_prefixes
             ));
         }
+        crate::app_ctrl_mobile::append_ready_android_fields(self, &mut out);
         out
     }
 }
@@ -371,6 +378,10 @@ pub enum AppCtrlMsg {
     MacPrefixListResp(Vec<MacPrefixEntry>),
     MacPrefixResetReq(String),
     MacPrefixResetResp(MacPrefixResetResult),
+    AndroidProfileListReq,
+    AndroidProfileListResp(Vec<AndroidProfileEntry>),
+    AndroidProfileResetReq(String),
+    AndroidProfileResetResp(AndroidProfileResetResult),
     Ping,
     Pong,
     ShutdownReq,
@@ -383,7 +394,7 @@ pub struct AppCtrlFrame {
     pub msg: AppCtrlMsg,
 }
 
-fn parse_kv(payload: &str, mut f: impl FnMut(&str, &str)) {
+pub(crate) fn parse_kv(payload: &str, mut f: impl FnMut(&str, &str)) {
     for line in payload.lines() {
         if let Some((k, v)) = line.trim_end_matches('\r').split_once('=') {
             f(k.trim(), v.trim());
@@ -410,7 +421,7 @@ pub fn parse_ready_info(payload: &str) -> ReadyInfo {
         "mac_runtime" => info.mac_runtime = String::from(v),
         "mac_gui" => info.mac_gui = on(v),
         "mac_prefixes" => info.mac_prefixes = v.parse().unwrap_or(0),
-        _ => {}
+        _ => crate::app_ctrl_mobile::apply_ready_android_kv(&mut info, k, v),
     });
     info
 }
@@ -847,6 +858,16 @@ pub fn encode_frame(seq: u32, msg: &AppCtrlMsg) -> Vec<u8> {
         M::MacPrefixListResp(list) => (APP_OP_MAC_PREFIX_LIST_RESP, encode_mac_prefix_list(list)),
         M::MacPrefixResetReq(prefix) => (APP_OP_MAC_PREFIX_RESET_REQ, format!("prefix={prefix}\n")),
         M::MacPrefixResetResp(res) => (APP_OP_MAC_PREFIX_RESET_RESP, res.to_payload()),
+        M::AndroidProfileListReq => (APP_OP_ANDROID_PROFILE_LIST_REQ, String::new()),
+        M::AndroidProfileListResp(list) => (
+            APP_OP_ANDROID_PROFILE_LIST_RESP,
+            encode_android_profile_list(list),
+        ),
+        M::AndroidProfileResetReq(profile) => (
+            APP_OP_ANDROID_PROFILE_RESET_REQ,
+            format!("profile={profile}\n"),
+        ),
+        M::AndroidProfileResetResp(res) => (APP_OP_ANDROID_PROFILE_RESET_RESP, res.to_payload()),
         M::Ping => (APP_OP_PING, String::new()),
         M::Pong => (APP_OP_PONG, String::new()),
         M::ShutdownReq => (APP_OP_SHUTDOWN_REQ, String::new()),
@@ -901,7 +922,7 @@ fn decode_msg(opcode: u16, p: &[u8]) -> Result<AppCtrlMsg, AppCtrlError> {
         APP_OP_PING => empty(M::Ping),
         APP_OP_PONG => empty(M::Pong),
         APP_OP_SHUTDOWN_REQ => empty(M::ShutdownReq),
-        other => Err(AppCtrlError::UnknownOpcode(other)),
+        other => crate::app_ctrl_mobile::decode_android_msg(other, p),
     }
 }
 
