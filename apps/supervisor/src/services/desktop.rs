@@ -436,6 +436,7 @@ pub(super) fn poll_sys_control(
         return None;
     };
     poll_and_spawn_js_workers(me, vfs, rbus, jobs, pending_rbus, Some(desktop_session));
+    app_domain::poll_pending(me, vfs, rbus, jobs, pending_rbus, desktop_session);
     if resp.status.is_err() {
         return None;
     }
@@ -479,9 +480,11 @@ pub(super) fn poll_sys_control(
                     deferred_notify.as_deref(),
                 );
             }
+            app_domain::autostart_linux(me, vfs, rbus, jobs, pending_rbus, desktop_session);
             update_taskbar_status(rbus, desktop_session, true);
         } else if sess_ev == "logout" {
             terminate_user_desktop_jobs(jobs, rbus, None);
+            desktop_session.app_domain_autostarted = false;
             desktop_session.login_gui_pid = None;
             desktop_session.login_gate_active = true;
             launch_login_gui_app(me, vfs, rbus, jobs, pending_rbus, desktop_session, "login");
@@ -886,6 +889,7 @@ pub(super) fn run_autostart(
             }
         }
     } else if !require_login {
+        app_domain::autostart_linux(me, vfs, rbus, jobs, pending_rbus, desktop_session);
         update_taskbar_status(rbus, desktop_session, true);
         return;
     }
@@ -909,6 +913,7 @@ pub(super) fn run_autostart(
         launch_login_gui_app(me, vfs, rbus, jobs, pending_rbus, desktop_session, "login");
     } else {
         launch_autostart_entries(me, vfs, rbus, jobs, pending_rbus, &apps, notify.as_deref());
+        app_domain::autostart_linux(me, vfs, rbus, jobs, pending_rbus, desktop_session);
     }
     update_taskbar_status(rbus, desktop_session, true);
 }

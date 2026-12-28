@@ -48,7 +48,7 @@ const fn app(id: &'static str, label: &'static str, icon: IconId) -> DockPinnedA
 /// The 8 pinned Aurora Forge v5 Dock applications.
 pub const DOCK_PINNED_APPS: [DockPinnedApp; 8] = [
     app("terminal", "Terminal", IconId::Terminal),
-    app("browser", "Browser", IconId::Browser),
+    app("browser", "Firefox", IconId::Browser),
     app("files", "Files", IconId::Files),
     app("notes", "Editor", IconId::Editor),
     app("store", "Store", IconId::Store),
@@ -797,4 +797,25 @@ pub fn render_full_taskbar(desktop: &mut Desktop) {
     draw_app_tiles(desktop, &layout.tiles, layout.bar, true, &pal, s);
     draw_tray_icons(desktop, layout.tray, &pal, s);
     draw_clock_pill(desktop, layout.clock, true, &pal, s);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dock_uses_firefox_label_with_browser_id_and_icon_matching() {
+        let entry = DOCK_PINNED_APPS
+            .iter()
+            .find(|a| a.id == "browser")
+            .expect("browser dock entry");
+        assert_eq!(entry.label, "Firefox");
+        assert_eq!(entry.icon, IconId::Browser);
+        assert_eq!(
+            WindowChrome::app_icon_for_title("Mozilla Firefox"),
+            IconId::Browser
+        );
+        assert_eq!(WindowChrome::app_icon_for_title("Firefox"), IconId::Browser);
+        assert_eq!(pinned_index_for_window("Mozilla Firefox"), Some(1));
+    }
 }

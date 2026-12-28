@@ -158,7 +158,7 @@ pub const LAUNCHER_BUTTONS: [LauncherButton; 8] = [
     },
     LauncherButton {
         id: "browser",
-        label: "Browser",
+        label: "Firefox",
         x: 88,
         w: 74,
     },
@@ -545,7 +545,7 @@ impl WindowChrome {
     pub fn app_icon_for_title(title: &str) -> IconId {
         const TABLE: &[(&[&str], IconId)] = &[
             (&["terminal", "shell", "console"], IconId::Terminal),
-            (&["browser", "web"], IconId::Browser),
+            (&["firefox", "mozilla", "browser", "web"], IconId::Browser),
             (&["files", "file manager"], IconId::Files),
             (&["store", "package"], IconId::Store),
             (&["settings", "preferences"], IconId::Settings),

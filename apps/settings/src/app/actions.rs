@@ -8,11 +8,12 @@ use rustic_sdk::{
 };
 
 use super::{
-    NODE_BTN_HW_FB_AUDIO, NODE_BTN_HW_FB_INPUT, NODE_BTN_HW_FB_NET, NODE_BTN_HW_FB_STORAGE,
+    NODE_BTN_BROWSER_AUTO, NODE_BTN_BROWSER_FIREFOX, NODE_BTN_BROWSER_LITE, NODE_BTN_HW_FB_AUDIO,
+    NODE_BTN_HW_FB_INPUT, NODE_BTN_HW_FB_NET, NODE_BTN_HW_FB_STORAGE,
     NODE_BTN_HW_MODE_CONSOLIDATED, NODE_BTN_HW_MODE_STRICT, NODE_BTN_HW_PCI_NEXT,
     NODE_BTN_HW_PCI_PREV, NODE_BTN_HW_REFRESH, NODE_BTN_HW_RESTART, SettingsBus, SettingsState,
-    apply_bt_scan_payload, apply_bt_status_payload, apply_hardware_payload, rbus_req, refresh_bt,
-    refresh_hardware, refresh_network, refresh_ssh, refresh_users, refresh_wifi,
+    SettingsTab, apply_bt_scan_payload, apply_bt_status_payload, apply_hardware_payload, rbus_req,
+    refresh_bt, refresh_hardware, refresh_network, refresh_ssh, refresh_users, refresh_wifi,
 };
 
 pub(super) fn set_keymap(bus: &mut impl SettingsBus, state: &mut SettingsState, layout: &str) {
@@ -1164,11 +1165,108 @@ pub(super) fn hw_restart_vm(bus: &mut impl SettingsBus, state: &mut SettingsStat
     }
 }
 
+pub(super) fn refresh_apps_status(bus: &mut impl SettingsBus, state: &mut SettingsState) {
+    if let Ok(resp) = bus.call(&rbus_req("apps", "status", "service:apps", Vec::new()))
+        && resp.status.is_ok()
+    {
+        if let Some(db) = resp.payload.get("default_browser").and_then(Value::as_str)
+            && !db.is_empty()
+        {
+            state.default_browser = String::from(db);
+        }
+        if let Some(eb) = resp
+            .payload
+            .get("effective_browser")
+            .and_then(Value::as_str)
+            && !eb.is_empty()
+        {
+            state.effective_browser = String::from(eb);
+        }
+        if let Some(ff) = resp
+            .payload
+            .get("firefox_available")
+            .and_then(Value::as_bool)
+        {
+            state.firefox_available = ff;
+        }
+    }
+}
+
+pub(super) fn set_default_browser(
+    bus: &mut impl SettingsBus,
+    state: &mut SettingsState,
+    mode: &str,
+) {
+    match bus.call(&rbus_req(
+        "apps",
+        "set_config",
+        "service:apps",
+        vec![(
+            String::from("default_browser"),
+            Value::Str(String::from(mode)),
+        )],
+    )) {
+        Ok(resp) if resp.status.is_ok() => {
+            let saved = String::from(
+                resp.payload
+                    .get("default_browser")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(mode),
+            );
+            state.default_browser = saved.clone();
+            refresh_apps_status(bus, state);
+            state.default_browser = saved.clone();
+            if saved == "browser-tab" {
+                state.effective_browser = String::from("browser-tab");
+            }
+            let label = match saved.as_str() {
+                "firefox" => "Firefox",
+                "browser-tab" => "Lite",
+                _ => "Auto (Firefox)",
+            };
+            state.status_line = format!("Default browser set to {label}");
+        }
+        Ok(resp) => {
+            let detail = resp
+                .payload
+                .get("error")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| resp.status.err().map_or("denied", |e| e.as_str()));
+            state.status_line = format!("Default browser rejected: {detail}");
+        }
+        Err(_) => {
+            state.status_line = String::from("Default browser IPC error");
+        }
+    }
+}
+
+pub(super) fn handle_browser_click(
+    node_id: u64,
+    bus: &mut impl SettingsBus,
+    state: &mut SettingsState,
+) -> bool {
+    if state.active_tab != SettingsTab::General {
+        return false;
+    }
+    match node_id {
+        NODE_BTN_BROWSER_AUTO => set_default_browser(bus, state, "auto"),
+        NODE_BTN_BROWSER_FIREFOX => set_default_browser(bus, state, "firefox"),
+        NODE_BTN_BROWSER_LITE => set_default_browser(bus, state, "browser-tab"),
+        _ => return false,
+    }
+    true
+}
+
 pub(super) fn handle_hardware_click(
     node_id: u64,
     bus: &mut impl SettingsBus,
     state: &mut SettingsState,
 ) -> bool {
+    if state.active_tab != SettingsTab::Hardware {
+        return false;
+    }
     match node_id {
         NODE_BTN_HW_MODE_CONSOLIDATED => set_hw_mode(bus, state, "consolidated"),
         NODE_BTN_HW_MODE_STRICT => set_hw_mode(bus, state, "strict"),

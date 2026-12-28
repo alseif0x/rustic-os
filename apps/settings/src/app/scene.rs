@@ -17,6 +17,10 @@ use super::scene_tabs::{build_network_scene, build_users_scene};
 use super::scene_wifi::build_wifi_scene;
 use super::*;
 
+pub const NODE_BTN_BROWSER_AUTO: u64 = 140;
+pub const NODE_BTN_BROWSER_FIREFOX: u64 = 141;
+pub const NODE_BTN_BROWSER_LITE: u64 = 142;
+
 pub(super) struct SettingsLayout {
     pub(super) cw: u64,
     pub(super) ch: u64,
@@ -332,8 +336,8 @@ fn build_general_scene(state: &SettingsState, w: u64, h: u64) -> (Vec<Value>, Ve
     let inner_x = x + 12;
     let inner_w = cw.saturating_sub(24);
 
-    // Card 1: Keyboard + Theme (y = 34..100).
-    sb.card(&pal, x, 34, cw, 66, 10);
+    // Card 1: Keyboard + Theme (y = 32..90).
+    sb.card(&pal, x, 32, cw, 58, 10);
     let keymap_text = format!(
         "Keyboard: {}   |   Theme: {}",
         state.keymap.to_ascii_uppercase(),
@@ -341,7 +345,7 @@ fn build_general_scene(state: &SettingsState, w: u64, h: u64) -> (Vec<Value>, Ve
     );
     sb.text_px(
         inner_x,
-        40,
+        37,
         12,
         WEIGHT_BOLD,
         FAMILY_SANS,
@@ -355,7 +359,7 @@ fn build_general_scene(state: &SettingsState, w: u64, h: u64) -> (Vec<Value>, Ve
         &keymap_text,
         "",
         false,
-        (inner_x, 40, inner_w, 18),
+        (inner_x, 37, inner_w, 16),
         &[],
     );
     let k_bw = (inner_w.saturating_sub(24)) / 4;
@@ -365,9 +369,9 @@ fn build_general_scene(state: &SettingsState, w: u64, h: u64) -> (Vec<Value>, Ve
         "US Layout",
         choice_style(state.keymap == "us"),
         inner_x,
-        64,
+        59,
         k_bw,
-        26,
+        24,
         &pal,
     );
     sb.button(
@@ -376,9 +380,9 @@ fn build_general_scene(state: &SettingsState, w: u64, h: u64) -> (Vec<Value>, Ve
         "ES ISO-ES",
         choice_style(state.keymap == "es"),
         inner_x + k_bw + 8,
-        64,
+        59,
         k_bw,
-        26,
+        24,
         &pal,
     );
     sb.button(
@@ -387,9 +391,9 @@ fn build_general_scene(state: &SettingsState, w: u64, h: u64) -> (Vec<Value>, Ve
         "Dark",
         choice_style(state.theme == "dark"),
         inner_x + 2 * (k_bw + 8),
-        64,
+        59,
         k_bw,
-        26,
+        24,
         &pal,
     );
     sb.button(
@@ -398,18 +402,18 @@ fn build_general_scene(state: &SettingsState, w: u64, h: u64) -> (Vec<Value>, Ve
         "Light",
         choice_style(state.theme == "light"),
         inner_x + 3 * (k_bw + 8),
-        64,
+        59,
         k_bw,
-        26,
+        24,
         &pal,
     );
 
-    // Card 2: Timezone (y = 108..172).
-    sb.card(&pal, x, 108, cw, 64, 10);
+    // Card 2: Timezone (y = 95..153).
+    sb.card(&pal, x, 95, cw, 58, 10);
     let tz_text = format!("Timezone (RTC Clock): {}", state.timezone);
     sb.text_px(
         inner_x,
-        114,
+        100,
         12,
         WEIGHT_BOLD,
         FAMILY_SANS,
@@ -423,9 +427,9 @@ fn build_general_scene(state: &SettingsState, w: u64, h: u64) -> (Vec<Value>, Ve
         "UTC",
         choice_style(state.timezone == "UTC"),
         inner_x,
-        138,
+        122,
         tz_bw,
-        26,
+        24,
         &pal,
     );
     sb.button(
@@ -434,9 +438,9 @@ fn build_general_scene(state: &SettingsState, w: u64, h: u64) -> (Vec<Value>, Ve
         "Madrid",
         choice_style(state.timezone == "Europe/Madrid"),
         inner_x + tz_bw + 8,
-        138,
+        122,
         tz_bw,
-        26,
+        24,
         &pal,
     );
     sb.button(
@@ -445,9 +449,9 @@ fn build_general_scene(state: &SettingsState, w: u64, h: u64) -> (Vec<Value>, Ve
         "New York",
         choice_style(state.timezone == "America/New_York"),
         inner_x + 2 * (tz_bw + 8),
-        138,
+        122,
         tz_bw,
-        26,
+        24,
         &pal,
     );
     sb.button(
@@ -456,14 +460,14 @@ fn build_general_scene(state: &SettingsState, w: u64, h: u64) -> (Vec<Value>, Ve
         "Tokyo",
         choice_style(state.timezone == "Asia/Tokyo"),
         inner_x + 3 * (tz_bw + 8),
-        138,
+        122,
         tz_bw,
-        26,
+        24,
         &pal,
     );
 
-    // Card 3: Audio Mixer (y = 180..244).
-    sb.card(&pal, x, 180, cw, 64, 10);
+    // Card 3: Audio Mixer (y = 158..216).
+    sb.card(&pal, x, 158, cw, 58, 10);
     let audio_text = if state.audio_available {
         format!(
             "Audio Mixer: Volume {}% | Tones played: {}",
@@ -474,7 +478,7 @@ fn build_general_scene(state: &SettingsState, w: u64, h: u64) -> (Vec<Value>, Ve
     };
     sb.text_px(
         inner_x,
-        186,
+        163,
         12,
         WEIGHT_BOLD,
         FAMILY_SANS,
@@ -488,7 +492,7 @@ fn build_general_scene(state: &SettingsState, w: u64, h: u64) -> (Vec<Value>, Ve
         &audio_text,
         "",
         false,
-        (inner_x, 186, inner_w, 18),
+        (inner_x, 163, inner_w, 16),
         &[],
     );
     sb.button(
@@ -497,9 +501,9 @@ fn build_general_scene(state: &SettingsState, w: u64, h: u64) -> (Vec<Value>, Ve
         "Vol -",
         ButtonStyle::Secondary,
         inner_x,
-        210,
+        185,
         82,
-        26,
+        24,
         &pal,
     );
     sb.button(
@@ -508,9 +512,9 @@ fn build_general_scene(state: &SettingsState, w: u64, h: u64) -> (Vec<Value>, Ve
         "Vol +",
         ButtonStyle::Secondary,
         inner_x + 90,
-        210,
+        185,
         82,
-        26,
+        24,
         &pal,
     );
     sb.button(
@@ -519,14 +523,14 @@ fn build_general_scene(state: &SettingsState, w: u64, h: u64) -> (Vec<Value>, Ve
         "Test Tone",
         ButtonStyle::Primary,
         inner_x + 180,
-        210,
+        185,
         112,
-        26,
+        24,
         &pal,
     );
 
-    // Card 4: Encrypted Vault (y = 252..318).
-    sb.card(&pal, x, 252, cw, 66, 10);
+    // Card 4: Encrypted Vault (y = 221..279).
+    sb.card(&pal, x, 221, cw, 58, 10);
     let vault_text = if state.vault_unlocked {
         String::from("Encrypted Vault (/vault): UNLOCKED")
     } else {
@@ -534,7 +538,7 @@ fn build_general_scene(state: &SettingsState, w: u64, h: u64) -> (Vec<Value>, Ve
     };
     sb.text_px(
         inner_x,
-        258,
+        226,
         12,
         WEIGHT_BOLD,
         FAMILY_SANS,
@@ -552,7 +556,7 @@ fn build_general_scene(state: &SettingsState, w: u64, h: u64) -> (Vec<Value>, Ve
         &vault_text,
         "",
         false,
-        (inner_x, 258, inner_w, 18),
+        (inner_x, 226, inner_w, 16),
         &[],
     );
     let masked_vault = if state.passphrase.is_empty() {
@@ -573,7 +577,7 @@ fn build_general_scene(state: &SettingsState, w: u64, h: u64) -> (Vec<Value>, Ve
         &masked_vault,
         state.passphrase.is_empty(),
         state.focused_input == NODE_VAULT_INPUT,
-        (inner_x, 282, v_in_w, 26),
+        (inner_x, 248, v_in_w, 24),
     );
     sb.button(
         NODE_BTN_VAULT_UNLOCK,
@@ -581,9 +585,9 @@ fn build_general_scene(state: &SettingsState, w: u64, h: u64) -> (Vec<Value>, Ve
         "Unlock",
         ButtonStyle::Success,
         inner_x + v_in_w + 8,
-        282,
+        248,
         v_btn_w,
-        26,
+        24,
         &pal,
     );
     sb.button(
@@ -592,21 +596,21 @@ fn build_general_scene(state: &SettingsState, w: u64, h: u64) -> (Vec<Value>, Ve
         "Lock",
         ButtonStyle::Warning,
         inner_x + v_in_w + v_btn_w + 16,
-        282,
+        248,
         v_btn_w,
-        26,
+        24,
         &pal,
     );
 
-    // Card 5: Account Shadow Password (y = 326..394).
-    sb.card(&pal, x, 326, cw, 68, 10);
+    // Card 5: Account Shadow Password (y = 284..342).
+    sb.card(&pal, x, 284, cw, 58, 10);
     let acct_text = format!(
         "Account: {} ({}) — Update Shadow Password:",
         state.username, state.home
     );
     sb.text_px(
         inner_x,
-        332,
+        289,
         12,
         WEIGHT_BOLD,
         FAMILY_SANS,
@@ -636,7 +640,7 @@ fn build_general_scene(state: &SettingsState, w: u64, h: u64) -> (Vec<Value>, Ve
         &masked_old,
         state.old_pass.is_empty(),
         state.focused_input == NODE_OLD_PASS_INPUT,
-        (inner_x, 358, pw_in_w, 26),
+        (inner_x, 311, pw_in_w, 24),
     );
     draw_input(
         &mut sb,
@@ -649,7 +653,7 @@ fn build_general_scene(state: &SettingsState, w: u64, h: u64) -> (Vec<Value>, Ve
         &masked_new,
         state.new_pass.is_empty(),
         state.focused_input == NODE_NEW_PASS_INPUT,
-        (inner_x + pw_in_w + 8, 358, pw_in_w, 26),
+        (inner_x + pw_in_w + 8, 311, pw_in_w, 24),
     );
     sb.button(
         NODE_BTN_PASSWD,
@@ -657,14 +661,14 @@ fn build_general_scene(state: &SettingsState, w: u64, h: u64) -> (Vec<Value>, Ve
         "Save Pass",
         ButtonStyle::Primary,
         inner_x + 2 * pw_in_w + 16,
-        358,
+        311,
         pw_btn_w,
-        26,
+        24,
         &pal,
     );
 
-    // Card 6: Display Resolution & GPU (y = 402..468).
-    sb.card(&pal, x, 402, cw, 66, 10);
+    // Card 6: Display Resolution & GPU (y = 347..405).
+    sb.card(&pal, x, 347, cw, 58, 10);
     let disp_text = format!(
         "Display: {}x{} @ {}Hz ({} | VirGL: {})",
         state.display_width,
@@ -675,7 +679,7 @@ fn build_general_scene(state: &SettingsState, w: u64, h: u64) -> (Vec<Value>, Ve
     );
     sb.text_px(
         inner_x,
-        408,
+        352,
         12,
         WEIGHT_BOLD,
         FAMILY_SANS,
@@ -689,7 +693,7 @@ fn build_general_scene(state: &SettingsState, w: u64, h: u64) -> (Vec<Value>, Ve
         &disp_text,
         "",
         false,
-        (inner_x, 408, inner_w, 18),
+        (inner_x, 352, inner_w, 16),
         &[],
     );
     let d_bw = (inner_w.saturating_sub(16)) / 3;
@@ -699,9 +703,9 @@ fn build_general_scene(state: &SettingsState, w: u64, h: u64) -> (Vec<Value>, Ve
         "1024x768",
         choice_style(state.display_width == 1024 && state.display_height == 768),
         inner_x,
-        434,
+        374,
         d_bw,
-        26,
+        24,
         &pal,
     );
     sb.button(
@@ -710,9 +714,9 @@ fn build_general_scene(state: &SettingsState, w: u64, h: u64) -> (Vec<Value>, Ve
         "1280x800",
         choice_style(state.display_width == 1280 && state.display_height == 800),
         inner_x + d_bw + 8,
-        434,
+        374,
         d_bw,
-        26,
+        24,
         &pal,
     );
     sb.button(
@@ -721,11 +725,298 @@ fn build_general_scene(state: &SettingsState, w: u64, h: u64) -> (Vec<Value>, Ve
         "1920x1080",
         choice_style(state.display_width == 1920 && state.display_height == 1080),
         inner_x + 2 * (d_bw + 8),
-        434,
+        374,
         d_bw,
-        26,
+        24,
+        &pal,
+    );
+
+    // Card 7: Default Browser (y = 410..468).
+    sb.card(&pal, x, 410, cw, 58, 10);
+    let active_browser = if state.effective_browser == "firefox" {
+        "Firefox"
+    } else {
+        "Lite"
+    };
+    let browser_text = if state.firefox_available && state.effective_browser != "firefox" {
+        format!("Default Browser (active: {active_browser} | Firefox ready)")
+    } else {
+        format!("Default Browser (active: {active_browser})")
+    };
+    sb.text_px(
+        inner_x,
+        415,
+        12,
+        WEIGHT_BOLD,
+        FAMILY_SANS,
+        pal.text_primary,
+        &fit_line(&browser_text, inner_w),
+    );
+    let b_bw = (inner_w.saturating_sub(16)) / 3;
+    sb.button(
+        NODE_BTN_BROWSER_AUTO,
+        "BrowserAuto",
+        "Auto (Firefox)",
+        choice_style(state.default_browser == "auto"),
+        inner_x,
+        437,
+        b_bw,
+        24,
+        &pal,
+    );
+    sb.button(
+        NODE_BTN_BROWSER_FIREFOX,
+        "BrowserFirefox",
+        "Firefox",
+        choice_style(state.default_browser == "firefox"),
+        inner_x + b_bw + 8,
+        437,
+        b_bw,
+        24,
+        &pal,
+    );
+    sb.button(
+        NODE_BTN_BROWSER_LITE,
+        "BrowserLite",
+        "Lite",
+        choice_style(state.default_browser == "browser-tab"),
+        inner_x + 2 * (b_bw + 8),
+        437,
+        b_bw,
+        24,
         &pal,
     );
 
     finish_settings_shell(sb, &pal, &lay, state)
+}
+
+#[cfg(test)]
+mod browser_tests {
+    use super::*;
+    use alloc::vec;
+
+    struct MockBrowserBus {
+        default_browser: String,
+        firefox_available: bool,
+        linux_running: bool,
+        apps_status_err: Option<RBusError>,
+        set_config_calls: Vec<String>,
+        events: Vec<(u64, &'static str, &'static str)>,
+        closed: bool,
+    }
+
+    impl Default for MockBrowserBus {
+        fn default() -> Self {
+            Self {
+                default_browser: String::from("auto"),
+                firefox_available: true,
+                linux_running: true,
+                apps_status_err: None,
+                set_config_calls: Vec::new(),
+                events: Vec::new(),
+                closed: false,
+            }
+        }
+    }
+
+    impl MockBrowserBus {
+        fn effective(&self) -> &'static str {
+            if self.default_browser == "browser-tab" {
+                "browser-tab"
+            } else if self.linux_running && self.firefox_available {
+                "firefox"
+            } else {
+                "browser-tab"
+            }
+        }
+    }
+
+    impl SettingsBus for MockBrowserBus {
+        fn call(&mut self, req: &CallRequest) -> Result<CallResponse, RBusError> {
+            let ok = |payload: Value| {
+                Ok(CallResponse {
+                    status: Ok(()),
+                    new_version: None,
+                    payload,
+                    audit_seq: 1,
+                })
+            };
+            match (req.service.as_str(), req.action.as_str()) {
+                ("ui", "open") => ok(Value::Map(vec![(String::from("window_id"), Value::U64(7))])),
+                ("ui", "close") => {
+                    self.closed = true;
+                    ok(Value::Null)
+                }
+                ("ui", "poll_event") => {
+                    if let Some((node_id, action, arg)) = self.events.first().copied() {
+                        self.events.remove(0);
+                        ok(Value::Map(vec![
+                            (String::from("has_event"), Value::Bool(true)),
+                            (String::from("node_id"), Value::U64(node_id)),
+                            (String::from("action"), Value::Str(String::from(action))),
+                            (String::from("arg"), Value::Str(String::from(arg))),
+                        ]))
+                    } else {
+                        ok(Value::Map(vec![(
+                            String::from("has_event"),
+                            Value::Bool(false),
+                        )]))
+                    }
+                }
+                ("apps", "status") => {
+                    if let Some(err) = self.apps_status_err {
+                        return Err(err);
+                    }
+                    ok(Value::Map(vec![
+                        (
+                            String::from("default_browser"),
+                            Value::Str(self.default_browser.clone()),
+                        ),
+                        (
+                            String::from("effective_browser"),
+                            Value::Str(String::from(self.effective())),
+                        ),
+                        (
+                            String::from("firefox_available"),
+                            Value::Bool(self.firefox_available),
+                        ),
+                        (
+                            String::from("linux_running"),
+                            Value::Bool(self.linux_running),
+                        ),
+                    ]))
+                }
+                ("apps", "set_config") => {
+                    if let Some(db) = req.arg("default_browser").and_then(Value::as_str) {
+                        self.default_browser = String::from(db);
+                        self.set_config_calls.push(String::from(db));
+                    }
+                    ok(Value::Map(vec![
+                        (String::from("ok"), Value::Bool(true)),
+                        (
+                            String::from("default_browser"),
+                            Value::Str(self.default_browser.clone()),
+                        ),
+                    ]))
+                }
+                _ => ok(Value::Null),
+            }
+        }
+
+        fn sleep_briefly(&mut self) {}
+    }
+
+    #[test]
+    fn settings_hydrates_default_browser_and_ignores_legacy_errors() {
+        let mut bus = MockBrowserBus {
+            default_browser: String::from("firefox"),
+            firefox_available: true,
+            linux_running: true,
+            ..MockBrowserBus::default()
+        };
+        let mut state = SettingsState::default();
+        refresh_state(&mut bus, &mut state);
+        assert_eq!(state.default_browser, "firefox");
+        assert_eq!(state.effective_browser, "firefox");
+        assert!(state.firefox_available);
+
+        // Older mock returning NotFound keeps defaults without failing.
+        let mut legacy = MockBrowserBus {
+            apps_status_err: Some(RBusError::NotFound),
+            ..MockBrowserBus::default()
+        };
+        let mut fallback_state = SettingsState::default();
+        refresh_state(&mut legacy, &mut fallback_state);
+        assert_eq!(fallback_state.default_browser, "auto");
+        assert_eq!(fallback_state.effective_browser, "browser-tab");
+        assert!(!fallback_state.firefox_available);
+    }
+
+    #[test]
+    fn settings_default_browser_pills_call_apps_set_config_and_render_cleanly() {
+        let mut bus = MockBrowserBus {
+            events: vec![
+                (NODE_BTN_BROWSER_FIREFOX, "click", ""),
+                (NODE_BTN_BROWSER_LITE, "click", ""),
+                (NODE_BTN_BROWSER_AUTO, "click", ""),
+                (NODE_BTN_CLOSE, "click", ""),
+            ],
+            ..MockBrowserBus::default()
+        };
+        execute(&mut bus, &SettingsConfig::default()).unwrap();
+        assert_eq!(
+            bus.set_config_calls,
+            vec![
+                String::from("firefox"),
+                String::from("browser-tab"),
+                String::from("auto"),
+            ]
+        );
+        assert!(bus.closed);
+
+        // Verify General tab layout has zero node/text overlaps across 800x588 and 600x548.
+        let state = SettingsState {
+            active_tab: SettingsTab::General,
+            default_browser: String::from("auto"),
+            effective_browser: String::from("firefox"),
+            firefox_available: true,
+            ..SettingsState::default()
+        };
+        for (w, h) in [(800, 588), (600, 548)] {
+            let (nodes, cmds) = build_scene(&state, w, h);
+            assert!(cmds.len() < 160, "general cmds={} >= 160", cmds.len());
+            assert!(
+                nodes
+                    .iter()
+                    .any(|n| n.get("id").and_then(Value::as_u64) == Some(NODE_BTN_BROWSER_AUTO))
+            );
+            assert!(
+                nodes
+                    .iter()
+                    .any(|n| n.get("id").and_then(Value::as_u64) == Some(NODE_BTN_BROWSER_FIREFOX))
+            );
+            assert!(
+                nodes
+                    .iter()
+                    .any(|n| n.get("id").and_then(Value::as_u64) == Some(NODE_BTN_BROWSER_LITE))
+            );
+            assert!(cmds.iter().any(|c| {
+                c.get("text")
+                    .and_then(Value::as_str)
+                    .is_some_and(|t| t.contains("Default Browser (active: Firefox)"))
+            }));
+            let win = &nodes[0];
+            let win_w = win.get("w").and_then(Value::as_u64).unwrap();
+            let win_h = win.get("h").and_then(Value::as_u64).unwrap();
+            let rects: Vec<(u64, u64, u64, u64, u64)> = nodes
+                .iter()
+                .skip(1)
+                .map(|n| {
+                    (
+                        n.get("id").and_then(Value::as_u64).unwrap(),
+                        n.get("x").and_then(Value::as_u64).unwrap(),
+                        n.get("y").and_then(Value::as_u64).unwrap(),
+                        n.get("w").and_then(Value::as_u64).unwrap(),
+                        n.get("h").and_then(Value::as_u64).unwrap(),
+                    )
+                })
+                .collect();
+            for &(id, rx, ry, rw, rh) in &rects {
+                assert!(
+                    rx + rw <= win_w && ry + rh <= win_h,
+                    "node {id} ({rx},{ry},{rw},{rh}) overflows ({win_w}x{win_h})"
+                );
+            }
+            for i in 0..rects.len() {
+                for j in (i + 1)..rects.len() {
+                    let (ia, ax, ay, aw, ah) = rects[i];
+                    let (ib, bx, by, bw, bh) = rects[j];
+                    assert!(
+                        !(ax < bx + bw && bx < ax + aw && ay < by + bh && by < ay + ah),
+                        "nodes {ia} and {ib} overlap at {w}x{h}"
+                    );
+                }
+            }
+        }
+    }
 }

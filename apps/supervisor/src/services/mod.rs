@@ -3,6 +3,7 @@
 //! networking, desktop compositor, and shell; serves control requests;
 //! and tears down in clean reverse dependency order.
 
+mod app_domain;
 mod assistant_launch;
 mod assistant_policy;
 mod child_binding;
@@ -192,6 +193,8 @@ pub(super) struct DesktopSessionState {
     pub(super) temp_deci_c: u16,
     pub(super) power_profile: &'static str,
     pub(super) cow_snap_seq: u64,
+    pub(super) app_domain_autostarted: bool,
+    pub(super) last_app_domain_poll_tick: u64,
 }
 
 pub(super) enum LaunchOutcome {

@@ -584,6 +584,8 @@ impl<F: BrokerFs> BrokerEngine<F> {
             app,
             "terminal"
                 | "browser"
+                | "firefox"
+                | "browser-fallback"
                 | "files"
                 | "editor"
                 | "guard"
@@ -1428,45 +1430,20 @@ mod tests {
         };
         assert_eq!(engine.handle_call(admin, &set_req, 2).status, Ok(()));
 
-        let read_req = CallRequest {
-            service: String::from("sys"),
-            action: String::from("telemetry"),
-            resource: String::from("service:sys"),
-            args: Vec::new(),
-            expected_version: None,
-            idempotency_key: None,
-            confirmed: false,
-        };
-        let tel = engine.handle_call(std_user, &read_req, 3);
+        let tel = engine.handle_call(std_user, &sys_req("telemetry", Vec::new()), 3);
         assert_eq!(tel.status, Ok(()));
         assert_eq!(
             tel.payload.get("free_frames").and_then(Value::as_u64),
             Some(48_000)
         );
 
-        let kill_user_app = CallRequest {
-            service: String::from("sys"),
-            action: String::from("kill_app"),
-            resource: String::from("service:sys"),
-            args: vec![(String::from("pid"), Value::U64(27))],
-            expected_version: None,
-            idempotency_key: None,
-            confirmed: false,
-        };
+        let kill_user_app = sys_req("kill_app", vec![(String::from("pid"), Value::U64(27))]);
         assert_eq!(
             engine.handle_call(std_user, &kill_user_app, 4).status,
             Err(RBusError::Denied)
         );
 
-        let kill_sys = CallRequest {
-            service: String::from("sys"),
-            action: String::from("kill_app"),
-            resource: String::from("service:sys"),
-            args: vec![(String::from("pid"), Value::U64(1))],
-            expected_version: None,
-            idempotency_key: None,
-            confirmed: false,
-        };
+        let kill_sys = sys_req("kill_app", vec![(String::from("pid"), Value::U64(1))]);
         let refused = engine.handle_call(admin, &kill_sys, 5);
         assert_eq!(refused.status, Err(RBusError::Denied));
         assert_eq!(
@@ -1476,23 +1453,32 @@ mod tests {
 
         let ok = engine.handle_call(admin, &kill_user_app, 6);
         assert_eq!(ok.status, Ok(()));
-        let poll = engine.handle_call(
-            admin,
-            &CallRequest {
-                service: String::from("sys"),
-                action: String::from("poll_control"),
-                resource: String::from("service:sys"),
-                args: Vec::new(),
-                expected_version: None,
-                idempotency_key: None,
-                confirmed: false,
-            },
-            7,
-        );
+        let poll = engine.handle_call(admin, &sys_req("poll_control", Vec::new()), 7);
         assert_eq!(poll.status, Ok(()));
         assert_eq!(
             poll.payload.get("kill_pid").and_then(Value::as_u64),
             Some(27)
         );
+        for app in ["browser", "firefox", "browser-fallback"] {
+            let r = engine.handle_call(
+                admin,
+                &sys_req(
+                    "launch_app",
+                    vec![(String::from("app"), Value::Str(String::from(app)))],
+                ),
+                8,
+            );
+            assert_eq!(r.status, Ok(()));
+            assert_eq!(r.payload.get("app").and_then(Value::as_str), Some(app));
+        }
+        let bad = engine.handle_call(
+            admin,
+            &sys_req(
+                "launch_app",
+                vec![(String::from("app"), Value::Str(String::from("chrome")))],
+            ),
+            9,
+        );
+        assert_eq!(bad.status, Err(RBusError::Invalid));
     }
 }
