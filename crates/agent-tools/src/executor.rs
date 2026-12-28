@@ -398,6 +398,12 @@ fn exec_session_info(
     let grants_resp = executor
         .call(&grants_req)
         .map_err(ToolExecError::Transport)?;
+    let live_snapshot = if grants_resp.status.is_ok() {
+        decode_self_grants_payload(&grants_resp.payload)
+    } else {
+        None
+    };
+
     if grants_resp.status.is_ok() {
         let has_session = grants_resp
             .payload
@@ -405,12 +411,39 @@ fn exec_session_info(
             .and_then(Value::as_bool)
             .unwrap_or(false);
         if !has_session {
-            return Ok(grants_resp);
+            let mut resp = grants_resp;
+            if let Some(snapshot) = live_snapshot.as_ref() {
+                attach_rai_session_summary(&mut resp.payload, snapshot, None);
+            }
+            return Ok(resp);
         }
     }
 
     let req = simple_call("agent", "session_info", "service:agent", Vec::new());
-    executor.call(&req).map_err(ToolExecError::Transport)
+    let mut session_resp = executor.call(&req).map_err(ToolExecError::Transport)?;
+    if session_resp.status.is_ok()
+        && let Some(snapshot) = live_snapshot.as_ref()
+    {
+        let active_mission_id = session_resp
+            .payload
+            .get("active_mission_id")
+            .and_then(Value::as_u64);
+        attach_rai_session_summary(&mut session_resp.payload, snapshot, active_mission_id);
+    }
+    Ok(session_resp)
+}
+
+fn attach_rai_session_summary(
+    payload: &mut Value,
+    snapshot: &SelfGrantsSnapshot,
+    active_mission_id: Option<u64>,
+) {
+    let mut ctx = crate::rai_session::RaiSessionContext::new(env!("CARGO_PKG_VERSION"));
+    ctx.active_mission_id = active_mission_id;
+    let summary = crate::rai_session::build_rai_session_summary(snapshot, &ctx);
+    if let Value::Map(entries) = payload {
+        entries.push((String::from("rai_session"), summary.to_rbus_value()));
+    }
 }
 
 fn exec_mission_open(

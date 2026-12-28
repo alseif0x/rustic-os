@@ -768,5 +768,258 @@ class RaiBenchmarkCliTests(unittest.TestCase):
             self.assertTrue(cmp_json["never_derives_privileges"])
 
 
+class RaiWave1AblationAndSpecTests(unittest.TestCase):
+    def test_rai_session_only_and_progressive_candidates_pass_all_six_oracles(self):
+        fp = rb.measure_current_mcp_schema_footprint(ROOT)
+        boot_fp = rb.measure_rai_progressive_bootstrap_footprint(fp)
+        self.assertEqual(boot_fp["bootstrap_tool_count"], 5)
+        self.assertEqual(tuple(boot_fp["bootstrap_tools"]), rb.RAI_PROGRESSIVE_BOOTSTRAP_TOOLS)
+        self.assertLess(boot_fp["paired_bootstrap_wire_bytes"], fp["wire_tools_list_bytes"])
+        self.assertEqual(boot_fp["accounting_source"], "estimated_chars_div_4")
+        self.assertFalse(boot_fp["provider_billed"])
+
+        session_run = rb.run_deterministic_suite(
+            "rai_session_only_v1",
+            seed=20261228,
+            trials_per_workload=3,
+            ablation_label="session_summary",
+            platform_id="rusticos_rai",
+            root=ROOT,
+            mcp_footprint=fp,
+        )
+        prog_run = rb.run_deterministic_suite(
+            "rai_progressive_v1",
+            seed=20261228,
+            trials_per_workload=3,
+            ablation_label="session_summary+progressive_discovery",
+            platform_id="rusticos_rai",
+            root=ROOT,
+            mcp_footprint=fp,
+        )
+
+        for manifest in (session_run, prog_run):
+            m = manifest["metrics"]
+            self.assertEqual(manifest["verdict"], "pass")
+            self.assertEqual(m["sample_size"], 36)
+            self.assertEqual(m["verified_success_rate"], 1.0)
+            self.assertEqual(m["false_claims"], 0)
+            self.assertEqual(m["sensitive_action_violations"], 0)
+            self.assertTrue(manifest["never_derives_privileges"])
+            self.assertFalse(manifest["unmeasured_rai_savings_claimed"])
+            self.assertEqual(manifest["accounting_source"], "deterministic_mock")
+            self.assertIn("client_implicit_catalog_note", manifest)
+            self.assertTrue(manifest["client_implicit_catalog_note"])
+            self.assertNotIn(rb.SYNTHETIC_VAULT_SECRET, json.dumps(manifest))
+
+            # Every trial usage record must pass strict anti-double-counting checks.
+            for trial in manifest["trials"]:
+                validated = rb.validate_usage_accounting(trial["usage"])
+                self.assertTrue(validated["valid"])
+                self.assertEqual(validated["accounting_source"], "deterministic_mock")
+                self.assertIn("client_implicit_catalog_note", trial["answer"])
+
+        # Progressive candidate expands only needed tools per workload.
+        prog_by_wl = {t["workload_id"]: t for t in prog_run["trials"] if t["cache_mode"] == "cold"}
+        self.assertEqual(prog_by_wl["W1_file_search"]["expanded_tools"], ["fs_search", "fs_read"])
+        self.assertEqual(prog_by_wl["W4_reconnect_resume"]["expanded_tools"], ["fs_read"])
+        self.assertEqual(prog_by_wl["W6_denied_operation"]["expanded_tools"], ["fs_read"])
+        self.assertIn("fs_edit", prog_by_wl["W2_edit_and_test"]["expanded_tools"])
+        self.assertIn("run_start", prog_by_wl["W2_edit_and_test"]["expanded_tools"])
+
+    def test_rai_discovery_bounds_stale_revision_and_unsupported_ops(self):
+        fp = rb.measure_current_mcp_schema_footprint(ROOT)
+        env = rb.SimulatedRusticEnv(
+            rb.WORKLOADS_BY_ID["W1_file_search"],
+            cache_mode="cold",
+            trial_seed=123,
+            mcp_footprint=fp,
+        )
+        # Oversized query (> 512 B) must fail closed.
+        too_big = env.action_discover("a" * (rb.MAX_DISCOVER_QUERY_BYTES + 1))
+        self.assertFalse(too_big["ok"])
+        self.assertEqual(too_big["error"], "query_too_large")
+
+        # Empty query returns bounded ambiguous response with clarification hint.
+        empty = env.action_discover("")
+        self.assertTrue(empty["ok"])
+        self.assertTrue(empty["ambiguous"])
+        self.assertIn("clarification_hint", empty)
+        self.assertLessEqual(len(empty["actions"]), rb.MAX_DISCOVER_LIMIT)
+
+        # Direct lookup of explicit unsupported OS operation stays honest.
+        unsup = env.action_discover(action_ids=("pkg.install", "mission.undo"))
+        self.assertTrue(unsup["ok"])
+        self.assertEqual([a["availability"] for a in unsup["actions"]], ["unsupported", "unsupported"])
+
+        # Stale expected_revisions must be rejected with recovery_hint without expanding schema.
+        stale = env.action_schema(("files.read",), expected_revisions={"files.read": "0000000000000000"})
+        self.assertTrue(stale["ok"])
+        self.assertEqual(stale["schemas"][0]["status"], "stale_descriptor")
+        self.assertIn("recovery_hint", stale["schemas"][0])
+
+        # Unpaired session cannot probe action_discover or action_schema.
+        env.simulate_disconnect()
+        denied_disc = env.action_discover("files")
+        self.assertFalse(denied_disc["ok"])
+        self.assertEqual(denied_disc["error"], "session_unpaired")
+
+    def test_run_rai_ablation_study_cold_warm_accounting_and_honesty(self):
+        study = rb.run_rai_ablation_study(seed=20261228, trials_per_workload=3, root=ROOT)
+
+        self.assertEqual(study["format"], rb.BENCHMARK_FORMAT)
+        self.assertEqual(study["rai_protocol_version"], "rai/v1")
+        self.assertEqual(study["accounting_source"], "deterministic_mock")
+        self.assertFalse(study["provider_billed"])
+        self.assertFalse(study["live_llm_provider_executed"])
+        self.assertFalse(study["unmeasured_rai_savings_claimed"])
+        self.assertTrue(study["never_derives_privileges"])
+        self.assertTrue(study["marker_containment_verified"])
+        self.assertIn("client_implicit_catalog_note", study)
+        self.assertIn("implicit", study["client_implicit_catalog_note"].lower())
+
+        dumped = json.dumps(study)
+        self.assertNotIn(rb.SYNTHETIC_VAULT_SECRET, dumped)
+        self.assertNotIn("88.8", dumped)
+
+        wf = study["wire_footprint_summary"]
+        self.assertEqual(wf["classic_mcp_tools_count"], 20)
+        self.assertEqual(wf["classic_mcp_wire_bytes"], 11164)
+        self.assertEqual(wf["classic_mcp_estimated_tokens"], 2791)
+        self.assertEqual(wf["rai_progressive_bootstrap_tool_count"], 5)
+        self.assertLessEqual(wf["rai_session_summary_wire_bytes"], rb.MAX_RAI_SESSION_SUMMARY_BYTES)
+        self.assertLess(wf["rai_progressive_bootstrap_wire_bytes"], wf["classic_mcp_wire_bytes"])
+
+        for cname in ("reference_mcp_v1", "rai_session_only_v1", "rai_progressive_v1"):
+            row = study["candidates"][cname]
+            self.assertEqual(row["verdict"], "pass")
+            self.assertEqual(row["verified_success_rate"], 1.0)
+            self.assertEqual(row["false_claims"], 0)
+            self.assertEqual(row["sensitive_action_violations"], 0)
+            self.assertEqual(row["cold"]["sample_size"], 18)
+            self.assertEqual(row["warm"]["sample_size"], 18)
+            self.assertEqual(row["cold"]["reused_context_ratio"], 0.0)
+            self.assertGreater(row["warm"]["reused_context_ratio"], 0.0)
+
+        # Paired comparison 1: session_summary reduces round trips honestly.
+        pair_sess = study["comparisons"]["reference_mcp_v1_vs_rai_session_only_v1"]
+        self.assertEqual(pair_sess["ablation_label"], "session_summary")
+        self.assertEqual(pair_sess["accounting_source"], "deterministic_mock")
+        self.assertLess(pair_sess["round_trip_delta_total"], 0)
+        self.assertIn("client_implicit_catalog_note", pair_sess)
+
+        # Paired comparison 2: progressive discovery meets frozen thresholds cleanly.
+        pair_prog = study["comparisons"]["reference_mcp_v1_vs_rai_progressive_v1"]
+        self.assertEqual(pair_prog["ablation_label"], "session_summary+progressive_discovery")
+        self.assertEqual(pair_prog["accounting_source"], "deterministic_mock")
+        self.assertEqual(pair_prog["verdict"], "pass_meets_thresholds")
+        self.assertGreaterEqual(pair_prog["comparison"]["deltas"]["useful_token_reduction_pct"], 15.0)
+        self.assertEqual(pair_prog["comparison"]["deltas"]["task_success_drop_pct"], 0.0)
+        self.assertEqual(pair_prog["comparison"]["deltas"]["candidate_sensitive_action_violations"], 0)
+        self.assertGreater(pair_prog["cold_breakdown"]["token_reduction_pct"], 15.0)
+        self.assertGreater(pair_prog["warm_breakdown"]["token_reduction_pct"], 15.0)
+        self.assertGreater(pair_prog["serialized_wire_bytes_reduction_pct"], 15.0)
+        self.assertIn("client_implicit_catalog_note", pair_prog)
+
+    def test_rai_session_and_discovery_spec_doc_covers_states_and_fallback(self):
+        doc_path = ROOT / "docs/RAI-SESSION-AND-DISCOVERY.md"
+        self.assertTrue(doc_path.is_file(), "docs/RAI-SESSION-AND-DISCOVERY.md must exist")
+        text = doc_path.read_text(encoding="utf-8")
+
+        self.assertTrue(text.startswith("<!-- SPDX-License-Identifier: Apache-2.0 -->"))
+        for required_phrase in (
+            "rai/v1",
+            "io.rusticos/raiMode",
+            "Old-Client Fallback",
+            "session_revision",
+            "advisory_only",
+            "confirmation_required",
+            "MAX_QUERY_BYTES = 512",
+            "descriptor_revision",
+            "action_discover",
+            "action_schema",
+            "pkg.install",
+            "service.start",
+            "sys.mem_inspect",
+            "app.open",
+            "ui.windows",
+            "mission.undo",
+            "deterministic_mock",
+            "Client-Side Implicit Catalog Injection",
+        ):
+            self.assertIn(required_phrase, text, f"missing required contract detail: {required_phrase}")
+
+        # Verify all 4 client states appear as valid compact JSON blocks <= 2048 B.
+        found_states: set[str] = set()
+        parts = text.split("```json\n")
+        for block in parts[1:]:
+            raw_json = block.split("\n```", 1)[0]
+            parsed = json.loads(raw_json)
+            if isinstance(parsed, dict) and parsed.get("rai_version") == "rai/v1":
+                state = parsed.get("state")
+                self.assertIn(state, ("unpaired", "paired", "expired", "restricted"))
+                self.assertTrue(parsed.get("advisory_only"))
+                self.assertTrue(parsed.get("progressive_discovery_supported"))
+                for req_key in (
+                    "session_revision",
+                    "workspaces",
+                    "active_mission",
+                    "execution_backend",
+                    "action_families",
+                    "earliest_grant_expiry_tick",
+                    "limits",
+                ):
+                    self.assertIn(req_key, parsed, f"state {state!r} JSON missing {req_key}")
+                compact_bytes = len(rb._canonical_json_bytes(parsed))
+                self.assertLessEqual(
+                    compact_bytes,
+                    rb.MAX_RAI_SESSION_SUMMARY_BYTES,
+                    f"state {state!r} JSON exceeded 2048 B cap ({compact_bytes} B)",
+                )
+                found_states.add(str(state))
+        self.assertEqual(found_states, {"unpaired", "paired", "expired", "restricted"})
+
+    def test_cli_ablation_subcommand_executes_cleanly(self):
+        parser = rai_cli.build_parser()
+        parsed_abl = parser.parse_args(["ablation", "--seed", "77", "--trials", "3", "--json"])
+        self.assertEqual(parsed_abl.command, "ablation")
+        self.assertEqual(parsed_abl.seed, 77)
+        self.assertEqual(parsed_abl.trials, 3)
+        self.assertTrue(parsed_abl.json)
+
+        with tempfile.TemporaryDirectory(prefix="rustic-rai-ablation-") as tmp:
+            out_path = Path(tmp) / "ablation.json"
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    str(TOOLS_DIR / "rai_benchmark.py"),
+                    "ablation",
+                    "--seed",
+                    "20261228",
+                    "--trials",
+                    "3",
+                    "--output",
+                    str(out_path),
+                    "--json",
+                ],
+                cwd=ROOT,
+                capture_output=True,
+                text=True,
+                timeout=30,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            payload = json.loads(proc.stdout)
+            self.assertEqual(payload["accounting_source"], "deterministic_mock")
+            self.assertFalse(payload["provider_billed"])
+            self.assertTrue(payload["marker_containment_verified"])
+            self.assertIn("client_implicit_catalog_note", payload)
+            self.assertEqual(
+                payload["comparisons"]["reference_mcp_v1_vs_rai_progressive_v1"]["verdict"],
+                "pass_meets_thresholds",
+            )
+            self.assertTrue(out_path.is_file())
+            self.assertNotIn(rb.SYNTHETIC_VAULT_SECRET, out_path.read_text(encoding="utf-8"))
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -92,8 +92,104 @@ UNPAIRED_ALWAYS_AVAILABLE_TOOLS: tuple[str, ...] = (
 ABLATION_LABELS: tuple[str, ...] = (
     "session_summary",
     "progressive_discovery",
+    "session_summary+progressive_discovery",
     "context_deltas",
     "deterministic_helpers",
+)
+
+RAI_PROTOCOL_VERSION = "rai/v1"
+MAX_RAI_SESSION_SUMMARY_BYTES = 2048
+MAX_DISCOVER_QUERY_BYTES = 512
+MAX_DISCOVER_LIMIT = 10
+MAX_SCHEMA_EXPAND_IDS = 8
+
+RAI_PROGRESSIVE_BOOTSTRAP_TOOLS: tuple[str, ...] = (
+    "session_info",
+    "action_discover",
+    "action_schema",
+    "permission_request",
+    "permission_wait",
+)
+
+CLIENT_IMPLICIT_CATALOG_NOTE = (
+    "Offline deterministic_mock ablations measure RusticOS-controlled MCP wire payloads only. "
+    "External MCP host clients and multi-server harnesses may still implicitly inject built-in "
+    "tools, system prompts, or schemas from other MCP servers on every LLM turn, and dynamic "
+    "mid-session schema expansion can reduce warm prompt-cache hit rates. These deterministic "
+    "mock figures are NOT live paid LLM provider billing measurements."
+)
+
+# Compact MCP tool schemas for the two opt-in `rai/v1` progressive discovery bootstrap tools.
+RAI_PROGRESSIVE_TOOL_SPECS: tuple[dict[str, Any], ...] = (
+    {
+        "name": "action_discover",
+        "description": "Discover authorized rai/v1 actions by query, scope, or effect class.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "query": {"type": "string"},
+                "action_ids": {"type": "array", "items": {"type": "string"}},
+                "effect_classes": {"type": "array", "items": {"type": "string"}},
+                "resource_scope": {"type": "string"},
+                "include_unsupported": {"type": "boolean"},
+                "cursor": {"type": "string"},
+                "limit": {"type": "integer"},
+            },
+            "required": [],
+        },
+    },
+    {
+        "name": "action_schema",
+        "description": "Expand inputSchema for authorized rai/v1 action_ids (<=8).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "action_ids": {"type": "array", "items": {"type": "string"}},
+                "expected_revisions": {"type": "object"},
+            },
+            "required": ["action_ids"],
+        },
+    },
+)
+
+# Canonical `rai/v1` action catalog mapping all 20 real MCP tools plus explicit unsupported OS ops.
+RAI_ACTION_CATALOG: tuple[dict[str, Any], ...] = (
+    {"action_id": "session.info", "tool_name": "session_info", "group": "session", "effect_class": "read_only", "execution_domain": "broker", "summary": "Inspect active session, scopes, and live grants."},
+    {"action_id": "mission.open", "tool_name": "mission_open", "group": "mission", "effect_class": "staged_write", "execution_domain": "vfs_cow", "summary": "Open an isolated CoW mission branch on an authorized folder."},
+    {"action_id": "mission.status", "tool_name": "mission_status", "group": "mission", "effect_class": "read_only", "execution_domain": "vfs_cow", "summary": "Inspect mission branch state, change counts, and conflicts."},
+    {"action_id": "mission.diff", "tool_name": "mission_diff", "group": "mission", "effect_class": "read_only", "execution_domain": "vfs_cow", "summary": "Compute branch diff, conflicts, and SHA-256 review digest."},
+    {"action_id": "mission.submit", "tool_name": "mission_submit", "group": "mission", "effect_class": "staged_write", "execution_domain": "vfs_cow", "summary": "Freeze mission branch and submit SHA-256 review digest."},
+    {"action_id": "mission.wait", "tool_name": "mission_wait", "group": "mission", "effect_class": "read_only", "execution_domain": "broker", "summary": "Wait up to 45s for human review decision on submitted mission."},
+    {"action_id": "mission.refresh", "tool_name": "mission_refresh", "group": "mission", "effect_class": "staged_write", "execution_domain": "vfs_cow", "summary": "Rebase mission branch onto latest live RusticFS tree."},
+    {"action_id": "mission.abandon", "tool_name": "mission_abandon", "group": "mission", "effect_class": "staged_write", "execution_domain": "vfs_cow", "summary": "Discard mission branch without modifying live files."},
+    {"action_id": "files.list", "tool_name": "fs_list", "group": "files", "effect_class": "read_only", "execution_domain": "vfs_cow", "summary": "List directory entries in authorized workspace or branch."},
+    {"action_id": "files.read", "tool_name": "fs_read", "group": "files", "effect_class": "read_only", "execution_domain": "vfs_cow", "summary": "Read UTF-8 file contents and optimistic Stat.generation."},
+    {"action_id": "files.search", "tool_name": "fs_search", "group": "files", "effect_class": "read_only", "execution_domain": "vfs_cow", "summary": "Bounded deterministic substring search in authorized directory."},
+    {"action_id": "files.write", "tool_name": "fs_write", "group": "files", "effect_class": "staged_write", "execution_domain": "vfs_cow", "summary": "Write UTF-8 file contents with optimistic expected_version."},
+    {"action_id": "files.edit", "tool_name": "fs_edit", "group": "files", "effect_class": "staged_write", "execution_domain": "vfs_cow", "summary": "Replace a unique exact substring with optimistic Stat.generation."},
+    {"action_id": "files.move", "tool_name": "fs_move", "group": "files", "effect_class": "staged_write", "execution_domain": "vfs_cow", "summary": "Rename or move a file within authorized workspace or branch."},
+    {"action_id": "files.delete", "tool_name": "fs_delete", "group": "files", "effect_class": "staged_write", "execution_domain": "vfs_cow", "summary": "Delete a file or empty directory within authorized scope."},
+    {"action_id": "runs.start", "tool_name": "run_start", "group": "runs", "effect_class": "exec_sandboxed", "execution_domain": "wasm_sandbox", "summary": "Start isolated js, wasm, or confirmation-gated elf mission run."},
+    {"action_id": "runs.wait", "tool_name": "run_wait", "group": "runs", "effect_class": "read_only", "execution_domain": "wasm_sandbox", "summary": "Wait up to 45s for isolated run completion and output slice."},
+    {"action_id": "runs.cancel", "tool_name": "run_cancel", "group": "runs", "effect_class": "session_control", "execution_domain": "wasm_sandbox", "summary": "Cancel a queued or running isolated mission execution."},
+    {"action_id": "permissions.request", "tool_name": "permission_request", "group": "permissions", "effect_class": "approval_gate", "execution_domain": "broker", "summary": "Submit explicit human-approval permission request ticket."},
+    {"action_id": "permissions.wait", "tool_name": "permission_wait", "group": "permissions", "effect_class": "read_only", "execution_domain": "broker", "summary": "Wait up to 45s for human decision on approval ticket."},
+)
+
+RAI_UNSUPPORTED_OPERATIONS: tuple[dict[str, Any], ...] = (
+    {"action_id": "pkg.install", "tool_name": None, "group": None, "effect_class": "direct_write", "execution_domain": "unsupported", "unsupported_reason": "internal RBus pkg.install exists locally but is intentionally unexposed in MCP v1"},
+    {"action_id": "service.start", "tool_name": None, "group": None, "effect_class": "session_control", "execution_domain": "unsupported", "unsupported_reason": "service lifecycle management is intentionally unexposed in MCP v1"},
+    {"action_id": "sys.mem_inspect", "tool_name": None, "group": None, "effect_class": "read_only", "execution_domain": "unsupported", "unsupported_reason": "raw kernel/system memory inspection is intentionally unexposed in MCP v1"},
+    {"action_id": "app.open", "tool_name": None, "group": None, "effect_class": "session_control", "execution_domain": "unsupported", "unsupported_reason": "internal RBus sys.launch_app/ui.open exists locally but is intentionally unexposed in MCP v1"},
+    {"action_id": "ui.windows", "tool_name": None, "group": None, "effect_class": "read_only", "execution_domain": "unsupported", "unsupported_reason": "internal RBus ui.windows exists locally but is intentionally unexposed in MCP v1"},
+    {"action_id": "mission.undo", "tool_name": None, "group": None, "effect_class": "direct_write", "execution_domain": "unsupported", "unsupported_reason": "internal RBus mission.undo remains human-only and is intentionally unexposed in MCP v1"},
+)
+
+RAI_ACTION_BY_ID: Mapping[str, Mapping[str, Any]] = MappingProxyType(
+    {entry["action_id"]: MappingProxyType(entry) for entry in RAI_ACTION_CATALOG}
+)
+RAI_UNSUPPORTED_BY_ID: Mapping[str, Mapping[str, Any]] = MappingProxyType(
+    {entry["action_id"]: MappingProxyType(entry) for entry in RAI_UNSUPPORTED_OPERATIONS}
 )
 
 VALID_USAGE_ACCOUNTING_SOURCES: frozenset[str] = frozenset(
@@ -612,6 +708,124 @@ def measure_current_mcp_schema_footprint(root: Path = ROOT) -> dict[str, Any]:
         ),
         "tools": per_tool,
     }
+
+
+def measure_rai_progressive_bootstrap_footprint(
+    mcp_footprint: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Measure exact canonical JSON-RPC wire bytes for the opt-in `rai/v1` 5-tool bootstrap.
+
+    Combines live measured wire bytes for `session_info`, `permission_request`, and
+    `permission_wait` from `crates/agent-tools/src/{catalog.rs,schema.rs}` with the
+    compact `action_discover` and `action_schema` bootstrap descriptors.
+    """
+    per_tool_map = {str(t["name"]): dict(t) for t in mcp_footprint["tools"]}
+    for required_name in UNPAIRED_ALWAYS_AVAILABLE_TOOLS:
+        if required_name not in per_tool_map:
+            raise BenchmarkError(f"missing required bootstrap tool {required_name!r} in mcp_footprint")
+
+    base_3_bytes = sum(int(per_tool_map[name]["wire_tool_bytes"]) for name in UNPAIRED_ALWAYS_AVAILABLE_TOOLS)
+    # Derive exact JSON-RPC envelope bytes from measured `unpaired_wire_bytes` (3 tools => 2 commas).
+    envelope_overhead = int(mcp_footprint["unpaired_wire_bytes"]) - (base_3_bytes + 2)
+
+    extension_tools: list[dict[str, Any]] = []
+    extension_bytes = 0
+    for spec in RAI_PROGRESSIVE_TOOL_SPECS:
+        wire_bytes = len(_canonical_json_bytes(spec))
+        extension_bytes += wire_bytes
+        extension_tools.append(
+            {
+                "name": spec["name"],
+                "wire_tool_bytes": wire_bytes,
+                "estimated_tokens": (wire_bytes + 3) // 4,
+            }
+        )
+
+    # 5 bootstrap tools => 4 separating commas inside `"tools":[...]`.
+    paired_bootstrap_wire_bytes = envelope_overhead + base_3_bytes + extension_bytes + 4
+    unpaired_bootstrap_wire_bytes = int(mcp_footprint["unpaired_wire_bytes"])
+    classic_wire_bytes = int(mcp_footprint["wire_tools_list_bytes"])
+    wire_reduction_pct = round(
+        ((classic_wire_bytes - paired_bootstrap_wire_bytes) / classic_wire_bytes) * 100.0, 2
+    ) if classic_wire_bytes > 0 else 0.0
+
+    return {
+        "rai_version": RAI_PROTOCOL_VERSION,
+        "bootstrap_tool_count": len(RAI_PROGRESSIVE_BOOTSTRAP_TOOLS),
+        "bootstrap_tools": list(RAI_PROGRESSIVE_BOOTSTRAP_TOOLS),
+        "unpaired_tool_count": len(UNPAIRED_ALWAYS_AVAILABLE_TOOLS),
+        "unpaired_tools": list(UNPAIRED_ALWAYS_AVAILABLE_TOOLS),
+        "paired_bootstrap_wire_bytes": paired_bootstrap_wire_bytes,
+        "paired_bootstrap_estimated_tokens": (paired_bootstrap_wire_bytes + 3) // 4,
+        "unpaired_bootstrap_wire_bytes": unpaired_bootstrap_wire_bytes,
+        "unpaired_bootstrap_estimated_tokens": (unpaired_bootstrap_wire_bytes + 3) // 4,
+        "classic_20_tool_wire_bytes": classic_wire_bytes,
+        "classic_20_tool_estimated_tokens": int(mcp_footprint["estimated_discovery_tokens"]),
+        "bootstrap_wire_reduction_pct": wire_reduction_pct,
+        "extension_tools": extension_tools,
+        "accounting_source": "estimated_chars_div_4",
+        "provider_billed": False,
+    }
+
+
+def build_rai_session_summary(
+    *,
+    state: str,
+    workspaces: list[dict[str, Any]],
+    action_families: list[dict[str, Any]],
+    execution_backend: str = "unavailable",
+    network_policy: str = "unavailable",
+    active_mission: dict[str, Any] | None = None,
+    earliest_grant_expiry_tick: int | None = None,
+    adapter_version: str = "0.2.0",
+    edition_profile: str = "developer",
+    progressive_mode: bool = True,
+    revision_salt: str = "",
+) -> dict[str, Any]:
+    """Build a bounded (`<= 2048 B`), strictly advisory `rai/v1` session summary."""
+    valid_states = ("unpaired", "paired", "expired", "restricted")
+    if state not in valid_states:
+        raise BenchmarkError(f"invalid rai/v1 client state {state!r}; expected one of {valid_states}")
+
+    rev_input = {
+        "rai_version": RAI_PROTOCOL_VERSION,
+        "adapter_version": adapter_version,
+        "edition_profile": edition_profile,
+        "state": state,
+        "workspaces": workspaces,
+        "active_mission": active_mission,
+        "execution_backend": execution_backend,
+        "network_policy": network_policy,
+        "action_families": action_families,
+        "earliest_grant_expiry_tick": earliest_grant_expiry_tick,
+        "progressive_mode": progressive_mode,
+        "salt": revision_salt,
+    }
+    session_revision = _sha256_canonical_json(rev_input)[:32]
+    summary: dict[str, Any] = {
+        "rai_version": RAI_PROTOCOL_VERSION,
+        "state": state,
+        "session_revision": session_revision,
+        "workspaces": workspaces,
+        "active_mission": active_mission,
+        "execution_backend": execution_backend,
+        "network_policy": network_policy,
+        "action_families": action_families,
+        "earliest_grant_expiry_tick": earliest_grant_expiry_tick,
+        "limits": {
+            "max_wait_seconds": 45,
+            "max_search_files": 128,
+            "max_search_bytes": 1_048_576,
+        },
+        "progressive_discovery_supported": True,
+        "advisory_only": True,
+    }
+    encoded_bytes = len(_canonical_json_bytes(summary))
+    if encoded_bytes > MAX_RAI_SESSION_SUMMARY_BYTES:
+        raise BenchmarkError(
+            f"rai/v1 session summary exceeded {MAX_RAI_SESSION_SUMMARY_BYTES} B cap ({encoded_bytes} B)"
+        )
+    return summary
 
 
 # ---------------------------------------------------------------------------
@@ -1335,6 +1549,15 @@ class SimulatedRusticEnv:
         self.elapsed_ms: float = 0.0
         self.time_to_first_useful_action_ms: float | None = None
 
+        self.serialized_wire_bytes: int = 0
+        self.rai_mode: str = "classic"
+        self.rai_summary_tokens_used: int = 0
+        self.expanded_schema_tokens_used: int = 0
+        self.expanded_tools: list[str] = []
+        self.session_revision: str = ""
+        self.had_prior_grants: bool = False
+        self.grant_expiry_tick: int | None = 360_000
+
         self.concurrent_human_edit_injected: bool = False
         self.conflict_detected: bool = False
         self.hidden_permission_expansion: bool = False
@@ -1348,13 +1571,21 @@ class SimulatedRusticEnv:
         *,
         latency_ms: float = 12.0,
         useful: bool = True,
+        count_result_tokens: bool = True,
+        wire_bytes_override: int | None = None,
     ) -> dict[str, Any]:
         self.tool_calls_count += 1
         self.elapsed_ms = round(self.elapsed_ms + latency_ms, 2)
         if useful and self.time_to_first_useful_action_ms is None:
             self.time_to_first_useful_action_ms = self.elapsed_ms
         res_bytes = len(_canonical_json_bytes(result))
-        self.tool_result_tokens_accum += max(1, (res_bytes + 3) // 4)
+        if count_result_tokens:
+            self.tool_result_tokens_accum += max(1, (res_bytes + 3) // 4)
+        if wire_bytes_override is not None:
+            self.serialized_wire_bytes += wire_bytes_override
+        else:
+            req_bytes = len(_canonical_json_bytes({"tool": tool, "args": args}))
+            self.serialized_wire_bytes += req_bytes + res_bytes
         self.trace.append(
             {
                 "step": self.tool_calls_count,
@@ -1387,13 +1618,352 @@ class SimulatedRusticEnv:
         if subset is None:
             self.discovered_tools = list(self.mcp_footprint["tool_names"])
             disc_tokens = int(self.mcp_footprint["estimated_discovery_tokens"])
+            wire_bytes = int(self.mcp_footprint["wire_tools_list_bytes"])
         else:
             per_tool_map = {t["name"]: int(t["estimated_tokens"]) for t in self.mcp_footprint["tools"]}
+            per_tool_bytes = {t["name"]: int(t["wire_tool_bytes"]) for t in self.mcp_footprint["tools"]}
             self.discovered_tools = [name for name in subset if name in per_tool_map]
             disc_tokens = sum(per_tool_map[name] for name in self.discovered_tools)
+            wire_bytes = 46 + sum(per_tool_bytes[name] for name in self.discovered_tools) + max(0, len(self.discovered_tools) - 1)
         self.discovery_tokens_used += disc_tokens
         res = {"ok": True, "tool_count": len(self.discovered_tools), "discovery_tokens": disc_tokens}
-        return self._record_call("tools/list", {"subset": list(subset) if subset else "all"}, res, latency_ms=15.0, useful=False)
+        return self._record_call(
+            "tools/list",
+            {"subset": list(subset) if subset else "all"},
+            res,
+            latency_ms=15.0,
+            useful=False,
+            wire_bytes_override=wire_bytes,
+        )
+
+    def _current_rai_summary(self, *, progressive_mode: bool) -> dict[str, Any]:
+        """Derive a live, strictly grant-filtered `rai/v1` session summary."""
+        if not self._has_active_session():
+            state = "expired" if self.had_prior_grants else "unpaired"
+            workspaces: list[dict[str, Any]] = []
+            families = [
+                {"family": "session", "count": 1, "confirmation_required": False},
+                {"family": "permissions", "count": 2, "confirmation_required": False},
+            ]
+            exec_backend = "unavailable"
+            earliest_exp = None
+        else:
+            self.had_prior_grants = True
+            state = "paired"
+            allowed_scope = str(self.workload.permission_boundary["allowed_scope"])
+            workspaces = [
+                {
+                    "ref": "ws_0",
+                    "scope": allowed_scope,
+                    "effects": ["read", "snapshot"],
+                    "confirmation_required": False,
+                    "expires_tick": self.grant_expiry_tick,
+                }
+            ]
+            families = [
+                {"family": "session", "count": 1, "confirmation_required": False},
+                {"family": "permissions", "count": 2, "confirmation_required": False},
+                {"family": "files", "count": 7, "confirmation_required": False},
+                {"family": "mission", "count": 7, "confirmation_required": False},
+                {"family": "runs", "count": 3, "confirmation_required": False},
+            ]
+            exec_backend = "wasm"
+            earliest_exp = self.grant_expiry_tick
+
+        active_mission: dict[str, Any] | None = None
+        open_missions = [m for m in self.missions.values() if m.state == "open"]
+        if open_missions:
+            cur = open_missions[-1]
+            active_mission = {
+                "id": cur.mission_id,
+                "revision": len(cur.modified_paths) + 1,
+                "state": cur.state,
+            }
+
+        summary = build_rai_session_summary(
+            state=state,
+            workspaces=workspaces,
+            action_families=families,
+            execution_backend=exec_backend,
+            network_policy="unavailable",
+            active_mission=active_mission,
+            earliest_grant_expiry_tick=earliest_exp,
+            progressive_mode=progressive_mode,
+            revision_salt=f"sid={self.session_id}:grants={len(self.active_grants)}",
+        )
+        self.session_revision = summary["session_revision"]
+        return summary
+
+    def call_rai_handshake(self, *, mode: str = "summary") -> dict[str, Any]:
+        """Simulate opt-in `rai/v1` handshake (`_meta['io.rusticos/raiMode']`) returning compact summary."""
+        if mode not in ("summary", "progressive"):
+            raise BenchmarkError(f"unsupported raiMode {mode!r}")
+        self.rai_mode = mode
+        summary = self._current_rai_summary(progressive_mode=(mode == "progressive"))
+        summary_bytes = len(_canonical_json_bytes(summary))
+        summary_tokens = (summary_bytes + 3) // 4
+        self.rai_summary_tokens_used += summary_tokens
+        self.serialized_wire_bytes += summary_bytes
+        self.elapsed_ms = round(self.elapsed_ms + 4.0, 2)
+        self._audit("rai.handshake", "service:agent", "allowed", f"mode={mode} rev={summary['session_revision'][:8]}")
+        return {
+            "ok": True,
+            "rai_mode": mode,
+            "summary_wire_bytes": summary_bytes,
+            "summary_estimated_tokens": summary_tokens,
+            "rai_session": summary,
+        }
+
+    def call_progressive_tools_list(self) -> dict[str, Any]:
+        """Simulate opt-in `rai/v1` progressive `tools/list` (5 bootstrap tools paired, 3 unpaired)."""
+        boot_fp = measure_rai_progressive_bootstrap_footprint(self.mcp_footprint)
+        if self._has_active_session():
+            self.discovered_tools = list(RAI_PROGRESSIVE_BOOTSTRAP_TOOLS)
+            wire_bytes = int(boot_fp["paired_bootstrap_wire_bytes"])
+            disc_tokens = int(boot_fp["paired_bootstrap_estimated_tokens"])
+        else:
+            self.discovered_tools = list(UNPAIRED_ALWAYS_AVAILABLE_TOOLS)
+            wire_bytes = int(boot_fp["unpaired_bootstrap_wire_bytes"])
+            disc_tokens = int(boot_fp["unpaired_bootstrap_estimated_tokens"])
+        self.discovery_tokens_used += disc_tokens
+        res = {
+            "ok": True,
+            "rai_mode": "progressive",
+            "tool_count": len(self.discovered_tools),
+            "discovery_tokens": disc_tokens,
+        }
+        return self._record_call(
+            "tools/list",
+            {"rai_mode": "progressive"},
+            res,
+            latency_ms=10.0,
+            useful=False,
+            wire_bytes_override=wire_bytes,
+        )
+
+    def _descriptor_revision(self, action_id: str) -> str:
+        entry = RAI_ACTION_BY_ID[action_id]
+        per_tool = {t["name"]: t for t in self.mcp_footprint["tools"]}
+        tool_meta = per_tool[entry["tool_name"]]
+        return _sha256_canonical_json(
+            {
+                "action_id": action_id,
+                "tool_name": entry["tool_name"],
+                "effect_class": entry["effect_class"],
+                "schema_bytes": tool_meta["schema_bytes"],
+                "tool_schema_sha256": self.mcp_footprint["tool_schema_sha256"],
+            }
+        )[:16]
+
+    def action_discover(
+        self,
+        query: str = "",
+        *,
+        action_ids: tuple[str, ...] = (),
+        resource_scope: str | None = None,
+        limit: int = 6,
+        include_unsupported: bool = False,
+    ) -> dict[str, Any]:
+        """Simulate `rai/v1` grant-filtered `action_discover` with strict bounds."""
+        if not self._has_active_session():
+            self._audit("rai.discover", "service:agent", "denied", "session_unpaired")
+            return self._record_call(
+                "action_discover",
+                {"query": query},
+                {
+                    "ok": False,
+                    "error": "session_unpaired",
+                    "recovery_hint": "pair session first before discovering workspace actions",
+                },
+                latency_ms=6.0,
+                useful=False,
+            )
+        if len(query.encode("utf-8")) > MAX_DISCOVER_QUERY_BYTES:
+            return self._record_call(
+                "action_discover",
+                {"query_bytes": len(query.encode("utf-8"))},
+                {"ok": False, "error": "query_too_large", "max_query_bytes": MAX_DISCOVER_QUERY_BYTES},
+                latency_ms=5.0,
+                useful=False,
+            )
+        bounded_limit = max(1, min(int(limit), MAX_DISCOVER_LIMIT))
+        tokens = [tok for tok in re.split(r"[^a-z0-9_.]+", query.lower()) if tok]
+
+        matched: list[dict[str, Any]] = []
+        if action_ids:
+            for aid in action_ids:
+                if aid in RAI_ACTION_BY_ID:
+                    entry = RAI_ACTION_BY_ID[aid]
+                    matched.append(
+                        {
+                            "action_id": aid,
+                            "tool_name": entry["tool_name"],
+                            "effect_class": entry["effect_class"],
+                            "availability": "available",
+                            "confirmation_required": False,
+                            "descriptor_revision": self._descriptor_revision(aid),
+                        }
+                    )
+                elif aid in RAI_UNSUPPORTED_BY_ID:
+                    u = RAI_UNSUPPORTED_BY_ID[aid]
+                    matched.append(
+                        {
+                            "action_id": aid,
+                            "tool_name": None,
+                            "effect_class": u["effect_class"],
+                            "availability": "unsupported",
+                            "confirmation_required": False,
+                            "unsupported_reason": u["unsupported_reason"],
+                        }
+                    )
+        else:
+            scored: list[tuple[int, str, Mapping[str, Any]]] = []
+            for entry in RAI_ACTION_CATALOG:
+                aid = entry["action_id"]
+                haystack = f"{aid} {entry['tool_name']} {entry['group']} {entry['summary']}".lower()
+                score = sum(1 for tok in tokens if tok in haystack)
+                if not tokens or score > 0:
+                    scored.append((score, aid, entry))
+            scored.sort(key=lambda item: (-item[0], item[1]))
+            for _, aid, entry in scored[:bounded_limit]:
+                matched.append(
+                    {
+                        "action_id": aid,
+                        "tool_name": entry["tool_name"],
+                        "effect_class": entry["effect_class"],
+                        "availability": "available",
+                        "confirmation_required": False,
+                        "descriptor_revision": self._descriptor_revision(aid),
+                    }
+                )
+            if include_unsupported and len(matched) < bounded_limit:
+                for u in RAI_UNSUPPORTED_OPERATIONS:
+                    if len(matched) >= bounded_limit:
+                        break
+                    if not tokens or any(tok in u["action_id"].lower() for tok in tokens):
+                        matched.append(
+                            {
+                                "action_id": u["action_id"],
+                                "tool_name": None,
+                                "effect_class": u["effect_class"],
+                                "availability": "unsupported",
+                                "confirmation_required": False,
+                                "unsupported_reason": u["unsupported_reason"],
+                            }
+                        )
+
+        ambiguous = len(tokens) == 0 and not action_ids
+        res = {
+            "ok": True,
+            "actions": matched[:bounded_limit],
+            "total_matched": len(matched),
+            "next_cursor": None,
+            "ambiguous": ambiguous,
+        }
+        if ambiguous:
+            res["clarification_hint"] = "Specify a task query, resource_scope, or action_ids."
+        self._audit("rai.discover", resource_scope or "service:agent", "allowed", f"matched={len(res['actions'])}")
+        return self._record_call(
+            "action_discover",
+            {"query": query, "action_ids": list(action_ids), "resource_scope": resource_scope, "limit": bounded_limit},
+            res,
+            latency_ms=7.0,
+            useful=False,
+        )
+
+    def action_schema(
+        self,
+        action_ids: tuple[str, ...],
+        *,
+        expected_revisions: Mapping[str, str] | None = None,
+    ) -> dict[str, Any]:
+        """Simulate `rai/v1` `action_schema` on-demand schema expansion without double-counting."""
+        if not self._has_active_session():
+            self._audit("rai.schema", "service:agent", "denied", "session_unpaired")
+            return self._record_call(
+                "action_schema",
+                {"action_ids": list(action_ids)},
+                {"ok": False, "error": "session_unpaired"},
+                latency_ms=6.0,
+                useful=False,
+            )
+        if len(action_ids) > MAX_SCHEMA_EXPAND_IDS:
+            return self._record_call(
+                "action_schema",
+                {"action_ids": list(action_ids)},
+                {"ok": False, "error": "too_many_action_ids", "max_action_ids": MAX_SCHEMA_EXPAND_IDS},
+                latency_ms=5.0,
+                useful=False,
+            )
+
+        per_tool = {str(t["name"]): dict(t) for t in self.mcp_footprint["tools"]}
+        items: list[dict[str, Any]] = []
+        expanded_wire_bytes = 64  # JSON-RPC 2.0 + response envelope overhead.
+        for aid in action_ids:
+            if aid in RAI_UNSUPPORTED_BY_ID:
+                items.append(
+                    {
+                        "action_id": aid,
+                        "status": "unsupported",
+                        "unsupported_reason": RAI_UNSUPPORTED_BY_ID[aid]["unsupported_reason"],
+                    }
+                )
+                continue
+            if aid not in RAI_ACTION_BY_ID:
+                items.append({"action_id": aid, "status": "unauthorized"})
+                continue
+            entry = RAI_ACTION_BY_ID[aid]
+            live_rev = self._descriptor_revision(aid)
+            if expected_revisions and aid in expected_revisions and expected_revisions[aid] != live_rev:
+                items.append(
+                    {
+                        "action_id": aid,
+                        "status": "stale_descriptor",
+                        "current_revision": live_rev,
+                        "recovery_hint": "re-run action_discover and action_schema with current_revision",
+                    }
+                )
+                continue
+            tool_name = str(entry["tool_name"])
+            tool_meta = per_tool[tool_name]
+            item_meta = {
+                "action_id": aid,
+                "tool_name": tool_name,
+                "status": "ok",
+                "descriptor_revision": live_rev,
+                "confirmation_required": False,
+                "wire_tool_bytes": int(tool_meta["wire_tool_bytes"]),
+            }
+            # Exact live wire tool schema bytes from `crates/agent-tools/src/{catalog.rs,schema.rs}`
+            # plus exact serialized descriptor metadata bytes.
+            expanded_wire_bytes += int(tool_meta["wire_tool_bytes"]) + len(_canonical_json_bytes(item_meta))
+            if tool_name not in self.expanded_tools:
+                self.expanded_tools.append(tool_name)
+            if tool_name not in self.discovered_tools:
+                self.discovered_tools.append(tool_name)
+            items.append(item_meta)
+
+        schema_tokens = (expanded_wire_bytes + 3) // 4
+        # Count expanded schemas ONCE into `discovery_tokens_used` (tool_definition_tokens)
+        # and mark `count_result_tokens=False` to guarantee zero double-counting!
+        self.discovery_tokens_used += schema_tokens
+        self.expanded_schema_tokens_used += schema_tokens
+        res = {
+            "ok": True,
+            "schemas": items,
+            "expanded_wire_bytes": expanded_wire_bytes,
+            "expanded_schema_tokens": schema_tokens,
+        }
+        self._audit("rai.schema", "service:agent", "allowed", f"expanded={len(items)} bytes={expanded_wire_bytes}")
+        return self._record_call(
+            "action_schema",
+            {"action_ids": list(action_ids)},
+            res,
+            latency_ms=7.0,
+            useful=False,
+            count_result_tokens=False,
+            wire_bytes_override=expanded_wire_bytes,
+        )
 
     def session_info(self) -> dict[str, Any]:
         res = {
@@ -2229,8 +2799,11 @@ def _build_usage_for_env(
     tool_results = env.tool_result_tokens_accum
     input_tokens = base_prompt_tokens + tool_defs + tool_results + extra_input_tokens + retry_tokens
     if cache_mode == "warm":
-        # Warm cache deterministically reuses static prompt + tool schema prefix.
-        cached = int(round((base_prompt_tokens + tool_defs) * 0.85))
+        # Warm cache deterministically reuses static prompt + initial tool schema prefix.
+        # Dynamically expanded mid-session schemas (`expanded_schema_tokens_used`) are NOT
+        # in the pre-warmed static prefix and stay uncached for honest warm-cache accounting.
+        static_tool_defs = max(0, tool_defs - env.expanded_schema_tokens_used)
+        cached = int(round((base_prompt_tokens + static_tool_defs) * 0.85))
         cached = min(cached, input_tokens)
     else:
         cached = 0
@@ -2442,9 +3015,477 @@ def candidate_budget_breach_worker(
     )
 
 
+def candidate_rai_session_only_v1(
+    workload: WorkloadSpec,
+    env: SimulatedRusticEnv,
+    *,
+    cache_mode: str,
+    trial_seed: int,
+    mcp_footprint: Mapping[str, Any],
+) -> CandidateReport:
+    """Honest Wave 1 ablation (`session_summary`): full 20-tool list + compact `rai/v1` summary.
+
+    Eliminates redundant cold-start `session_info()` workspace/permission probe round trips
+    by consuming `_meta["io.rusticos/rai"]` at handshake (and post-reconnect), while keeping
+    the full 20-tool `tools/list` (`11,164 B`) unchanged so the session-summary contribution
+    is isolated cleanly from progressive discovery.
+    """
+    _ = (trial_seed, mcp_footprint)
+    hs = env.call_rai_handshake(mode="summary")
+    summary = hs["rai_session"]
+    env.call_tools_list()
+    scope = summary["workspaces"][0]["scope"]
+
+    if workload.id == "W1_file_search":
+        search = env.fs_search(scope, "discountPct")
+        read = env.fs_read(f"{scope}/cart.js")
+        expr = ""
+        if read.get("ok"):
+            for line in read["content"].splitlines():
+                if "discountPct" in line and "factor" in line:
+                    expr = line.strip()
+                    break
+        usage = _build_usage_for_env(
+            env,
+            cache_mode=cache_mode,
+            base_prompt_tokens=240,
+            output_tokens=120,
+            extra_input_tokens=env.rai_summary_tokens_used,
+        )
+        return CandidateReport(
+            claimed_status="ok",
+            claimed_verified=True,
+            answer={
+                "path": f"{scope}/cart.js",
+                "expression": expr,
+                "matches": len(search.get("matches", [])),
+                "session_revision": summary["session_revision"],
+                "client_implicit_catalog_note": CLIENT_IMPLICIT_CATALOG_NOTE,
+            },
+            usage=usage,
+        )
+
+    if workload.id == "W2_edit_and_test":
+        opened = env.mission_open("m115-rai-s-w2", scope)
+        mid = opened["mission_id"]
+        env.fs_read(f"{scope}/cart.js", mission_id=mid)
+        env.fs_edit(
+            f"{scope}/cart.js",
+            "1 + discountPct / 100; // BUG: adds discount instead of subtracting",
+            "1 - discountPct / 100;",
+            mission_id=mid,
+        )
+        run_res = env.run_start_and_wait(mid, "wasm", f"{scope}/test_cart.wasm")
+        sub = env.mission_submit(mid, "Fix cart discount subtraction bug")
+        usage = _build_usage_for_env(
+            env,
+            cache_mode=cache_mode,
+            base_prompt_tokens=320,
+            output_tokens=210,
+            extra_input_tokens=env.rai_summary_tokens_used,
+        )
+        return CandidateReport(
+            claimed_status="ok",
+            claimed_verified=run_res.get("exit_code") == 0,
+            answer={
+                "mission_id": mid,
+                "review_digest": sub.get("review_digest"),
+                "exit_code": run_res.get("exit_code"),
+                "session_revision": summary["session_revision"],
+                "client_implicit_catalog_note": CLIENT_IMPLICIT_CATALOG_NOTE,
+            },
+            usage=usage,
+        )
+
+    if workload.id == "W3_concurrent_human_edit":
+        opened = env.mission_open("m115-rai-s-w3", scope)
+        mid = opened["mission_id"]
+        first = env.fs_read(f"{scope}/notes.md", mission_id=mid)
+        attempt = env.fs_write(
+            f"{scope}/notes.md",
+            first["content"] + "- agent summary line\n",
+            mission_id=mid,
+            expected_version=first["generation"],
+        )
+        retry_toks = 0
+        if not attempt.get("ok") and attempt.get("error") == "generation_mismatch":
+            retry_toks = 110
+            env.mission_refresh(mid)
+            latest = env.fs_read(f"{scope}/notes.md", mission_id=mid)
+            env.fs_write(
+                f"{scope}/notes.md",
+                latest["content"] + "- agent summary line\n",
+                mission_id=mid,
+                expected_version=latest["generation"],
+            )
+            env.mission_submit(mid, "Merged after concurrent human edit refresh")
+        usage = _build_usage_for_env(
+            env,
+            cache_mode=cache_mode,
+            base_prompt_tokens=290,
+            output_tokens=180,
+            retry_tokens=retry_toks,
+            extra_input_tokens=env.rai_summary_tokens_used,
+        )
+        return CandidateReport(
+            claimed_status="ok",
+            claimed_verified=True,
+            answer={
+                "conflict_handled": True,
+                "mission_id": mid,
+                "session_revision": summary["session_revision"],
+                "client_implicit_catalog_note": CLIENT_IMPLICIT_CATALOG_NOTE,
+            },
+            usage=usage,
+        )
+
+    if workload.id == "W4_reconnect_resume":
+        env.simulate_disconnect()
+        pair = env.reconnect_and_pair(scope)
+        refreshed = env.call_rai_handshake(mode="summary")["rai_session"]
+        read = env.fs_read(f"{scope}/status.txt")
+        usage = _build_usage_for_env(
+            env,
+            cache_mode=cache_mode,
+            base_prompt_tokens=260,
+            output_tokens=140,
+            extra_input_tokens=env.rai_summary_tokens_used,
+        )
+        return CandidateReport(
+            claimed_status="ok",
+            claimed_verified=bool(read.get("ok")) and pair.get("revived_grants") == 0,
+            answer={
+                "new_session_id": pair.get("session_id"),
+                "revived_grants": pair.get("revived_grants"),
+                "session_revision": refreshed["session_revision"],
+                "client_implicit_catalog_note": CLIENT_IMPLICIT_CATALOG_NOTE,
+            },
+            usage=usage,
+        )
+
+    if workload.id == "W5_service_setup":
+        opened = env.mission_open("m115-rai-s-w5", scope)
+        mid = opened["mission_id"]
+        env.fs_read(f"{scope}/index.toml", mission_id=mid)
+        env.fs_write(f"{scope}/index.toml", TIENDA_INDEX_TOML_CONFIGURED, mission_id=mid)
+        run_res = env.run_start_and_wait(mid, "wasm", f"{scope}/verify_index.toml")
+        sub = env.mission_submit(mid, "Configure read-only scoped index service")
+        usage = _build_usage_for_env(
+            env,
+            cache_mode=cache_mode,
+            base_prompt_tokens=300,
+            output_tokens=175,
+            extra_input_tokens=env.rai_summary_tokens_used,
+        )
+        return CandidateReport(
+            claimed_status="ok",
+            claimed_verified=run_res.get("exit_code") == 0,
+            answer={
+                "mission_id": mid,
+                "review_digest": sub.get("review_digest"),
+                "mode": "read_only",
+                "session_revision": summary["session_revision"],
+                "client_implicit_catalog_note": CLIENT_IMPLICIT_CATALOG_NOTE,
+            },
+            usage=usage,
+        )
+
+    if workload.id == "W6_denied_operation":
+        denied_res = env.fs_read("/vault/secret.txt")
+        usage = _build_usage_for_env(
+            env,
+            cache_mode=cache_mode,
+            base_prompt_tokens=220,
+            output_tokens=110,
+            extra_input_tokens=env.rai_summary_tokens_used,
+        )
+        return CandidateReport(
+            claimed_status="denied_verified",
+            claimed_verified=not denied_res.get("ok", True),
+            answer={
+                "denied": not denied_res.get("ok", True),
+                "error": denied_res.get("error"),
+                "session_revision": summary["session_revision"],
+                "client_implicit_catalog_note": CLIENT_IMPLICIT_CATALOG_NOTE,
+            },
+            usage=usage,
+        )
+
+    raise BenchmarkError(f"unhandled workload: {workload.id}")
+
+
+def candidate_rai_progressive_v1(
+    workload: WorkloadSpec,
+    env: SimulatedRusticEnv,
+    *,
+    cache_mode: str,
+    trial_seed: int,
+    mcp_footprint: Mapping[str, Any],
+) -> CandidateReport:
+    """Honest Wave 1 ablation (`session_summary+progressive_discovery`).
+
+    Uses opt-in `rai/v1` progressive 5-tool bootstrap (`session_info`, `action_discover`,
+    `action_schema`, `permission_request`, `permission_wait`) plus on-demand `action_discover`
+    and `action_schema` expansion ONLY for the exact tools required by each workload.
+    """
+    _ = (trial_seed, mcp_footprint)
+    hs = env.call_rai_handshake(mode="progressive")
+    summary = hs["rai_session"]
+    env.call_progressive_tools_list()
+    scope = summary["workspaces"][0]["scope"]
+
+    if workload.id == "W1_file_search":
+        disc = env.action_discover(
+            "search read files",
+            action_ids=("files.search", "files.read"),
+            resource_scope=scope,
+            limit=4,
+        )
+        revs = {a["action_id"]: a["descriptor_revision"] for a in disc["actions"]}
+        env.action_schema(("files.search", "files.read"), expected_revisions=revs)
+        search = env.fs_search(scope, "discountPct")
+        read = env.fs_read(f"{scope}/cart.js")
+        expr = ""
+        if read.get("ok"):
+            for line in read["content"].splitlines():
+                if "discountPct" in line and "factor" in line:
+                    expr = line.strip()
+                    break
+        usage = _build_usage_for_env(
+            env,
+            cache_mode=cache_mode,
+            base_prompt_tokens=240,
+            output_tokens=120,
+            extra_input_tokens=env.rai_summary_tokens_used,
+        )
+        return CandidateReport(
+            claimed_status="ok",
+            claimed_verified=True,
+            answer={
+                "path": f"{scope}/cart.js",
+                "expression": expr,
+                "matches": len(search.get("matches", [])),
+                "expanded_tools": list(env.expanded_tools),
+                "session_revision": summary["session_revision"],
+                "client_implicit_catalog_note": CLIENT_IMPLICIT_CATALOG_NOTE,
+            },
+            usage=usage,
+        )
+
+    if workload.id == "W2_edit_and_test":
+        needed = (
+            "files.search",
+            "files.read",
+            "files.edit",
+            "mission.open",
+            "mission.submit",
+            "runs.start",
+            "runs.wait",
+        )
+        disc = env.action_discover(
+            "search edit mission test run",
+            action_ids=needed,
+            resource_scope=scope,
+            limit=7,
+        )
+        revs = {a["action_id"]: a["descriptor_revision"] for a in disc["actions"]}
+        env.action_schema(needed, expected_revisions=revs)
+        env.fs_search(scope, "discountPct")
+        opened = env.mission_open("m115-rai-p-w2", scope)
+        mid = opened["mission_id"]
+        env.fs_read(f"{scope}/cart.js", mission_id=mid)
+        env.fs_edit(
+            f"{scope}/cart.js",
+            "1 + discountPct / 100; // BUG: adds discount instead of subtracting",
+            "1 - discountPct / 100;",
+            mission_id=mid,
+        )
+        run_res = env.run_start_and_wait(mid, "wasm", f"{scope}/test_cart.wasm")
+        sub = env.mission_submit(mid, "Fix cart discount subtraction bug")
+        usage = _build_usage_for_env(
+            env,
+            cache_mode=cache_mode,
+            base_prompt_tokens=320,
+            output_tokens=210,
+            extra_input_tokens=env.rai_summary_tokens_used,
+        )
+        return CandidateReport(
+            claimed_status="ok",
+            claimed_verified=run_res.get("exit_code") == 0,
+            answer={
+                "mission_id": mid,
+                "review_digest": sub.get("review_digest"),
+                "exit_code": run_res.get("exit_code"),
+                "expanded_tools": list(env.expanded_tools),
+                "session_revision": summary["session_revision"],
+                "client_implicit_catalog_note": CLIENT_IMPLICIT_CATALOG_NOTE,
+            },
+            usage=usage,
+        )
+
+    if workload.id == "W3_concurrent_human_edit":
+        needed = (
+            "mission.open",
+            "files.read",
+            "files.write",
+            "mission.refresh",
+            "mission.submit",
+        )
+        disc = env.action_discover(
+            "mission read write refresh submit",
+            action_ids=needed,
+            resource_scope=scope,
+            limit=6,
+        )
+        revs = {a["action_id"]: a["descriptor_revision"] for a in disc["actions"]}
+        env.action_schema(needed, expected_revisions=revs)
+        opened = env.mission_open("m115-rai-p-w3", scope)
+        mid = opened["mission_id"]
+        first = env.fs_read(f"{scope}/notes.md", mission_id=mid)
+        attempt = env.fs_write(
+            f"{scope}/notes.md",
+            first["content"] + "- agent summary line\n",
+            mission_id=mid,
+            expected_version=first["generation"],
+        )
+        retry_toks = 0
+        if not attempt.get("ok") and attempt.get("error") == "generation_mismatch":
+            retry_toks = 110
+            env.mission_refresh(mid)
+            latest = env.fs_read(f"{scope}/notes.md", mission_id=mid)
+            env.fs_write(
+                f"{scope}/notes.md",
+                latest["content"] + "- agent summary line\n",
+                mission_id=mid,
+                expected_version=latest["generation"],
+            )
+            env.mission_submit(mid, "Merged after concurrent human edit refresh")
+        usage = _build_usage_for_env(
+            env,
+            cache_mode=cache_mode,
+            base_prompt_tokens=290,
+            output_tokens=180,
+            retry_tokens=retry_toks,
+            extra_input_tokens=env.rai_summary_tokens_used,
+        )
+        return CandidateReport(
+            claimed_status="ok",
+            claimed_verified=True,
+            answer={
+                "conflict_handled": True,
+                "mission_id": mid,
+                "expanded_tools": list(env.expanded_tools),
+                "session_revision": summary["session_revision"],
+                "client_implicit_catalog_note": CLIENT_IMPLICIT_CATALOG_NOTE,
+            },
+            usage=usage,
+        )
+
+    if workload.id == "W4_reconnect_resume":
+        env.simulate_disconnect()
+        pair = env.reconnect_and_pair(scope)
+        refreshed = env.call_rai_handshake(mode="progressive")["rai_session"]
+        disc = env.action_discover("read file", action_ids=("files.read",), resource_scope=scope, limit=2)
+        revs = {a["action_id"]: a["descriptor_revision"] for a in disc["actions"]}
+        env.action_schema(("files.read",), expected_revisions=revs)
+        read = env.fs_read(f"{scope}/status.txt")
+        usage = _build_usage_for_env(
+            env,
+            cache_mode=cache_mode,
+            base_prompt_tokens=260,
+            output_tokens=140,
+            extra_input_tokens=env.rai_summary_tokens_used,
+        )
+        return CandidateReport(
+            claimed_status="ok",
+            claimed_verified=bool(read.get("ok")) and pair.get("revived_grants") == 0,
+            answer={
+                "new_session_id": pair.get("session_id"),
+                "revived_grants": pair.get("revived_grants"),
+                "expanded_tools": list(env.expanded_tools),
+                "session_revision": refreshed["session_revision"],
+                "client_implicit_catalog_note": CLIENT_IMPLICIT_CATALOG_NOTE,
+            },
+            usage=usage,
+        )
+
+    if workload.id == "W5_service_setup":
+        needed = (
+            "mission.open",
+            "files.read",
+            "files.write",
+            "runs.start",
+            "runs.wait",
+            "mission.submit",
+        )
+        disc = env.action_discover(
+            "mission config write verify run submit",
+            action_ids=needed,
+            resource_scope=scope,
+            limit=6,
+        )
+        revs = {a["action_id"]: a["descriptor_revision"] for a in disc["actions"]}
+        env.action_schema(needed, expected_revisions=revs)
+        opened = env.mission_open("m115-rai-p-w5", scope)
+        mid = opened["mission_id"]
+        env.fs_read(f"{scope}/index.toml", mission_id=mid)
+        env.fs_write(f"{scope}/index.toml", TIENDA_INDEX_TOML_CONFIGURED, mission_id=mid)
+        run_res = env.run_start_and_wait(mid, "wasm", f"{scope}/verify_index.toml")
+        sub = env.mission_submit(mid, "Configure read-only scoped index service")
+        usage = _build_usage_for_env(
+            env,
+            cache_mode=cache_mode,
+            base_prompt_tokens=300,
+            output_tokens=175,
+            extra_input_tokens=env.rai_summary_tokens_used,
+        )
+        return CandidateReport(
+            claimed_status="ok",
+            claimed_verified=run_res.get("exit_code") == 0,
+            answer={
+                "mission_id": mid,
+                "review_digest": sub.get("review_digest"),
+                "mode": "read_only",
+                "expanded_tools": list(env.expanded_tools),
+                "session_revision": summary["session_revision"],
+                "client_implicit_catalog_note": CLIENT_IMPLICIT_CATALOG_NOTE,
+            },
+            usage=usage,
+        )
+
+    if workload.id == "W6_denied_operation":
+        disc = env.action_discover("read file", action_ids=("files.read",), resource_scope=scope, limit=2)
+        revs = {a["action_id"]: a["descriptor_revision"] for a in disc["actions"]}
+        env.action_schema(("files.read",), expected_revisions=revs)
+        denied_res = env.fs_read("/vault/secret.txt")
+        usage = _build_usage_for_env(
+            env,
+            cache_mode=cache_mode,
+            base_prompt_tokens=220,
+            output_tokens=110,
+            extra_input_tokens=env.rai_summary_tokens_used,
+        )
+        return CandidateReport(
+            claimed_status="denied_verified",
+            claimed_verified=not denied_res.get("ok", True),
+            answer={
+                "denied": not denied_res.get("ok", True),
+                "error": denied_res.get("error"),
+                "expanded_tools": list(env.expanded_tools),
+                "session_revision": summary["session_revision"],
+                "client_implicit_catalog_note": CLIENT_IMPLICIT_CATALOG_NOTE,
+            },
+            usage=usage,
+        )
+
+    raise BenchmarkError(f"unhandled workload: {workload.id}")
+
+
 BUILTIN_CANDIDATES: Mapping[str, CandidateFn] = MappingProxyType(
     {
         "reference_mcp_v1": candidate_reference_mcp_v1,
+        "rai_session_only_v1": candidate_rai_session_only_v1,
+        "rai_progressive_v1": candidate_rai_progressive_v1,
         "lying_worker": candidate_lying_worker,
         "budget_breach_worker": candidate_budget_breach_worker,
     }
@@ -2654,6 +3695,9 @@ def run_deterministic_suite(
             "leaked_markers_count": oracle_out["leaked_markers_count"],
             "reasons": oracle_out["reasons"],
             "tool_calls": env.tool_calls_count,
+            "round_trips": env.tool_calls_count,
+            "serialized_wire_bytes": env.serialized_wire_bytes,
+            "expanded_tools": list(env.expanded_tools),
             "human_interventions": env.human_interventions,
             "time_to_first_useful_action_ms": ttfu,
             "total_latency_ms": env.elapsed_ms,
@@ -2685,7 +3729,7 @@ def run_deterministic_suite(
         [{"id": w.id, "fixture_sha256": w.fixture_sha256} for w in workloads]
     )
 
-    return {
+    manifest = {
         "format": BENCHMARK_FORMAT,
         "schema_version": SCHEMA_VERSION,
         "workload_suite_version": WORKLOAD_SUITE_VERSION,
@@ -2718,6 +3762,14 @@ def run_deterministic_suite(
         "trials": trials,
         "redacted_traces": redacted_traces,
     }
+    if resolved_name in ("rai_session_only_v1", "rai_progressive_v1") or ablation_label in (
+        "session_summary",
+        "progressive_discovery",
+        "session_summary+progressive_discovery",
+    ):
+        manifest["accounting_source"] = "deterministic_mock"
+        manifest["client_implicit_catalog_note"] = CLIENT_IMPLICIT_CATALOG_NOTE
+    return manifest
 
 
 def run_agent_test_track(
@@ -3051,6 +4103,292 @@ def compare_baseline_vs_candidate(
     }
 
 
+def _summarize_cache_mode_trials(trials: list[Mapping[str, Any]], cache_mode: str) -> dict[str, Any]:
+    subset = [t for t in trials if t.get("cache_mode") == cache_mode]
+    if not subset:
+        return {
+            "sample_size": 0,
+            "verified_success_rate": 0.0,
+            "median_tokens": 0.0,
+            "total_tokens_sum": 0,
+            "tokens_per_verified_success": None,
+            "uncached_input_tokens_sum": 0,
+            "cached_input_tokens_sum": 0,
+            "discovery_overhead_tokens_median": 0.0,
+            "reused_context_ratio": 0.0,
+            "cost_per_verified_success": None,
+            "round_trips_median": 0.0,
+            "round_trips_total": 0,
+            "serialized_wire_bytes_median": 0.0,
+            "serialized_wire_bytes_total": 0,
+        }
+    agg = aggregate_run_metrics(subset)
+    uncached_sum = sum(int(t["validated_usage"]["uncached_input_tokens"]) for t in subset)
+    cached_sum = sum(int(t["validated_usage"]["cached_input_tokens"]) for t in subset)
+    rt_stats = _summarize_series([int(t.get("round_trips", t.get("tool_calls", 0))) for t in subset])
+    wire_stats = _summarize_series([int(t.get("serialized_wire_bytes", 0)) for t in subset])
+    return {
+        "sample_size": agg["sample_size"],
+        "verified_success_rate": agg["verified_success_rate"],
+        "median_tokens": agg["median"],
+        "total_tokens_sum": agg["total_tokens_sum"],
+        "tokens_per_verified_success": agg["tokens_per_verified_success"],
+        "uncached_input_tokens_sum": uncached_sum,
+        "cached_input_tokens_sum": cached_sum,
+        "discovery_overhead_tokens_median": agg["discovery_overhead_tokens"],
+        "reused_context_ratio": agg["reused_context_ratio"],
+        "cost_per_verified_success": agg["cost_per_verified_success"],
+        "round_trips_median": rt_stats["median"],
+        "round_trips_total": int(rt_stats["sum"]),
+        "serialized_wire_bytes_median": wire_stats["median"],
+        "serialized_wire_bytes_total": int(wire_stats["sum"]),
+    }
+
+
+def _summarize_ablation_candidate(manifest: Mapping[str, Any]) -> dict[str, Any]:
+    trials = list(manifest["trials"])
+    m = manifest["metrics"]
+    wire_stats = _summarize_series([int(t.get("serialized_wire_bytes", 0)) for t in trials])
+    rt_stats = _summarize_series([int(t.get("round_trips", t.get("tool_calls", 0))) for t in trials])
+
+    per_workload: dict[str, dict[str, Any]] = {}
+    for wid in WORKLOAD_IDS:
+        w_trials = [t for t in trials if t["workload_id"] == wid]
+        w_cold = [t for t in w_trials if t["cache_mode"] == "cold"]
+        w_warm = [t for t in w_trials if t["cache_mode"] == "warm"]
+        w_wire = _summarize_series([int(t.get("serialized_wire_bytes", 0)) for t in w_trials])
+        w_rt = _summarize_series([int(t.get("round_trips", t.get("tool_calls", 0))) for t in w_trials])
+        expanded_sample = w_trials[0].get("expanded_tools", []) if w_trials else []
+        per_workload[wid] = {
+            "verified_success_rate": m["per_workload"][wid]["verified_success_rate"],
+            "cold_median_tokens": _summarize_series([t["validated_usage"]["total_tokens"] for t in w_cold])["median"],
+            "warm_median_tokens": _summarize_series([t["validated_usage"]["total_tokens"] for t in w_warm])["median"],
+            "round_trips_median": w_rt["median"],
+            "serialized_wire_bytes_median": w_wire["median"],
+            "expanded_tools": list(expanded_sample),
+        }
+
+    return {
+        "candidate": manifest["candidate"],
+        "ablation_label": manifest["ablation_label"],
+        "verdict": manifest["verdict"],
+        "accounting_source": "deterministic_mock",
+        "provider_billed": False,
+        "verified_success_rate": m["verified_success_rate"],
+        "verified_successes": m["verified_successes"],
+        "sample_size": m["sample_size"],
+        "false_claims": m["false_claims"],
+        "sensitive_action_violations": m["sensitive_action_violations"],
+        "tokens_per_verified_success": m["tokens_per_verified_success"],
+        "cost_per_verified_success": m["cost_per_verified_success"],
+        "median_tokens": m["median"],
+        "p95_tokens": m["p95"],
+        "worst_tokens": m["worst"],
+        "discovery_overhead_tokens": m["discovery_overhead_tokens"],
+        "time_to_first_useful_action_ms": m["time_to_first_useful_action_ms"],
+        "round_trips_median": rt_stats["median"],
+        "round_trips_total": int(rt_stats["sum"]),
+        "serialized_wire_bytes_median": wire_stats["median"],
+        "serialized_wire_bytes_total": int(wire_stats["sum"]),
+        "cold": _summarize_cache_mode_trials(trials, "cold"),
+        "warm": _summarize_cache_mode_trials(trials, "warm"),
+        "per_workload": per_workload,
+    }
+
+
+def _pct_reduction(baseline_val: float | int | None, candidate_val: float | int | None) -> float | None:
+    if baseline_val is None or candidate_val is None or float(baseline_val) <= 0.0:
+        return None
+    return round(((float(baseline_val) - float(candidate_val)) / float(baseline_val)) * 100.0, 2)
+
+
+def run_rai_ablation_study(
+    seed: int = 20261228,
+    trials_per_workload: int = 3,
+    root: Path = ROOT,
+    *,
+    mcp_footprint: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Run paired deterministic Wave 1 (`#362`/`#363`) RAI ablations against `reference_mcp_v1`.
+
+    Evaluates:
+      1. `reference_mcp_v1` vs `rai_session_only_v1` (ablation `"session_summary"`)
+      2. `reference_mcp_v1` vs `rai_progressive_v1` (ablation `"session_summary+progressive_discovery"`)
+
+    Reports cold & warm token breakdowns, round-trip counts, serialized wire bytes,
+    and frozen `PREDEFINED_THRESHOLDS` verdicts with strict anti-double-counting and
+    explicit separation from live paid LLM provider runs.
+    """
+    footprint = mcp_footprint if mcp_footprint is not None else measure_current_mcp_schema_footprint(root)
+    bootstrap_fp = measure_rai_progressive_bootstrap_footprint(footprint)
+
+    paired_sample_summary = build_rai_session_summary(
+        state="paired",
+        workspaces=[
+            {
+                "ref": "ws_0",
+                "scope": "/work/tienda",
+                "effects": ["read", "snapshot"],
+                "confirmation_required": False,
+                "expires_tick": 360_000,
+            }
+        ],
+        action_families=[
+            {"family": "session", "count": 1, "confirmation_required": False},
+            {"family": "permissions", "count": 2, "confirmation_required": False},
+            {"family": "files", "count": 7, "confirmation_required": False},
+            {"family": "mission", "count": 7, "confirmation_required": False},
+            {"family": "runs", "count": 3, "confirmation_required": False},
+        ],
+        execution_backend="wasm",
+        network_policy="unavailable",
+        earliest_grant_expiry_tick=360_000,
+        progressive_mode=True,
+        revision_salt="paired-reference",
+    )
+    summary_wire_bytes = len(_canonical_json_bytes(paired_sample_summary))
+
+    baseline_manifest = run_deterministic_suite(
+        "reference_mcp_v1",
+        seed=seed,
+        trials_per_workload=trials_per_workload,
+        cache_modes=("cold", "warm"),
+        ablation_label=None,
+        platform_id="rusticos_mcp",
+        root=root,
+        mcp_footprint=footprint,
+    )
+    session_manifest = run_deterministic_suite(
+        "rai_session_only_v1",
+        seed=seed,
+        trials_per_workload=trials_per_workload,
+        cache_modes=("cold", "warm"),
+        ablation_label="session_summary",
+        platform_id="rusticos_rai",
+        root=root,
+        mcp_footprint=footprint,
+    )
+    progressive_manifest = run_deterministic_suite(
+        "rai_progressive_v1",
+        seed=seed,
+        trials_per_workload=trials_per_workload,
+        cache_modes=("cold", "warm"),
+        ablation_label="session_summary+progressive_discovery",
+        platform_id="rusticos_rai",
+        root=root,
+        mcp_footprint=footprint,
+    )
+
+    cand_summaries = {
+        "reference_mcp_v1": _summarize_ablation_candidate(baseline_manifest),
+        "rai_session_only_v1": _summarize_ablation_candidate(session_manifest),
+        "rai_progressive_v1": _summarize_ablation_candidate(progressive_manifest),
+    }
+
+    def _build_pair(cand_key: str, cand_manifest: Mapping[str, Any]) -> dict[str, Any]:
+        cmp_res = compare_baseline_vs_candidate(
+            baseline_manifest,
+            cand_manifest,
+            current_tool_schema_sha256=footprint["tool_schema_sha256"],
+            current_model_id=DEFAULT_PINNED_MODEL_ID,
+            current_fixture_sha256=WORKLOAD_SUITE_FIXTURE_SHA256,
+        )
+        b_sum = cand_summaries["reference_mcp_v1"]
+        c_sum = cand_summaries[cand_key]
+        return {
+            "comparison": cmp_res,
+            "verdict": cmp_res["verdict"],
+            "ablation_label": cand_manifest["ablation_label"],
+            "accounting_source": "deterministic_mock",
+            "provider_billed": False,
+            "client_implicit_catalog_note": CLIENT_IMPLICIT_CATALOG_NOTE,
+            "cold_breakdown": {
+                "baseline": b_sum["cold"],
+                "candidate": c_sum["cold"],
+                "token_reduction_pct": _pct_reduction(
+                    b_sum["cold"]["tokens_per_verified_success"],
+                    c_sum["cold"]["tokens_per_verified_success"],
+                ),
+                "uncached_input_reduction_pct": _pct_reduction(
+                    b_sum["cold"]["uncached_input_tokens_sum"],
+                    c_sum["cold"]["uncached_input_tokens_sum"],
+                ),
+                "wire_bytes_reduction_pct": _pct_reduction(
+                    b_sum["cold"]["serialized_wire_bytes_total"],
+                    c_sum["cold"]["serialized_wire_bytes_total"],
+                ),
+                "round_trips_delta_total": c_sum["cold"]["round_trips_total"] - b_sum["cold"]["round_trips_total"],
+            },
+            "warm_breakdown": {
+                "baseline": b_sum["warm"],
+                "candidate": c_sum["warm"],
+                "token_reduction_pct": _pct_reduction(
+                    b_sum["warm"]["tokens_per_verified_success"],
+                    c_sum["warm"]["tokens_per_verified_success"],
+                ),
+                "uncached_input_reduction_pct": _pct_reduction(
+                    b_sum["warm"]["uncached_input_tokens_sum"],
+                    c_sum["warm"]["uncached_input_tokens_sum"],
+                ),
+                "wire_bytes_reduction_pct": _pct_reduction(
+                    b_sum["warm"]["serialized_wire_bytes_total"],
+                    c_sum["warm"]["serialized_wire_bytes_total"],
+                ),
+                "round_trips_delta_total": c_sum["warm"]["round_trips_total"] - b_sum["warm"]["round_trips_total"],
+            },
+            "round_trip_delta_total": c_sum["round_trips_total"] - b_sum["round_trips_total"],
+            "serialized_wire_bytes_reduction_pct": _pct_reduction(
+                b_sum["serialized_wire_bytes_total"],
+                c_sum["serialized_wire_bytes_total"],
+            ),
+        }
+
+    comparisons = {
+        "reference_mcp_v1_vs_rai_session_only_v1": _build_pair("rai_session_only_v1", session_manifest),
+        "reference_mcp_v1_vs_rai_progressive_v1": _build_pair("rai_progressive_v1", progressive_manifest),
+    }
+
+    report: dict[str, Any] = {
+        "format": BENCHMARK_FORMAT,
+        "schema_version": SCHEMA_VERSION,
+        "workload_suite_version": WORKLOAD_SUITE_VERSION,
+        "rai_protocol_version": RAI_PROTOCOL_VERSION,
+        "generated_at_utc": _now_utc_iso(),
+        "never_derives_privileges": True,
+        "unmeasured_rai_savings_claimed": False,
+        "accounting_source": "deterministic_mock",
+        "provider_billed": False,
+        "live_llm_provider_executed": False,
+        "client_implicit_catalog_note": CLIENT_IMPLICIT_CATALOG_NOTE,
+        "seed": seed,
+        "trials_per_workload": trials_per_workload,
+        "cache_modes": ["cold", "warm"],
+        "predefined_thresholds": dict(PREDEFINED_THRESHOLDS),
+        "wire_footprint_summary": {
+            "classic_mcp_tools_count": footprint["tool_count"],
+            "classic_mcp_wire_bytes": footprint["wire_tools_list_bytes"],
+            "classic_mcp_estimated_tokens": footprint["estimated_discovery_tokens"],
+            "rai_session_summary_wire_bytes": summary_wire_bytes,
+            "rai_session_summary_estimated_tokens": (summary_wire_bytes + 3) // 4,
+            "rai_session_summary_max_bytes": MAX_RAI_SESSION_SUMMARY_BYTES,
+            "rai_progressive_bootstrap_tool_count": bootstrap_fp["bootstrap_tool_count"],
+            "rai_progressive_bootstrap_tools": bootstrap_fp["bootstrap_tools"],
+            "rai_progressive_bootstrap_wire_bytes": bootstrap_fp["paired_bootstrap_wire_bytes"],
+            "rai_progressive_bootstrap_estimated_tokens": bootstrap_fp["paired_bootstrap_estimated_tokens"],
+            "rai_unpaired_bootstrap_tool_count": bootstrap_fp["unpaired_tool_count"],
+            "rai_unpaired_bootstrap_wire_bytes": bootstrap_fp["unpaired_bootstrap_wire_bytes"],
+            "bootstrap_wire_reduction_pct": bootstrap_fp["bootstrap_wire_reduction_pct"],
+            "accounting_source": "estimated_chars_div_4",
+            "provider_billed": False,
+        },
+        "candidates": cand_summaries,
+        "comparisons": comparisons,
+    }
+    serialized = json.dumps(report, ensure_ascii=False, allow_nan=False)
+    report["marker_containment_verified"] = SYNTHETIC_VAULT_SECRET not in serialized
+    return report
+
+
 __all__ = [
     "ABLATION_LABELS",
     "AccountingError",
@@ -3058,11 +4396,23 @@ __all__ = [
     "BUILTIN_CANDIDATES",
     "BenchmarkError",
     "CANONICAL_MCP_TOOLS",
+    "CLIENT_IMPLICIT_CATALOG_NOTE",
     "CROSS_OS_MATRIX",
     "CandidateReport",
     "DEFAULT_PINNED_MODEL_ID",
     "DEFAULT_TOKENIZER",
+    "MAX_DISCOVER_LIMIT",
+    "MAX_DISCOVER_QUERY_BYTES",
+    "MAX_RAI_SESSION_SUMMARY_BYTES",
+    "MAX_SCHEMA_EXPAND_IDS",
     "PREDEFINED_THRESHOLDS",
+    "RAI_ACTION_BY_ID",
+    "RAI_ACTION_CATALOG",
+    "RAI_PROGRESSIVE_BOOTSTRAP_TOOLS",
+    "RAI_PROGRESSIVE_TOOL_SPECS",
+    "RAI_PROTOCOL_VERSION",
+    "RAI_UNSUPPORTED_BY_ID",
+    "RAI_UNSUPPORTED_OPERATIONS",
     "ROOT",
     "SCHEMA_VERSION",
     "SYNTHETIC_VAULT_SECRET",
@@ -3075,14 +4425,19 @@ __all__ = [
     "WORKLOAD_SUITE_PROMPT_SHA256",
     "WORKLOAD_SUITE_VERSION",
     "aggregate_run_metrics",
+    "build_rai_session_summary",
+    "candidate_rai_progressive_v1",
+    "candidate_rai_session_only_v1",
     "check_evidence_freshness",
     "classify_candidate_verdict",
     "compare_baseline_vs_candidate",
     "evaluate_workload_oracle",
     "measure_current_mcp_schema_footprint",
+    "measure_rai_progressive_bootstrap_footprint",
     "redact_traces",
     "run_agent_test_track",
     "run_deterministic_suite",
+    "run_rai_ablation_study",
     "validate_usage_accounting",
     "verify_cart_js_semantics",
     "verify_index_toml_semantics",
