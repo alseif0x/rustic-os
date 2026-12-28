@@ -20,6 +20,7 @@ pub mod icons;
 pub mod input;
 pub mod png_enc;
 pub mod ps2;
+pub mod sdk_parity;
 pub mod semantic;
 pub mod shadow;
 pub mod surface;
@@ -84,6 +85,11 @@ pub use input::{
 };
 pub use png_enc::{encode_rgb_png, encode_surface_png};
 pub use ps2::{Ps2Decoder, Ps2MouseDecoder, Ps2MousePacket};
+pub use sdk_parity::{
+    ActionClass, AppParityCoverage, ParityControlEntry, ParityCoverageReport,
+    ParityValidationError, UiReceiptAttribution, is_protected_human_only_control,
+    validate_parity_inventory,
+};
 pub use semantic::{NodeId, Role, SemanticNode, SemanticTree, WindowId};
 pub use shadow::{ShadowCache, ShadowElevation, draw_drop_shadow};
 pub use surface::{CaptureResult, DamageTracker, MAX_DAMAGE_RECTS, Rect, Surface};

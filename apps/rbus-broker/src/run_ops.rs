@@ -607,6 +607,7 @@ impl<F: BrokerFs> BrokerEngine<F> {
             let _ = self.agent_sessions.confirm_run_stopped(sid, run_id, tick);
             self.agent_sessions.finish_run(sid, run_id);
         }
+        self.record_context_test_receipt(run_id, tick);
 
         let payload = Value::Map(vec![
             (String::from("run_id"), Value::U64(run_id)),

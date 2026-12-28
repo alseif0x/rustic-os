@@ -329,6 +329,8 @@ impl<F: BrokerFs> BrokerEngine<F> {
             ("index", "rebuild") => self.exec_index_rebuild(raw_path),
             ("index", "search") => self.exec_index_search(raw_path, req),
             ("index", "stats") => self.exec_index_stats(),
+            ("context", "snapshot") => self.exec_context_snapshot(caller, raw_path, req),
+            ("context", "changes_since") => self.exec_context_changes_since(caller, raw_path, req),
             #[cfg(feature = "llm-bridge")]
             ("llm", "info") => self.exec_llm_info(),
             #[cfg(feature = "llm-bridge")]
@@ -499,6 +501,10 @@ pub(super) fn should_skip_idle_audit(
                 _ => true,
             },
             ("run", "wait") => payload.get("done").and_then(Value::as_bool) != Some(true),
+            ("context", "changes_since") => {
+                payload.get("resync_required").and_then(Value::as_bool) == Some(false)
+                    && payload.get("count").and_then(Value::as_u64) == Some(0)
+            }
             ("net", "https_stream_poll") => {
                 payload
                     .get("chunk")

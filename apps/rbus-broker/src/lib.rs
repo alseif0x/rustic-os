@@ -17,6 +17,8 @@ pub mod approval_schema;
 pub mod archive_ops;
 pub mod audio_client;
 pub mod audit_chain;
+pub mod context_ops;
+mod context_schema;
 pub mod credential_inject;
 pub mod driver_vm_client;
 pub mod dynamic_services;

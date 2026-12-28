@@ -254,6 +254,7 @@ impl<F: BrokerFs> BrokerEngine<F> {
         if let Some(sid) = bound_session_id {
             let _ = self.agent_sessions.set_active_mission(sid, Some(record.id));
         }
+        self.record_context_mission_status(&record, "open", record.owner_pid, 1, tick);
 
         Ok(record)
     }
@@ -669,6 +670,13 @@ impl<F: BrokerFs> BrokerEngine<F> {
                 .map_err(|e| ExecFailure::with_detail(map_mission_error(e), e.as_str()))?;
         }
         self.persist_mission_record(mission.id)?;
+        self.record_context_mission_status(
+            &mission,
+            "submitted",
+            caller.subject.pid,
+            frozen_gen,
+            tick,
+        );
 
         let display_branch = mission.display_branch();
         let payload = Value::Map(vec![
@@ -834,6 +842,14 @@ impl<F: BrokerFs> BrokerEngine<F> {
                 }
                 self.clear_session_active_mission(mission.session_id, mission.id);
                 self.persist_mission_record(mission.id)?;
+                self.record_context_merge_changes(caller.subject.pid, mission.id, &changes, tick);
+                self.record_context_mission_status(
+                    &mission,
+                    "merged",
+                    caller.subject.pid,
+                    generation,
+                    tick,
+                );
 
                 let display_branch = mission.display_branch();
                 let applied = changes.len() as u64;
@@ -1004,6 +1020,13 @@ impl<F: BrokerFs> BrokerEngine<F> {
                             })?;
                         }
                         self.persist_mission_record(mission.id)?;
+                        self.record_context_mission_status(
+                            &mission,
+                            "undone",
+                            caller.subject.pid,
+                            generation,
+                            tick,
+                        );
                         let display_branch = mission.display_branch();
                         self.workflows.push_event(
                             mission.owner(),
@@ -1097,6 +1120,13 @@ impl<F: BrokerFs> BrokerEngine<F> {
         }
         self.clear_session_active_mission(mission.session_id, mission.id);
         self.persist_mission_record(mission.id)?;
+        self.record_context_mission_status(
+            mission,
+            "discarded",
+            mission.owner_pid,
+            mission.steps_used,
+            tick,
+        );
         let display_branch = mission.display_branch();
         self.workflows.push_event(
             mission.owner(),
@@ -1140,6 +1170,13 @@ impl<F: BrokerFs> BrokerEngine<F> {
         }
         self.clear_session_active_mission(mission.session_id, mission.id);
         self.persist_mission_record(mission.id)?;
+        self.record_context_mission_status(
+            &mission,
+            "suspended",
+            caller.subject.pid,
+            mission.steps_used,
+            tick,
+        );
         let display_branch = mission.display_branch();
         let payload = Value::Map(vec![
             (String::from("mission_id"), Value::U64(mission.id)),

@@ -18,6 +18,7 @@ pub mod rai_catalog;
 pub mod rai_discovery;
 pub mod rai_schema;
 pub mod rai_session;
+pub mod rai_verify;
 pub mod schema;
 
 #[cfg(test)]
@@ -54,4 +55,10 @@ pub use rai_session::{
     MAX_RAI_SESSION_SUMMARY_BYTES, RAI_PROTOCOL_VERSION, RaiActionFamilySummary,
     RaiActiveMissionSummary, RaiClientState, RaiLimits, RaiSessionContext, RaiSessionSummary,
     RaiWorkspaceSummary, build_rai_session_summary, tool_confirmation_required,
+};
+pub use rai_verify::{
+    CallerIdentity, DryRunPostgresFixture, ObservedStatus, ParityWorkspace, PgRuntimeOutcome,
+    PgSetupRequest, PreflightCheck, PreflightResult, PreviewResult, ProjectTestFixture, TestOracle,
+    TestRunRequest, VerificationReceipt, VerifyError, VerifyResult, WaitOutcome,
+    canonical_input_digest, execute_reviewed,
 };

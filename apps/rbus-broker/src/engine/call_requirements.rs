@@ -1105,6 +1105,10 @@ pub(crate) fn resolve_scope(
             };
             Ok(workspace_target(scope))
         }
+        "context" => {
+            let scope = crate::context_ops::extract_context_scope(req, caller.is_admin)?;
+            Ok(workspace_target(scope))
+        }
         "workflow" => match req.action.as_str() {
             "add_rule" => {
                 let raw = extract_path(req, false, caller.is_admin)?;
