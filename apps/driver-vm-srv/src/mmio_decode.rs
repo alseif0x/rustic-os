@@ -10,8 +10,8 @@ use crate::{
     guest_mem::{GuestMem, fetch_guest_insn},
     pci_bus::{PCI_ECAM_BASE, PCI_ECAM_SIZE},
     virtio_mmio::{
-        VIRTIO_BLK_GSI, VIRTIO_CONSOLE_GSI, VIRTIO_INPUT_GSI, VIRTIO_MMIO_INPUT_BASE,
-        VIRTIO_MMIO_NET_BASE, VIRTIO_MMIO_SLOT_SIZE, VIRTIO_NET_GSI, VIRTIO_SND_GSI, VirtioMmioBus,
+        VIRTIO_BLK_GSI, VIRTIO_CONSOLE_GSI, VIRTIO_FS_GSI, VIRTIO_INPUT_GSI, VIRTIO_MMIO_NET_BASE,
+        VIRTIO_MMIO_SLOT_SIZE, VIRTIO_NET_GSI, VIRTIO_SND_GSI, VIRTIO_VSOCK_GSI, VirtioMmioBus,
     },
 };
 
@@ -62,14 +62,14 @@ struct PlatformMmioRouter<'a> {
 
 impl MmioRouter for PlatformMmioRouter<'_> {
     fn contains(&self, gpa: u64) -> bool {
-        is_virtio_mmio(gpa)
+        self.bus.contains_gpa(gpa)
             || (LAPIC_BASE..LAPIC_BASE + LAPIC_SIZE).contains(&gpa)
             || (IOAPIC_BASE..IOAPIC_BASE + IOAPIC_SIZE).contains(&gpa)
             || (PCI_ECAM_BASE..PCI_ECAM_BASE + PCI_ECAM_SIZE).contains(&gpa)
     }
 
     fn read32(&mut self, gpa: u64, size: u8) -> Option<u32> {
-        if is_virtio_mmio(gpa) {
+        if self.bus.contains_gpa(gpa) {
             return self.bus.mmio_read(gpa, size);
         }
         if let Some(off) = gpa.checked_sub(LAPIC_BASE).filter(|&o| o < LAPIC_SIZE) {
@@ -85,7 +85,7 @@ impl MmioRouter for PlatformMmioRouter<'_> {
     }
 
     fn write32(&mut self, gpa: u64, size: u8, val: u32, mem: &mut dyn GuestMem) -> bool {
-        if is_virtio_mmio(gpa) {
+        if self.bus.contains_gpa(gpa) {
             let ok = self.bus.mmio_write(gpa, size, val, mem);
             if ok {
                 let slot = (gpa - VIRTIO_MMIO_NET_BASE) / VIRTIO_MMIO_SLOT_SIZE;
@@ -99,6 +99,10 @@ impl MmioRouter for PlatformMmioRouter<'_> {
                     let _ = self.devices.raise_gsi(VIRTIO_SND_GSI);
                 } else if slot == 4 && self.bus.input_irq_pending() {
                     let _ = self.devices.raise_gsi(VIRTIO_INPUT_GSI);
+                } else if slot == 5 && self.bus.fs_irq_pending() {
+                    let _ = self.devices.raise_gsi(VIRTIO_FS_GSI);
+                } else if slot == 6 && self.bus.vsock_irq_pending() {
+                    let _ = self.devices.raise_gsi(VIRTIO_VSOCK_GSI);
                 }
             }
             return ok;
@@ -122,7 +126,7 @@ struct VirtioOnlyRouter<'a>(&'a mut VirtioMmioBus);
 
 impl MmioRouter for VirtioOnlyRouter<'_> {
     fn contains(&self, gpa: u64) -> bool {
-        is_virtio_mmio(gpa)
+        self.0.contains_gpa(gpa)
     }
 
     fn read32(&mut self, gpa: u64, size: u8) -> Option<u32> {
@@ -134,12 +138,8 @@ impl MmioRouter for VirtioOnlyRouter<'_> {
     }
 }
 
-const fn is_virtio_mmio(gpa: u64) -> bool {
-    gpa >= VIRTIO_MMIO_NET_BASE && gpa < VIRTIO_MMIO_INPUT_BASE + VIRTIO_MMIO_SLOT_SIZE
-}
-
 /// Decodes and emulates an x86/x86-64 `EXIT_EPT_VIOLATION` across all platform MMIO regions:
-/// - `0xD000_0000..0xD000_5000` -> [`VirtioMmioBus`] (asserting IOAPIC GSI 5..=9 on IRQ)
+/// - `0xD000_0000..0xD000_7000` -> [`VirtioMmioBus`] (asserting IOAPIC GSI 5..=11 on IRQ)
 /// - `0xFEE0_0000..0xFEE0_1000` -> [`crate::apic::LocalApic`]
 /// - `0xFEC0_0000..0xFEC0_1000` -> [`crate::apic::IoApic`]
 /// - `0xB000_0000..0xB010_0000` -> [`crate::pci_bus::VirtualPciBus`] ECAM
@@ -373,8 +373,8 @@ mod tests {
         guest_mem::SliceGuestMem,
         pci_bus::{VirtualPciBar, VirtualPciBus, VirtualPciDevice},
         virtio_mmio::{
-            DEFAULT_VIRTIO_MAC, VIRTIO_MMIO_BLK_BASE, VIRTIO_MMIO_CONSOLE_BASE, VIRTIO_MMIO_MAGIC,
-            VIRTIO_MMIO_SND_BASE,
+            DEFAULT_VIRTIO_MAC, VIRTIO_MMIO_BLK_BASE, VIRTIO_MMIO_CONSOLE_BASE,
+            VIRTIO_MMIO_INPUT_BASE, VIRTIO_MMIO_MAGIC, VIRTIO_MMIO_SND_BASE,
         },
     };
     use alloc::vec;
@@ -720,5 +720,133 @@ mod tests {
         );
         assert_eq!(devices.pci_bus.device(2).unwrap().irq_line, 9);
         assert_eq!(vcpu.rip, 0xFFFF_FFFF_8100_0000 + code.len() as u64);
+    }
+
+    #[test]
+    fn virtio_fs_and_vsock_mmio_gate_and_assert_gsi10_and_gsi11() {
+        use crate::virtio_mmio::{
+            DEFAULT_FS_TAG, VIRTIO_DEV_FS, VIRTIO_DEV_VSOCK, VIRTIO_MMIO_FS_BASE,
+            VIRTIO_MMIO_VSOCK_BASE, VSOCK_GUEST_CID, VSOCK_HOST_CID, VSOCK_PORT_APP_CTRL,
+            VirtioMmioFs, VirtioMmioVsock,
+        };
+        use crate::virtio_vsock::{VIRTIO_VSOCK_OP_REQUEST, VIRTIO_VSOCK_TYPE_STREAM, VsockHeader};
+
+        let mut ram = vec![0u8; 0x3_0000];
+        let mut mem = SliceGuestMem::new(&mut ram);
+        let mut bus = VirtioMmioBus::new();
+        let mut devices = PlatformDevices::new();
+
+        // Driver-Domain default bus keeps slots 5 and 6 disabled (returns Ok(false)).
+        assert!(mem.write_bytes(0x1000, &[0x8B, 0x47, 0x08])); // mov eax, [rdi+0x08]
+        let mut v = VmVcpuState::new_protected_mode(0x1000, 0x3000);
+        v.guest_phys_addr = VIRTIO_MMIO_FS_BASE + 0x08;
+        assert_eq!(
+            handle_platform_mmio_exit(&mut mem, &mut v, &mut bus, &mut devices),
+            Ok(false)
+        );
+        v.guest_phys_addr = VIRTIO_MMIO_VSOCK_BASE + 0x08;
+        assert_eq!(
+            handle_platform_mmio_exit(&mut mem, &mut v, &mut bus, &mut devices),
+            Ok(false)
+        );
+
+        // Enable App-Domain virtio-fs (slot 5, GSI 10) and virtio-vsock (slot 6, GSI 11).
+        bus.enable_fs(VirtioMmioFs::new("/home/rustic", DEFAULT_FS_TAG));
+        let mut vsock = VirtioMmioVsock::new();
+        assert!(vsock.listen(VSOCK_PORT_APP_CTRL));
+        bus.enable_vsock(vsock);
+
+        for (gsi, vec_id) in [(VIRTIO_FS_GSI, 0x3Au32), (VIRTIO_VSOCK_GSI, 0x3Bu32)] {
+            devices.ioapic.mmio_write(0x00, 0x10 + u32::from(gsi) * 2);
+            devices.ioapic.mmio_write(0x10, vec_id);
+        }
+
+        // Verify DeviceID reads via EPT MMIO decoder.
+        v.rip = 0x1000;
+        v.guest_phys_addr = VIRTIO_MMIO_FS_BASE + 0x08;
+        assert_eq!(
+            handle_platform_mmio_exit(&mut mem, &mut v, &mut bus, &mut devices),
+            Ok(true)
+        );
+        assert_eq!(v.rax, u64::from(VIRTIO_DEV_FS));
+
+        v.rip = 0x1000;
+        v.guest_phys_addr = VIRTIO_MMIO_VSOCK_BASE + 0x08;
+        assert_eq!(
+            handle_platform_mmio_exit(&mut mem, &mut v, &mut bus, &mut devices),
+            Ok(true)
+        );
+        assert_eq!(v.rax, u64::from(VIRTIO_DEV_VSOCK));
+
+        // VirtIO-FS Queue 1 (requestq) FUSE_STATFS notify asserts GSI 10 -> 0x3A.
+        for (off, val) in [
+            (0x30, 1u32),
+            (0x38, 4),
+            (0x80, 0x4000),
+            (0x90, 0x5000),
+            (0xA0, 0x6000),
+            (0x44, 1),
+        ] {
+            assert!(bus.mmio_write(VIRTIO_MMIO_FS_BASE + off, 4, val, &mut mem));
+        }
+        assert!(mem.write_u32(0x7000, 40)); // len
+        assert!(mem.write_u32(0x7004, crate::virtio_fs::FUSE_STATFS));
+        assert!(mem.write_u64(0x7008, 1)); // unique
+        assert!(mem.write_u64(0x7010, 1)); // root nodeid
+        assert!(mem.write_u64(0x4000, 0x7000));
+        assert!(mem.write_u32(0x4008, 40));
+        assert!(mem.write_u16(0x400C, 1)); // NEXT
+        assert!(mem.write_u16(0x400E, 1));
+        assert!(mem.write_u64(0x4010, 0x7100));
+        assert!(mem.write_u32(0x4018, 128));
+        assert!(mem.write_u16(0x401C, 2)); // WRITE
+        assert!(mem.write_u16(0x5002, 1));
+        assert!(mem.write_bytes(0x1100, &[0xC7, 0x47, 0x50, 0x01, 0x00, 0x00, 0x00]));
+        let mut v_fs = VmVcpuState::new_protected_mode(0x1100, 0x3000);
+        v_fs.guest_phys_addr = VIRTIO_MMIO_FS_BASE + 0x50;
+        assert_eq!(
+            handle_platform_mmio_exit(&mut mem, &mut v_fs, &mut bus, &mut devices),
+            Ok(true)
+        );
+        assert_eq!(devices.lapic.pop_deliverable_vector(), Some(0x3A));
+        devices.lapic.eoi();
+
+        // VirtIO-Vsock Queue 1 (txq) OP_REQUEST notify asserts GSI 11 -> 0x3B.
+        for (off, val) in [
+            (0x30, 1u32),
+            (0x38, 4),
+            (0x80, 0x8000),
+            (0x90, 0x9000),
+            (0xA0, 0xA000),
+            (0x44, 1),
+        ] {
+            assert!(bus.mmio_write(VIRTIO_MMIO_VSOCK_BASE + off, 4, val, &mut mem));
+        }
+        let req = VsockHeader {
+            src_cid: VSOCK_GUEST_CID,
+            dst_cid: VSOCK_HOST_CID,
+            src_port: 12_345,
+            dst_port: VSOCK_PORT_APP_CTRL,
+            len: 0,
+            sock_type: VIRTIO_VSOCK_TYPE_STREAM,
+            op: VIRTIO_VSOCK_OP_REQUEST,
+            flags: 0,
+            buf_alloc: 4096,
+            fwd_cnt: 0,
+        };
+        assert!(mem.write_bytes(0xB000, &req.encode()));
+        assert!(mem.write_u64(0x8000, 0xB000));
+        assert!(mem.write_u32(0x8008, 44));
+        assert!(mem.write_u16(0x9002, 1));
+        assert!(mem.write_bytes(0x1200, &[0xC7, 0x47, 0x50, 0x01, 0x00, 0x00, 0x00]));
+        let mut v_vsock = VmVcpuState::new_protected_mode(0x1200, 0x3000);
+        v_vsock.guest_phys_addr = VIRTIO_MMIO_VSOCK_BASE + 0x50;
+        assert_eq!(
+            handle_platform_mmio_exit(&mut mem, &mut v_vsock, &mut bus, &mut devices),
+            Ok(true)
+        );
+        assert_eq!(devices.lapic.pop_deliverable_vector(), Some(0x3B));
+        devices.lapic.eoi();
+        assert!(bus.vsock.as_mut().unwrap().accept_stream().is_some());
     }
 }

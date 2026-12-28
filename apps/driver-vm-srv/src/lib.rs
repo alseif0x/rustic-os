@@ -11,6 +11,7 @@ extern crate alloc;
 
 pub mod acpi_tables;
 pub mod apic;
+pub mod app_ctrl;
 pub mod blk_ipc;
 pub mod bt_hci;
 pub mod dataplane;
@@ -28,7 +29,9 @@ pub mod rpc_ipc;
 pub mod runtime;
 pub mod snd_ipc;
 pub mod virtio_blk;
+pub mod virtio_fs;
 pub mod virtio_input;
 pub mod virtio_mmio;
 pub mod virtio_snd;
+pub mod virtio_vsock;
 pub mod vmm;

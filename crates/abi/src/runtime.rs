@@ -42,6 +42,8 @@ pub const POWER_CONTROL: u64 = 20;
 pub const TPM_INFO: u64 = 21;
 /// Spawn a dormant dynamically linked ELF64 process (`PT_INTERP`) from app + interpreter VMOs.
 pub const SPAWN_DYN_ELF_VMO: u64 = 22;
+/// Grant least-privilege hypervisor (`VM_*`) capability without PCI/DMA/MMIO device access.
+pub const VM_GRANT: u64 = 23;
 /// Clean v2 embedded catalog identifiers.
 pub const SUPERVISOR: u64 = 0;
 pub const SHELL: u64 = 1;
@@ -118,7 +120,7 @@ pub fn validate_control(w: [u64; 8]) -> Result<(), Error> {
     let end = match w[0] {
         INFO | IPC_INFO | SHUTDOWN | DEVICE | POWER_OFF | REBOOT | CPU_INFO | POWER_INFO
         | TPM_INFO => 1,
-        SPAWN | CONSOLE_GRANT | PROCESS | PROC_MEM | KILL | REAP => 2,
+        SPAWN | CONSOLE_GRANT | PROCESS | PROC_MEM | KILL | REAP | VM_GRANT => 2,
         CONNECT | CLOSE_ENDPOINT | POWER_CONTROL => 3,
         SPAWN_ELF_VMO => {
             if w[1] == 0 || w[2] == 0 || w[3] != 0 {

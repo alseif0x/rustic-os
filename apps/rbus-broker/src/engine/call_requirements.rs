@@ -1122,7 +1122,7 @@ pub(crate) fn resolve_scope(
             }
         },
         svc @ ("pkg" | "ui" | "pty" | "js" | "mission" | "approval" | "llm" | "ai" | "keyring"
-        | "session" | "sys" | "ssh" | "agent" | "run") => Ok((
+        | "session" | "sys" | "ssh" | "agent" | "run" | "apps") => Ok((
             ResourceScope::Service(String::from(svc)),
             format!("service:{svc}"),
             String::new(),

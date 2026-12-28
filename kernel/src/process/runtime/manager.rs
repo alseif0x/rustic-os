@@ -104,6 +104,7 @@ impl Manager {
             parent: 0,
             program: 0,
             allow_device: false,
+            allow_vm: false,
             space: loaded.space,
             load_bias: loaded.load_bias,
             stack_top: loaded.stack_top,
