@@ -51,9 +51,27 @@ DD_OP_BLOCK_DISCARD_REQ = 0x0048
 DD_OP_BLOCK_DISCARD_RESP = 0x0049
 DD_OP_AUDIO_LIST_REQ = 0x0050
 DD_OP_AUDIO_LIST_RESP = 0x0051
+DD_OP_AUDIO_PCM_TX_REQ = 0x0052
+DD_OP_AUDIO_PCM_TX_RESP = 0x0053
+DD_OP_AUDIO_SET_VOL_REQ = 0x0054
+DD_OP_AUDIO_SET_VOL_RESP = 0x0055
+DD_OP_AUDIO_CAPTURE_REQ = 0x0056
+DD_OP_AUDIO_CAPTURE_RESP = 0x0057
 DD_OP_INPUT_LIST_REQ = 0x0060
 DD_OP_INPUT_LIST_RESP = 0x0061
+DD_OP_INPUT_EVENTS_PUSH = 0x0062
+DD_OP_INPUT_POLL_REQ = 0x0063
 DD_OP_SHUTDOWN_REQ = 0x00FF
+
+DD_AUDIO_STATUS_OK = 0
+DD_AUDIO_STATUS_INVALID = 1
+DD_AUDIO_STATUS_IO = 2
+DD_AUDIO_STATUS_UNSUPPORTED = 3
+DD_AUDIO_CAP_STOP = 0
+DD_AUDIO_CAP_START = 1
+DD_AUDIO_CAP_READ = 2
+DD_AUDIO_CAP_FLAG_CAPTURING = 1 << 1
+DD_AUDIO_CAP_FLAG_LOOPBACK = 1 << 2
 
 DD_BLK_STATUS_OK = 0
 DD_BLK_STATUS_INVALID = 1
@@ -299,7 +317,7 @@ class DriverDomainTests(unittest.TestCase):
                 0,
                 f"make all test failed:\nSTDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}",
             )
-            self.assertIn("ALL 8 C AGENT UNIT TESTS PASSED", res.stdout)
+            self.assertIn("ALL 10 C AGENT UNIT TESTS PASSED", res.stdout)
 
             agent_bin = build_dir / "rustic-dd-agent"
             test_bin = build_dir / "test_agent"
@@ -593,6 +611,238 @@ class DriverDomainTests(unittest.TestCase):
                     proc.stderr.close()
                 os.close(master_fd)
                 os.close(slave_fd)
+
+    def test_static_agent_live_pty_audio_pcm_vol_and_loopback(self):
+        """Spawn the static `rustic-dd-agent` with `RUSTIC_DD_AUDIO_OUT` and verify PCM TX, SET_VOL, and loopback capture over PTY."""
+        with tempfile.TemporaryDirectory(prefix="rustic-dd-aud-pty-") as tmp:
+            root = Path(tmp)
+            agent_bin = root / "rustic-dd-agent"
+            agent_bin.write_bytes(dd_builder.compile_rustic_dd_agent())
+            agent_bin.chmod(0o755)
+
+            mock_sysroot = root / "sysroot"
+            _build_mock_sysroot(mock_sysroot)
+            audio_out = root / "audio-sink.pcm"
+
+            master_fd, slave_fd = pty.openpty()
+            slave_path = os.ttyname(slave_fd)
+            tty.setraw(master_fd, termios.TCSANOW)
+            tty.setraw(slave_fd, termios.TCSANOW)
+
+            env = dict(os.environ)
+            env["RUSTIC_DD_AUDIO_OUT"] = str(audio_out)
+            proc = subprocess.Popen(
+                [str(agent_bin), "--hvc", slave_path, "--sysroot", str(mock_sysroot)],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                env=env,
+            )
+            rx_buf = bytearray()
+
+            def _read_next_frame(timeout_s: float = 3.0) -> tuple[int, int, bytes]:
+                deadline = os.times().elapsed + timeout_s
+                while True:
+                    frames = decode_dd_ctrl_stream(rx_buf)
+                    if frames:
+                        return frames[0]
+                    rem = deadline - os.times().elapsed
+                    if rem <= 0:
+                        raise TimeoutError("timed out waiting for DD-CTRL v1 audio frame")
+                    r, _, _ = select.select([master_fd], [], [], min(rem, 0.2))
+                    if r:
+                        chunk = os.read(master_fd, 8192)
+                        if chunk:
+                            rx_buf.extend(chunk)
+
+            try:
+                # 1. EVENT_READY reports audio=1.
+                op, _seq, payload = _read_next_frame()
+                self.assertEqual(op, DD_OP_EVENT_READY)
+                self.assertIn("audio=1", payload.decode("utf-8"))
+
+                # 2. AUDIO_LIST_REQ lists file-sink card.
+                os.write(master_fd, encode_dd_ctrl(DD_OP_AUDIO_LIST_REQ, 300))
+                op, seq, payload = _read_next_frame()
+                self.assertEqual((op, seq), (DD_OP_AUDIO_LIST_RESP, 300))
+                self.assertEqual(
+                    payload.decode("utf-8"),
+                    "card0\tRustic-DD-Audio-Out\tfile-sink\n",
+                )
+
+                # 3. AUDIO_SET_VOL_REQ sets 50%.
+                os.write(master_fd, encode_dd_ctrl(DD_OP_AUDIO_SET_VOL_REQ, 301, bytes([50])))
+                op, seq, payload = _read_next_frame()
+                self.assertEqual((op, seq), (DD_OP_AUDIO_SET_VOL_RESP, 301))
+                self.assertEqual(payload, bytes([DD_AUDIO_STATUS_OK, 50]))
+
+                # 4. AUDIO_CAPTURE_REQ START loopback.
+                os.write(
+                    master_fd,
+                    encode_dd_ctrl(
+                        DD_OP_AUDIO_CAPTURE_REQ,
+                        302,
+                        struct.pack("<BBH", DD_AUDIO_CAP_START, 1, 0),
+                    ),
+                )
+                op, seq, payload = _read_next_frame()
+                self.assertEqual((op, seq), (DD_OP_AUDIO_CAPTURE_RESP, 302))
+                st, flags, blen = struct.unpack("<BBH", payload)
+                self.assertEqual(st, DD_AUDIO_STATUS_OK)
+                self.assertEqual(
+                    flags & (DD_AUDIO_CAP_FLAG_CAPTURING | DD_AUDIO_CAP_FLAG_LOOPBACK),
+                    DD_AUDIO_CAP_FLAG_CAPTURING | DD_AUDIO_CAP_FLAG_LOOPBACK,
+                )
+                self.assertEqual(blen, 0)
+
+                # 5. AUDIO_PCM_TX_REQ sends 8 stereo frames (+20000, -10000) at 50% -> (+10000, -5000).
+                raw_pcm = struct.pack("<hh", 20000, -10000) * 8
+                tx_req = struct.pack("<BBBBI", 0, 50, 2, 0, 48000) + raw_pcm
+                os.write(master_fd, encode_dd_ctrl(DD_OP_AUDIO_PCM_TX_REQ, 303, tx_req))
+                op, seq, payload = _read_next_frame()
+                self.assertEqual((op, seq), (DD_OP_AUDIO_PCM_TX_RESP, 303))
+                tx_st, frames_written = struct.unpack("<B3xI", payload)
+                self.assertEqual((tx_st, frames_written), (DD_AUDIO_STATUS_OK, 8))
+
+                # 6. AUDIO_CAPTURE_REQ READ returns the exact volume-scaled loopback PCM.
+                os.write(
+                    master_fd,
+                    encode_dd_ctrl(
+                        DD_OP_AUDIO_CAPTURE_REQ,
+                        304,
+                        struct.pack("<BBH", DD_AUDIO_CAP_READ, 1, 32),
+                    ),
+                )
+                op, seq, payload = _read_next_frame()
+                self.assertEqual((op, seq), (DD_OP_AUDIO_CAPTURE_RESP, 304))
+                st, _flags, blen = struct.unpack_from("<BBH", payload, 0)
+                expected_scaled = struct.pack("<hh", 10000, -5000) * 8
+                self.assertEqual((st, blen), (DD_AUDIO_STATUS_OK, 32))
+                self.assertEqual(payload[4:], expected_scaled)
+                self.assertEqual(audio_out.read_bytes(), expected_scaled)
+
+                # 7. AUDIO_CAPTURE_REQ STOP + SHUTDOWN_REQ -> clean exit(0).
+                os.write(
+                    master_fd,
+                    encode_dd_ctrl(
+                        DD_OP_AUDIO_CAPTURE_REQ,
+                        305,
+                        struct.pack("<BBH", DD_AUDIO_CAP_STOP, 0, 0),
+                    ),
+                )
+                op, seq, payload = _read_next_frame()
+                self.assertEqual((op, seq), (DD_OP_AUDIO_CAPTURE_RESP, 305))
+                self.assertEqual(payload[0], DD_AUDIO_STATUS_OK)
+
+                os.write(master_fd, encode_dd_ctrl(DD_OP_SHUTDOWN_REQ, 306))
+                self.assertEqual(proc.wait(timeout=3.0), 0)
+            finally:
+                if proc.poll() is None:
+                    proc.terminate()
+                    proc.wait(timeout=2.0)
+                if proc.stdout:
+                    proc.stdout.close()
+                if proc.stderr:
+                    proc.stderr.close()
+                os.close(master_fd)
+                os.close(slave_fd)
+
+    def test_static_agent_live_pty_input_evdev_poll_and_fifo_push(self):
+        """Spawn the static `rustic-dd-agent` with `RUSTIC_DD_INPUT_FILE` (regular file + live FIFO) and verify evdev event delivery over PTY."""
+        with tempfile.TemporaryDirectory(prefix="rustic-dd-inp-pty-") as tmp:
+            root = Path(tmp)
+            agent_bin = root / "rustic-dd-agent"
+            agent_bin.write_bytes(dd_builder.compile_rustic_dd_agent())
+            agent_bin.chmod(0o755)
+
+            mock_sysroot = root / "sysroot"
+            _build_mock_sysroot(mock_sysroot)
+
+            # Part 1: Deterministic regular evdev file polled via DD_OP_INPUT_POLL_REQ.
+            ev_file = root / "evdev.bin"
+            ev_bytes = (
+                struct.pack("<qqHHi", 1, 100, 1, 30, 1)
+                + struct.pack("<qqHHi", 1, 200, 2, 0, -15)
+                + struct.pack("<qqHHi", 1, 300, 0, 0, 0)
+            )
+            ev_file.write_bytes(ev_bytes)
+
+            def _run_session(input_path: Path, use_fifo: bool) -> None:
+                master_fd, slave_fd = pty.openpty()
+                slave_path = os.ttyname(slave_fd)
+                tty.setraw(master_fd, termios.TCSANOW)
+                tty.setraw(slave_fd, termios.TCSANOW)
+                fifo_writer: int | None = None
+                if use_fifo:
+                    os.mkfifo(input_path)
+                    # Open writer side non-blocking after reader opens, or O_RDWR so open() never blocks.
+                    fifo_writer = os.open(str(input_path), os.O_RDWR | os.O_NONBLOCK)
+
+                env = dict(os.environ)
+                env["RUSTIC_DD_INPUT_FILE"] = str(input_path)
+                proc = subprocess.Popen(
+                    [str(agent_bin), "--hvc", slave_path, "--sysroot", str(mock_sysroot)],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    env=env,
+                )
+                rx_buf = bytearray()
+
+                def _read_next_frame(timeout_s: float = 3.0) -> tuple[int, int, bytes]:
+                    deadline = os.times().elapsed + timeout_s
+                    while True:
+                        frames = decode_dd_ctrl_stream(rx_buf)
+                        if frames:
+                            return frames[0]
+                        rem = deadline - os.times().elapsed
+                        if rem <= 0:
+                            raise TimeoutError("timed out waiting for DD-CTRL v1 input frame")
+                        r, _, _ = select.select([master_fd], [], [], min(rem, 0.2))
+                        if r:
+                            chunk = os.read(master_fd, 4096)
+                            if chunk:
+                                rx_buf.extend(chunk)
+
+                try:
+                    op, _seq, payload = _read_next_frame()
+                    self.assertEqual(op, DD_OP_EVENT_READY)
+                    self.assertIn("input=1", payload.decode("utf-8"))
+
+                    if use_fifo:
+                        assert fifo_writer is not None
+                        os.write(fifo_writer, ev_bytes)
+                        # Agent wakes via poll() and sends unsolicited DD_OP_INPUT_EVENTS_PUSH!
+                        op, _seq, payload = _read_next_frame()
+                        self.assertEqual(op, DD_OP_INPUT_EVENTS_PUSH)
+                    else:
+                        os.write(master_fd, encode_dd_ctrl(DD_OP_INPUT_POLL_REQ, 401))
+                        op, seq, payload = _read_next_frame()
+                        self.assertEqual((op, seq), (DD_OP_INPUT_EVENTS_PUSH, 401))
+
+                    count, reserved = struct.unpack_from("<HH", payload, 0)
+                    self.assertEqual((count, reserved), (3, 0))
+                    evs = [
+                        struct.unpack_from("<HHi", payload, 4 + i * 8)
+                        for i in range(count)
+                    ]
+                    self.assertEqual(evs, [(1, 30, 1), (2, 0, -15), (0, 0, 0)])
+
+                    os.write(master_fd, encode_dd_ctrl(DD_OP_SHUTDOWN_REQ, 402))
+                    self.assertEqual(proc.wait(timeout=3.0), 0)
+                finally:
+                    if proc.poll() is None:
+                        proc.terminate()
+                        proc.wait(timeout=2.0)
+                    if proc.stdout:
+                        proc.stdout.close()
+                    if proc.stderr:
+                        proc.stderr.close()
+                    if fifo_writer is not None:
+                        os.close(fifo_writer)
+                    os.close(master_fd)
+                    os.close(slave_fd)
+
+            _run_session(ev_file, use_fifo=False)
+            _run_session(root / "evdev.fifo", use_fifo=True)
 
     def test_all_profiles_collect_expected_subsystems(self):
         expected_profiles = {

@@ -21,9 +21,10 @@ use desktop::{
     restore_persisted_system_settings, run_autostart, set_usb_mounted_status,
 };
 use drivers::{
-    poll_usb_hotplug, publish_live_hardware_inventory, send_driver_exit, start_audio_driver,
-    start_compositor, start_gpu_driver, start_input_drivers, start_llm_bridge, start_mcp_stack,
-    start_net_stack, start_rbus_broker, start_usb_storage_driver, start_vfs_stack,
+    close_unused_usb_audio, poll_usb_hotplug, publish_live_hardware_inventory, send_driver_exit,
+    start_compositor, start_fallback_audio_driver, start_gpu_driver, start_input_drivers,
+    start_llm_bridge, start_mcp_stack, start_native_audio_driver, start_net_stack,
+    start_rbus_broker, start_usb_storage_driver, start_vfs_stack,
 };
 use launchers::reap_launcher_jobs;
 use runs::{RunSupervisorState, poll_agent_runs};
@@ -222,6 +223,9 @@ pub(super) struct RuntimeControl<'a> {
 
 impl RuntimeControl<'_> {
     fn is_protected(&self, pid: u64) -> bool {
+        if self.driver_vm.as_ref().is_some_and(|vm| vm.pid == pid) {
+            return true;
+        }
         let protected = ProtectedPids {
             supervisor_pid: self.me,
             shell_pid: self.shell_pid,
@@ -733,10 +737,10 @@ pub fn run() -> u64 {
     let mcp = rbus.as_mut().and_then(|broker| start_mcp_stack(me, broker));
     let mut usb_storage: Option<UsbStorageHandle> = None;
     let mut touchpad_exit = None;
-    let comp_stack = rbus.as_mut().and_then(|broker| {
-        let mut input_drvs;
+    let mut input_drvs = Vec::new();
+    let mut xhci_aux: Option<XhciAuxEndpoints> = None;
+    if rbus.is_some() {
         (input_drvs, touchpad_exit) = start_input_drivers(me);
-        let mut xhci_aux: Option<XhciAuxEndpoints> = None;
         for probe in &mut input_drvs {
             if probe.driver_id == abi::XHCI_DRV {
                 xhci_aux = Some(XhciAuxEndpoints {
@@ -748,6 +752,21 @@ pub fn run() -> u64 {
                 break;
             }
         }
+    }
+    let mut audio_started = rbus
+        .as_mut()
+        .and_then(|broker| start_native_audio_driver(me, broker));
+    let claim_audio = audio_started.is_none();
+    let claim_i2c_input = driver_vm::should_claim_i2c_input(touchpad_exit);
+    let mut driver_vm = rbus.as_mut().and_then(|broker| {
+        driver_vm::start_driver_vm(me, vfs.as_mut(), broker, claim_audio, claim_i2c_input)
+    });
+    if claim_i2c_input && let Some(vm_input) = driver_vm::take_driver_vm_input(&mut driver_vm) {
+        input_drvs.push(vm_input);
+    } else {
+        driver_vm::close_unused_driver_vm_input(&mut driver_vm);
+    }
+    let comp_stack = rbus.as_mut().and_then(|broker| {
         let gpu_drv = start_gpu_driver(me);
         match start_compositor(me, broker, input_drvs, gpu_drv) {
             Some(stack) => {
@@ -795,15 +814,15 @@ pub fn run() -> u64 {
     if usb_storage.is_none() && vfs.is_some() && rbus.is_some() {
         usb_storage = start_usb_storage_driver(me);
     }
-    let mut driver_vm = rbus
-        .as_mut()
-        .and_then(|broker| driver_vm::start_driver_vm(me, vfs.as_mut(), broker));
     let mut net = rbus
         .as_mut()
         .and_then(|broker| start_net_stack(me, broker, &mut usb_storage, &mut driver_vm));
-    let audio_started = rbus
-        .as_mut()
-        .and_then(|broker| start_audio_driver(me, broker, &mut usb_storage));
+    if audio_started.is_some() {
+        close_unused_usb_audio(&mut usb_storage);
+        driver_vm::close_unused_driver_vm_audio(&mut driver_vm);
+    } else if let Some(broker) = rbus.as_mut() {
+        audio_started = start_fallback_audio_driver(me, broker, &mut usb_storage, &mut driver_vm);
+    }
     let mut audio_drv_pid = audio_started.map(|(pid, _)| pid);
     let mut audio_drv_id = audio_started.map(|(_, id)| id);
     let llm_drv_pid = rbus
@@ -833,6 +852,7 @@ pub fn run() -> u64 {
 
     let Ok(spawned) = runtime::control([abi::SPAWN, abi::SHELL, 0, 0, 0, 0, 0, 0]) else {
         let shared_usb_pid = usb_storage.as_ref().map(|u| u.pid);
+        let shared_driver_vm_pid = driver_vm.as_ref().map(|vm| vm.pid);
         shutdown_rbus_mcp_and_net(
             rbus,
             mcp,
@@ -840,8 +860,9 @@ pub fn run() -> u64 {
             compositor_pid,
             &input_drv_pids,
             shared_usb_pid,
+            shared_driver_vm_pid,
             gpu_drv_pid,
-            audio_drv_pid.filter(|&p| Some(p) != shared_usb_pid),
+            audio_drv_pid,
             llm_drv_pid,
         );
         driver_vm::stop_driver_vm(driver_vm, None);
@@ -852,6 +873,7 @@ pub fn run() -> u64 {
     let Ok(pair) = runtime::control([abi::CONNECT, me, shell_pid, 0, 0, 0, 0, 0]) else {
         kill_and_reap(shell_pid);
         let shared_usb_pid = usb_storage.as_ref().map(|u| u.pid);
+        let shared_driver_vm_pid = driver_vm.as_ref().map(|vm| vm.pid);
         shutdown_rbus_mcp_and_net(
             rbus,
             mcp,
@@ -859,8 +881,9 @@ pub fn run() -> u64 {
             compositor_pid,
             &input_drv_pids,
             shared_usb_pid,
+            shared_driver_vm_pid,
             gpu_drv_pid,
-            audio_drv_pid.filter(|&p| Some(p) != shared_usb_pid),
+            audio_drv_pid,
             llm_drv_pid,
         );
         driver_vm::stop_driver_vm(driver_vm, None);
@@ -906,6 +929,7 @@ pub fn run() -> u64 {
         let _ = channel.close();
         kill_and_reap(shell_pid);
         let shared_usb_pid = usb_storage.as_ref().map(|u| u.pid);
+        let shared_driver_vm_pid = driver_vm.as_ref().map(|vm| vm.pid);
         shutdown_rbus_mcp_and_net(
             rbus,
             mcp,
@@ -913,8 +937,9 @@ pub fn run() -> u64 {
             compositor_pid,
             &input_drv_pids,
             shared_usb_pid,
+            shared_driver_vm_pid,
             gpu_drv_pid,
-            audio_drv_pid.filter(|&p| Some(p) != shared_usb_pid),
+            audio_drv_pid,
             llm_drv_pid,
         );
         driver_vm::stop_driver_vm(driver_vm, None);
@@ -1186,7 +1211,7 @@ fn serve(
                     return ShutdownAction::Exit;
                 }
                 reap_launcher_jobs(jobs, rbus);
-                reap_dead_input_drivers(input_drv_pids, usb_storage);
+                reap_dead_input_drivers(input_drv_pids, usb_storage, driver_vm);
                 poll_driver_watchdog(
                     me,
                     vfs.as_mut(),
@@ -1329,6 +1354,7 @@ pub(super) fn shutdown(
     }
 
     let shared_usb_pid = usb_storage.as_ref().map(|u| u.pid);
+    let shared_driver_vm_pid = driver_vm.as_ref().map(|vm| vm.pid);
     shutdown_rbus_mcp_and_net(
         rbus,
         mcp,
@@ -1336,8 +1362,9 @@ pub(super) fn shutdown(
         compositor_pid,
         input_drv_pids,
         shared_usb_pid,
+        shared_driver_vm_pid,
         gpu_drv_pid,
-        audio_drv_pid.filter(|&p| Some(p) != shared_usb_pid),
+        audio_drv_pid,
         llm_drv_pid,
     );
     driver_vm::stop_driver_vm(driver_vm, None);

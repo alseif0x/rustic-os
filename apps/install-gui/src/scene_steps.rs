@@ -18,7 +18,7 @@ use crate::{
         NODE_BTN_THEME_DARK, NODE_BTN_THEME_LIGHT, NODE_BTN_TZ_BASE, NODE_INPUT_HOST,
         NODE_INPUT_KEYTEST, NODE_INPUT_NET_DNS, NODE_INPUT_NET_GW, NODE_INPUT_NET_IP,
         NODE_INPUT_NET_MASK, NODE_INPUT_USER, NODE_INPUT_VAULT, WizardState, disk_display_name,
-        is_vmd_driver_domain_disk,
+        has_driver_domain_touchpad, is_vmd_driver_domain_disk,
     },
     i18n::{Lang, TIMEZONES, live_mode_banner, tr},
     scene::{NODE_LIVE_BANNER, draw_input, fit_line},
@@ -29,6 +29,14 @@ const fn vmd_driver_domain_info(lang: Lang) -> &'static str {
         lang,
         "SSD detectado vía Intel VMD Driver-Domain (sin tocar la BIOS)",
         "SSD detected via Intel VMD Driver-Domain (no BIOS change needed)",
+    )
+}
+
+const fn touchpad_driver_domain_status(lang: Lang) -> &'static str {
+    tr(
+        lang,
+        "Touchpad: Driver-Domain activo",
+        "Touchpad: Driver-Domain active",
     )
 }
 
@@ -237,29 +245,45 @@ pub(crate) fn render_step_language(
         hw_line1_color,
         &fit_line(&hw_line1, inner_w, 12),
     );
+    let dd_touchpad = has_driver_domain_touchpad(state);
+    let hw_line2 = if dd_touchpad {
+        format!(
+            "{}: {} | Audio: {} | {}",
+            tr(lang, "Red", "Net"),
+            state.net_drv,
+            state.audio_drv,
+            touchpad_driver_domain_status(lang),
+        )
+    } else {
+        format!(
+            "{}: {} | Audio: {} | Input: {}{}",
+            tr(lang, "Red", "Net"),
+            state.net_drv,
+            state.audio_drv,
+            state.input_drv,
+            if state.touchpad_err == 0 {
+                String::new()
+            } else {
+                format!(" (touchpad: E{})", state.touchpad_err)
+            }
+        )
+    };
     sb.text_px(
         x + 14,
         334,
         12,
-        WEIGHT_REGULAR,
+        if dd_touchpad {
+            WEIGHT_MEDIUM
+        } else {
+            WEIGHT_REGULAR
+        },
         FAMILY_SANS,
-        pal.text_muted,
-        &fit_line(
-            &format!(
-                "{}: {} | Audio: {} | Input: {}{}",
-                tr(lang, "Red", "Net"),
-                state.net_drv,
-                state.audio_drv,
-                state.input_drv,
-                if state.touchpad_err == 0 {
-                    String::new()
-                } else {
-                    format!(" (touchpad: E{})", state.touchpad_err)
-                }
-            ),
-            inner_w,
-            12,
-        ),
+        if dd_touchpad {
+            pal.success
+        } else {
+            pal.text_muted
+        },
+        &fit_line(&hw_line2, inner_w, 12),
     );
 }
 
@@ -1381,5 +1405,52 @@ mod tests {
         let texts5 = extract_texts(&cmds5);
         assert!(texts5.iter().any(|t| t.contains("Disable VMD in the BIOS")));
         assert!(!texts5.iter().any(|t| t.contains("no BIOS change needed")));
+    }
+
+    #[test]
+    fn touchpad_driver_domain_shows_active_copy_and_hides_raw_error() {
+        for (lang, expected_status) in [
+            (Lang::Es, "Touchpad: Driver-Domain activo"),
+            (Lang::En, "Touchpad: Driver-Domain active"),
+        ] {
+            let mut state = WizardState {
+                lang,
+                step: 0,
+                ..WizardState::default()
+            };
+            parse_hw_summary(
+                "live=1\ndisks=nvme:524288:256\nnet_drv=driver-vm-srv\naudio_drv=driver-vm-srv\ninput_drv=xhci-drv,driver-vm-srv\ntouchpad_err=6\n",
+                &mut state,
+            );
+            assert!(has_driver_domain_touchpad(&state));
+            let (_, cmds) = build_scene(&state, 860, 560);
+            let texts = extract_texts(&cmds);
+            assert!(
+                texts.iter().any(|t| t.contains(expected_status)),
+                "step 0 missing '{expected_status}' for {lang:?}: {texts:?}"
+            );
+            assert!(
+                !texts
+                    .iter()
+                    .any(|t| t.contains("touchpad: E") || t.contains("E6")),
+                "step 0 must hide raw touchpad_err when Driver-Domain touchpad is active"
+            );
+        }
+
+        // Without driver-vm fallback, raw touchpad error code remains visible.
+        let mut fallback = WizardState {
+            lang: Lang::En,
+            step: 0,
+            ..WizardState::default()
+        };
+        parse_hw_summary(
+            "live=1\ndisks=nvme:524288:256\ninput_drv=xhci-drv\ntouchpad_err=6\n",
+            &mut fallback,
+        );
+        assert!(!has_driver_domain_touchpad(&fallback));
+        let (_, cmds) = build_scene(&fallback, 860, 560);
+        let texts = extract_texts(&cmds);
+        assert!(texts.iter().any(|t| t.contains("(touchpad: E6)")));
+        assert!(!texts.iter().any(|t| t.contains("Touchpad: Driver-Domain")));
     }
 }

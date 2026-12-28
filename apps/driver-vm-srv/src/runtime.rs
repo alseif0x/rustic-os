@@ -16,19 +16,22 @@ use rustic_sdk::vm::{
 use crate::{
     dataplane::{DriverControlMsg, WifiDataPlaneBridge},
     dd_ctrl::{
-        DdAgentInfo, DdBlockDevice, DdCtrlFrame, DdCtrlMsg, DdCtrlStream, encode_frame,
-        parse_block_list,
+        DdAgentInfo, DdAudioDevice, DdBlockDevice, DdCtrlFrame, DdCtrlMsg, DdCtrlStream,
+        DdInputDevice, DdInputEvent, encode_frame, parse_audio_list, parse_block_list,
+        parse_input_list,
     },
     devices::PlatformDevices,
     guest_mem::GuestMem,
     mmio_decode::handle_platform_mmio_exit,
     protocol::DriverDomainReport,
-    virtio_mmio::{VIRTIO_CONSOLE_GSI, VIRTIO_NET_GSI, VirtioMmioBus},
+    virtio_mmio::{VIRTIO_CONSOLE_GSI, VIRTIO_INPUT_GSI, VIRTIO_NET_GSI, VirtioMmioBus},
     vmm::VcpuRunner,
 };
 
 const RFLAGS_IF: u64 = 1 << 9;
 const MAX_PENDING_BLOCK_RESPS: usize = 64;
+const MAX_PENDING_AUDIO_RESPS: usize = 64;
+const MAX_INPUT_EVENT_QUEUE: usize = 128;
 
 /// Callback boundary invoked when a guest enables, retargets, or disables MSI on a
 /// passthrough PCIe slot so the host VMM can bind hardware PCIe IRQs to guest vectors.
@@ -87,7 +90,13 @@ pub struct DriverDomainRuntime {
     pub dd_block_list_gen: u64,
     pub dd_block_resps: VecDeque<DdCtrlFrame>,
     pub dd_audio_list: String,
+    pub dd_audio_devices: Vec<DdAudioDevice>,
+    pub dd_audio_list_gen: u64,
+    pub dd_audio_resps: VecDeque<DdCtrlFrame>,
     pub dd_input_list: String,
+    pub dd_input_devices: Vec<DdInputDevice>,
+    pub dd_input_list_gen: u64,
+    pub input_events: VecDeque<DdInputEvent>,
     pub next_ctrl_seq: u32,
     pub report: DriverDomainReport,
     pub last_exit: u32,
@@ -115,7 +124,13 @@ impl DriverDomainRuntime {
             dd_block_list_gen: 0,
             dd_block_resps: VecDeque::new(),
             dd_audio_list: String::new(),
+            dd_audio_devices: Vec::new(),
+            dd_audio_list_gen: 0,
+            dd_audio_resps: VecDeque::new(),
             dd_input_list: String::new(),
+            dd_input_devices: Vec::new(),
+            dd_input_list_gen: 0,
+            input_events: VecDeque::new(),
             next_ctrl_seq: 1,
             report,
             last_exit: 0,
@@ -140,6 +155,40 @@ impl DriverDomainRuntime {
             .iter()
             .position(|f| f.seq == expected_seq)?;
         self.dd_block_resps.remove(pos).map(|f| f.msg)
+    }
+
+    /// Removes and returns the queued binary audio response matching `expected_seq`, if arrived.
+    pub fn pop_audio_resp(&mut self, expected_seq: u32) -> Option<DdCtrlMsg> {
+        let pos = self
+            .dd_audio_resps
+            .iter()
+            .position(|f| f.seq == expected_seq)?;
+        self.dd_audio_resps.remove(pos).map(|f| f.msg)
+    }
+
+    /// Appends one input event into the bounded 128-event FIFO (dropping oldest on overflow).
+    pub fn push_input_event(&mut self, ev: DdInputEvent) {
+        if self.input_events.len() >= MAX_INPUT_EVENT_QUEUE {
+            self.input_events.pop_front();
+        }
+        self.input_events.push_back(ev);
+    }
+
+    /// Drains up to `max` queued input events in FIFO order.
+    pub fn pop_input_events(&mut self, max: usize) -> Vec<DdInputEvent> {
+        let take = self.input_events.len().min(max);
+        let mut out = Vec::with_capacity(take);
+        for _ in 0..take {
+            if let Some(ev) = self.input_events.pop_front() {
+                out.push(ev);
+            }
+        }
+        out
+    }
+
+    /// Clears all buffered guest input events.
+    pub fn clear_input_events(&mut self) {
+        self.input_events.clear();
     }
 
     /// Advances Local APIC timers by `delta_ns` nanoseconds at guest TSC `tsc_now`.
@@ -229,6 +278,7 @@ impl DriverDomainRuntime {
                     self.send_dd_ctrl(&DdCtrlMsg::BtScanReq);
                     self.send_dd_ctrl(&DdCtrlMsg::BlockListReq);
                     self.send_dd_ctrl(&DdCtrlMsg::AudioListReq);
+                    self.send_dd_ctrl(&DdCtrlMsg::InputListReq);
                 }
                 DdCtrlMsg::HealthResp(info) => {
                     self.dd_agent_info.merge_health(&info);
@@ -258,8 +308,34 @@ impl DriverDomainRuntime {
                         msg,
                     });
                 }
-                DdCtrlMsg::AudioListResp(s) => self.dd_audio_list = s,
-                DdCtrlMsg::InputListResp(s) => self.dd_input_list = s,
+                DdCtrlMsg::AudioListResp(s) => {
+                    self.dd_audio_devices = parse_audio_list(&s);
+                    self.dd_audio_list = s;
+                    self.dd_audio_list_gen = self.dd_audio_list_gen.saturating_add(1);
+                    self.report.audio_streams = self.dd_audio_devices.len() as u64;
+                }
+                msg @ (DdCtrlMsg::AudioPcmTxResp { .. }
+                | DdCtrlMsg::AudioSetVolResp { .. }
+                | DdCtrlMsg::AudioCaptureResp { .. }) => {
+                    if self.dd_audio_resps.len() >= MAX_PENDING_AUDIO_RESPS {
+                        self.dd_audio_resps.pop_front();
+                    }
+                    self.dd_audio_resps.push_back(DdCtrlFrame {
+                        seq: frame.seq,
+                        msg,
+                    });
+                }
+                DdCtrlMsg::InputListResp(s) => {
+                    self.dd_input_devices = parse_input_list(&s);
+                    self.dd_input_list = s;
+                    self.dd_input_list_gen = self.dd_input_list_gen.saturating_add(1);
+                    self.report.input_devices = self.dd_input_devices.len() as u64;
+                }
+                DdCtrlMsg::InputEventsPush(events) => {
+                    for ev in events {
+                        self.push_input_event(ev);
+                    }
+                }
                 DdCtrlMsg::NetScanResp(aps) => {
                     self.report.networks_encoded = aps;
                 }
@@ -278,6 +354,12 @@ impl DriverDomainRuntime {
         let console_delivered = self.bus.flush_console_rx_to_guest(mem);
         if console_delivered > 0 && self.bus.console_irq_pending() {
             let _ = self.devices.raise_gsi(VIRTIO_CONSOLE_GSI);
+        }
+        for ev in self.bus.input.take_status_events() {
+            self.push_input_event(ev);
+        }
+        if self.bus.input.flush_events_to_guest(mem) > 0 && self.bus.input_irq_pending() {
+            let _ = self.devices.raise_gsi(VIRTIO_INPUT_GSI);
         }
     }
 
@@ -317,6 +399,12 @@ impl DriverDomainRuntime {
         if let Some(primary) = self.dd_block_devices.first() {
             self.report.storage_sectors = primary.sectors;
             self.report.storage_model = primary.model.clone();
+        }
+        if !self.dd_audio_devices.is_empty() {
+            self.report.audio_streams = self.dd_audio_devices.len() as u64;
+        }
+        if !self.dd_input_devices.is_empty() {
+            self.report.input_devices = self.dd_input_devices.len() as u64;
         }
         ensure_honest_bt_defaults(&mut self.report);
     }
@@ -577,6 +665,12 @@ pub(crate) fn ensure_honest_bt_defaults(report: &mut DriverDomainReport) {
     }
     if report.storage_model.is_empty() {
         report.storage_model = String::from("none");
+    }
+    if report.audio_pci.is_empty() {
+        report.audio_pci = String::from("none");
+    }
+    if report.input_pci.is_empty() {
+        report.input_pci = String::from("none");
     }
 }
 
@@ -986,6 +1080,10 @@ mod tests {
                     seq: 6,
                     msg: DdCtrlMsg::AudioListReq
                 },
+                DdCtrlFrame {
+                    seq: 7,
+                    msg: DdCtrlMsg::InputListReq
+                },
             ]
         );
 
@@ -1074,6 +1172,8 @@ mod tests {
         assert_eq!(rt.dd_block_list, "nvme0n1\t1000\t512\tNVMe");
         assert_eq!(rt.dd_audio_list, "0\tsof-hda\tsnd_sof_pci");
         assert_eq!(rt.dd_input_list, "event0\tKeyboard\tisa0060");
+        assert_eq!(rt.report.audio_streams, 1);
+        assert_eq!(rt.report.input_devices, 1);
         assert_eq!(
             rt.report.networks_encoded,
             "RusticWiFi\t02:52:55:53:05:01\t36\t-45\tWPA3-SAE"
@@ -1118,7 +1218,7 @@ mod tests {
         assert_eq!(
             guest_rx.pop_frame(),
             Some(DdCtrlFrame {
-                seq: 7,
+                seq: 8,
                 msg: DdCtrlMsg::ShutdownReq,
             })
         );

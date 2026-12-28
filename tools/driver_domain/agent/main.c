@@ -142,6 +142,8 @@ typedef struct agent_state {
     net_bridge_t net;
     bt_bridge_t bt;
     blk_bridge_t blk;
+    audio_bridge_t aud;
+    input_bridge_t inp;
     dd_stream_t rx_stream;
     tx_ring_t tx;
     int hvc_fd;
@@ -158,8 +160,8 @@ static void emit_event_ready(agent_state_t *st) {
     (void)sys_read_kernel_version(&st->paths, kver, sizeof(kver));
     (void)sys_list_pci(&st->paths, scratch, sizeof(scratch), &pci_count);
     (void)blk_bridge_list(&st->blk, scratch, sizeof(scratch), &blk_count);
-    (void)sys_list_audio(&st->paths, scratch, sizeof(scratch), &audio_count);
-    (void)sys_list_input(&st->paths, scratch, sizeof(scratch), &input_count);
+    (void)audio_bridge_list(&st->aud, scratch, sizeof(scratch), &audio_count);
+    (void)input_bridge_list(&st->inp, scratch, sizeof(scratch), &input_count);
 
     char payload[512];
     size_t plen = sys_format_event_ready(
@@ -168,8 +170,8 @@ static void emit_event_ready(agent_state_t *st) {
         st->net.has_virtio || st->net.has_nic,
         st->bt.has_bt,
         blk_count > 0,
-        audio_count > 0,
-        input_count > 0,
+        audio_count > 0 || st->aud.has_audio,
+        input_count > 0 || st->inp.has_input,
         payload,
         sizeof(payload));
 
@@ -324,15 +326,49 @@ static void handle_dd_frame(agent_state_t *st, const dd_frame_t *f) {
         }
 
         case DD_OP_AUDIO_LIST_REQ: {
-            size_t n = sys_list_audio(&st->paths, out, sizeof(out), &count);
+            size_t n = audio_bridge_list(&st->aud, out, sizeof(out), &count);
             send_dd_frame(&st->tx, st->hvc_fd, DD_OP_AUDIO_LIST_RESP, f->seq,
                           (const uint8_t *)out, (uint32_t)n);
             break;
         }
 
+        case DD_OP_AUDIO_PCM_TX_REQ: {
+            size_t n = audio_bridge_handle_pcm_tx(&st->aud, f->payload, f->payload_len,
+                                                  (uint8_t *)out, DD_CTRL_MAX_PAYLOAD);
+            send_dd_frame(&st->tx, st->hvc_fd, DD_OP_AUDIO_PCM_TX_RESP, f->seq,
+                          (const uint8_t *)out, (uint32_t)n);
+            break;
+        }
+
+        case DD_OP_AUDIO_SET_VOL_REQ: {
+            size_t n = audio_bridge_handle_set_vol(&st->aud, f->payload, f->payload_len,
+                                                   (uint8_t *)out, DD_CTRL_MAX_PAYLOAD);
+            send_dd_frame(&st->tx, st->hvc_fd, DD_OP_AUDIO_SET_VOL_RESP, f->seq,
+                          (const uint8_t *)out, (uint32_t)n);
+            break;
+        }
+
+        case DD_OP_AUDIO_CAPTURE_REQ: {
+            size_t n = audio_bridge_handle_capture(&st->aud, f->payload, f->payload_len,
+                                                   (uint8_t *)out, DD_CTRL_MAX_PAYLOAD);
+            send_dd_frame(&st->tx, st->hvc_fd, DD_OP_AUDIO_CAPTURE_RESP, f->seq,
+                          (const uint8_t *)out, (uint32_t)n);
+            break;
+        }
+
         case DD_OP_INPUT_LIST_REQ: {
-            size_t n = sys_list_input(&st->paths, out, sizeof(out), &count);
+            size_t n = input_bridge_list(&st->inp, out, sizeof(out), &count);
             send_dd_frame(&st->tx, st->hvc_fd, DD_OP_INPUT_LIST_RESP, f->seq,
+                          (const uint8_t *)out, (uint32_t)n);
+            break;
+        }
+
+        case DD_OP_INPUT_POLL_REQ: {
+            (void)input_bridge_drain_sources(&st->inp);
+            uint16_t ev_cnt = 0u;
+            size_t n = input_bridge_pack_events(&st->inp, (uint8_t *)out,
+                                                DD_CTRL_MAX_PAYLOAD, &ev_cnt);
+            send_dd_frame(&st->tx, st->hvc_fd, DD_OP_INPUT_EVENTS_PUSH, f->seq,
                           (const uint8_t *)out, (uint32_t)n);
             break;
         }
@@ -409,6 +445,8 @@ int main(int argc, char **argv) {
     net_bridge_init(&st.net, &st.paths, is_pid1);
     bt_bridge_init(&st.bt, &st.paths, is_pid1);
     blk_bridge_init(&st.blk, &st.paths);
+    audio_bridge_init(&st.aud, &st.paths);
+    input_bridge_init(&st.inp, &st.paths);
 
     console_log("RUSTIC-DD:READY\n");
 
@@ -432,9 +470,10 @@ int main(int argc, char **argv) {
             }
         }
 
-        struct pollfd pfds[4];
+        struct pollfd pfds[4u + DD_INPUT_MAX_DEVICES];
         nfds_t nfds = 0;
         int idx_hvc = -1, idx_virtio = -1, idx_nic = -1, idx_bt = -1;
+        nfds_t idx_inp_start = 0, idx_inp_count = 0;
 
         if (st.hvc_fd >= 0) {
             idx_hvc = (int)nfds;
@@ -463,6 +502,18 @@ int main(int argc, char **argv) {
             pfds[nfds].events = POLLIN;
             pfds[nfds].revents = 0;
             nfds++;
+        }
+        {
+            int inp_fds[DD_INPUT_MAX_DEVICES];
+            size_t n_inp = input_bridge_get_poll_fds(&st.inp, inp_fds, DD_INPUT_MAX_DEVICES);
+            idx_inp_start = nfds;
+            for (size_t i = 0u; i < n_inp; i++) {
+                pfds[nfds].fd = inp_fds[i];
+                pfds[nfds].events = POLLIN;
+                pfds[nfds].revents = 0;
+                nfds++;
+            }
+            idx_inp_count = nfds - idx_inp_start;
         }
 
         int rc = poll(pfds, nfds, 250);
@@ -523,6 +574,28 @@ int main(int argc, char **argv) {
                               st.next_event_seq++, hci_buf, (uint32_t)hn);
             }
         }
+        if (idx_inp_count > 0u) {
+            bool any_inp = false;
+            for (nfds_t i = 0u; i < idx_inp_count; i++) {
+                if (pfds[idx_inp_start + i].revents & POLLIN) {
+                    any_inp = true;
+                    break;
+                }
+            }
+            if (any_inp && input_bridge_drain_sources(&st.inp) > 0u && st.hvc_fd >= 0) {
+                uint8_t ev_buf[DD_INPUT_PUSH_HDR_LEN +
+                               DD_INPUT_MAX_PUSH_EVENTS * DD_INPUT_EVENT_WIRE_LEN];
+                uint16_t ev_cnt = 0u;
+                while (st.inp.q_len > 0u) {
+                    size_t en = input_bridge_pack_events(&st.inp, ev_buf, sizeof(ev_buf), &ev_cnt);
+                    if (ev_cnt == 0u) {
+                        break;
+                    }
+                    send_dd_frame(&st.tx, st.hvc_fd, DD_OP_INPUT_EVENTS_PUSH,
+                                  st.next_event_seq++, ev_buf, (uint32_t)en);
+                }
+            }
+        }
     }
 
     if (st.hvc_fd >= 0) {
@@ -532,6 +605,8 @@ int main(int argc, char **argv) {
     net_bridge_close(&st.net);
     bt_bridge_close(&st.bt);
     blk_bridge_close(&st.blk);
+    audio_bridge_close(&st.aud);
+    input_bridge_close(&st.inp);
     sync();
     console_log("RUSTIC-DD:SHUTDOWN\n");
 

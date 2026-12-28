@@ -44,9 +44,33 @@ pub const OP_BLOCK_DISCARD_REQ: u16 = 0x0048;
 pub const OP_BLOCK_DISCARD_RESP: u16 = 0x0049;
 pub const OP_AUDIO_LIST_REQ: u16 = 0x0050;
 pub const OP_AUDIO_LIST_RESP: u16 = 0x0051;
+pub const OP_AUDIO_PCM_TX_REQ: u16 = 0x0052;
+pub const OP_AUDIO_PCM_TX_RESP: u16 = 0x0053;
+pub const OP_AUDIO_SET_VOL_REQ: u16 = 0x0054;
+pub const OP_AUDIO_SET_VOL_RESP: u16 = 0x0055;
+pub const OP_AUDIO_CAPTURE_REQ: u16 = 0x0056;
+pub const OP_AUDIO_CAPTURE_RESP: u16 = 0x0057;
 pub const OP_INPUT_LIST_REQ: u16 = 0x0060;
 pub const OP_INPUT_LIST_RESP: u16 = 0x0061;
+pub const OP_INPUT_EVENTS_PUSH: u16 = 0x0062;
+pub const OP_INPUT_POLL_REQ: u16 = 0x0063;
 pub const OP_SHUTDOWN_REQ: u16 = 0x00FF;
+
+/// `DD-CTRL v1` binary audio status, command, and capture flag constants (`M99`).
+pub const DD_AUDIO_STATUS_OK: u8 = 0;
+pub const DD_AUDIO_STATUS_INVALID: u8 = 1;
+pub const DD_AUDIO_STATUS_IO: u8 = 2;
+pub const DD_AUDIO_STATUS_UNSUPPORTED: u8 = 3;
+pub const DD_AUDIO_CAP_CMD_STOP: u8 = 0;
+pub const DD_AUDIO_CAP_CMD_START: u8 = 1;
+pub const DD_AUDIO_CAP_CMD_READ: u8 = 2;
+pub const DD_AUDIO_CAP_FLAG_HW_PRESENT: u8 = 1 << 0;
+pub const DD_AUDIO_CAP_FLAG_CAPTURING: u8 = 1 << 1;
+pub const DD_AUDIO_CAP_FLAG_LOOPBACK: u8 = 1 << 2;
+pub const DD_AUDIO_MAX_PCM_BYTES: usize = 7680;
+pub const DD_AUDIO_PCM_TX_HDR_LEN: usize = 8;
+pub const DD_AUDIO_CAP_RESP_HDR_LEN: usize = 4;
+pub const DD_INPUT_MAX_PUSH_EVENTS: usize = 64;
 
 /// `DD-CTRL v1` binary block status codes (matching `tools/driver_domain/agent/protocol.h`).
 pub const DD_BLK_STATUS_OK: u8 = 0;
@@ -214,6 +238,100 @@ pub fn parse_block_list(payload: &str) -> Vec<DdBlockDevice> {
     out
 }
 
+/// Guest audio card entry parsed from `OP_AUDIO_LIST_RESP` (`card\tname\tdriver\n`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DdAudioDevice {
+    pub card: String,
+    pub name: String,
+    pub driver: String,
+}
+
+/// Parses tab-delimited `OP_AUDIO_LIST_RESP` lines (`card\tname\tdriver`).
+pub fn parse_audio_list(payload: &str) -> Vec<DdAudioDevice> {
+    let mut out = Vec::new();
+    for raw in payload.lines() {
+        let line = raw.trim_end_matches('\r');
+        if line.is_empty() {
+            continue;
+        }
+        let mut cols = line.split('\t');
+        let (Some(card), Some(name), Some(driver)) = (cols.next(), cols.next(), cols.next()) else {
+            continue;
+        };
+        if card.trim().is_empty() {
+            continue;
+        }
+        out.push(DdAudioDevice {
+            card: String::from(card.trim()),
+            name: String::from(name.trim()),
+            driver: String::from(driver.trim()),
+        });
+    }
+    out
+}
+
+/// Guest evdev input device entry parsed from `OP_INPUT_LIST_RESP` (`eventN\tname\tphys\n`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DdInputDevice {
+    pub event_node: String,
+    pub name: String,
+    pub phys: String,
+}
+
+/// Parses tab-delimited `OP_INPUT_LIST_RESP` lines (`eventN\tname\tphys`).
+pub fn parse_input_list(payload: &str) -> Vec<DdInputDevice> {
+    let mut out = Vec::new();
+    for raw in payload.lines() {
+        let line = raw.trim_end_matches('\r');
+        if line.is_empty() {
+            continue;
+        }
+        let mut cols = line.split('\t');
+        let (Some(node), Some(name), Some(phys)) = (cols.next(), cols.next(), cols.next()) else {
+            continue;
+        };
+        if node.trim().is_empty() {
+            continue;
+        }
+        out.push(DdInputDevice {
+            event_node: String::from(node.trim()),
+            name: String::from(name.trim()),
+            phys: String::from(phys.trim()),
+        });
+    }
+    out
+}
+
+/// 8-byte little-endian input event matching `struct virtio_input_event` and `OP_INPUT_EVENTS_PUSH`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DdInputEvent {
+    pub ev_type: u16,
+    pub code: u16,
+    pub value: u32,
+}
+
+impl DdInputEvent {
+    pub const fn new(ev_type: u16, code: u16, value: u32) -> Self {
+        Self {
+            ev_type,
+            code,
+            value,
+        }
+    }
+
+    pub const fn pack_u64(self) -> u64 {
+        (self.ev_type as u64) | ((self.code as u64) << 16) | ((self.value as u64) << 32)
+    }
+
+    pub const fn unpack_u64(raw: u64) -> Self {
+        Self {
+            ev_type: (raw & 0xFFFF) as u16,
+            code: ((raw >> 16) & 0xFFFF) as u16,
+            value: (raw >> 32) as u32,
+        }
+    }
+}
+
 /// Validation failure returned by [`decode_frame`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DdCtrlError {
@@ -297,8 +415,38 @@ pub enum DdCtrlMsg {
     },
     AudioListReq,
     AudioListResp(String),
+    AudioPcmTxReq {
+        stream_id: u8,
+        volume_pct: u8,
+        channels: u8,
+        sample_rate: u32,
+        pcm_s16le: Vec<u8>,
+    },
+    AudioPcmTxResp {
+        status: u8,
+        frames_written: u32,
+    },
+    AudioSetVolReq {
+        volume_pct: u8,
+    },
+    AudioSetVolResp {
+        status: u8,
+        volume_pct: u8,
+    },
+    AudioCaptureReq {
+        cmd: u8,
+        loopback: bool,
+        max_bytes: u16,
+    },
+    AudioCaptureResp {
+        status: u8,
+        flags: u8,
+        pcm_s16le: Vec<u8>,
+    },
     InputListReq,
     InputListResp(String),
+    InputEventsPush(Vec<DdInputEvent>),
+    InputPollReq,
     ShutdownReq,
 }
 
@@ -438,8 +586,70 @@ fn encode_payload(msg: &DdCtrlMsg) -> (u16, Vec<u8>) {
         M::BlockDiscardResp { status } => (OP_BLOCK_DISCARD_RESP, alloc::vec![*status]),
         M::AudioListReq => (OP_AUDIO_LIST_REQ, Vec::new()),
         M::AudioListResp(s) => (OP_AUDIO_LIST_RESP, utf8(s)),
+        M::AudioPcmTxReq {
+            stream_id,
+            volume_pct,
+            channels,
+            sample_rate,
+            pcm_s16le,
+        } => {
+            let take = pcm_s16le.len().min(DD_AUDIO_MAX_PCM_BYTES);
+            let mut p = Vec::with_capacity(DD_AUDIO_PCM_TX_HDR_LEN + take);
+            p.extend_from_slice(&[*stream_id, *volume_pct, *channels, 0]);
+            p.extend_from_slice(&sample_rate.to_le_bytes());
+            p.extend_from_slice(&pcm_s16le[..take]);
+            (OP_AUDIO_PCM_TX_REQ, p)
+        }
+        M::AudioPcmTxResp {
+            status,
+            frames_written,
+        } => {
+            let mut p = Vec::with_capacity(8);
+            p.extend_from_slice(&[*status, 0, 0, 0]);
+            p.extend_from_slice(&frames_written.to_le_bytes());
+            (OP_AUDIO_PCM_TX_RESP, p)
+        }
+        M::AudioSetVolReq { volume_pct } => (OP_AUDIO_SET_VOL_REQ, alloc::vec![*volume_pct]),
+        M::AudioSetVolResp { status, volume_pct } => {
+            (OP_AUDIO_SET_VOL_RESP, alloc::vec![*status, *volume_pct])
+        }
+        M::AudioCaptureReq {
+            cmd,
+            loopback,
+            max_bytes,
+        } => {
+            let mut p = Vec::with_capacity(4);
+            p.extend_from_slice(&[*cmd, b(*loopback)]);
+            p.extend_from_slice(&max_bytes.to_le_bytes());
+            (OP_AUDIO_CAPTURE_REQ, p)
+        }
+        M::AudioCaptureResp {
+            status,
+            flags,
+            pcm_s16le,
+        } => {
+            let take = pcm_s16le.len().min(DD_AUDIO_MAX_PCM_BYTES);
+            let mut p = Vec::with_capacity(DD_AUDIO_CAP_RESP_HDR_LEN + take);
+            p.extend_from_slice(&[*status, *flags]);
+            p.extend_from_slice(&(take as u16).to_le_bytes());
+            p.extend_from_slice(&pcm_s16le[..take]);
+            (OP_AUDIO_CAPTURE_RESP, p)
+        }
         M::InputListReq => (OP_INPUT_LIST_REQ, Vec::new()),
         M::InputListResp(s) => (OP_INPUT_LIST_RESP, utf8(s)),
+        M::InputEventsPush(events) => {
+            let take = events.len().min(DD_INPUT_MAX_PUSH_EVENTS);
+            let mut p = Vec::with_capacity(4 + take * 8);
+            p.extend_from_slice(&(take as u16).to_le_bytes());
+            p.extend_from_slice(&0u16.to_le_bytes());
+            for ev in &events[..take] {
+                p.extend_from_slice(&ev.ev_type.to_le_bytes());
+                p.extend_from_slice(&ev.code.to_le_bytes());
+                p.extend_from_slice(&ev.value.to_le_bytes());
+            }
+            (OP_INPUT_EVENTS_PUSH, p)
+        }
+        M::InputPollReq => (OP_INPUT_POLL_REQ, Vec::new()),
         M::ShutdownReq => (OP_SHUTDOWN_REQ, Vec::new()),
     }
 }
@@ -600,8 +810,95 @@ fn decode_msg(opcode: u16, p: &[u8]) -> Result<DdCtrlMsg, DdCtrlError> {
         }
         OP_AUDIO_LIST_REQ => empty(M::AudioListReq),
         OP_AUDIO_LIST_RESP => Ok(M::AudioListResp(owned()?)),
+        OP_AUDIO_PCM_TX_REQ => {
+            if p.len() < DD_AUDIO_PCM_TX_HDR_LEN
+                || p.len() - DD_AUDIO_PCM_TX_HDR_LEN > DD_AUDIO_MAX_PCM_BYTES
+            {
+                return Err(DdCtrlError::InvalidPayload);
+            }
+            Ok(M::AudioPcmTxReq {
+                stream_id: p[0],
+                volume_pct: p[1],
+                channels: p[2],
+                sample_rate: le_u32(&p[4..8]),
+                pcm_s16le: p[DD_AUDIO_PCM_TX_HDR_LEN..].to_vec(),
+            })
+        }
+        OP_AUDIO_PCM_TX_RESP => {
+            if p.len() != 8 {
+                return Err(DdCtrlError::InvalidPayload);
+            }
+            Ok(M::AudioPcmTxResp {
+                status: p[0],
+                frames_written: le_u32(&p[4..8]),
+            })
+        }
+        OP_AUDIO_SET_VOL_REQ => {
+            if p.len() != 1 {
+                return Err(DdCtrlError::InvalidPayload);
+            }
+            Ok(M::AudioSetVolReq { volume_pct: p[0] })
+        }
+        OP_AUDIO_SET_VOL_RESP => {
+            if p.len() != 2 {
+                return Err(DdCtrlError::InvalidPayload);
+            }
+            Ok(M::AudioSetVolResp {
+                status: p[0],
+                volume_pct: p[1],
+            })
+        }
+        OP_AUDIO_CAPTURE_REQ => {
+            if p.len() != 4 || p[0] > DD_AUDIO_CAP_CMD_READ || p[1] > 1 {
+                return Err(DdCtrlError::InvalidPayload);
+            }
+            let max_bytes = u16::from_le_bytes([p[2], p[3]]);
+            if usize::from(max_bytes) > DD_AUDIO_MAX_PCM_BYTES {
+                return Err(DdCtrlError::InvalidPayload);
+            }
+            Ok(M::AudioCaptureReq {
+                cmd: p[0],
+                loopback: p[1] != 0,
+                max_bytes,
+            })
+        }
+        OP_AUDIO_CAPTURE_RESP => {
+            if p.len() < DD_AUDIO_CAP_RESP_HDR_LEN {
+                return Err(DdCtrlError::InvalidPayload);
+            }
+            let byte_len = usize::from(u16::from_le_bytes([p[2], p[3]]));
+            if byte_len > DD_AUDIO_MAX_PCM_BYTES || p.len() != DD_AUDIO_CAP_RESP_HDR_LEN + byte_len
+            {
+                return Err(DdCtrlError::InvalidPayload);
+            }
+            Ok(M::AudioCaptureResp {
+                status: p[0],
+                flags: p[1],
+                pcm_s16le: p[DD_AUDIO_CAP_RESP_HDR_LEN..].to_vec(),
+            })
+        }
         OP_INPUT_LIST_REQ => empty(M::InputListReq),
         OP_INPUT_LIST_RESP => Ok(M::InputListResp(owned()?)),
+        OP_INPUT_EVENTS_PUSH => {
+            if p.len() < 4 {
+                return Err(DdCtrlError::InvalidPayload);
+            }
+            let count = usize::from(u16::from_le_bytes([p[0], p[1]]));
+            if count > DD_INPUT_MAX_PUSH_EVENTS || p.len() != 4 + count * 8 {
+                return Err(DdCtrlError::InvalidPayload);
+            }
+            let mut events = Vec::with_capacity(count);
+            for i in 0..count {
+                let off = 4 + i * 8;
+                events.push(DdInputEvent {
+                    ev_type: u16::from_le_bytes([p[off], p[off + 1]]),
+                    code: u16::from_le_bytes([p[off + 2], p[off + 3]]),
+                    value: le_u32(&p[off + 4..off + 8]),
+                });
+            }
+            Ok(M::InputEventsPush(events))
+        }
+        OP_INPUT_POLL_REQ => empty(M::InputPollReq),
         OP_SHUTDOWN_REQ => empty(M::ShutdownReq),
         other => Err(DdCtrlError::UnknownOpcode(other)),
     }
@@ -813,8 +1110,40 @@ mod tests {
         });
         rt(M::AudioListReq);
         rt(M::AudioListResp(s("0\tsof-hda-dsp\tsnd_sof_pci")));
+        rt(M::AudioPcmTxReq {
+            stream_id: 0,
+            volume_pct: 75,
+            channels: 2,
+            sample_rate: 48_000,
+            pcm_s16le: vec![0x10, 0x20, 0xF0, 0xDF],
+        });
+        rt(M::AudioPcmTxResp {
+            status: DD_AUDIO_STATUS_OK,
+            frames_written: 1,
+        });
+        rt(M::AudioSetVolReq { volume_pct: 60 });
+        rt(M::AudioSetVolResp {
+            status: DD_AUDIO_STATUS_OK,
+            volume_pct: 60,
+        });
+        rt(M::AudioCaptureReq {
+            cmd: DD_AUDIO_CAP_CMD_START,
+            loopback: true,
+            max_bytes: 0,
+        });
+        rt(M::AudioCaptureResp {
+            status: DD_AUDIO_STATUS_OK,
+            flags: DD_AUDIO_CAP_FLAG_CAPTURING | DD_AUDIO_CAP_FLAG_LOOPBACK,
+            pcm_s16le: vec![1, 2, 3, 4],
+        });
         rt(M::InputListReq);
         rt(M::InputListResp(s("event0\tKeyboard\tisa0060/input0")));
+        rt(M::InputEventsPush(vec![
+            DdInputEvent::new(1, 30, 1),
+            DdInputEvent::new(2, 0, (-12i32) as u32),
+            DdInputEvent::new(0, 0, 0),
+        ]));
+        rt(M::InputPollReq);
         rt(M::ShutdownReq);
     }
 
@@ -989,5 +1318,38 @@ mod tests {
         bad_flush.remove(DD_HDR_LEN);
         resign(&mut bad_flush);
         assert_eq!(decode_frame(&bad_flush), Err(E::InvalidPayload));
+
+        // Audio & input list parsers + binary wire validation.
+        let auds = parse_audio_list("card0\tsofhdadsp\tsof-audio-pci-intel-tgl\n");
+        assert_eq!(auds.len(), 1);
+        assert_eq!(auds[0].card, "card0");
+        assert_eq!(auds[0].driver, "sof-audio-pci-intel-tgl");
+
+        let inps = parse_input_list("event0\tELAN1200 Touchpad\ti2c-ELAN1200:00\n");
+        assert_eq!(inps.len(), 1);
+        assert_eq!(inps[0].event_node, "event0");
+        assert_eq!(inps[0].name, "ELAN1200 Touchpad");
+
+        let ev = DdInputEvent::new(2, 1, (-15i32) as u32);
+        assert_eq!(DdInputEvent::unpack_u64(ev.pack_u64()), ev);
+
+        // InputEventsPush count mismatch is rejected cleanly.
+        let mut bad_inp = encode_frame(9, &M::InputEventsPush(vec![ev]));
+        bad_inp[DD_HDR_LEN] = 2; // claims 2 events when payload holds 1
+        resign(&mut bad_inp);
+        assert_eq!(decode_frame(&bad_inp), Err(E::InvalidPayload));
+
+        // AudioCaptureResp byte_len mismatch is rejected cleanly.
+        let mut bad_cap = encode_frame(
+            10,
+            &M::AudioCaptureResp {
+                status: DD_AUDIO_STATUS_OK,
+                flags: 0,
+                pcm_s16le: vec![0; 4],
+            },
+        );
+        bad_cap[DD_HDR_LEN + 2] = 8; // claims 8 bytes when payload holds 4
+        resign(&mut bad_cap);
+        assert_eq!(decode_frame(&bad_cap), Err(E::InvalidPayload));
     }
 }

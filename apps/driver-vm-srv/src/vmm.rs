@@ -35,10 +35,18 @@ pub const DEFAULT_WIFI_BAR0_SIZE: u32 = 16 * 1024;
 pub const NET_PASSTHROUGH_SLOT: u8 = 2;
 /// Virtual PCI slot for passthrough Storage (Intel VMD / RAID / SAS, `00:03.0`).
 pub const STORAGE_PASSTHROUGH_SLOT: u8 = 3;
+/// Virtual PCI slot for passthrough Audio (Intel SOF / HDA, `00:04.0`).
+pub const AUDIO_PASSTHROUGH_SLOT: u8 = 4;
+/// Virtual PCI slot for passthrough Input (Intel LPSS I2C HID, `00:05.0`).
+pub const INPUT_PASSTHROUGH_SLOT: u8 = 5;
 /// Virtual PCI INTx IRQ line advertised on slot `00:02.0` for passthrough Wi-Fi.
 pub const WIFI_PASSTHROUGH_IRQ_LINE: u8 = 11;
 /// Virtual PCI INTx IRQ line advertised on slot `00:03.0` for passthrough VMD/RAID storage.
 pub const STORAGE_PASSTHROUGH_IRQ_LINE: u8 = 10;
+/// Virtual PCI INTx IRQ line advertised on slot `00:04.0` for passthrough SOF/HDA audio.
+pub const AUDIO_PASSTHROUGH_IRQ_LINE: u8 = 9;
+/// Virtual PCI INTx IRQ line advertised on slot `00:05.0` for passthrough LPSS I2C input.
+pub const INPUT_PASSTHROUGH_IRQ_LINE: u8 = 7;
 /// Maximum single passthrough PCI BAR window mapped into guest EPT (`64 MiB`, covers VMD CFGBAR).
 pub const MAX_PASSTHROUGH_BAR_BYTES: u64 = 64 * 1024 * 1024;
 
@@ -398,9 +406,12 @@ pub(crate) mod guest_hw {
         linux_boot::{DEFAULT_CMDLINE, build_bzimage_virtio_microguest, load_linux_bzimage_chunks},
         pci_bus::{VirtualPciBar, VirtualPciBus, VirtualPciDevice},
         protocol::{
-            PCI_CLASS_NETWORK, PCI_CLASS_STORAGE, PCI_SUBCLASS_ETHERNET, PCI_SUBCLASS_OTHER_NET,
-            PCI_SUBCLASS_RAID, PCI_SUBCLASS_SAS, build_embedded_driver_guest_code,
-            identify_exotic_ethernet_pci, identify_storage_pci, identify_wifi_pci,
+            AUX_FLAG_CLAIM_AUDIO, AUX_FLAG_CLAIM_I2C_INPUT, PCI_CLASS_MULTIMEDIA,
+            PCI_CLASS_NETWORK, PCI_CLASS_SERIAL_BUS, PCI_CLASS_STORAGE, PCI_SUBCLASS_AUDIO_LEGACY,
+            PCI_SUBCLASS_ETHERNET, PCI_SUBCLASS_HDA, PCI_SUBCLASS_OTHER_NET, PCI_SUBCLASS_RAID,
+            PCI_SUBCLASS_SAS, PCI_SUBCLASS_SERIAL_OTHER, build_embedded_driver_guest_code,
+            identify_audio_pci, identify_exotic_ethernet_pci, identify_input_pci,
+            identify_storage_pci, identify_wifi_pci, is_audio_domain_pci, is_lpss_i2c_input_pci,
             is_native_ethernet_pci, is_vmd_or_raid_storage_pci,
         },
     };
@@ -477,32 +488,130 @@ pub(crate) mod guest_hw {
         }
     }
 
+    pub(crate) struct ClaimedPci {
+        pub(crate) dev: PciDevice,
+        pub(crate) info: PciDeviceInfo,
+        pub(crate) class: u8,
+        pub(crate) subclass: u8,
+        pub(crate) linux_drv: &'static str,
+    }
+
     pub(crate) struct ProbedHardware {
         pub(crate) caps: u64,
-        pub(crate) net_pci: Option<PciDevice>,
-        pub(crate) net_pci_info: Option<PciDeviceInfo>,
-        pub(crate) net_subclass: u8,
-        pub(crate) net_linux_drv: &'static str,
-        pub(crate) storage_pci: Option<PciDevice>,
-        pub(crate) storage_pci_info: Option<PciDeviceInfo>,
-        pub(crate) storage_subclass: u8,
-        pub(crate) storage_linux_drv: &'static str,
+        pub(crate) net_pci: Option<ClaimedPci>,
+        pub(crate) storage_pci: Option<ClaimedPci>,
+        pub(crate) audio_pci: Option<ClaimedPci>,
+        pub(crate) input_pci: Option<ClaimedPci>,
         pub(crate) report: DriverDomainReport,
     }
 
     impl ProbedHardware {
         pub(crate) const fn primary_linux_drv(&self) -> &'static str {
-            if self.net_pci.is_some() {
-                self.net_linux_drv
-            } else if self.storage_pci.is_some() {
-                self.storage_linux_drv
+            if let Some(p) = self.net_pci.as_ref() {
+                p.linux_drv
+            } else if let Some(p) = self.storage_pci.as_ref() {
+                p.linux_drv
+            } else if let Some(p) = self.audio_pci.as_ref() {
+                p.linux_drv
+            } else if let Some(p) = self.input_pci.as_ref() {
+                p.linux_drv
             } else {
-                self.net_linux_drv
+                "bzimage-virtio-mmio"
             }
+        }
+
+        pub(crate) fn reset_all_flr(&self) -> bool {
+            let mut supported = false;
+            for slot in [
+                &self.net_pci,
+                &self.storage_pci,
+                &self.audio_pci,
+                &self.input_pci,
+            ] {
+                if let Some(p) = slot
+                    && p.dev.reset_flr().unwrap_or(false)
+                {
+                    supported = true;
+                }
+            }
+            supported
+        }
+
+        pub(crate) fn flr_and_reclaim_all(&mut self) -> bool {
+            let mut any_flr = false;
+            for slot in [
+                &mut self.net_pci,
+                &mut self.storage_pci,
+                &mut self.audio_pci,
+                &mut self.input_pci,
+            ] {
+                if let Some(claimed) = slot.take() {
+                    if claimed.dev.reset_flr().unwrap_or(false) {
+                        any_flr = true;
+                    }
+                    let _ = claimed.dev.release();
+                    if let Some(new_dev) = reclaim_pci_by_bdf(claimed.info) {
+                        *slot = Some(ClaimedPci {
+                            dev: new_dev,
+                            ..claimed
+                        });
+                    }
+                }
+            }
+            any_flr
+        }
+
+        pub(crate) fn release_all(&mut self) {
+            self.net_pci = None;
+            self.storage_pci = None;
+            self.audio_pci = None;
+            self.input_pci = None;
         }
     }
 
-    pub(crate) fn probe_hardware(driver_domain_pkg: bool) -> ProbedHardware {
+    fn scan_pci_subclasses(
+        class: u8,
+        subclasses: &[u8],
+        predicate: fn(u16, u16, u8, u8) -> bool,
+        identify: fn(u16, u16) -> (&'static str, &'static str),
+    ) -> Option<(ClaimedPci, String)> {
+        for &subclass in subclasses {
+            let class_subclass = (u16::from(class) << 8) | u16::from(subclass);
+            for idx in 0..PCI_CLASS_SCAN_LIMIT {
+                let dev = match PciDevice::find(hw_abi::PCI_MATCH_CLASS, class_subclass, idx) {
+                    Ok(d) => d,
+                    Err(HwError::NotFound | HwError::Denied) => break,
+                    Err(_) => continue,
+                };
+                let Ok(info) = dev.info() else {
+                    let _ = dev.release();
+                    continue;
+                };
+                if !predicate(info.vendor_id, info.device_id, class, subclass) {
+                    let _ = dev.release();
+                    continue;
+                }
+                let (label, drv) = identify(info.vendor_id, info.device_id);
+                let desc = format!(
+                    "{label} ({:04x}:{:04x} @{:02x}:{:02x}.{})",
+                    info.vendor_id, info.device_id, info.bus, info.device, info.function
+                );
+                return Some((
+                    ClaimedPci {
+                        dev,
+                        info,
+                        class,
+                        subclass,
+                        linux_drv: drv,
+                    },
+                    desc,
+                ));
+            }
+        }
+        None
+    }
+
+    pub(crate) fn probe_hardware(driver_domain_pkg: bool, aux_flags: u64) -> ProbedHardware {
         let mut report = DriverDomainReport {
             driver_domain_pkg,
             backend: String::from("standby"),
@@ -515,124 +624,96 @@ pub(crate) mod guest_hw {
             storage_pci: String::from("none"),
             storage_sectors: 0,
             storage_model: String::from("none"),
+            audio_pci: String::from("none"),
+            audio_streams: 0,
+            input_pci: String::from("none"),
+            input_devices: 0,
             ..DriverDomainReport::default()
         };
 
         let caps = Vm::caps().unwrap_or(0);
         apply_caps(&mut report, caps);
 
-        let mut net_pci: Option<PciDevice> = None;
-        let mut net_pci_info: Option<PciDeviceInfo> = None;
-        let mut net_subclass = PCI_SUBCLASS_OTHER_NET;
-        let mut net_linux_drv = "bzimage-virtio-mmio";
-
-        // 1. Prefer PCIe Wireless Network Controller (`0x02 / 0x80`).
-        let wifi_class_subclass =
-            (u16::from(PCI_CLASS_NETWORK) << 8) | u16::from(PCI_SUBCLASS_OTHER_NET);
-        if let Ok(dev) = PciDevice::find(hw_abi::PCI_MATCH_CLASS, wifi_class_subclass, 0) {
-            if let Ok(info) = dev.info() {
-                let (label, drv) = identify_wifi_pci(info.vendor_id, info.device_id);
-                report.pci_device = format!(
-                    "{label} ({:04x}:{:04x} @{:02x}:{:02x}.{})",
-                    info.vendor_id, info.device_id, info.bus, info.device, info.function
-                );
-                report.net_kind = String::from("wifi");
-                net_subclass = PCI_SUBCLASS_OTHER_NET;
-                net_linux_drv = drv;
-                net_pci_info = Some(info);
-                net_pci = Some(dev);
-            } else {
-                let _ = dev.release();
-            }
-        }
-
-        // 2. Fallback: scan Ethernet (`0x02 / 0x00`, index `0..8`) skipping NICs handled
-        //    natively by Ring-3 drivers (`virtio-net-drv`, `e1000e-drv`, `rtl8169-drv`).
+        // 1. Prefer PCIe Wireless (`0x02/0x80`), then exotic Ethernet (`0x02/0x00`).
+        let mut net_pci = scan_pci_subclasses(
+            PCI_CLASS_NETWORK,
+            &[PCI_SUBCLASS_OTHER_NET],
+            |_, _, _, _| true,
+            identify_wifi_pci,
+        )
+        .map(|(claimed, desc)| {
+            report.pci_device = desc;
+            report.net_kind = String::from("wifi");
+            claimed
+        });
         if net_pci.is_none() {
-            let eth_class_subclass =
-                (u16::from(PCI_CLASS_NETWORK) << 8) | u16::from(PCI_SUBCLASS_ETHERNET);
-            for idx in 0..PCI_CLASS_SCAN_LIMIT {
-                let dev = match PciDevice::find(hw_abi::PCI_MATCH_CLASS, eth_class_subclass, idx) {
-                    Ok(d) => d,
-                    Err(HwError::NotFound | HwError::Denied) => break,
-                    Err(_) => continue,
-                };
-                let Ok(info) = dev.info() else {
-                    let _ = dev.release();
-                    continue;
-                };
-                if is_native_ethernet_pci(info.vendor_id, info.device_id) {
-                    let _ = dev.release();
-                    continue;
-                }
-                let (label, drv) = identify_exotic_ethernet_pci(info.vendor_id, info.device_id);
-                report.pci_device = format!(
-                    "{label} ({:04x}:{:04x} @{:02x}:{:02x}.{})",
-                    info.vendor_id, info.device_id, info.bus, info.device, info.function
-                );
+            net_pci = scan_pci_subclasses(
+                PCI_CLASS_NETWORK,
+                &[PCI_SUBCLASS_ETHERNET],
+                |vid, did, _, _| !is_native_ethernet_pci(vid, did),
+                identify_exotic_ethernet_pci,
+            )
+            .map(|(claimed, desc)| {
+                report.pci_device = desc;
                 report.net_kind = String::from("exotic-eth");
-                net_subclass = PCI_SUBCLASS_ETHERNET;
-                net_linux_drv = drv;
-                net_pci_info = Some(info);
-                net_pci = Some(dev);
-                break;
-            }
+                claimed
+            });
         }
-
         if net_pci.is_none() && report.vtx_supported && report.ept_supported {
             report.net_kind = String::from("virtual");
         }
 
-        // 3. Independently probe Intel VMD (`0x01/0x04`) and exotic RAID/SAS (`0x01/0x07`)
-        //    storage controllers for slot `00:03.0` passthrough (`M98`).
-        let mut storage_pci: Option<PciDevice> = None;
-        let mut storage_pci_info: Option<PciDeviceInfo> = None;
-        let mut storage_subclass = PCI_SUBCLASS_RAID;
-        let mut storage_linux_drv = "vmd";
-        'storage_scan: for subclass in [PCI_SUBCLASS_RAID, PCI_SUBCLASS_SAS] {
-            let class_subclass = (u16::from(PCI_CLASS_STORAGE) << 8) | u16::from(subclass);
-            for idx in 0..PCI_CLASS_SCAN_LIMIT {
-                let dev = match PciDevice::find(hw_abi::PCI_MATCH_CLASS, class_subclass, idx) {
-                    Ok(d) => d,
-                    Err(HwError::NotFound | HwError::Denied) => break,
-                    Err(_) => continue,
-                };
-                let Ok(info) = dev.info() else {
-                    let _ = dev.release();
-                    continue;
-                };
-                if !is_vmd_or_raid_storage_pci(
-                    info.vendor_id,
-                    info.device_id,
-                    PCI_CLASS_STORAGE,
-                    subclass,
-                ) {
-                    let _ = dev.release();
-                    continue;
-                }
-                let (label, drv) = identify_storage_pci(info.vendor_id, info.device_id);
-                report.storage_pci = format!(
-                    "{label} ({:04x}:{:04x} @{:02x}:{:02x}.{})",
-                    info.vendor_id, info.device_id, info.bus, info.device, info.function
-                );
-                storage_subclass = subclass;
-                storage_linux_drv = drv;
-                storage_pci_info = Some(info);
-                storage_pci = Some(dev);
-                break 'storage_scan;
-            }
-        }
+        // 2. Independently probe Intel VMD (`0x01/0x04`) and exotic RAID/SAS (`0x01/0x07`).
+        let storage_pci = scan_pci_subclasses(
+            PCI_CLASS_STORAGE,
+            &[PCI_SUBCLASS_RAID, PCI_SUBCLASS_SAS],
+            is_vmd_or_raid_storage_pci,
+            identify_storage_pci,
+        )
+        .map(|(claimed, desc)| {
+            report.storage_pci = desc;
+            claimed
+        });
+
+        // 3. Gated Audio passthrough (`0x04/0x01`, `0x04/0x03`, skipping VirtIO) on slot `00:04.0`.
+        let audio_pci = if (aux_flags & AUX_FLAG_CLAIM_AUDIO) != 0 {
+            scan_pci_subclasses(
+                PCI_CLASS_MULTIMEDIA,
+                &[PCI_SUBCLASS_AUDIO_LEGACY, PCI_SUBCLASS_HDA],
+                is_audio_domain_pci,
+                identify_audio_pci,
+            )
+            .map(|(claimed, desc)| {
+                report.audio_pci = desc;
+                claimed
+            })
+        } else {
+            None
+        };
+
+        // 4. Gated Intel LPSS I2C HID passthrough (`0x0C/0x80` ONLY — NEVER USB xHCI `0x0C/0x03`!)
+        //    on slot `00:05.0`.
+        let input_pci = if (aux_flags & AUX_FLAG_CLAIM_I2C_INPUT) != 0 {
+            scan_pci_subclasses(
+                PCI_CLASS_SERIAL_BUS,
+                &[PCI_SUBCLASS_SERIAL_OTHER],
+                is_lpss_i2c_input_pci,
+                identify_input_pci,
+            )
+            .map(|(claimed, desc)| {
+                report.input_pci = desc;
+                claimed
+            })
+        } else {
+            None
+        };
 
         ProbedHardware {
             caps,
             net_pci,
-            net_pci_info,
-            net_subclass,
-            net_linux_drv,
             storage_pci,
-            storage_pci_info,
-            storage_subclass,
-            storage_linux_drv,
+            audio_pci,
+            input_pci,
             report,
         }
     }
@@ -761,39 +842,50 @@ pub(crate) mod guest_hw {
         let mut passthrough_bound = false;
 
         if hw.report.vtd_enabled {
-            if let Some(dev) = hw.net_pci.as_ref()
-                && attach_one_passthrough_slot(
-                    vm,
-                    &mut pci_bus,
-                    &mut slot_irqs,
-                    &mut bar_alloc,
+            let slots = [
+                (
                     NET_PASSTHROUGH_SLOT,
-                    dev,
-                    hw.net_pci_info,
-                    PCI_CLASS_NETWORK,
-                    hw.net_subclass,
                     WIFI_PASSTHROUGH_IRQ_LINE,
-                    1,
-                )
-            {
-                passthrough_bound = true;
-            }
-            if let Some(dev) = hw.storage_pci.as_ref()
-                && attach_one_passthrough_slot(
-                    vm,
-                    &mut pci_bus,
-                    &mut slot_irqs,
-                    &mut bar_alloc,
+                    1u8,
+                    hw.net_pci.as_ref(),
+                ),
+                (
                     STORAGE_PASSTHROUGH_SLOT,
-                    dev,
-                    hw.storage_pci_info,
-                    PCI_CLASS_STORAGE,
-                    hw.storage_subclass,
                     STORAGE_PASSTHROUGH_IRQ_LINE,
-                    2,
-                )
-            {
-                passthrough_bound = true;
+                    2u8,
+                    hw.storage_pci.as_ref(),
+                ),
+                (
+                    AUDIO_PASSTHROUGH_SLOT,
+                    AUDIO_PASSTHROUGH_IRQ_LINE,
+                    3u8,
+                    hw.audio_pci.as_ref(),
+                ),
+                (
+                    INPUT_PASSTHROUGH_SLOT,
+                    INPUT_PASSTHROUGH_IRQ_LINE,
+                    4u8,
+                    hw.input_pci.as_ref(),
+                ),
+            ];
+            for (slot, irq_line, irq_pin, claimed_opt) in slots {
+                if let Some(claimed) = claimed_opt
+                    && attach_one_passthrough_slot(
+                        vm,
+                        &mut pci_bus,
+                        &mut slot_irqs,
+                        &mut bar_alloc,
+                        slot,
+                        &claimed.dev,
+                        Some(claimed.info),
+                        claimed.class,
+                        claimed.subclass,
+                        irq_line,
+                        irq_pin,
+                    )
+                {
+                    passthrough_bound = true;
+                }
             }
         }
         (passthrough_bound, pci_bus, slot_irqs)
@@ -901,10 +993,21 @@ pub(crate) mod guest_hw {
         external_bzimage: Option<(&[u8], Option<&[u8]>)>,
         driver_domain_pkg: bool,
     ) -> DriverDomainReport {
-        let mut hw = probe_hardware(driver_domain_pkg);
+        probe_and_boot_driver_domain_with_aux(external_bzimage, driver_domain_pkg, 0)
+    }
+
+    /// Like [`probe_and_boot_driver_domain`], allowing caller-specified `aux_flags` for
+    /// gated audio (`AUX_FLAG_CLAIM_AUDIO`) and LPSS I2C input (`AUX_FLAG_CLAIM_I2C_INPUT`).
+    pub fn probe_and_boot_driver_domain_with_aux(
+        external_bzimage: Option<(&[u8], Option<&[u8]>)>,
+        driver_domain_pkg: bool,
+        aux_flags: u64,
+    ) -> DriverDomainReport {
+        let mut hw = probe_hardware(driver_domain_pkg, aux_flags);
         if !hw.report.vtx_supported || !hw.report.ept_supported {
             hw.report.backend = String::from("standby-no-vtx");
             hw.report.guest_log = String::from("VT-x/SVM or EPT/NPT unavailable on this CPU");
+            hw.release_all();
             return hw.report;
         }
 
@@ -929,8 +1032,7 @@ pub(crate) mod guest_hw {
             let Some(mut prep) =
                 prepare_bzimage_vm(&mut hw, bz_bytes, initrd_opt, is_external, auto_loopback)
             else {
-                drop(hw.net_pci);
-                drop(hw.storage_pci);
+                hw.release_all();
                 return hw.report;
             };
 
@@ -979,36 +1081,40 @@ pub(crate) mod guest_hw {
 
             let _ = prep.vm.destroy();
             release_guest_ram_chunks(prep.ram_chunks);
-            drop(hw.net_pci);
-            drop(hw.storage_pci);
+            hw.release_all();
             return hw.report;
         }
 
         // Legacy 64-bit micro-guest fallback for CPUs without Unrestricted Guest.
         let Ok(vm) = Vm::create() else {
             hw.report.backend = String::from("vm-create-failed");
+            hw.release_all();
             return hw.report;
         };
         hw.report.guest_kind = String::from("rustic-legacy-microguest");
         let Ok(vmo) = Vmo::create(8) else {
             let _ = vm.destroy();
+            hw.release_all();
             return hw.report;
         };
         let Ok(mut mapping) = vmo.map(true) else {
             let _ = vmo.close();
             let _ = vm.destroy();
+            hw.release_all();
             return hw.report;
         };
         let Some(ram) = mapping.as_mut_slice() else {
             let _ = mapping.unmap();
             let _ = vmo.close();
             let _ = vm.destroy();
+            hw.release_all();
             return hw.report;
         };
         let Some(cr3) = write_identity_long_mode_tables(&mut ram[0x1000..0x4000], 0x1000, 1) else {
             let _ = mapping.unmap();
             let _ = vmo.close();
             let _ = vm.destroy();
+            hw.release_all();
             return hw.report;
         };
         let code = build_embedded_driver_guest_code();
@@ -1017,6 +1123,7 @@ pub(crate) mod guest_hw {
             let _ = mapping.unmap();
             let _ = vmo.close();
             let _ = vm.destroy();
+            hw.release_all();
             return hw.report;
         }
         let mut vcpu = VmVcpuState::new_long_mode(0x4000, 0x6FF0, cr3);
@@ -1032,8 +1139,7 @@ pub(crate) mod guest_hw {
         let _ = vm.destroy();
         let _ = mapping.unmap();
         let _ = vmo.close();
-        drop(hw.net_pci);
-        drop(hw.storage_pci);
+        hw.release_all();
         hw.report
     }
 }
@@ -1044,7 +1150,7 @@ pub use crate::persistent::{
     run_persistent_driver_domain_from_vfs,
 };
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
-pub use guest_hw::probe_and_boot_driver_domain;
+pub use guest_hw::{probe_and_boot_driver_domain, probe_and_boot_driver_domain_with_aux};
 
 #[cfg(test)]
 mod tests {
@@ -1287,6 +1393,16 @@ mod tests {
         let raid_bar32 = alloc.alloc(64 * 1024, false).unwrap();
         assert_eq!(raid_bar32, 0xE000_0000);
         assert!(raid_bar32 + 64 * 1024 <= u64::from(WIFI_PASSTHROUGH_BAR0_GPA));
+
+        // Slot 00:04.0 Intel SOF Audio (16 KiB + 1 MiB 64-bit BARs) & 00:05.0 LPSS I2C (4 KiB 64-bit)
+        let sof_bar0 = alloc.alloc(16 * 1024, true).unwrap();
+        let sof_bar4 = alloc.alloc(1024 * 1024, true).unwrap();
+        let lpss_bar0 = alloc.alloc(4096, true).unwrap();
+        assert!(sof_bar0 >= BAR64_HIGH_WINDOW_START);
+        assert!(sof_bar4 >= sof_bar0 + 16 * 1024);
+        assert!(lpss_bar0 >= sof_bar4 + 1024 * 1024);
+        assert_eq!((AUDIO_PASSTHROUGH_SLOT, AUDIO_PASSTHROUGH_IRQ_LINE), (4, 9));
+        assert_eq!((INPUT_PASSTHROUGH_SLOT, INPUT_PASSTHROUGH_IRQ_LINE), (5, 7));
 
         // Oversized BAR (> 64 MiB) is rejected.
         assert_eq!(alloc.alloc(128 * 1024 * 1024, true), None);

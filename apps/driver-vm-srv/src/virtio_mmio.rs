@@ -8,6 +8,10 @@ use rustic_sdk::vm::VmVcpuState;
 use crate::guest_mem::{GuestMem, SliceGuestMem};
 pub use crate::mmio_decode::MmioError;
 pub use crate::virtio_blk::{VIRTIO_BLK_GSI, VIRTIO_DEV_BLK, VIRTIO_MMIO_BLK_BASE, VirtioMmioBlk};
+pub use crate::virtio_input::{
+    VIRTIO_DEV_INPUT, VIRTIO_INPUT_GSI, VIRTIO_MMIO_INPUT_BASE, VirtioMmioInput,
+};
+pub use crate::virtio_snd::{VIRTIO_DEV_SND, VIRTIO_MMIO_SND_BASE, VIRTIO_SND_GSI, VirtioMmioSnd};
 
 pub const VIRTIO_MMIO_NET_BASE: u64 = 0xD000_0000;
 pub const VIRTIO_MMIO_CONSOLE_BASE: u64 = 0xD000_1000;
@@ -395,12 +399,14 @@ impl VirtioMmioConsole {
 }
 
 /// Combined VirtIO-MMIO bus hosting `virtio-net` (`0xD000_0000`), `virtio-console` (`0xD000_1000`),
-/// and `virtio-blk` (`0xD000_2000`).
+/// `virtio-blk` (`0xD000_2000`), `virtio-snd` (`0xD000_3000`), and `virtio-input` (`0xD000_4000`).
 #[derive(Clone, Debug, Default)]
 pub struct VirtioMmioBus {
     pub net: VirtioMmioNet,
     pub console: VirtioMmioConsole,
     pub blk: VirtioMmioBlk,
+    pub snd: VirtioMmioSnd,
+    pub input: VirtioMmioInput,
     mmio_reads: u64,
     mmio_writes: u64,
 }
@@ -420,6 +426,14 @@ impl VirtioMmioBus {
 
     pub const fn blk_irq_pending(&self) -> bool {
         self.blk.interrupt_pending()
+    }
+
+    pub const fn snd_irq_pending(&self) -> bool {
+        self.snd.interrupt_pending()
+    }
+
+    pub const fn input_irq_pending(&self) -> bool {
+        self.input.interrupt_pending()
     }
 
     pub fn push_rx_frame(&mut self, frame: Vec<u8>) {
@@ -457,6 +471,8 @@ impl VirtioMmioBus {
             0 => self.net.mmio_read(off, size),
             1 => self.console.mmio_read(off, size),
             2 => self.blk.mmio_read(off, size),
+            3 => self.snd.mmio_read(off, size),
+            4 => self.input.mmio_read(off, size),
             _ => return None,
         };
         self.mmio_reads = self.mmio_reads.saturating_add(1);
@@ -472,6 +488,8 @@ impl VirtioMmioBus {
             0 => self.net.mmio_write(off, size, val, mem),
             1 => self.console.mmio_write(off, size, val, mem),
             2 => self.blk.mmio_write(off, size, val, mem),
+            3 => self.snd.mmio_write(off, size, val, mem),
+            4 => self.input.mmio_write(off, size, val, mem),
             _ => return false,
         }
         self.mmio_writes = self.mmio_writes.saturating_add(1);

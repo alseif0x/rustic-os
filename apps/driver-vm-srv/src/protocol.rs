@@ -12,6 +12,11 @@ pub const HC_BT_STATUS: u64 = 0xD003;
 /// (mirrored in `apps/supervisor/src/services/driver_vm.rs`).
 pub const DRV_VM_OP_READY: u64 = 1;
 pub const DRV_VM_OP_EXIT: u64 = 2;
+pub const DRV_VM_OP_ATTACH_AUX: u64 = 3;
+
+/// Auxiliary passthrough claim flags passed in word 3 of [`DRV_VM_OP_ATTACH_AUX`].
+pub const AUX_FLAG_CLAIM_AUDIO: u64 = 1 << 0;
+pub const AUX_FLAG_CLAIM_I2C_INPUT: u64 = 1 << 1;
 
 /// Packs up to three 16-bit bootstrap IPC endpoint tokens (`ctrl_ep`, `net_ep`, `rpc_ep`)
 /// into the single `u64` third `START` argument passed to `driver-vm-srv`.
@@ -51,14 +56,93 @@ pub const fn unpack_driver_vm_endpoints4(packed: u64) -> (u64, u64, u64, u64) {
     )
 }
 
-/// PCI class/subclasses for Ethernet (`0x02 / 0x00`), Wireless (`0x02 / 0x80`),
-/// RAID (`0x01 / 0x04`), and Serial Attached SCSI (`0x01 / 0x07`) controllers.
+/// PCI class/subclasses for Storage (`0x01`), Network (`0x02`), Multimedia Audio (`0x04`),
+/// and Serial Bus (`0x0C`: USB `0x03` MUST NEVER be claimed; LPSS I2C HID is `0x80`).
 pub const PCI_CLASS_STORAGE: u8 = 0x01;
 pub const PCI_SUBCLASS_RAID: u8 = 0x04;
 pub const PCI_SUBCLASS_SAS: u8 = 0x07;
 pub const PCI_CLASS_NETWORK: u8 = 0x02;
 pub const PCI_SUBCLASS_ETHERNET: u8 = 0x00;
 pub const PCI_SUBCLASS_OTHER_NET: u8 = 0x80;
+pub const PCI_CLASS_MULTIMEDIA: u8 = 0x04;
+pub const PCI_SUBCLASS_AUDIO_LEGACY: u8 = 0x01;
+pub const PCI_SUBCLASS_HDA: u8 = 0x03;
+pub const PCI_CLASS_SERIAL_BUS: u8 = 0x0C;
+pub const PCI_SUBCLASS_USB: u8 = 0x03;
+pub const PCI_SUBCLASS_SERIAL_OTHER: u8 = 0x80;
+
+/// Returns `true` for unclaimed PCIe audio controllers delegated to the Audio Driver-Domain
+/// VM (`M99`), including Intel Alder/Raptor/Meteor/Tiger/Comet Lake SOF DSPs and generic
+/// `0x04/0x01` or `0x04/0x03` audio controllers while strictly skipping VirtIO (`0x1AF4`).
+pub const fn is_audio_domain_pci(vendor_id: u16, device_id: u16, class: u8, subclass: u8) -> bool {
+    if vendor_id == 0x1AF4 || class != PCI_CLASS_MULTIMEDIA {
+        return false;
+    }
+    if subclass == PCI_SUBCLASS_AUDIO_LEGACY || subclass == PCI_SUBCLASS_HDA {
+        return true;
+    }
+    matches!(
+        (vendor_id, device_id),
+        (
+            0x8086,
+            0x51C8..=0x51CF | 0x54C8 | 0x7AD0 | 0x7E28 | 0xA0C8 | 0x02C8 | 0x43C8
+        )
+    )
+}
+
+/// Identifies Intel SOF DSP / HDA and other PCIe audio controllers supported by the Linux
+/// Audio Driver-Domain kernel (`M99`).
+pub const fn identify_audio_pci(vendor_id: u16, device_id: u16) -> (&'static str, &'static str) {
+    match (vendor_id, device_id) {
+        (0x8086, 0x51C8..=0x51CF | 0x54C8) => {
+            ("Intel SOF Alder Lake Audio", "snd_sof_pci_intel_tgl")
+        }
+        (0x8086, 0x7AD0) => ("Intel SOF Raptor Lake Audio", "snd_sof_pci_intel_tgl"),
+        (0x8086, 0x7E28) => ("Intel SOF Meteor Lake Audio", "snd_sof_pci_intel_mtl"),
+        (0x8086, 0xA0C8 | 0x02C8 | 0x43C8) => {
+            ("Intel SOF Tiger/Comet Lake Audio", "snd_sof_pci_intel_tgl")
+        }
+        (0x8086, _) => ("Intel HDA / SOF Audio", "snd_hda_intel"),
+        (0x1022, _) => ("AMD HDA / ACP Audio", "snd_hda_intel"),
+        (0x10DE, _) => ("NVIDIA HDMI Audio", "snd_hda_intel"),
+        _ => ("PCIe Audio Controller", "snd_hda_intel"),
+    }
+}
+
+/// Returns `true` ONLY for Intel LPSS I2C HID controllers (`0x8086`, class `0x0C`, subclass `0x80`)
+/// gated by [`AUX_FLAG_CLAIM_I2C_INPUT`].
+///
+/// **HARD SAFETY INVARIANT:** Strictly returns `false` for ANY USB controller
+/// (`class == 0x0C && subclass == 0x03`, xHCI/EHCI/OHCI/UHCI) so the Live USB rootfs and
+/// native USB input are never disrupted.
+pub const fn is_lpss_i2c_input_pci(
+    vendor_id: u16,
+    _device_id: u16,
+    class: u8,
+    subclass: u8,
+) -> bool {
+    if class == PCI_CLASS_SERIAL_BUS && subclass == PCI_SUBCLASS_USB {
+        return false;
+    }
+    vendor_id == 0x8086 && class == PCI_CLASS_SERIAL_BUS && subclass == PCI_SUBCLASS_SERIAL_OTHER
+}
+
+/// Identifies Intel LPSS Serial IO I2C controllers delegated to the Input Driver-Domain (`M99`).
+pub const fn identify_input_pci(vendor_id: u16, device_id: u16) -> (&'static str, &'static str) {
+    match (vendor_id, device_id) {
+        (0x8086, 0x51E8..=0x51EB | 0x51C5..=0x51C6 | 0x51D8..=0x51D9 | 0x54E8..=0x54EB) => {
+            ("Intel LPSS I2C Alder Lake", "i2c_designware_pci")
+        }
+        (0x8086, 0x7AE8..=0x7AEB | 0x7A4C..=0x7A4F | 0x7A7C..=0x7A7D) => {
+            ("Intel LPSS I2C Raptor Lake", "i2c_designware_pci")
+        }
+        (0x8086, 0x7E78..=0x7E7B | 0x7E50..=0x7E51) => {
+            ("Intel LPSS I2C Meteor Lake", "i2c_designware_pci")
+        }
+        (0x8086, _) => ("Intel LPSS I2C HID", "i2c_designware_pci"),
+        _ => ("Generic I2C HID Controller", "i2c_designware_pci"),
+    }
+}
 
 /// Returns `true` for Intel VMD (`0x8086:467F/9A0B/A77F/7D0B/09AB/28C0/4C0F/B06F`)
 /// or exotic PCIe RAID (`0x01/0x04`) / SAS (`0x01/0x07`) controllers delegated to the
@@ -251,6 +335,10 @@ pub struct DriverDomainReport {
     pub storage_pci: String,
     pub storage_sectors: u64,
     pub storage_model: String,
+    pub audio_pci: String,
+    pub audio_streams: u64,
+    pub input_pci: String,
+    pub input_devices: u64,
 }
 
 /// Encodes one AP row in the line-delimited wire format parsed by `rbus-broker`.
@@ -538,5 +626,97 @@ mod tests {
             );
             assert_eq!(identify_exotic_ethernet_pci(vid, did).1, expected_drv);
         }
+    }
+
+    #[test]
+    fn classifies_audio_domain_and_lpss_i2c_while_strictly_forbidding_usb_xhci() {
+        // Intel Alder/Raptor/Meteor/Tiger/Comet Lake SOF DSPs & HDA controllers match.
+        for dev in [
+            0x51C8, 0x51C9, 0x51CF, 0x54C8, 0x7AD0, 0x7E28, 0xA0C8, 0x02C8, 0x43C8,
+        ] {
+            assert!(is_audio_domain_pci(
+                0x8086,
+                dev,
+                PCI_CLASS_MULTIMEDIA,
+                PCI_SUBCLASS_AUDIO_LEGACY
+            ));
+            assert!(is_audio_domain_pci(
+                0x8086,
+                dev,
+                PCI_CLASS_MULTIMEDIA,
+                PCI_SUBCLASS_HDA
+            ));
+        }
+        assert_eq!(
+            identify_audio_pci(0x8086, 0x51C8).1,
+            "snd_sof_pci_intel_tgl"
+        );
+        assert_eq!(
+            identify_audio_pci(0x8086, 0x7E28).1,
+            "snd_sof_pci_intel_mtl"
+        );
+        // VirtIO Sound (0x1AF4:0x1059) MUST be skipped for native virtio-snd-drv.
+        assert!(!is_audio_domain_pci(
+            0x1AF4,
+            0x1059,
+            PCI_CLASS_MULTIMEDIA,
+            PCI_SUBCLASS_AUDIO_LEGACY
+        ));
+        assert!(!is_audio_domain_pci(
+            0x1AF4,
+            0x1059,
+            PCI_CLASS_MULTIMEDIA,
+            PCI_SUBCLASS_HDA
+        ));
+        assert!(!is_audio_domain_pci(
+            0x8086,
+            0x51C8,
+            PCI_CLASS_NETWORK,
+            0x80
+        ));
+
+        // Intel LPSS I2C HID (0x0C/0x80) matches.
+        for dev in [0x51E8, 0x51E9, 0x51C5, 0xA0E8, 0x7AE8, 0x7E78] {
+            assert!(is_lpss_i2c_input_pci(
+                0x8086,
+                dev,
+                PCI_CLASS_SERIAL_BUS,
+                PCI_SUBCLASS_SERIAL_OTHER
+            ));
+            assert_eq!(identify_input_pci(0x8086, dev).1, "i2c_designware_pci");
+        }
+
+        // HARD SAFETY INVARIANT: USB xHCI (0x0C/0x03) MUST NEVER be claimed under any vendor/device!
+        for (vid, did) in [
+            (0x8086, 0x51ED), // Intel Alder Lake xHCI
+            (0x8086, 0x461E), // Intel Thunderbolt/USB4 xHCI
+            (0x8086, 0xA0ED), // Intel Tiger Lake xHCI
+            (0x1022, 0x1639), // AMD xHCI
+            (0x1B36, 0x000D), // QEMU xHCI
+            (0x1B21, 0x2142), // ASMedia xHCI
+            (0x1912, 0x0014), // Renesas xHCI
+            (0x1AF4, 0x1052), // VirtIO Input
+        ] {
+            assert!(
+                !is_lpss_i2c_input_pci(vid, did, PCI_CLASS_SERIAL_BUS, PCI_SUBCLASS_USB),
+                "USB xHCI {vid:04x}:{did:04x} MUST NEVER be claimed!"
+            );
+        }
+        // Non-Intel 0x0C/0x80 and SMBus (0x0C/0x05) are also rejected.
+        assert!(!is_lpss_i2c_input_pci(
+            0x8086,
+            0x51A3,
+            PCI_CLASS_SERIAL_BUS,
+            0x05
+        ));
+        assert!(!is_lpss_i2c_input_pci(
+            0x1AF4,
+            0x1052,
+            PCI_CLASS_SERIAL_BUS,
+            0x80
+        ));
+        assert_eq!(DRV_VM_OP_ATTACH_AUX, 3);
+        assert_eq!(AUX_FLAG_CLAIM_AUDIO, 1);
+        assert_eq!(AUX_FLAG_CLAIM_I2C_INPUT, 2);
     }
 }

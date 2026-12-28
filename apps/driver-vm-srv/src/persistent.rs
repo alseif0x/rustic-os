@@ -47,19 +47,21 @@ mod guest {
         blk_ipc::GuestBlkIpcServer,
         devices::PlatformDevices,
         guest_mem::{ChunkedGuestMem, GuestMem},
+        input_ipc::GuestInputIpcServer,
         linux_boot::{
             DEFAULT_CMDLINE, StreamSection, load_linux_bzimage_stream, parse_bzimage_header_sized,
         },
         net_ipc::{GuestNetIpcServer, chip_code_for_net_kind},
-        protocol::{DRV_VM_OP_EXIT, DRV_VM_OP_READY, DriverDomainReport},
+        protocol::{DRV_VM_OP_ATTACH_AUX, DRV_VM_OP_EXIT, DRV_VM_OP_READY, DriverDomainReport},
         rpc_ipc::{GuestRpcIpcServer, RpcRuntimeFlags},
         runtime::{DriverDomainRuntime, RunSliceResult},
+        snd_ipc::GuestSndIpcServer,
         virtio_mmio::VirtioMmioBus,
         vmm::{
             guest_hw::{
                 HardwareIrqForwarder, HardwareVcpu, PreparedBzImageVm, ProbedHardware,
                 alloc_guest_ram_chunks, attach_passthrough_devices, format_backend,
-                prepare_bzimage_vm, probe_hardware, reclaim_pci_by_bdf, release_guest_ram_chunks,
+                prepare_bzimage_vm, probe_hardware, release_guest_ram_chunks,
             },
             guest_ram_candidates,
         },
@@ -86,6 +88,8 @@ mod guest {
         pub net_ep: Option<Endpoint>,
         pub rpc_ep: Option<Endpoint>,
         pub blk_ep: Option<Endpoint>,
+        pub snd_ep: Option<Endpoint>,
+        pub input_ep: Option<Endpoint>,
     }
 
     impl DriverVmEndpoints {
@@ -98,6 +102,12 @@ mod guest {
                 let _ = ep.close();
             }
             if let Some(ep) = self.blk_ep {
+                let _ = ep.close();
+            }
+            if let Some(ep) = self.snd_ep {
+                let _ = ep.close();
+            }
+            if let Some(ep) = self.input_ep {
                 let _ = ep.close();
             }
         }
@@ -119,14 +129,97 @@ mod guest {
         ctrl_ep.send(&msg).is_ok()
     }
 
-    fn poll_ctrl_exit(ctrl_ep: &Endpoint) -> bool {
+    fn send_attach_aux_reply(ctrl_ep: &Endpoint, corr: u64, has_audio: bool, has_input: bool) {
+        let payload = abi::encode([
+            DRV_VM_OP_ATTACH_AUX,
+            0,
+            u64::from(has_audio),
+            u64::from(has_input),
+            0,
+            0,
+            0,
+            0,
+        ]);
+        if let Ok(msg) = Message::new(corr, &payload) {
+            let _ = ctrl_ep.send(&msg);
+        }
+    }
+
+    /// Non-blockingly drains startup `ctrl_ep` messages (e.g., `DRV_VM_OP_ATTACH_AUX` sent
+    /// right after `abi::START`) before `probe_hardware()` runs.
+    /// Returns `(exit_requested, aux_flags, pending_aux_corr)`.
+    fn poll_ctrl_startup(endpoints: &mut DriverVmEndpoints) -> (bool, u64, Option<u64>) {
+        let mut aux_flags = 0u64;
+        let mut reply_corr = None;
+        loop {
+            match endpoints.ctrl_ep.receive() {
+                Ok(msg) => {
+                    if let Ok(words) = abi::decode(msg.payload()) {
+                        match words[0] {
+                            DRV_VM_OP_EXIT => return (true, aux_flags, reply_corr),
+                            DRV_VM_OP_ATTACH_AUX => {
+                                if words[1] != 0 {
+                                    if let Some(old) = endpoints.snd_ep.take() {
+                                        let _ = old.close();
+                                    }
+                                    endpoints.snd_ep = Some(Endpoint::from_bootstrap(words[1]));
+                                }
+                                if words[2] != 0 {
+                                    if let Some(old) = endpoints.input_ep.take() {
+                                        let _ = old.close();
+                                    }
+                                    endpoints.input_ep = Some(Endpoint::from_bootstrap(words[2]));
+                                }
+                                aux_flags = words[3];
+                                reply_corr = Some(msg.correlation());
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                Err(Error::Ipc(ipc::Error::WouldBlock)) => return (false, aux_flags, reply_corr),
+                Err(_) => return (true, aux_flags, reply_corr),
+            }
+        }
+    }
+
+    fn poll_ctrl_runtime(
+        ctrl_ep: &Endpoint,
+        snd_server: &mut GuestSndIpcServer,
+        input_server: &mut GuestInputIpcServer,
+        rt: &DriverDomainRuntime,
+    ) -> bool {
         loop {
             match ctrl_ep.receive() {
                 Ok(msg) => {
-                    if let Ok(words) = abi::decode(msg.payload())
-                        && words[0] == DRV_VM_OP_EXIT
-                    {
-                        return true;
+                    if let Ok(words) = abi::decode(msg.payload()) {
+                        match words[0] {
+                            DRV_VM_OP_EXIT => return true,
+                            DRV_VM_OP_ATTACH_AUX => {
+                                if words[1] != 0 {
+                                    snd_server.attach_endpoint(Endpoint::from_bootstrap(words[1]));
+                                }
+                                if words[2] != 0 {
+                                    input_server
+                                        .attach_endpoint(Endpoint::from_bootstrap(words[2]));
+                                }
+                                let has_audio = !rt.dd_audio_devices.is_empty()
+                                    || rt.report.audio_streams > 0
+                                    || (!rt.report.audio_pci.is_empty()
+                                        && rt.report.audio_pci != "none");
+                                let has_input = !rt.dd_input_devices.is_empty()
+                                    || rt.report.input_devices > 0
+                                    || (!rt.report.input_pci.is_empty()
+                                        && rt.report.input_pci != "none");
+                                send_attach_aux_reply(
+                                    ctrl_ep,
+                                    msg.correlation(),
+                                    has_audio,
+                                    has_input,
+                                );
+                            }
+                            _ => {}
+                        }
                     }
                 }
                 Err(Error::Ipc(ipc::Error::WouldBlock)) => return false,
@@ -298,10 +391,26 @@ mod guest {
         vfs: &mut VfsClient,
         images: VfsGuestImages<'_>,
         driver_domain_pkg: bool,
-        endpoints: DriverVmEndpoints,
+        mut endpoints: DriverVmEndpoints,
         mut on_report: impl FnMut(&DriverDomainReport),
     ) {
-        let mut hw = probe_hardware(driver_domain_pkg);
+        let (early_exit, aux_flags, aux_corr) = poll_ctrl_startup(&mut endpoints);
+        if early_exit {
+            if let Some(corr) = aux_corr {
+                send_attach_aux_reply(&endpoints.ctrl_ep, corr, false, false);
+            }
+            endpoints.close_all();
+            return;
+        }
+        let mut hw = probe_hardware(driver_domain_pkg, aux_flags);
+        if let Some(corr) = aux_corr {
+            send_attach_aux_reply(
+                &endpoints.ctrl_ep,
+                corr,
+                hw.audio_pci.is_some(),
+                hw.input_pci.is_some(),
+            );
+        }
         hw.report.guest_kind = String::from("linux-bzimage");
         if !hw.report.vtx_supported
             || !hw.report.ept_supported
@@ -311,19 +420,12 @@ mod guest {
             hw.report.guest_log = String::from("VT-x/SVM unrestricted guest unavailable");
             on_report(&hw.report);
             endpoints.close_all();
+            hw.release_all();
             return;
         }
 
         // Quiesce passthrough hardware via FLR prior to first VM attachment & record FLR capability.
-        let net_flr = hw
-            .net_pci
-            .as_ref()
-            .is_some_and(|pci| pci.reset_flr().unwrap_or(false));
-        let storage_flr = hw
-            .storage_pci
-            .as_ref()
-            .is_some_and(|pci| pci.reset_flr().unwrap_or(false));
-        let flr_supported = net_flr || storage_flr;
+        let flr_supported = hw.reset_all_flr();
 
         let Some(prep) = prepare_bzimage_vm_from_vfs(
             &mut hw,
@@ -335,8 +437,7 @@ mod guest {
         ) else {
             on_report(&hw.report);
             endpoints.close_all();
-            drop(hw.net_pci);
-            drop(hw.storage_pci);
+            hw.release_all();
             return;
         };
 
@@ -360,14 +461,31 @@ mod guest {
     }
 
     /// Boots an external Linux `bzImage` Driver Domain in persistent event-driven mode from
-    /// caller-provided slices with live `net_ep`, `rpc_ep`, and FLR restart support.
+    /// caller-provided slices with live `net_ep`, `rpc_ep`, `blk_ep`, `snd_ep`, `input_ep`,
+    /// and FLR restart support.
     pub fn run_persistent_driver_domain(
         external_bzimage: (&[u8], Option<&[u8]>),
         driver_domain_pkg: bool,
-        endpoints: DriverVmEndpoints,
+        mut endpoints: DriverVmEndpoints,
         mut on_report: impl FnMut(&DriverDomainReport),
     ) {
-        let mut hw = probe_hardware(driver_domain_pkg);
+        let (early_exit, aux_flags, aux_corr) = poll_ctrl_startup(&mut endpoints);
+        if early_exit {
+            if let Some(corr) = aux_corr {
+                send_attach_aux_reply(&endpoints.ctrl_ep, corr, false, false);
+            }
+            endpoints.close_all();
+            return;
+        }
+        let mut hw = probe_hardware(driver_domain_pkg, aux_flags);
+        if let Some(corr) = aux_corr {
+            send_attach_aux_reply(
+                &endpoints.ctrl_ep,
+                corr,
+                hw.audio_pci.is_some(),
+                hw.input_pci.is_some(),
+            );
+        }
         hw.report.guest_kind = String::from("linux-bzimage");
         if !hw.report.vtx_supported
             || !hw.report.ept_supported
@@ -377,25 +495,17 @@ mod guest {
             hw.report.guest_log = String::from("VT-x/SVM unrestricted guest unavailable");
             on_report(&hw.report);
             endpoints.close_all();
+            hw.release_all();
             return;
         }
 
-        let net_flr = hw
-            .net_pci
-            .as_ref()
-            .is_some_and(|pci| pci.reset_flr().unwrap_or(false));
-        let storage_flr = hw
-            .storage_pci
-            .as_ref()
-            .is_some_and(|pci| pci.reset_flr().unwrap_or(false));
-        let flr_supported = net_flr || storage_flr;
+        let flr_supported = hw.reset_all_flr();
 
         let (bz_bytes, initrd_opt) = external_bzimage;
         let Some(prep) = prepare_bzimage_vm(&mut hw, bz_bytes, initrd_opt, true, false) else {
             on_report(&hw.report);
             endpoints.close_all();
-            drop(hw.net_pci);
-            drop(hw.storage_pci);
+            hw.release_all();
             return;
         };
 
@@ -428,6 +538,8 @@ mod guest {
         report.dd_kernel_ver.clear();
         report.storage_sectors = 0;
         report.storage_model = String::from("none");
+        report.audio_streams = 0;
+        report.input_devices = 0;
         report.restart_count = restart_count;
     }
 
@@ -444,6 +556,8 @@ mod guest {
         let mut net_server = GuestNetIpcServer::new(endpoints.net_ep, chip_code);
         let mut rpc_server = GuestRpcIpcServer::new(endpoints.rpc_ep);
         let mut blk_server = GuestBlkIpcServer::new(endpoints.blk_ep);
+        let mut snd_server = GuestSndIpcServer::new(endpoints.snd_ep);
+        let mut input_server = GuestInputIpcServer::new(endpoints.input_ep);
         let mut restart_count = 0u64;
         let mut ready_signaled = false;
         let mut current_prep = Some(initial_prep);
@@ -471,6 +585,8 @@ mod guest {
                 &mut net_server,
                 &mut rpc_server,
                 &mut blk_server,
+                &mut snd_server,
+                &mut input_server,
                 &mut ready_signaled,
                 pending_restart_reply.take(),
                 &mut on_report,
@@ -483,22 +599,9 @@ mod guest {
             match exit_kind {
                 EpochExit::Done => break,
                 EpochExit::Restart { rpc_corr } => {
-                    let mut flr_done = false;
-                    if let Some(pci) = hw.net_pci.take() {
-                        if pci.reset_flr().unwrap_or(false) {
-                            flr_done = true;
-                            flr_supported = true;
-                        }
-                        let _ = pci.release();
-                        hw.net_pci = hw.net_pci_info.and_then(reclaim_pci_by_bdf);
-                    }
-                    if let Some(pci) = hw.storage_pci.take() {
-                        if pci.reset_flr().unwrap_or(false) {
-                            flr_done = true;
-                            flr_supported = true;
-                        }
-                        let _ = pci.release();
-                        hw.storage_pci = hw.storage_pci_info.and_then(reclaim_pci_by_bdf);
+                    let flr_done = hw.flr_and_reclaim_all();
+                    if flr_done {
+                        flr_supported = true;
                     }
                     restart_count = restart_count.saturating_add(1);
                     reset_report_for_restart(&mut hw.report, restart_count);
@@ -517,9 +620,10 @@ mod guest {
         net_server.close();
         rpc_server.close();
         blk_server.close();
+        snd_server.close();
+        input_server.close();
         let _ = ctrl_ep.close();
-        drop(hw.net_pci);
-        drop(hw.storage_pci);
+        hw.release_all();
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -535,6 +639,8 @@ mod guest {
         net_server: &mut GuestNetIpcServer,
         rpc_server: &mut GuestRpcIpcServer,
         blk_server: &mut GuestBlkIpcServer,
+        snd_server: &mut GuestSndIpcServer,
+        input_server: &mut GuestInputIpcServer,
         ready_signaled: &mut bool,
         pending_restart_reply: Option<(u64, bool)>,
         on_report: &mut impl FnMut(&DriverDomainReport),
@@ -587,10 +693,10 @@ mod guest {
         }
 
         let mut last_ns = time::monotonic_ns();
-        let mut wait_tokens = Vec::with_capacity(8);
+        let mut wait_tokens = Vec::with_capacity(12);
 
         loop {
-            if poll_ctrl_exit(ctrl_ep) {
+            if poll_ctrl_runtime(ctrl_ep, snd_server, input_server, rt) {
                 let _ = rt.request_graceful_shutdown(
                     &mut runner,
                     &mut mem,
@@ -634,12 +740,30 @@ mod guest {
                 return EpochExit::Done;
             }
 
+            let snd_poll = snd_server.poll_requests(rt, &mut mem, &mut runner, forwarder);
+            if snd_poll.vm_stopped {
+                rt.sync_report_snapshot();
+                rt.report.vm_running = false;
+                rt.report.backend = String::from("vtx-exit-error");
+                return EpochExit::Done;
+            }
+
+            let input_poll = input_server.poll_requests(rt, &mut mem, &mut runner, forwarder);
+            if input_poll.vm_stopped {
+                rt.sync_report_snapshot();
+                rt.report.vm_running = false;
+                rt.report.backend = String::from("vtx-exit-error");
+                return EpochExit::Done;
+            }
+
             let has_lapic_irq = rt.inject_pending_lapic_irq();
             let has_hw_irq = forwarder.poll_hardware_wakeup();
             if has_hw_irq
                 || net_injected
                 || rpc_poll.injected_guest_work
                 || blk_poll.injected_guest_work
+                || snd_poll.injected_guest_work
+                || input_poll.injected_guest_work
             {
                 rt.halted = false;
             }
@@ -659,10 +783,16 @@ mod guest {
                 if let Some(tok) = blk_server.token() {
                     wait_tokens.push(tok);
                 }
+                if let Some(tok) = snd_server.token() {
+                    wait_tokens.push(tok);
+                }
+                if let Some(tok) = input_server.token() {
+                    wait_tokens.push(tok);
+                }
                 forwarder.append_wait_tokens(&mut wait_tokens);
                 // On `Error::Closed`, re-poll endpoints on the next iteration so a closed
-                // `net_ep`/`rpc_ep`/`blk_ep` detaches cleanly without killing the live VM;
-                // only a closed `ctrl_ep` exits the loop.
+                // `net_ep`/`rpc_ep`/`blk_ep`/`snd_ep`/`input_ep` detaches cleanly without
+                // killing the live VM; only a closed `ctrl_ep` exits the loop.
                 let _ = sdk_runtime::wait_set(&wait_tokens, wait_ticks);
                 continue;
             }
