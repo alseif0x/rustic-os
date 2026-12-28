@@ -10,8 +10,8 @@ use alloc::{collections::VecDeque, string::String, vec::Vec};
 
 use rustic_driver_vm_srv::{
     app_ctrl::{
-        AppCtrlMsg, AppCtrlStream, ClipboardSync, DesktopAppEntry, GuestProcEntry, KillRequest,
-        LaunchRequest, ReadyInfo, encode_frame as encode_app_ctrl,
+        AppCtrlMsg, AppCtrlStream, DesktopAppEntry, GuestProcEntry, ReadyInfo,
+        encode_frame as encode_app_ctrl,
     },
     devices::PlatformDevices,
     guest_mem::GuestMem,
@@ -34,7 +34,7 @@ use rustic_sdk::{
 };
 
 use crate::{
-    android_domain, mac_domain,
+    android_domain, ios_domain, mac_domain,
     vfs_fs_backend::{gpr_mut, handle_fs_mmio_exit, validate_home_root},
     wine_domain,
     wl_bridge::{HostUiBus, WaylandHostState, WlBridgeMsg, WlBridgeStream, encode_frame},
@@ -60,6 +60,7 @@ pub enum AppDomainKind {
     Windows,
     MacOs,
     Android,
+    Ios,
 }
 
 impl AppDomainKind {
@@ -69,11 +70,12 @@ impl AppDomainKind {
             Self::Windows => "windows",
             Self::MacOs => "macos",
             Self::Android => "android",
+            Self::Ios => "ios",
         }
     }
 
     pub const fn bundle_paths(self) -> (&'static str, &'static str) {
-        android_domain::bundle_paths_for_kind(self)
+        ios_domain::bundle_paths_for_kind(self)
     }
 }
 
@@ -103,7 +105,7 @@ impl AppVmArgs {
             if let Some(val) = tok.strip_prefix("home=") {
                 args.home = validate_home_root(val).map_err(|_| "invalid_home_root")?;
             } else if let Some(val) = tok.strip_prefix("domain=") {
-                args.domain = android_domain::parse_domain_kind(val).ok_or("invalid_domain")?;
+                args.domain = ios_domain::parse_domain_kind(val).ok_or("invalid_domain")?;
             } else if let Some(val) = tok.strip_prefix("ram_mib=") {
                 let mib = val.parse::<u64>().map_err(|_| "invalid_ram_mib")?;
                 args.ram_mib = mib.clamp(MIN_APP_VM_RAM_MIB, MAX_APP_VM_RAM_MIB);
@@ -160,7 +162,7 @@ pub fn build_standby_state_request(
     bundle_present: bool,
     domain: AppDomainKind,
 ) -> CallRequest {
-    android_domain::build_standby_state_request(vm_pid, bundle_present, domain)
+    ios_domain::build_standby_state_request(vm_pid, bundle_present, domain)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -192,6 +194,10 @@ pub enum HostAppCommand {
         request_id: u64,
         profile: String,
     },
+    ResetIosPrefix {
+        request_id: u64,
+        prefix: String,
+    },
 }
 
 pub fn parse_pending_commands(payload: &Value) -> Vec<HostAppCommand> {
@@ -200,7 +206,7 @@ pub fn parse_pending_commands(payload: &Value) -> Vec<HostAppCommand> {
     };
     let mut out = Vec::with_capacity(items.len());
     for item in items {
-        if let Some(cmd) = android_domain::parse_pending_reset_item(item) {
+        if let Some(cmd) = ios_domain::parse_pending_reset_item(item) {
             out.push(cmd);
             continue;
         }
@@ -282,6 +288,7 @@ pub struct AppDomainVm<B: VirtioFsBackend> {
     pub wine: wine_domain::WineVmState,
     pub mac: mac_domain::MacVmState,
     pub android: android_domain::AndroidVmState,
+    pub ios: ios_domain::IosVmState,
     pub(crate) pending_guest_clipboard: Option<String>,
     next_ctrl_seq: u32,
     pub halted: bool,
@@ -320,6 +327,7 @@ impl<B: VirtioFsBackend> AppDomainVm<B> {
             wine: wine_domain::WineVmState::default(),
             mac: mac_domain::MacVmState::default(),
             android: android_domain::AndroidVmState::default(),
+            ios: ios_domain::IosVmState::default(),
             pending_guest_clipboard: None,
             next_ctrl_seq: 1,
             halted: false,
@@ -342,60 +350,17 @@ impl<B: VirtioFsBackend> AppDomainVm<B> {
 
     pub fn apply_pending_commands(&mut self, commands: &[HostAppCommand]) {
         for cmd in commands {
-            match cmd {
-                HostAppCommand::Launch {
-                    app_id,
-                    url,
-                    args,
-                    domain,
-                    prefix,
-                } => {
-                    self.queue_app_ctrl(&AppCtrlMsg::LaunchReq(LaunchRequest {
-                        app_id: app_id.clone(),
-                        exec: String::new(),
-                        arg: args.clone(),
-                        url: url.clone(),
-                        domain: if domain.is_empty() {
-                            String::from(self.domain.as_str())
-                        } else {
-                            domain.clone()
-                        },
-                        prefix: android_domain::resolve_launch_prefix(
-                            domain,
-                            self.domain,
-                            app_id,
-                            url,
-                            args,
-                            prefix,
-                        ),
-                    }));
+            if let Some(msg) = ios_domain::host_cmd_to_ctrl_msg(self.domain, cmd) {
+                self.queue_app_ctrl(&msg);
+            }
+            if let HostAppCommand::Clipboard { direction, text } = cmd
+                && direction == "host_to_guest"
+            {
+                let mut wl_out = Vec::new();
+                self.wl_state.sync_host_clipboard(text, &mut wl_out);
+                for fr in wl_out {
+                    self.queue_wl_frame(&fr);
                 }
-                HostAppCommand::ResetPrefix { prefix, .. } => {
-                    self.queue_app_ctrl(&AppCtrlMsg::WinePrefixResetReq(prefix.clone()));
-                }
-                HostAppCommand::ResetMacPrefix { prefix, .. } => {
-                    self.queue_app_ctrl(&AppCtrlMsg::MacPrefixResetReq(prefix.clone()));
-                }
-                HostAppCommand::ResetAndroidProfile { profile, .. } => {
-                    self.queue_app_ctrl(&AppCtrlMsg::AndroidProfileResetReq(profile.clone()));
-                }
-                HostAppCommand::Stop { pid, force } => {
-                    self.queue_app_ctrl(&AppCtrlMsg::KillReq(KillRequest {
-                        pid: *pid,
-                        signal: if *force { 9 } else { 15 },
-                    }));
-                }
-                HostAppCommand::Clipboard { direction, text } if direction == "host_to_guest" => {
-                    self.queue_app_ctrl(&AppCtrlMsg::ClipboardSync(ClipboardSync::host_to_guest(
-                        text.clone(),
-                    )));
-                    let mut wl_out = Vec::new();
-                    self.wl_state.sync_host_clipboard(text, &mut wl_out);
-                    for fr in wl_out {
-                        self.queue_wl_frame(&fr);
-                    }
-                }
-                HostAppCommand::Clipboard { .. } => {}
             }
         }
     }
@@ -406,7 +371,7 @@ impl<B: VirtioFsBackend> AppDomainVm<B> {
         running: bool,
         bundle_present: bool,
     ) -> CallRequest {
-        android_domain::build_set_state_request(self, vm_pid, running, bundle_present)
+        ios_domain::build_set_state_request(self, vm_pid, running, bundle_present)
     }
 
     pub fn tick_timers(&mut self, delta_ns: u64, tsc_now: u64) {
@@ -481,7 +446,7 @@ impl<B: VirtioFsBackend> AppDomainVm<B> {
                     self.state_dirty = true;
                     self.queue_app_ctrl(&AppCtrlMsg::ListAppsReq);
                     self.queue_app_ctrl(&AppCtrlMsg::ListProcsReq);
-                    for req in android_domain::post_ready_list_reqs(&self.ready_info, self.domain) {
+                    for req in ios_domain::post_ready_list_reqs(&self.ready_info, self.domain) {
                         self.queue_app_ctrl(&req);
                     }
                 }
@@ -509,10 +474,11 @@ impl<B: VirtioFsBackend> AppDomainVm<B> {
                     );
                 }
                 other => {
-                    if let Some(m) = android_domain::handle_ctrl_msg(
+                    if let Some(m) = ios_domain::handle_ctrl_msg(
                         &mut self.wine,
                         &mut self.mac,
                         &mut self.android,
+                        &mut self.ios,
                         other,
                         &mut self.state_dirty,
                     ) {
@@ -1104,7 +1070,7 @@ mod tests {
     };
     use alloc::vec;
     use rustic_driver_vm_srv::{
-        app_ctrl::decode_frame as decode_app_ctrl,
+        app_ctrl::{KillRequest, decode_frame as decode_app_ctrl},
         guest_mem::SliceGuestMem,
         virtio_fs::{FUSE_STATFS, MockVirtioFsBackend, VIRTIO_DEV_FS, VIRTIO_FS_GSI},
         virtio_vsock::{

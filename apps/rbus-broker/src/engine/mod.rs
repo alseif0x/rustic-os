@@ -4,6 +4,7 @@
 //! and append-only audit logging persisted to `/var/audit.log`.
 
 pub(crate) mod app_domain_android;
+pub(crate) mod app_domain_ios;
 pub(crate) mod app_domain_mac;
 pub(crate) mod app_domain_ops;
 pub(crate) mod app_domain_wine;
@@ -1272,6 +1273,8 @@ impl<F: BrokerFs> BrokerEngine<F> {
             ("apps", "mac_reset_prefix") => self.exec_apps_mac_reset_prefix(req),
             ("apps", "android_profiles") => self.exec_apps_android_profiles(),
             ("apps", "android_reset_prefix") => self.exec_apps_android_reset_prefix(req),
+            ("apps", "ios_prefixes") => self.exec_apps_ios_prefixes(),
+            ("apps", "ios_reset_prefix") => self.exec_apps_ios_reset_prefix(req),
             ("apps", _) => self.exec_app_domain_action(caller, req),
             _ => Err(ExecFailure::simple(RBusError::NotFound, "unknown_action")),
         }

@@ -327,6 +327,10 @@ bool app_opcode_is_known(uint16_t opcode) {
         case APP_OP_ANDROID_PROFILE_LIST_RESP:
         case APP_OP_ANDROID_PROFILE_RESET_REQ:
         case APP_OP_ANDROID_PROFILE_RESET_RESP:
+        case APP_OP_IOS_PREFIX_LIST_REQ:
+        case APP_OP_IOS_PREFIX_LIST_RESP:
+        case APP_OP_IOS_PREFIX_RESET_REQ:
+        case APP_OP_IOS_PREFIX_RESET_RESP:
         case APP_OP_PING:
         case APP_OP_PONG:
         case APP_OP_SHUTDOWN_REQ:
@@ -524,6 +528,41 @@ size_t app_ctrl_format_android_profile_reset_resp(bool ok,
     } else {
         n = snprintf(out, cap, "ok=%d\nprofile=%s\n",
                      ok ? 1 : 0, safe_profile);
+    }
+    if (n <= 0 || (size_t)n >= cap) {
+        out[0] = '\0';
+        return 0u;
+    }
+    return (size_t)n;
+}
+
+int app_ctrl_parse_ios_prefix_reset_req(const char *payload,
+                                        size_t len,
+                                        char *out_prefix,
+                                        size_t out_cap) {
+    return app_ctrl_parse_wine_prefix_reset_req(payload, len, out_prefix, out_cap);
+}
+
+size_t app_ctrl_format_ios_prefix_reset_resp(bool ok,
+                                             const char *prefix,
+                                             const char *error,
+                                             char *out,
+                                             size_t cap) {
+    if (!out || cap == 0u) {
+        return 0u;
+    }
+    char safe_prefix[128];
+    char safe_err[128];
+    sanitize_kv_val(prefix, safe_prefix, sizeof(safe_prefix));
+    sanitize_kv_val(ok ? "" : error, safe_err, sizeof(safe_err));
+
+    int n = 0;
+    if (!ok && safe_err[0] != '\0') {
+        n = snprintf(out, cap, "ok=0\nprefix=%s\nerror=%s\n",
+                     safe_prefix, safe_err);
+    } else {
+        n = snprintf(out, cap, "ok=%d\nprefix=%s\n",
+                     ok ? 1 : 0, safe_prefix);
     }
     if (n <= 0 || (size_t)n >= cap) {
         out[0] = '\0';

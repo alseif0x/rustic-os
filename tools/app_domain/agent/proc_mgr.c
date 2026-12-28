@@ -209,6 +209,13 @@ void proc_mgr_set_android(proc_mgr_t *pm, android_mgr_t *am) {
     pm->android = am;
 }
 
+void proc_mgr_set_ios(proc_mgr_t *pm, ios_mgr_t *im) {
+    if (!pm) {
+        return;
+    }
+    pm->ios = im;
+}
+
 int proc_mgr_parse_launch_req(const char *payload, size_t len, app_launch_req_t *out) {
     if (!out) {
         return -1;
@@ -318,7 +325,9 @@ int proc_mgr_spawn(proc_mgr_t *pm,
     const bool is_windows = (strcmp(req->domain, "windows") == 0);
     const bool is_macos = (strcmp(req->domain, "macos") == 0);
     bool is_android = (strcmp(req->domain, "android") == 0);
-    if (!is_windows && !is_macos && !is_android && strcmp(req->domain, "linux") != 0) {
+    bool is_ios = (strcmp(req->domain, "ios") == 0);
+    if (!is_windows && !is_macos && !is_android && !is_ios &&
+        strcmp(req->domain, "linux") != 0) {
         copy_cstr(err_buf, err_cap, "invalid_domain");
         return -1;
     }
@@ -339,16 +348,22 @@ int proc_mgr_spawn(proc_mgr_t *pm,
         const desktop_app_t *found = desktop_catalog_find(cat, app_id);
         if (found) {
             exec_cmd = found->exec;
-            if (!is_windows && !is_macos && strcmp(found->domain, "android") == 0) {
+            if (!is_windows && !is_macos && !is_ios && strcmp(found->domain, "android") == 0) {
                 is_android = true;
+            } else if (!is_windows && !is_macos && !is_android && strcmp(found->domain, "ios") == 0) {
+                is_ios = true;
             }
         }
     }
-    if (!is_windows && !is_macos && !is_android) {
+    if (!is_windows && !is_macos && !is_android && !is_ios) {
         if ((exec_cmd[0] != '\0' && android_is_package_path(exec_cmd)) ||
             (exec_cmd[0] == '\0' && req->args[0] != '\0' && android_is_package_path(req->args)) ||
             (exec_cmd[0] == '\0' && req->url[0] != '\0' && android_is_package_path(req->url))) {
             is_android = true;
+        } else if ((exec_cmd[0] != '\0' && ios_is_ipa_path(exec_cmd)) ||
+                   (exec_cmd[0] == '\0' && req->args[0] != '\0' && ios_is_ipa_path(req->args)) ||
+                   (exec_cmd[0] == '\0' && req->url[0] != '\0' && ios_is_ipa_path(req->url))) {
+            is_ios = true;
         }
     }
     if (is_android && exec_cmd[0] == '\0') {
@@ -360,8 +375,15 @@ int proc_mgr_spawn(proc_mgr_t *pm,
             exec_cmd = req->app_id;
         }
     }
+    if (is_ios && exec_cmd[0] == '\0') {
+        if (req->args[0] != '\0') {
+            exec_cmd = req->args;
+        } else if (req->url[0] != '\0' && ios_is_ipa_path(req->url)) {
+            exec_cmd = req->url;
+        }
+    }
 
-    if (!is_windows && !is_macos && !is_android && !is_valid_prefix(req->prefix)) {
+    if (!is_windows && !is_macos && !is_android && !is_ios && !is_valid_prefix(req->prefix)) {
         copy_cstr(err_buf, err_cap, "invalid_prefix");
         return -1;
     }
@@ -369,10 +391,10 @@ int proc_mgr_spawn(proc_mgr_t *pm,
         copy_cstr(err_buf, err_cap, "missing_exec");
         return -1;
     }
-    if (((is_windows || is_macos || is_android) ? has_shell_metachar_win_path(exec_cmd)
-                                                : has_shell_metachar_or_ctrl(exec_cmd)) ||
-        ((is_android && exec_cmd == req->args) ? has_shell_metachar_win_path(req->args)
-                                               : has_shell_metachar_or_ctrl(req->args))) {
+    if (((is_windows || is_macos || is_android || is_ios) ? has_shell_metachar_win_path(exec_cmd)
+                                                          : has_shell_metachar_or_ctrl(exec_cmd)) ||
+        (((is_android || is_ios) && exec_cmd == req->args) ? has_shell_metachar_win_path(req->args)
+                                                           : has_shell_metachar_or_ctrl(req->args))) {
         copy_cstr(err_buf, err_cap, "forbidden_shell_chars");
         return -1;
     }
@@ -387,6 +409,8 @@ int proc_mgr_spawn(proc_mgr_t *pm,
     memset(&mac_plan, 0, sizeof(mac_plan));
     android_launch_plan_t android_plan;
     memset(&android_plan, 0, sizeof(android_plan));
+    ios_launch_plan_t ios_plan;
+    memset(&ios_plan, 0, sizeof(ios_plan));
 
     if (is_windows) {
         if (!pm->wine) {
@@ -448,6 +472,27 @@ int proc_mgr_spawn(proc_mgr_t *pm,
                                    err_cap) != 0 || argc == 0u) {
             if (err_buf && err_cap > 0u && err_buf[0] == '\0') {
                 copy_cstr(err_buf, err_cap, "android_launch_prepare_failed");
+            }
+            return -1;
+        }
+    } else if (is_ios) {
+        if (!pm->ios) {
+            copy_cstr(err_buf, err_cap, "ios_mgr_not_configured");
+            return -1;
+        }
+        if (ios_prepare_launch(pm->ios,
+                               req,
+                               exec_cmd,
+                               &ios_plan,
+                               storage,
+                               sizeof(storage),
+                               argv,
+                               APP_MAX_LAUNCH_ARGV,
+                               &argc,
+                               err_buf,
+                               err_cap) != 0 || argc == 0u) {
+            if (err_buf && err_cap > 0u && err_buf[0] == '\0') {
+                copy_cstr(err_buf, err_cap, "ios_launch_prepare_failed");
             }
             return -1;
         }
@@ -517,6 +562,17 @@ int proc_mgr_spawn(proc_mgr_t *pm,
                 (void)setenv("RUSTIC_ANDROID_APK", android_plan.target_path, 1);
             } else {
                 (void)unsetenv("RUSTIC_ANDROID_APK");
+            }
+        } else if (is_ios) {
+            (void)setenv("RUSTIC_IOS_PREFIX", ios_plan.prefix_path, 1);
+            if (ios_plan.backend == IOS_BACKEND_TOUCHHLE) {
+                (void)setenv("SDL_VIDEODRIVER", "wayland", 1);
+                (void)setenv("TOUCHHLE_USR_DIR", ios_plan.touchhle_usr_dir, 1);
+                (void)unsetenv("DPREFIX");
+            } else if (ios_plan.backend == IOS_BACKEND_DARLING) {
+                (void)setenv("DPREFIX", ios_plan.darling_dprefix, 1);
+                (void)setenv("RUSTIC_IOS_SIMULATOR", "1", 1);
+                (void)unsetenv("TOUCHHLE_USR_DIR");
             }
         } else {
             (void)setenv("MOZ_ENABLE_WAYLAND", "1", 1);
