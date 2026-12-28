@@ -1353,6 +1353,7 @@ pub fn default_schema_registry() -> SchemaRegistry {
     super::app_domain_android::extend_apps_service_desc(&mut apps_desc);
     super::app_domain_ios::extend_apps_service_desc(&mut apps_desc);
     registry.register(apps_desc);
+    crate::context_ops::register_context_schema(&mut registry);
 
     registry
 }

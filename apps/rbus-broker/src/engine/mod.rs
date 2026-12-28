@@ -358,6 +358,7 @@ pub struct BrokerEngine<F: BrokerFs> {
     pub(crate) ssh: ssh_ops::SshState,
     pub(crate) app_domain: app_domain_ops::AppDomainState,
     pub(crate) shell_telemetry: crate::ui_client::UiShellTelemetry,
+    pub(crate) context_log: rustic_agent::ContextDeltaLog,
 }
 
 impl<F: BrokerFs> BrokerEngine<F> {
@@ -429,6 +430,10 @@ impl<F: BrokerFs> BrokerEngine<F> {
             ssh: ssh_ops::SshState::new(),
             app_domain: app_domain_ops::AppDomainState::new(),
             shell_telemetry: crate::ui_client::UiShellTelemetry::default(),
+            context_log: rustic_agent::ContextDeltaLog::new(
+                BOOT_GEN,
+                crate::context_ops::derive_context_boot_salt(BOOT_GEN, resume_audit_seq),
+            ),
         }
     }
 

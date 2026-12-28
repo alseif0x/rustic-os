@@ -70,7 +70,7 @@ pub(crate) struct ValidatedPermissionRequest {
 /// Returns `true` if `svc` is an unprivileged service an agent is allowed to self-request.
 fn is_requestable_service(svc: &str) -> bool {
     match svc {
-        "mission" | "run" | "net" | "index" | "workflow" | "js" | "audio" => true,
+        "mission" | "run" | "net" | "index" | "context" | "workflow" | "js" | "audio" => true,
         #[cfg(feature = "llm-bridge")]
         "llm" => true,
         #[cfg(feature = "ai-local")]

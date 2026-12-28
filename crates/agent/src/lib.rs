@@ -9,6 +9,8 @@
 extern crate alloc;
 
 pub mod approval;
+mod context_cursor;
+pub mod context_deltas;
 pub mod diff;
 pub mod limits;
 pub mod mission;
@@ -26,6 +28,14 @@ pub use approval::{
     MAX_APPROVAL_PREVIEW_LEN, MAX_APPROVAL_SHOW_MAX_BYTES, MAX_DECISION_COMMENT_LEN,
     NewExactApprovalParams, SHORT_CODE_LEN, compute_short_code, hex_encode_digest,
     sanitize_approval_text,
+};
+
+pub use context_deltas::{
+    ALL_CONTEXT_KINDS_MASK, CONTEXT_DELTA_SCHEMA_VERSION, ChangesSinceOutcome, ContextDeltaLog,
+    ContextEvent, ContextEventKind, ContextSnapshot, DEFAULT_CONTEXT_RING_CAPACITY, DeltaPage,
+    FILE_CONTEXT_KINDS_MASK, MAX_CONTEXT_SUMMARY_CHARS, MAX_DELTA_PAGE_LIMIT,
+    MAX_DELTA_RESPONSE_BYTES, MAX_SNAPSHOT_ENTRIES, NewContextEvent, ParsedCursor, ResyncReason,
+    SnapshotObject, compute_object_ref, fnv1a_64, is_vault_context_path, sanitize_context_summary,
 };
 
 pub use diff::{

@@ -84,6 +84,7 @@ fn default_schema_exposes_all_first_party_services_and_actions() {
             "agent",
             "run",
             "apps",
+            "context",
         ]
     );
 
@@ -318,6 +319,10 @@ fn default_schema_exposes_all_first_party_services_and_actions() {
             "ios_reset_prefix",
         ]
     );
+
+    let context = reg.describe("context").unwrap();
+    let context_actions: Vec<&str> = context.actions.iter().map(|a| a.name.as_str()).collect();
+    assert_eq!(context_actions, vec!["snapshot", "changes_since"]);
 }
 
 #[test]

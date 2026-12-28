@@ -1090,6 +1090,7 @@ mod tests {
             "agent",
             "run",
             "apps",
+            "context",
         ];
         assert_eq!(list_reply.status, Ok(()));
         assert_eq!(list_reply.value0, expected_services.len() as u64);

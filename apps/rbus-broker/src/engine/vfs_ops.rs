@@ -217,6 +217,14 @@ impl<F: BrokerFs> BrokerEngine<F> {
         if !in_mission {
             let written_copy = data.to_vec();
             self.on_live_file_written(&display, &written_copy, append, tick);
+            self.record_context_file_write(
+                caller.subject.pid,
+                &display,
+                current_version == 0,
+                new_version,
+                written_len,
+                tick,
+            );
         }
 
         let payload = Value::Map(vec![
@@ -321,11 +329,13 @@ impl<F: BrokerFs> BrokerEngine<F> {
     ) -> Result<ExecSuccess, ExecFailure> {
         let (target, display, in_mission) =
             self.resolve_vfs_mission_target(caller, raw_path, req, true, tick)?;
+        let prev_ver = self.fs.stat(&target).map_or(0, |st| st.generation);
         self.fs
             .unlink(&target)
             .map_err(|err| ExecFailure::from_err(map_vfs_error(err)))?;
         if !in_mission {
             self.index.remove(&display);
+            self.record_context_file_delete(caller.subject.pid, &display, prev_ver, tick);
         }
         let payload = Value::Map(vec![
             (String::from("path"), Value::Str(display.clone())),
@@ -376,6 +386,14 @@ impl<F: BrokerFs> BrokerEngine<F> {
             .map_err(|err| ExecFailure::from_err(map_vfs_error(err)))?;
         if !in_mission {
             self.index.remove(&old_display);
+            let new_ver = self.fs.stat(&new_target).map_or(1, |st| st.generation);
+            self.record_context_file_move(
+                caller.subject.pid,
+                &old_display,
+                &new_display,
+                new_ver,
+                tick,
+            );
         }
         let label = rename_label(&old_display, &new_display);
         let payload = Value::Map(vec![
@@ -476,6 +494,7 @@ impl<F: BrokerFs> BrokerEngine<F> {
         self.audit_chain.invalidate_anchor_cache();
         self.idempotency.clear();
         self.index.clear();
+        self.context_log.invalidate_for_rollback();
         let audit_rollback = self.reconcile_audit_after_rollback(name, caller.subject, tick);
         let reconcile =
             self.missions
