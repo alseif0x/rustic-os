@@ -165,7 +165,7 @@ pub(super) fn is_macos_app_bundle(name: &str) -> bool {
     has_nonempty_stem_ext(trimmed, ".app")
 }
 
-/// Returns `(compact_badge, human_label)` for Windows/Linux/macOS/Android App-Domain files.
+/// Returns `(compact_badge, human_label)` for Windows/Linux/macOS/Android/iOS App-Domain files.
 pub(super) fn compat_file_badge(name: &str) -> Option<(&'static str, &'static str)> {
     if has_nonempty_stem_ext(name, ".exe") {
         Some(("[Win]", "Windows App (Wine/Proton)"))
@@ -185,6 +185,8 @@ pub(super) fn compat_file_badge(name: &str) -> Option<(&'static str, &'static st
         Some(("[XAPK]", "Android Split Package (Waydroid)"))
     } else if has_nonempty_stem_ext(name, ".aab") {
         Some(("[AAB]", "Android App Bundle (Requires bundletool)"))
+    } else if has_nonempty_stem_ext(name, ".ipa") {
+        Some(("[IPA]", "iOS App Archive (Experimental)"))
     } else {
         None
     }
@@ -208,6 +210,8 @@ pub(super) fn compat_launch_hint(name: &str) -> Option<&'static str> {
         Some("Install split APK in Waydroid profile")
     } else if has_nonempty_stem_ext(name, ".aab") {
         Some("Convert .aab to .apk with bundletool first")
+    } else if has_nonempty_stem_ext(name, ".ipa") {
+        Some("Run unencrypted armv7 (touchHLE) or x86-64 sim (Darling)")
     } else {
         None
     }
@@ -218,7 +222,7 @@ pub(super) fn compat_launch_hint(name: &str) -> Option<&'static str> {
 pub(super) fn uses_metadata_compat_preview(badge: &str) -> bool {
     matches!(
         badge,
-        "[macOS]" | "[DMG]" | "[PKG]" | "[APK]" | "[XAPK]" | "[AAB]"
+        "[macOS]" | "[DMG]" | "[PKG]" | "[APK]" | "[XAPK]" | "[AAB]" | "[IPA]"
     )
 }
 

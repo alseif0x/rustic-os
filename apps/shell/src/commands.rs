@@ -800,6 +800,7 @@ fn execute_stage(
         "wine" => crate::compat_cmds::cmd_wine(args, rbus, out).map(|()| false),
         "macos" | "darling" => crate::compat_cmds::cmd_macos(args, rbus, out).map(|()| false),
         "android" | "waydroid" => crate::mobile_cmds::cmd_android(args, rbus, out).map(|()| false),
+        "ios" | "touchhle" => crate::ios_cmds::cmd_ios(args, rbus, out).map(|()| false),
         "wifi" => crate::m58_cmds::cmd_wifi(args, rbus, out).map(|()| false),
         "bt" => crate::bt_cmds::cmd_bt(args, rbus, out).map(|()| false),
         "sshd" => crate::ssh_cmds::cmd_sshd(args, rbus, out).map(|()| false),
@@ -828,6 +829,7 @@ fn write_help(out: &mut Vec<u8>) {
     crate::compat_cmds::write_wine_help_line(out);
     crate::compat_cmds::write_macos_help_line(out);
     crate::mobile_cmds::write_android_help_line(out);
+    crate::ios_cmds::write_ios_help_line(out);
 }
 
 fn cmd_ps(sup: &mut impl SupervisorClient, out: &mut Vec<u8>) -> Result<(), String> {

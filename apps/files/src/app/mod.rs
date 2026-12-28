@@ -163,6 +163,8 @@ mod paths;
 mod scene;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_compat;
 
 use paths::{
     compat_file_badge, compat_launch_hint, compat_preview_action_line, is_macos_app_bundle,

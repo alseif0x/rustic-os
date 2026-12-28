@@ -47,7 +47,8 @@ fn result_icon(item: &SearchResult) -> u16 {
         ResultTarget::LinuxApp(id)
         | ResultTarget::WindowsApp(id)
         | ResultTarget::MacOsApp(id)
-        | ResultTarget::AndroidApp(id) => {
+        | ResultTarget::AndroidApp(id)
+        | ResultTarget::IosApp(id) => {
             if id.contains("term") || id.contains("putty") {
                 icon::TERMINAL
             } else if id.contains("code") || id.contains("ide") {
@@ -94,6 +95,7 @@ fn result_shortcut_or_badge(item: &SearchResult) -> (&'static str, BadgeTone) {
         ResultTarget::WindowsApp(_) => ("[Win]", BadgeTone::Warning),
         ResultTarget::MacOsApp(_) => ("[MAC]", BadgeTone::Accent),
         ResultTarget::AndroidApp(_) => ("[AND]", BadgeTone::Success),
+        ResultTarget::IosApp(_) => ("[iOS]", BadgeTone::Accent),
         ResultTarget::OpenUrl(_) => ("URL", BadgeTone::Accent),
         ResultTarget::File(_) => match item.badge {
             "PKG" => ("PKG", BadgeTone::Success),
@@ -578,6 +580,87 @@ mod tests {
                 "keyword `{kw}` should match an Android app"
             );
             assert_eq!(kw_bus.launched[0].1, "android");
+        }
+    }
+
+    #[test]
+    fn spotlight_discovers_ios_apps_by_name_and_keywords_and_launches() {
+        let tsv = "gimp\tGIMP\t/usr/bin/gimp\tlinux\tgimp\tGraphics\n\
+                   notepadpp\tNotepad++\tnotepad++.exe\twindows\tnotepadpp\tEditor\n\
+                   demotool\tDemo Tool\t/var/apps/mac/demotool/Applications/DemoTool.app\tmacos\tdemotool\tUtility\n\
+                   org.fdroid.fdroid\tF-Droid\t/usr/bin/waydroid\tandroid\tfdroid\tStore\n\
+                   monkeyball\tSuper Monkey Ball\t/usr/bin/touchhle\tios\tmonkeyball\tGame\n\
+                   com.example.sim\tSim Lab\t/usr/bin/darling\tios\tsimlab\t\n\
+                   monkeyball\tDuplicate Monkey Ball\t/dup\tios\tdup\tGame\n\
+                   other\tOther OS\t/bin/other\tplan9\tother\tUtility\n";
+
+        let parsed = parse_guest_apps_tsv(tsv);
+        assert_eq!(parsed.len(), 6);
+        assert!(
+            parsed
+                .iter()
+                .any(|a| a.id == "monkeyball" && a.domain == "ios")
+        );
+        assert!(
+            parsed
+                .iter()
+                .any(|a| a.id == "com.example.sim" && a.domain == "ios")
+        );
+
+        // Match by name -> renders [iOS] badge pill + Result:IOS:Super Monkey Ball and launches domain="ios".
+        let mut by_name = MockMacLauncherBus::new(
+            tsv,
+            [
+                ("set_value", NODE_QUERY, "Monkey Ball"),
+                ("submit", NODE_QUERY, "Monkey Ball"),
+            ],
+        );
+        execute(&mut by_name, &LauncherConfig::default()).unwrap();
+        assert_eq!(
+            by_name.launched,
+            vec![(String::from("monkeyball"), String::from("ios"))]
+        );
+        assert!(by_name.last_cmds.iter().any(|c| {
+            c.get("text")
+                .and_then(Value::as_str)
+                .is_some_and(|t| t == "[iOS]")
+        }));
+        assert!(by_name.last_nodes.iter().any(|n| {
+            n.get("name").and_then(Value::as_str) == Some("Result:IOS:Super Monkey Ball")
+        }));
+
+        // Empty categories formats detail as "iOS App (<id>)".
+        let mut by_empty_cat = MockMacLauncherBus::new(
+            tsv,
+            [
+                ("set_value", NODE_QUERY, "Sim Lab"),
+                ("submit", NODE_QUERY, "Sim Lab"),
+            ],
+        );
+        execute(&mut by_empty_cat, &LauncherConfig::default()).unwrap();
+        assert_eq!(
+            by_empty_cat.launched,
+            vec![(String::from("com.example.sim"), String::from("ios"))]
+        );
+        assert!(by_empty_cat.last_nodes.iter().any(|n| {
+            n.get("text")
+                .and_then(Value::as_str)
+                .is_some_and(|t| t.contains("iOS App (com.example.sim)"))
+        }));
+
+        // Match by domain keywords: "ios", "ipa", and "touchhle".
+        for kw in ["ios", "ipa", "touchhle"] {
+            let mut kw_bus = MockMacLauncherBus::new(
+                tsv,
+                [("set_value", NODE_QUERY, kw), ("submit", NODE_QUERY, kw)],
+            );
+            execute(&mut kw_bus, &LauncherConfig::default()).unwrap();
+            assert_eq!(
+                kw_bus.launched.len(),
+                1,
+                "keyword `{kw}` should match an iOS app"
+            );
+            assert_eq!(kw_bus.launched[0].1, "ios");
         }
     }
 }

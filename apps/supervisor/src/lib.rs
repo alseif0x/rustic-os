@@ -22,6 +22,9 @@ pub mod control;
 #[path = "services/dyn_elf.rs"]
 mod dyn_elf;
 #[cfg(test)]
+#[path = "services/ios_app_domain.rs"]
+mod ios_app_domain;
+#[cfg(test)]
 #[path = "services/mac_app_domain.rs"]
 mod mac_app_domain;
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]

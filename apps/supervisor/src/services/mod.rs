@@ -13,6 +13,7 @@ mod disk_probe;
 mod driver_vm;
 mod drivers;
 mod dyn_elf;
+mod ios_app_domain;
 mod launchers;
 mod mac_app_domain;
 mod runs;

@@ -576,6 +576,9 @@ pub(super) fn poll_sys_control(
                 open_path,
             );
             publish_live_telemetry(rbus, jobs, desktop_session, true);
+        } else if ios_app_domain::is_ios_package_path(open_path) {
+            ios_app_domain::launch_ios_package(me, vfs, rbus, jobs, pending_rbus, open_path);
+            publish_live_telemetry(rbus, jobs, desktop_session, true);
         } else if is_viewer_media_path(open_path) {
             launch_viewer_app(me, vfs, rbus, jobs, pending_rbus, open_path);
             publish_live_telemetry(rbus, jobs, desktop_session, true);
