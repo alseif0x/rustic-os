@@ -111,6 +111,7 @@ pub const TRB_TYPE_STATUS: u8 = 4;
 pub const TRB_TYPE_ISOCH: u8 = 5;
 pub const TRB_TYPE_LINK: u8 = 6;
 pub const TRB_TYPE_ENABLE_SLOT: u8 = 9;
+pub const TRB_TYPE_DISABLE_SLOT: u8 = 10;
 pub const TRB_TYPE_ADDRESS_DEVICE: u8 = 11;
 pub const TRB_TYPE_CONFIGURE_ENDPOINT: u8 = 12;
 pub const TRB_TYPE_RESET_ENDPOINT: u8 = 14;
@@ -131,32 +132,31 @@ pub const EP_TYPE_CONTROL: u32 = 4;
 pub const EP_TYPE_BULK_IN: u32 = 6;
 pub const EP_TYPE_INTERRUPT_IN: u32 = 7;
 
-/// Contiguous 16-page (64 KiB) DMA layout for xHCI controller + up to 4 HID devices:
-/// - Page 0 (`0x0000`): DCBAA (`0x0000`, 2048B) + ERST (`0x0800`, 16B) + Scratchpad array (`0x0900`, 256B)
+/// Contiguous 12-page (48 KiB) DMA layout for xHCI controller + up to 4 HID devices:
+/// - Page 0 (`0x0000`): DCBAA (`0x0000`, 2048B) + ERST (`0x0800`, 16B)
 /// - Page 1 (`0x1000`): Command Ring (64 TRBs × 16B = 1024B)
 /// - Page 2 (`0x2000`): Event Ring Segment 0 (64 TRBs × 16B = 1024B)
 /// - Page 3 (`0x3000`): Shared Input Context (`0x3000`, 2112B) + Control Data Buffer (`0x3A00`, 512B)
 /// - Pages 4..12 (`0x4000..0xC000`): 4 device slots × 2 pages each:
 ///     - Page +0: Output Device Context (`+0x000`, 2048B), EP0 Ring (`+0x800`, 1024B), INT Ring (`+0xC00`, 1024B)
 ///     - Page +1: HID Report Buffers (`+0x000`, 16 × 64B = 1024B)
-/// - Pages 12..16 (`0xC000..0x10000`): Up to 4 × 4 KiB optional xHCI scratchpad pages
+///
+/// Scratchpad pages live in separate buffers (see `scratchpad`): real Intel PCH
+/// controllers request around 32 of them, QEMU requests none.
 pub const PAGE_BYTES: usize = 4096;
-pub const DMA_PAGES: u64 = 16;
+pub const DMA_PAGES: u64 = 12;
 pub const DMA_BYTES: usize = (DMA_PAGES as usize) * PAGE_BYTES;
 pub const RING_TRBS: usize = 64;
 pub const TRB_BYTES: usize = 16;
 
 pub const DCBAA_OFFSET: usize = 0x0000;
 pub const ERST_OFFSET: usize = 0x0800;
-pub const SCRATCH_ARRAY_OFFSET: usize = 0x0900;
 pub const CMD_RING_OFFSET: usize = PAGE_BYTES;
 pub const EVENT_RING_OFFSET: usize = 2 * PAGE_BYTES;
 pub const INPUT_CTX_OFFSET: usize = 3 * PAGE_BYTES;
 pub const CTRL_DATA_OFFSET: usize = 3 * PAGE_BYTES + 0x0a00;
 pub const DEV_SLOTS_OFFSET: usize = 4 * PAGE_BYTES;
 pub const DEV_SLOT_STRIDE: usize = 2 * PAGE_BYTES;
-pub const SCRATCH_PAGES_OFFSET: usize = 12 * PAGE_BYTES;
-pub const MAX_SCRATCHPAD_PAGES: usize = 4;
 
 /// Relative offsets within one 2-page device DMA slot (`DEV_SLOTS_OFFSET + slot * DEV_SLOT_STRIDE`).
 pub const DEV_OUT_CTX_REL: usize = 0x0000;
@@ -225,6 +225,12 @@ impl Trb {
 
     pub const fn enable_slot(cycle: bool) -> Self {
         Self::new(0, 0, ((TRB_TYPE_ENABLE_SLOT as u32) << 10) | (cycle as u32))
+    }
+
+    pub const fn disable_slot(slot_id: u8, cycle: bool) -> Self {
+        let ctrl =
+            ((slot_id as u32) << 24) | ((TRB_TYPE_DISABLE_SLOT as u32) << 10) | (cycle as u32);
+        Self::new(0, 0, ctrl)
     }
 
     pub const fn address_device(input_ctx_phys: u64, slot_id: u8, cycle: bool) -> Self {
@@ -530,8 +536,7 @@ mod tests {
             assert!(CMD_RING_OFFSET.is_multiple_of(64));
             assert!(EVENT_RING_OFFSET.is_multiple_of(64));
             assert!(INPUT_CTX_OFFSET.is_multiple_of(64));
-            assert!(DEV_SLOTS_OFFSET + MAX_HID_DEVICES * DEV_SLOT_STRIDE == SCRATCH_PAGES_OFFSET);
-            assert!(SCRATCH_PAGES_OFFSET + MAX_SCRATCHPAD_PAGES * PAGE_BYTES == DMA_BYTES);
+            assert!(DEV_SLOTS_OFFSET + MAX_HID_DEVICES * DEV_SLOT_STRIDE == DMA_BYTES);
         }
 
         let en = Trb::enable_slot(true);
@@ -540,6 +545,9 @@ mod tests {
 
         let addr = Trb::address_device(0x0020_3000, 3, true);
         assert_eq!(addr.trb_type(), TRB_TYPE_ADDRESS_DEVICE);
+        let disable = Trb::disable_slot(7, true);
+        assert_eq!(disable.trb_type(), TRB_TYPE_DISABLE_SLOT);
+        assert_eq!(disable.slot_id(), 7);
         assert_eq!(addr.slot_id(), 3);
         assert_eq!(addr.param, 0x0020_3000);
 

@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 use rustic_kernel::pci::{
-    Bar, BarKind, Bdf, CAP_ID_MSI, CAP_ID_MSIX, CAP_ID_VENDOR, MsiCap, MsixCap, PciDevice,
-    VIRTIO_PCI_CAP_COMMON_CFG, VIRTIO_PCI_CAP_DEVICE_CFG, VIRTIO_PCI_CAP_ISR_CFG,
-    VIRTIO_PCI_CAP_NOTIFY_CFG, VirtioPciCap, decode_bar32, decode_bar64, ecam_bus_address,
-    ecam_offset, walk_capabilities,
+    Bar, BarKind, Bdf, CAP_ID_MSI, CAP_ID_MSIX, CAP_ID_POWER_MANAGEMENT, CAP_ID_VENDOR, MsiCap,
+    MsixCap, PciDevice, PhysRange, VIRTIO_PCI_CAP_COMMON_CFG, VIRTIO_PCI_CAP_DEVICE_CFG,
+    VIRTIO_PCI_CAP_ISR_CFG, VIRTIO_PCI_CAP_NOTIFY_CFG, VirtioPciCap, decode_bar32, decode_bar64,
+    ecam_bus_address, ecam_offset, find_capability, place_bar, walk_capabilities,
 };
 
 const STATUS_CAP_LIST: u16 = 1 << 4;
@@ -311,4 +311,61 @@ fn capability_walker_guards_against_status_off_cycles_and_malformed_pointers() {
     write_u32(&mut trunc, 0xf8, u32::from(CAP_ID_MSIX));
     let (v, x, m) = walk_capabilities(read_u32_from(&trunc), STATUS_CAP_LIST, 0xf8);
     assert!(v.is_empty() && x.is_none() && m.is_none());
+}
+
+fn range(start: u64, end: u64) -> PhysRange {
+    PhysRange { start, end }
+}
+
+#[test]
+fn unset_bars_land_in_free_space_firmware_already_routes() {
+    let routed = [
+        range(0x8000_0000, 0x8100_0000),
+        range(0x8120_0000, 0x8121_0000),
+        range(0x60_0000_0000, 0x60_1000_0000),
+        range(0x60_3d18_0000, 0x60_3d19_0000),
+    ];
+    // 64-bit BARs go directly below the highest routed range above 4 GiB, aligned and free.
+    let first = place_bar(0x1000, true, &routed, &[]).unwrap();
+    assert_eq!(first, 0x60_3d17_f000);
+    let mut grown = routed.to_vec();
+    grown.push(range(first, first + 0x1000));
+    assert_eq!(place_bar(0x1000, true, &grown, &[]), Some(0x60_3d17_e000));
+    assert_eq!(
+        place_bar(0x10_0000, true, &grown, &[]),
+        Some(0x60_3d00_0000)
+    );
+    // 32-bit BARs stay below 4 GiB and step over reserved ranges such as ECAM.
+    let ecam = [range(0x8110_0000, 0x8120_0000)];
+    assert_eq!(place_bar(0x1000, false, &routed, &ecam), Some(0x810f_f000));
+    // Sub-page BARs still get a page of their own.
+    assert_eq!(place_bar(0x100, false, &routed, &[]), Some(0x811f_f000));
+}
+
+#[test]
+fn unset_bars_stay_unset_when_no_safe_gap_exists() {
+    assert_eq!(place_bar(0x1000, true, &[], &[]), None);
+    // A lone range has no interior gap; nothing may be placed outside it.
+    let lone = [range(0x8000_0000, 0x8100_0000)];
+    assert_eq!(place_bar(0x1000, true, &lone, &[]), None);
+    // Chipset-fixed MMIO near 4 GiB never anchors a placement.
+    let chipset = [
+        range(0xfd00_0000, 0xfd10_0000),
+        range(0xfed0_0000, 0xfed1_0000),
+    ];
+    assert_eq!(place_bar(0x1000, false, &chipset, &[]), None);
+    assert_eq!(place_bar(0x1800, false, &lone, &[]), None);
+    assert_eq!(place_bar(0, false, &lone, &[]), None);
+}
+
+#[test]
+fn find_capability_locates_power_management_and_survives_loops() {
+    let mut space = [0u8; 256];
+    write_u32(&mut space, 0x40, 0x0000_5005);
+    write_u32(&mut space, 0x50, 0x0003_4001);
+    let read = read_u32_from(&space);
+    let find = |status, id| find_capability(&read, status, 0x40, id);
+    assert_eq!(find(STATUS_CAP_LIST, CAP_ID_POWER_MANAGEMENT), Some(0x50));
+    assert_eq!(find(STATUS_CAP_LIST, CAP_ID_MSIX), None); // 0x40 <-> 0x50 loop terminates
+    assert_eq!(find(0, CAP_ID_POWER_MANAGEMENT), None);
 }

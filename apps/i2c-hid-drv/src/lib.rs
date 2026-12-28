@@ -9,9 +9,14 @@
 
 extern crate alloc;
 
+pub mod device;
+pub mod discovery;
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
 pub mod driver;
 pub mod dw_i2c;
+pub mod event_queue;
+#[cfg(test)]
+mod fake_bus;
 pub mod i2c_hid;
 
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]

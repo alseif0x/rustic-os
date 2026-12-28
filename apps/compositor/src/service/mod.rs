@@ -12,8 +12,9 @@ use alloc::vec::Vec;
 
 use rustic_ui::{
     ABS_MAX, ABS_X, ABS_Y, ActionEvent, Color, DEFAULT_MONO_FONT_PX, DEFAULT_UI_FONT_PX, Desktop,
-    DesktopOutcome, EV_ABS, EV_SYN, FontFamily, InputEvent, InputOrigin, Keymap, PixelFormat, Rect,
-    SemanticTree, Surface, UiError, WindowId, decode_evdev, scaled_px_size,
+    DesktopOutcome, EV_ABS, EV_SYN, FontFamily, InputEvent, InputOrigin, Keymap, NodeId,
+    PixelFormat, Rect, SemanticTree, ShellConfig, Surface, UiError, WindowId, decode_evdev,
+    scaled_px_size,
 };
 
 use crate::wire::{
@@ -122,6 +123,9 @@ pub struct CompositorService<S: BlitSink> {
     events: BTreeMap<WindowId, VecDeque<QueuedEvent>>,
     window_owners: BTreeMap<WindowId, u64>,
     window_flags: BTreeMap<WindowId, u8>,
+    /// Focus each app declared in its last scene, to tell a real focus request from an
+    /// app repeating its default on every redraw.
+    declared_focus: BTreeMap<WindowId, Option<NodeId>>,
     closed_events: BTreeMap<WindowId, (u64, VecDeque<QueuedEvent>)>,
     launch_queue: VecDeque<String>,
     abs_x: u16,
@@ -147,6 +151,7 @@ impl<S: BlitSink> CompositorService<S> {
             events: BTreeMap::new(),
             window_owners: BTreeMap::new(),
             window_flags: BTreeMap::new(),
+            declared_focus: BTreeMap::new(),
             closed_events: BTreeMap::new(),
             launch_queue: VecDeque::new(),
             abs_x: 0,
@@ -155,7 +160,7 @@ impl<S: BlitSink> CompositorService<S> {
             row_u32: Vec::new(),
             row_bytes: Vec::new(),
             scene_v5: scene_v5::SceneV5State::new(),
-            shell_cfg_packed: 0,
+            shell_cfg_packed: ShellConfig::default().pack_u64(),
         };
         service.render_and_blit();
         service
@@ -198,6 +203,7 @@ impl<S: BlitSink> CompositorService<S> {
                 DesktopOutcome::WindowClosed(win_id) => {
                     self.events.remove(&win_id);
                     self.window_flags.remove(&win_id);
+                    self.declared_focus.remove(&win_id);
                     if !self.closed_events.contains_key(&win_id) {
                         let owner_pid = self.window_owners.remove(&win_id).unwrap_or(0);
                         self.record_closed_event(
@@ -488,6 +494,7 @@ impl<S: BlitSink> CompositorService<S> {
                         self.closed_events.remove(&window_id);
                         self.window_owners.remove(&window_id);
                         self.window_flags.remove(&window_id);
+                        self.declared_focus.remove(&window_id);
                         self.render_and_blit();
                         Reply::ok()
                     }
@@ -919,11 +926,14 @@ impl<S: BlitSink> CompositorService<S> {
         // `focus`, `click`, or `set_value` events queued, preventing a stale `set_scene` from
         // overwriting newer keystrokes or stealing focus back to the previous field (e.g. from
         // password -> user or notes -> password after a mouse click).
-        if let Some(pending) = self.events.get(&window_id)
-            && let Some(old_win) = self.desktop.window(window_id)
-        {
-            let mut preserve_focus = false;
-            for queued in pending {
+        //
+        // Focus otherwise belongs to the user: it survives redraws unless the app declares a
+        // *different* focus than in its previous scene or the focused control disappeared.
+        let declared = tree.focused_node();
+        let previously_declared = self.declared_focus.insert(window_id, declared);
+        if let Some(old_win) = self.desktop.window(window_id) {
+            let mut preserve_focus = declared.is_none() || previously_declared == Some(declared);
+            for queued in self.events.get(&window_id).into_iter().flatten() {
                 let ev = &queued.event;
                 if ev.action == "focus" || ev.action == "click" {
                     preserve_focus = true;
@@ -938,11 +948,14 @@ impl<S: BlitSink> CompositorService<S> {
                     }
                 }
             }
-            if preserve_focus
-                && let Some(old_focused) = old_win.tree.focused_node()
-                && tree.get(old_focused).is_some()
-            {
-                tree.set_focus(old_focused);
+            let kept = old_win
+                .tree
+                .focused_node()
+                .filter(|_| preserve_focus)
+                .is_some_and(|old_focused| tree.set_focus(old_focused));
+            // Apps may flag several nodes; exactly one control can own the keyboard.
+            if !kept && let Some(id) = declared {
+                tree.set_focus(id);
             }
         }
 
@@ -1360,5 +1373,7 @@ mod guest;
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
 pub use guest::run;
 
+#[cfg(test)]
+mod focus_tests;
 #[cfg(test)]
 mod tests;

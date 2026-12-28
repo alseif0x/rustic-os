@@ -137,13 +137,26 @@ pub struct UiFocusResult {
 }
 
 /// M91 Aurora Forge v5 desktop shell appearance and layout configuration.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct UiShellConfig {
     pub accent: u8,
     pub wallpaper: u8,
     pub layout_mode: u8,
     pub top_bar_mode: u8,
     pub controls_side: u8,
+}
+
+impl Default for UiShellConfig {
+    /// Matches the compositor's factory `ShellConfig` (azure accent, fjord wallpaper).
+    fn default() -> Self {
+        Self {
+            accent: 1,
+            wallpaper: 1,
+            layout_mode: 0,
+            top_bar_mode: 0,
+            controls_side: 0,
+        }
+    }
 }
 
 /// Packs M91 shell configuration fields, optional theme update (`0=unchanged, 1=dark, 2=light`),
@@ -265,7 +278,7 @@ impl UiShellConfig {
             2 => "emerald",
             3 => "amethyst",
             4 => "graphite",
-            _ => "ember",
+            _ => "azure",
         }
     }
 
@@ -275,7 +288,7 @@ impl UiShellConfig {
             1 => "fjord",
             2 => "alabaster",
             3 => "carbon",
-            _ => "ember",
+            _ => "fjord",
         }
     }
 

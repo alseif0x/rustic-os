@@ -8,6 +8,7 @@ mod cpu;
 #[allow(unused_imports)]
 pub(crate) use cpu::CpuHardening;
 pub(crate) use cpu::hardening_status;
+pub(crate) use cpu::{pat_programmed, program_pat};
 mod kheap;
 mod mmio;
 mod physical;

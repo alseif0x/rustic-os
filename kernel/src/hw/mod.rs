@@ -233,7 +233,7 @@ impl HwTable {
 
     /// Reserves an exclusive mapping of the registered UEFI GOP framebuffer in
     /// [`MMIO_WINDOW_BASE`]..[`MMIO_WINDOW_END`] for `owner`, returning
-    /// `(va_base, phys_base, pages)` for the arch layer to map uncached.
+    /// `(va_base, phys_base, pages)` for the arch layer to map write-combining.
     pub fn prepare_fb_map(&mut self, owner: u64) -> Result<(u64, u64, u64), HwError> {
         let fb = self.framebuffer.ok_or(HwError::NotFound)?;
         if self.fb_mapping.is_some() {

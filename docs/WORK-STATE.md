@@ -2,11 +2,19 @@
 
 # Current Work State
 
-Updated 2026-12-27. Replace this checkpoint rather than appending historical logs.
+Updated 2026-12-28. Replace this checkpoint rather than appending historical logs.
 
-## Active Checkpoint — `RusticOS v5.1+` Bare-Metal Alder Lake Laptop Readiness, Multi-Input & `shim`+MOK Secure Boot (`PR #235`–`#245`)
+## Active Checkpoint — `RusticOS v5.1+` Bare-Metal Alder Lake Laptop Readiness, Multi-Input, WC Display & `shim`+MOK Secure Boot (`PR #235`–`#246`)
 
-- **Merged baseline:** `main` through `PR #244` (`5457cc2`, tag `v5.1`), plus active bare-metal hardening (`PR #245`) targeting real 12th–14th Gen Intel Alder Lake / HiDPI OLED laptops (e.g. ASUS Zenbook 14 OLED UX3402Z):
+- **Merged baseline:** `main` through `PR #246`, adding real-laptop UX3402Z hardware & UX polish on top of `PR #245` (`aed0c79`):
+  - **PR #246 — UX3402Z Hardware & UX Polish (USB, Touchpad, Display WC, PCIe, Keyboard, Graphite/Azure Default):**
+    - **Kernel:** write-combining framebuffer mappings via PAT entry 5 on every CPU (`arch/x86_64/memory/{cpu,mmio,tables}.rs`); placement of bus-0 memory BARs left at zero by firmware excluding RAM & restoring `0` on latch mismatch (`pci/assign.rs`, `arch/x86_64/pcie.rs`) and D3hot→D0 wake on `PCI_ENABLE`; overflow-safe `CLFLUSH` of VT-d tables (`arch/x86_64/{cache,iommu}.rs`).
+    - **Drivers:** `xhci-drv` supports up to 256 scratchpad pages, prefers the controller with devices, then the one with most ports, disables slots of rejected devices and bounds probing time; `i2c-hid-drv` + `crates/ui/src/hid_report/` rewritten for Precision Touchpad mode, multi-bus discovery and gestures.
+    - **Installer diagnostics:** Intel VMD notice and `touchpad: E<code>` on the hardware card (codes in [BARE-METAL-GUIDE.md](BARE-METAL-GUIDE.md)).
+    - **Keyboard:** focus survives application redraws, `Enter`/`Space` activate any pressable control, and the focus ring shows only during keyboard navigation in the active window. Shell overlays (Control Center, drawer) still lack `Tab` navigation.
+    - **Design:** neutral graphite palette, `azure` accent and `fjord` wallpaper as factory defaults; `ember` remains selectable.
+    - **Evidence:** `cargo xtask check`, `boot.py test` / `ok` / `desktop` / `hardware`, installer wizard, host tooling tests (`149/149`) and `check-failure.sh` passed; in-kernel memory tests assert device mapping cache types. **Not yet verified on physical laptop:** USB, touchpad, NVMe with VMD off, and display speed.
+  - **PR #245 — Alder Lake Boot, 128 MiB Heap, Concurrent Multi-Input, Wi-Fi/BT Domain & `shim`+MOK Secure Boot (`aed0c79`):**
   - **Line-1 Early UEFI GOP Console, COM1 Probe & On-Screen CPU Exceptions (`kernel/src/boot/{entry.rs,limine.rs}`, `kernel/src/drivers/fb_console.rs`, `kernel/src/arch/x86_64/{serial.rs,interrupts/dispatch.rs,interrupts/pic.rs}`):** Initializes UEFI GOP console on line 1 before `Memory::initialize()`, seamlessly rebinds to permanent uncached `KERNEL_MMIO_BASE`, skips absent COM1 LPC ports via 16550A scratch-register (`0x3FF`) probe, masks stray legacy PIC IRQs `33..=47`, renders Ring-0 CPU exceptions directly on-screen via `fb_console::render_panic`, and raises `live_rootfs` ceiling from `64 MiB` to `128 MiB`.
   - **PIC-Independent Intel Alder Lake Timer Calibration & 100 Hz BSP LAPIC Clock (`kernel/src/arch/x86_64/{apic.rs,interrupts/{entry.S,table.rs,dispatch.rs}}`):** 3-tier calibration (`CPUID.15H`/`16H` + `rdtsc`, bounded polled PIT Channel 2, deterministic fallback) and 100 Hz BSP periodic LAPIC system clock on `VECTOR_BSP_TICK = 250` (masking legacy PIC IRQ0 once active while preserving `BootMode::TimerStall` and AP `VECTOR_LAPIC_TIMER = 252`).
   - **Proportional User Heap Scaling (`kernel/src/process/heap.rs`, `syscall/memory.rs`, `kernel/tests/process_heap.rs`):** Expands heap window to `192 MiB` and scales per-process heap up to `128 MiB` on `> 1 GiB` RAM (keeping `32 MiB` on `<= 1 GiB` VMs) so `compositor` handles `2880×1800` OLED and `4K` framebuffers cleanly.

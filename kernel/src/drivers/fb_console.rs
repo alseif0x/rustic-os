@@ -8,7 +8,7 @@
 //!   terminal panic/exception diagnostics work before `Memory::initialize()`.
 //! - `init` runs once on the BSP immediately after `Memory::initialize()` before
 //!   AP bring-up or Ring-3 execution, mapping `[phys_base, phys_base + pages)`
-//!   into the permanent uncached kernel MMIO window (`KERNEL_MMIO_BASE`) and
+//!   into the permanent write-combining kernel MMIO window (`KERNEL_MMIO_BASE`) and
 //!   seamlessly rebinding `CONSOLE` without clearing early line-1 logs when
 //!   dimensions match.
 //! - Normal early-boot logging serializes through a non-blocking atomic spin
@@ -70,7 +70,7 @@ impl FbPixelSink for MmioFbSink {
             if addr.is_multiple_of(core::mem::align_of::<u32>()) {
                 let ptr = addr as *mut u32;
                 // SAFETY: `va_base` covers `desc.size_bytes` bytes of a valid writable
-                // UEFI GOP framebuffer mapping (Limine HHDM early, permanent uncached
+                // UEFI GOP framebuffer mapping (Limine HHDM early, permanent write-combining
                 // `KERNEL_MMIO_BASE` after `init`); `addr` is 4-byte aligned and bounds-checked.
                 unsafe { ptr.write_volatile(pixel) };
             } else {
@@ -170,7 +170,7 @@ pub(crate) fn init_early(
 }
 
 /// Maps the UEFI GOP framebuffer (if provided by Limine) into the permanent
-/// uncached kernel MMIO window (`KERNEL_MMIO_BASE`). When `init_early` already
+/// write-combining kernel MMIO window (`KERNEL_MMIO_BASE`). When `init_early` already
 /// initialized the same framebuffer geometry, rebinds `va_base` seamlessly
 /// without clearing early line-1 boot logs or resetting the cursor.
 pub(crate) fn init(
@@ -185,11 +185,11 @@ pub(crate) fn init(
         return None;
     }
     let pages = desc.size_bytes.div_ceil(PAGE_SIZE);
-    let va_base = memory.map_mmio(desc.phys_base, pages).ok()?;
+    let va_base = memory.map_framebuffer(desc.phys_base, pages).ok()?;
     let size_usize = usize::try_from(desc.size_bytes).ok()?;
     (va_base as usize).checked_add(size_usize)?;
 
-    // Atomically rebind lock-free panic fallback state to permanent uncached MMIO.
+    // Atomically rebind lock-free panic fallback state to permanent write-combining window.
     {
         let _guard = Mask::acquire();
         // SAFETY: Single-threaded BSP boot before AP bring-up with IF=0.

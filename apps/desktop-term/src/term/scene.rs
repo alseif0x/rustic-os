@@ -39,9 +39,9 @@ impl TermColors {
         let pal = state.shell_theme.palette();
         if pal.dark {
             Self {
-                canvas_bg: 0xFF12_151C, // Obsidian Mist canvas
-                output_fg: 0xFFEC_F0F6, // Crisp off-white
-                input_fg: 0xFFF8_FAFC,
+                canvas_bg: super::BG_COLOR,
+                output_fg: super::OUTPUT_TEXT_COLOR,
+                input_fg: super::INPUT_TEXT_COLOR,
                 prompt_fg: pal.accent,
                 cursor_fg: pal.accent,
                 track_bg: pal.bg_surface,

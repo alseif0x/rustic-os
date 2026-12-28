@@ -4,7 +4,8 @@
 //!
 //! Hardware MMIO access is abstracted behind [`I2cMmio`] so controller initialization,
 //! 400 kHz Fast-Mode timing setup, repeated-start write-then-read transactions, and
-//! TX_ABRT error handling are deterministically unit-tested on the host.
+//! abort/timeout recovery are deterministically unit-tested on the host. Every wait is
+//! bounded by the time base of that trait, never by an iteration count.
 
 /// Synopsys DesignWare APB I2C register offsets.
 pub const IC_CON: usize = 0x00;
@@ -14,6 +15,7 @@ pub const IC_SS_SCL_HCNT: usize = 0x14;
 pub const IC_SS_SCL_LCNT: usize = 0x18;
 pub const IC_FS_SCL_HCNT: usize = 0x1C;
 pub const IC_FS_SCL_LCNT: usize = 0x20;
+pub const IC_INTR_MASK: usize = 0x30;
 pub const IC_RAW_INTR_STAT: usize = 0x34;
 pub const IC_CLR_INTR: usize = 0x40;
 pub const IC_CLR_TX_ABRT: usize = 0x54;
@@ -21,6 +23,7 @@ pub const IC_ENABLE: usize = 0x6C;
 pub const IC_STATUS: usize = 0x70;
 pub const IC_TXFLR: usize = 0x74;
 pub const IC_RXFLR: usize = 0x78;
+pub const IC_SDA_HOLD: usize = 0x7C;
 pub const IC_TX_ABRT_SOURCE: usize = 0x80;
 pub const IC_ENABLE_STATUS: usize = 0x9C;
 pub const IC_COMP_PARAM_1: usize = 0xF4;
@@ -43,6 +46,10 @@ pub const IC_CON_SPEED_FAST: u32 = 2 << 1;
 pub const IC_CON_RESTART_EN: u32 = 1 << 5;
 pub const IC_CON_SLAVE_DISABLE: u32 = 1 << 6;
 
+/// `IC_ENABLE` bits: controller enable and user-initiated transfer abort.
+pub const IC_ENABLE_ON: u32 = 1 << 0;
+pub const IC_ENABLE_ABORT: u32 = 1 << 1;
+
 /// `IC_DATA_CMD` command bits.
 pub const IC_DATA_CMD_READ: u32 = 1 << 8;
 pub const IC_DATA_CMD_STOP: u32 = 1 << 9;
@@ -57,21 +64,49 @@ pub const IC_STATUS_RFNE: u32 = 1 << 3;
 /// `IC_RAW_INTR_STAT` TX abort bit.
 pub const IC_INTR_TX_ABRT: u32 = 1 << 6;
 
-/// PCIe Serial Bus Controller / Other (`0x0C:0x80`) used by Intel LPSS & AMD I2C controllers.
-pub const PCI_CLASS_SERIAL_OTHER: u16 = 0x0C80;
+/// `IC_TX_ABRT_SOURCE` bit: no device acknowledged the 7-bit address.
+pub const ABRT_7B_ADDR_NOACK: u32 = 1 << 0;
 
-const POLL_BUDGET: usize = 50_000;
+/// SCL and SDA timing in cycles of the 133 MHz LPSS I2C functional clock used since
+/// Broxton, including Alder Lake. The slower 120 MHz Skylake clock only stretches them.
+const SS_SCL_HCNT: u32 = 553;
+const SS_SCL_LCNT: u32 = 653;
+const FS_SCL_HCNT: u32 = 100;
+const FS_SCL_LCNT: u32 = 200;
+const SDA_HOLD: u32 = 6;
+
+/// Depth assumed when `IC_COMP_PARAM_1` is not implemented.
+const FALLBACK_FIFO_DEPTH: usize = 8;
+
+const RESET_SETTLE_US: u64 = 100;
+const ENABLE_TIMEOUT_US: u64 = 5_000;
+/// Clock stretching tolerated per transfer, plus about twice the wire time of each byte.
+const TRANSFER_BASE_TIMEOUT_US: u64 = 25_000;
+const TRANSFER_BYTE_TIMEOUT_US: u64 = 50;
+
+/// PCI `(class, subclass)` pairs Intel firmware assigns to LPSS I2C functions: Serial Bus
+/// "Other" (Comet Lake onwards) and Signal Processing "Other" (Skylake, Kaby Lake).
+pub const LPSS_I2C_PCI_CLASSES: [(u8, u8); 2] = [(0x0C, 0x80), (0x11, 0x80)];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum I2cError {
     NotFound,
+    /// Registers read as all-ones: the function is in D3 or does not decode its BAR.
+    Unreachable,
     Hardware,
     TxAbort(u32),
     Timeout,
     InvalidArg,
 }
 
-/// Abstract 32-bit MMIO accessor for DesignWare APB I2C BAR0.
+impl I2cError {
+    /// Returns `true` when nothing answered at the target address.
+    pub const fn is_address_nack(self) -> bool {
+        matches!(self, Self::TxAbort(source) if source & ABRT_7B_ADDR_NOACK != 0)
+    }
+}
+
+/// Abstract 32-bit MMIO accessor and monotonic time base for a DesignWare APB I2C BAR0.
 pub trait I2cMmio {
     fn len(&self) -> usize;
     fn is_empty(&self) -> bool {
@@ -79,6 +114,10 @@ pub trait I2cMmio {
     }
     fn read32(&self, offset: usize) -> Result<u32, I2cError>;
     fn write32(&self, offset: usize, value: u32) -> Result<(), I2cError>;
+    /// Monotonic microseconds.
+    fn now_us(&self) -> u64;
+    /// Pauses for at least `us` microseconds, sleeping when that is worthwhile.
+    fn delay_us(&self, us: u64);
 }
 
 /// Matches known Intel LPSS (Skylake through Meteor Lake) and AMD FCH PCIe DesignWare I2C IDs.
@@ -121,6 +160,8 @@ pub const fn is_supported_i2c_pci(vendor_id: u16, device_id: u16) -> bool {
 pub struct DwI2cController<M: I2cMmio> {
     mmio: M,
     is_intel_lpss: bool,
+    tx_depth: usize,
+    rx_depth: usize,
 }
 
 impl<M: I2cMmio> DwI2cController<M> {
@@ -129,44 +170,18 @@ impl<M: I2cMmio> DwI2cController<M> {
         if mmio.len() < 0x100 {
             return Err(I2cError::NotFound);
         }
-        // Release Intel LPSS private function reset and ungate LPSS clock before touching DW registers.
-        if is_intel_lpss && mmio.len() >= LPSS_PRIV_RESETS + 4 {
-            let cur_rst = mmio.read32(LPSS_PRIV_RESETS)?;
-            if (cur_rst & LPSS_RESETS_FUNC) != LPSS_RESETS_FUNC {
-                mmio.write32(
-                    LPSS_PRIV_RESETS,
-                    cur_rst | LPSS_RESETS_FUNC | LPSS_RESETS_IDMA,
-                )?;
-            }
-            let clk = mmio.read32(LPSS_PRIV_CLOCK_PARAMS)?;
-            if (clk & LPSS_CLOCK_EN) == 0 {
-                mmio.write32(LPSS_PRIV_CLOCK_PARAMS, clk | LPSS_CLOCK_EN)?;
-            }
-        }
-
-        let comp = mmio.read32(IC_COMP_TYPE)?;
-        if comp != DW_IC_COMP_TYPE_VALUE {
-            return Err(I2cError::NotFound);
-        }
-
-        let ctrl = Self {
+        let mut ctrl = Self {
             mmio,
             is_intel_lpss,
+            tx_depth: FALLBACK_FIFO_DEPTH,
+            rx_depth: FALLBACK_FIFO_DEPTH,
         };
-        ctrl.set_enabled(false)?;
-
-        // Configure Master + 400 kHz Fast Mode + Repeated Start + Slave Disabled.
-        ctrl.mmio.write32(
-            IC_CON,
-            IC_CON_MASTER | IC_CON_SPEED_FAST | IC_CON_RESTART_EN | IC_CON_SLAVE_DISABLE,
-        )?;
-        // Conservative 100-133 MHz LPSS clock counts for 100 kHz Standard & 400 kHz Fast Mode.
-        ctrl.mmio.write32(IC_SS_SCL_HCNT, 500)?;
-        ctrl.mmio.write32(IC_SS_SCL_LCNT, 570)?;
-        ctrl.mmio.write32(IC_FS_SCL_HCNT, 90)?;
-        ctrl.mmio.write32(IC_FS_SCL_LCNT, 175)?;
-        let _ = ctrl.mmio.read32(IC_CLR_INTR)?;
-
+        ctrl.reset()?;
+        let params = ctrl.mmio.read32(IC_COMP_PARAM_1)?;
+        if params != 0 {
+            ctrl.rx_depth = ((params >> 8) & 0xFF) as usize + 1;
+            ctrl.tx_depth = ((params >> 16) & 0xFF) as usize + 1;
+        }
         Ok(ctrl)
     }
 
@@ -174,16 +189,98 @@ impl<M: I2cMmio> DwI2cController<M> {
         self.is_intel_lpss
     }
 
-    fn set_enabled(&self, enable: bool) -> Result<(), I2cError> {
-        let bit = u32::from(enable);
-        self.mmio.write32(IC_ENABLE, bit)?;
-        for _ in 0..POLL_BUDGET {
-            if (self.mmio.read32(IC_ENABLE_STATUS)? & 1) == bit {
+    pub fn now_us(&self) -> u64 {
+        self.mmio.now_us()
+    }
+
+    pub fn delay_us(&self, us: u64) {
+        self.mmio.delay_us(us);
+    }
+
+    /// Returns the controller to its idle programmed state, whatever firmware or a failed
+    /// transfer left behind.
+    pub fn reset(&self) -> Result<(), I2cError> {
+        if self.is_intel_lpss && self.mmio.len() >= LPSS_PRIV_RESETS + 4 {
+            // Pulse the private function reset, then ungate the functional clock. Before the
+            // reset is released the DesignWare registers do not respond.
+            self.mmio.write32(LPSS_PRIV_RESETS, 0)?;
+            self.mmio
+                .write32(LPSS_PRIV_RESETS, LPSS_RESETS_FUNC | LPSS_RESETS_IDMA)?;
+            let clk = self.mmio.read32(LPSS_PRIV_CLOCK_PARAMS)?;
+            if (clk & LPSS_CLOCK_EN) == 0 {
+                self.mmio
+                    .write32(LPSS_PRIV_CLOCK_PARAMS, clk | LPSS_CLOCK_EN)?;
+            }
+            self.mmio.delay_us(RESET_SETTLE_US);
+        }
+        match self.mmio.read32(IC_COMP_TYPE)? {
+            DW_IC_COMP_TYPE_VALUE => {}
+            u32::MAX => return Err(I2cError::Unreachable),
+            _ => return Err(I2cError::NotFound),
+        }
+        self.disable()?;
+
+        // Configure Master + 400 kHz Fast Mode + Repeated Start + Slave Disabled.
+        for (register, value) in [
+            (
+                IC_CON,
+                IC_CON_MASTER | IC_CON_SPEED_FAST | IC_CON_RESTART_EN | IC_CON_SLAVE_DISABLE,
+            ),
+            (IC_SS_SCL_HCNT, SS_SCL_HCNT),
+            (IC_SS_SCL_LCNT, SS_SCL_LCNT),
+            (IC_FS_SCL_HCNT, FS_SCL_HCNT),
+            (IC_FS_SCL_LCNT, FS_SCL_LCNT),
+            (IC_SDA_HOLD, SDA_HOLD),
+            // This driver polls the raw status, so no interrupt may ever be signalled.
+            (IC_INTR_MASK, 0),
+        ] {
+            self.mmio.write32(register, value)?;
+        }
+        self.mmio.read32(IC_CLR_INTR)?;
+        Ok(())
+    }
+
+    /// Polls `register` until `(value & mask) == expected` or `timeout_us` passes.
+    fn wait_for(
+        &self,
+        register: usize,
+        mask: u32,
+        expected: u32,
+        timeout_us: u64,
+    ) -> Result<(), I2cError> {
+        let deadline = self.mmio.now_us().saturating_add(timeout_us);
+        loop {
+            // Sample the clock first so preemption cannot fail a condition that already holds.
+            let expired = self.mmio.now_us() >= deadline;
+            if (self.mmio.read32(register)? & mask) == expected {
                 return Ok(());
+            }
+            if expired {
+                return Err(I2cError::Timeout);
             }
             core::hint::spin_loop();
         }
-        Err(I2cError::Timeout)
+    }
+
+    fn enable(&self) -> Result<(), I2cError> {
+        self.mmio.write32(IC_ENABLE, IC_ENABLE_ON)?;
+        self.wait_for(IC_ENABLE_STATUS, 1, 1, ENABLE_TIMEOUT_US)
+    }
+
+    /// Disables the controller, which also flushes both FIFOs.
+    fn disable(&self) -> Result<(), I2cError> {
+        self.mmio.write32(IC_ENABLE, 0)?;
+        self.wait_for(IC_ENABLE_STATUS, 1, 0, ENABLE_TIMEOUT_US)
+    }
+
+    /// Ends an unfinished transfer. A controller that still holds the bus ignores a plain
+    /// disable, so request an abort first and fall back to a full reset.
+    fn recover(&self) -> Result<(), I2cError> {
+        self.mmio
+            .write32(IC_ENABLE, IC_ENABLE_ON | IC_ENABLE_ABORT)?;
+        let _ = self.wait_for(IC_ENABLE, IC_ENABLE_ABORT, 0, ENABLE_TIMEOUT_US);
+        self.mmio.read32(IC_CLR_TX_ABRT)?;
+        self.disable().or_else(|_| self.reset())
     }
 
     fn check_abort(&self) -> Result<(), I2cError> {
@@ -195,41 +292,9 @@ impl<M: I2cMmio> DwI2cController<M> {
         Ok(())
     }
 
-    fn wait_tx_not_full(&self) -> Result<(), I2cError> {
-        for _ in 0..POLL_BUDGET {
-            self.check_abort()?;
-            if (self.mmio.read32(IC_STATUS)? & IC_STATUS_TFNF) != 0 {
-                return Ok(());
-            }
-            core::hint::spin_loop();
-        }
-        Err(I2cError::Timeout)
-    }
-
-    fn wait_rx_not_empty(&self) -> Result<(), I2cError> {
-        for _ in 0..POLL_BUDGET {
-            self.check_abort()?;
-            if (self.mmio.read32(IC_STATUS)? & IC_STATUS_RFNE) != 0 {
-                return Ok(());
-            }
-            core::hint::spin_loop();
-        }
-        Err(I2cError::Timeout)
-    }
-
-    fn wait_idle(&self) -> Result<(), I2cError> {
-        for _ in 0..POLL_BUDGET {
-            self.check_abort()?;
-            let st = self.mmio.read32(IC_STATUS)?;
-            if (st & IC_STATUS_TFE) != 0 && (st & IC_STATUS_ACTIVITY) == 0 {
-                return Ok(());
-            }
-            core::hint::spin_loop();
-        }
-        Err(I2cError::Timeout)
-    }
-
     /// Executes a 7-bit I2C write, read, or combined write-then-repeated-start-read transaction.
+    ///
+    /// The controller is idle again when this returns, also after an error.
     pub fn transfer(
         &self,
         addr7: u8,
@@ -239,43 +304,81 @@ impl<M: I2cMmio> DwI2cController<M> {
         if addr7 == 0 || addr7 >= 0x80 || (write_buf.is_empty() && read_buf.is_empty()) {
             return Err(I2cError::InvalidArg);
         }
-
-        self.set_enabled(false)?;
-        self.mmio.write32(IC_TAR, u32::from(addr7))?;
-        let _ = self.mmio.read32(IC_CLR_INTR)?;
-        self.set_enabled(true)?;
-
-        let res = (|| -> Result<(), I2cError> {
-            for (idx, &byte) in write_buf.iter().enumerate() {
-                self.wait_tx_not_full()?;
-                let mut cmd = u32::from(byte);
-                if idx + 1 == write_buf.len() && read_buf.is_empty() {
-                    cmd |= IC_DATA_CMD_STOP;
-                }
-                self.mmio.write32(IC_DATA_CMD, cmd)?;
-            }
-
-            let read_len = read_buf.len();
-            for (idx, dst) in read_buf.iter_mut().enumerate() {
-                self.wait_tx_not_full()?;
-                let mut cmd = IC_DATA_CMD_READ;
-                if idx == 0 && !write_buf.is_empty() {
-                    cmd |= IC_DATA_CMD_RESTART;
-                }
-                if idx + 1 == read_len {
-                    cmd |= IC_DATA_CMD_STOP;
-                }
-                self.mmio.write32(IC_DATA_CMD, cmd)?;
-                self.wait_rx_not_empty()?;
-                *dst = (self.mmio.read32(IC_DATA_CMD)? & 0xFF) as u8;
-            }
-
-            self.wait_idle()
-        })();
-
-        let _ = self.set_enabled(false);
-        res
+        let result = self.run_transfer(addr7, write_buf, read_buf);
+        let idle = if result == Err(I2cError::Timeout) {
+            self.recover()
+        } else {
+            self.disable().or_else(|_| self.recover())
+        };
+        result.and(idle)
     }
+
+    fn run_transfer(
+        &self,
+        addr7: u8,
+        write_buf: &[u8],
+        read_buf: &mut [u8],
+    ) -> Result<(), I2cError> {
+        self.disable()?;
+        self.mmio.write32(IC_TAR, u32::from(addr7))?;
+        self.mmio.read32(IC_CLR_INTR)?;
+        self.enable()?;
+
+        let total = write_buf.len() + read_buf.len();
+        let deadline = self
+            .mmio
+            .now_us()
+            .saturating_add(TRANSFER_BASE_TIMEOUT_US + total as u64 * TRANSFER_BYTE_TIMEOUT_US);
+        let mut issued = 0usize;
+        let mut received = 0usize;
+        loop {
+            let expired = self.mmio.now_us() >= deadline;
+            self.check_abort()?;
+            // Keep the command FIFO filled: some DesignWare builds end the transfer with a
+            // STOP as soon as it runs empty. Outstanding reads never exceed the RX FIFO.
+            let queued = self.mmio.read32(IC_TXFLR)? as usize;
+            let mut room = self.tx_depth.saturating_sub(queued);
+            while issued < total && room > 0 {
+                let reads_issued = issued.saturating_sub(write_buf.len());
+                if reads_issued - received >= self.rx_depth {
+                    break;
+                }
+                self.mmio
+                    .write32(IC_DATA_CMD, command(write_buf, total, issued))?;
+                issued += 1;
+                room -= 1;
+            }
+            let expected = issued.saturating_sub(write_buf.len());
+            while received < expected && (self.mmio.read32(IC_STATUS)? & IC_STATUS_RFNE) != 0 {
+                read_buf[received] = (self.mmio.read32(IC_DATA_CMD)? & 0xFF) as u8;
+                received += 1;
+            }
+            if issued == total && received == read_buf.len() {
+                let status = self.mmio.read32(IC_STATUS)?;
+                if (status & (IC_STATUS_TFE | IC_STATUS_ACTIVITY)) == IC_STATUS_TFE {
+                    // The last byte may have been refused after the check above.
+                    return self.check_abort();
+                }
+            }
+            if expired {
+                return Err(I2cError::Timeout);
+            }
+            core::hint::spin_loop();
+        }
+    }
+}
+
+/// Encodes the `index`-th of `total` bus bytes: writes first, then reads after a restart.
+fn command(write_buf: &[u8], total: usize, index: usize) -> u32 {
+    let mut cmd = match write_buf.get(index) {
+        Some(&byte) => u32::from(byte),
+        None if index == write_buf.len() && index > 0 => IC_DATA_CMD_READ | IC_DATA_CMD_RESTART,
+        None => IC_DATA_CMD_READ,
+    };
+    if index + 1 == total {
+        cmd |= IC_DATA_CMD_STOP;
+    }
+    cmd
 }
 
 #[cfg(test)]
@@ -294,6 +397,11 @@ mod tests {
         rx_fifo: RefCell<VecDeque<u8>>,
         abort_on_addr: Option<u8>,
         raw_intr: RefCell<u32>,
+        now: core::cell::Cell<u64>,
+        /// Holds the bus forever, like a device stretching SCL without end.
+        stuck: bool,
+        aborts: core::cell::Cell<u32>,
+        unpowered: bool,
     }
 
     impl MockDwMmio {
@@ -308,6 +416,10 @@ mod tests {
                 rx_fifo: RefCell::new(rx_bytes.iter().copied().collect()),
                 abort_on_addr: None,
                 raw_intr: RefCell::new(0),
+                now: core::cell::Cell::new(0),
+                stuck: false,
+                aborts: core::cell::Cell::new(0),
+                unpowered: false,
             }
         }
     }
@@ -317,9 +429,24 @@ mod tests {
             self.len
         }
 
+        fn now_us(&self) -> u64 {
+            self.now.set(self.now.get() + 1);
+            self.now.get()
+        }
+
+        fn delay_us(&self, us: u64) {
+            self.now.set(self.now.get() + us);
+        }
+
         fn read32(&self, offset: usize) -> Result<u32, I2cError> {
+            if self.unpowered {
+                return Ok(u32::MAX);
+            }
             match offset {
                 IC_COMP_TYPE => Ok(DW_IC_COMP_TYPE_VALUE),
+                IC_COMP_PARAM_1 => Ok(3 << 16 | 3 << 8), // 4-entry FIFOs
+                IC_STATUS if self.stuck => Ok(IC_STATUS_ACTIVITY | IC_STATUS_TFNF),
+                IC_ENABLE => Ok(*self.enabled.borrow()),
                 LPSS_PRIV_CLOCK_PARAMS => Ok(*self.clock_params.borrow()),
                 LPSS_PRIV_RESETS => Ok(*self.resets.borrow()),
                 IC_ENABLE_STATUS => Ok(*self.enabled.borrow()),
@@ -347,7 +474,11 @@ mod tests {
             match offset {
                 LPSS_PRIV_CLOCK_PARAMS => *self.clock_params.borrow_mut() = value,
                 LPSS_PRIV_RESETS => *self.resets.borrow_mut() = value,
-                IC_ENABLE => *self.enabled.borrow_mut() = value & 1,
+                IC_ENABLE => {
+                    self.aborts
+                        .set(self.aborts.get() + u32::from(value & IC_ENABLE_ABORT != 0));
+                    *self.enabled.borrow_mut() = value & 1;
+                }
                 IC_TAR => *self.tar.borrow_mut() = value,
                 IC_DATA_CMD => {
                     if self.abort_on_addr == Some(*self.tar.borrow() as u8) {
@@ -420,6 +551,48 @@ mod tests {
         assert_eq!(
             ctrl.transfer(0x15, &[0x01, 0x00], &mut rx),
             Err(I2cError::TxAbort(1))
+        );
+    }
+
+    #[test]
+    fn long_reads_are_pipelined_without_losing_bytes_or_the_final_stop() {
+        let data: Vec<u8> = (0..=255).collect();
+        let ctrl = DwI2cController::init(MockDwMmio::new(&data), true).unwrap();
+        assert_eq!((ctrl.tx_depth, ctrl.rx_depth), (4, 4));
+        let mut rx = [0u8; 256];
+        ctrl.transfer(0x15, &[0x02, 0x00], &mut rx).unwrap();
+        assert_eq!(rx[..], data[..]);
+        let cmds = ctrl.mmio.writes.borrow();
+        assert_eq!(cmds.len(), 258);
+        let stops: Vec<_> = (0..258)
+            .filter(|&i| cmds[i] & IC_DATA_CMD_STOP != 0)
+            .collect();
+        assert_eq!(stops, [257]);
+    }
+
+    #[test]
+    fn hung_bus_times_out_quickly_and_is_aborted() {
+        let mut mock = MockDwMmio::new(&[]);
+        mock.stuck = true;
+        let ctrl = DwI2cController::init(mock, true).unwrap();
+        let start = ctrl.now_us();
+        let mut rx = [0u8; 30];
+        assert_eq!(
+            ctrl.transfer(0x15, &[0x01, 0x00], &mut rx),
+            Err(I2cError::Timeout)
+        );
+        assert!(ctrl.now_us() - start < 40_000);
+        assert_eq!(ctrl.mmio.aborts.get(), 1);
+        assert_eq!(*ctrl.mmio.enabled.borrow(), 0);
+    }
+
+    #[test]
+    fn unpowered_function_is_reported_as_unreachable() {
+        let mut mock = MockDwMmio::new(&[]);
+        mock.unpowered = true;
+        assert_eq!(
+            DwI2cController::init(mock, true).err(),
+            Some(I2cError::Unreachable)
         );
     }
 }

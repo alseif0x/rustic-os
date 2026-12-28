@@ -11,7 +11,7 @@ use crate::input::{
     KEY_RIGHTALT, KEY_RIGHTCTRL, KEY_RIGHTMETA, KEY_RIGHTSHIFT, KeyKind, MouseButton,
     translate_key,
 };
-use crate::semantic::{NodeId, Role, SemanticTree};
+use crate::semantic::{NodeId, Role, SemanticNode, SemanticTree};
 
 use super::shell_bar::{
     DOCK_EDGE_REVEAL_PX, dock_hover_dirty_rect, dock_nominal_top_y, dock_pinned_id,
@@ -28,6 +28,15 @@ impl Desktop {
     /// resize, taskbar interaction, and active window actions.
     /// close/taskbar chrome, semantic controls, and dirty damage, and returns all emitted outcomes.
     pub fn handle_input(&mut self, event: InputEvent) -> Vec<DesktopOutcome> {
+        if matches!(event, InputEvent::PointerButton { pressed: true, .. })
+            && core::mem::take(&mut self.focus_visible)
+            && let Some(bounds) = self
+                .active_window_id()
+                .and_then(|id| self.window(id))
+                .map(|w| w.bounds)
+        {
+            self.mark_clamped_dirty(bounds);
+        }
         if self.has_trusted_prompt() {
             self.handle_trusted_prompt_input(event, InputOrigin::Hardware);
             return Vec::new();
@@ -705,6 +714,7 @@ impl Desktop {
                 };
                 match kind {
                     KeyKind::Tab => {
+                        self.focus_visible = true;
                         let focused_doc_wants_tab = self
                             .window(win_id)
                             .and_then(|w| w.tree.focused_node().and_then(|id| w.tree.get(id)))
@@ -765,39 +775,16 @@ impl Desktop {
                         }
                     }
                     KeyKind::Enter => {
-                        if let Some(win) = self.windows.iter().find(|w| w.id == win_id) {
-                            let focused = win.tree.focused_node();
-                            let ev = if let Some(node_id) = focused
-                                && let Some(node) = win.tree.get(node_id)
-                            {
-                                match node.role {
-                                    Role::Button => ActionEvent {
-                                        window_id: win_id,
-                                        node_id,
-                                        action: String::from("click"),
-                                        arg: String::new(),
-                                    },
-                                    Role::TextInput => ActionEvent {
-                                        window_id: win_id,
-                                        node_id,
-                                        action: String::from("submit"),
-                                        arg: node.value.clone(),
-                                    },
-                                    _ => ActionEvent {
-                                        window_id: win_id,
-                                        node_id,
-                                        action: String::from("key"),
-                                        arg: String::from("Enter"),
-                                    },
-                                }
-                            } else {
-                                ActionEvent {
-                                    window_id: win_id,
-                                    node_id: 0,
-                                    action: String::from("key"),
-                                    arg: String::from("Enter"),
-                                }
-                            };
+                        if let Some(ev) = self.activate_focused(win_id, "Enter", true) {
+                            outcomes.push(DesktopOutcome::Action(ev));
+                        }
+                    }
+                    KeyKind::Char(' ')
+                        if !self.modifiers.ctrl
+                            && !self.modifiers.alt
+                            && self.focused_is_pressable(win_id) =>
+                    {
+                        if let Some(ev) = self.activate_focused(win_id, " ", false) {
                             outcomes.push(DesktopOutcome::Action(ev));
                         }
                     }
@@ -959,6 +946,31 @@ impl Desktop {
             }
         }
         outcomes
+    }
+
+    /// True when the focused node reacts to a press, as opposed to consuming text or raw keys.
+    fn focused_is_pressable(&self, win_id: WindowId) -> bool {
+        self.window(win_id)
+            .and_then(|w| w.tree.focused_node().and_then(|id| w.tree.get(id)))
+            .is_some_and(SemanticNode::is_pressable)
+    }
+
+    /// Builds the event for activating the focused node from the keyboard: pressable nodes
+    /// click, text inputs submit (`Enter` only), anything else receives the raw key.
+    fn activate_focused(&self, win_id: WindowId, key: &str, submit: bool) -> Option<ActionEvent> {
+        let win = self.window(win_id)?;
+        let node = win.tree.focused_node().and_then(|id| win.tree.get(id));
+        let (action, arg) = match node {
+            Some(n) if n.is_pressable() => ("click", String::new()),
+            Some(n) if submit && n.role == Role::TextInput => ("submit", n.value.clone()),
+            _ => ("key", String::from(key)),
+        };
+        Some(ActionEvent {
+            window_id: win_id,
+            node_id: node.map_or(0, |n| n.id),
+            action: String::from(action),
+            arg,
+        })
     }
 
     fn edit_focused_text_input<F: FnOnce(&mut String)>(

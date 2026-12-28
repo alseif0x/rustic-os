@@ -261,7 +261,7 @@ impl IommuState {
             .iter()
             .position(|d| !d.in_use)
             .ok_or(())?;
-        let slpt_root_phys = memory.alloc_zeroed_frame().map_err(|_| ())?;
+        let slpt_root_phys = alloc_table_frame(memory)?;
         self.driver_domains[idx] = DriverDomain {
             in_use: true,
             owner,
@@ -310,7 +310,7 @@ impl IommuState {
             .iter()
             .position(|slot| !slot.in_use)
             .ok_or(())?;
-        let new_ctx = memory.alloc_zeroed_frame().map_err(|_| ())?;
+        let new_ctx = alloc_table_frame(memory)?;
         fill_host_ctx_table(hhdm, new_ctx, self.host_slpt_root_phys, self.aw_code());
         self.bus_contexts[idx] = BusContextSlot {
             in_use: true,
@@ -432,6 +432,17 @@ fn write_table_u64(hhdm: u64, table_phys: u64, index: usize, value: u64) {
             .add(index)
             .write_volatile(value);
     }
+    // Client VT-d units (e.g. Alder Lake, `ECAP.C = 0`) walk these tables without
+    // snooping CPU caches, so every update must reach RAM before invalidation.
+    super::cache::flush_range(hhdm + table_phys + (index as u64) * 8, 8);
+}
+
+/// Allocates a zeroed VT-d table frame and writes the zeros back to RAM, so a
+/// non-coherent page walker can never observe the frame's previous contents.
+fn alloc_table_frame(memory: &mut Memory) -> Result<u64, ()> {
+    let phys = memory.alloc_zeroed_frame().map_err(|_| ())?;
+    super::cache::flush_range(memory.hhdm() + phys, PAGE_SIZE);
+    Ok(phys)
 }
 
 fn write_ctx_entry(
@@ -442,8 +453,10 @@ fn write_ctx_entry(
     domain_id: u64,
     aw_code: u64,
 ) {
-    write_table_u64(hhdm, ctx_phys, devfn * 2, (slpt_root & SLPT_ADDR_MASK) | 1);
+    // Clear Present first and publish it last so hardware never sees a torn entry.
+    write_table_u64(hhdm, ctx_phys, devfn * 2, 0);
     write_table_u64(hhdm, ctx_phys, devfn * 2 + 1, (domain_id << 8) | aw_code);
+    write_table_u64(hhdm, ctx_phys, devfn * 2, (slpt_root & SLPT_ADDR_MASK) | 1);
 }
 
 fn fill_host_ctx_table(hhdm: u64, ctx_phys: u64, host_slpt_root: u64, aw_code: u64) {
@@ -507,8 +520,8 @@ fn program_drhd_unit(
     host_slpt_root_phys: u64,
     aw_code: u64,
 ) -> Option<(u64, u64)> {
-    let root_phys = memory.alloc_zeroed_frame().ok()?;
-    let Ok(shared_ctx_phys) = memory.alloc_zeroed_frame() else {
+    let root_phys = alloc_table_frame(memory).ok()?;
+    let Ok(shared_ctx_phys) = alloc_table_frame(memory) else {
         memory.free_frame(root_phys);
         return None;
     };
@@ -649,7 +662,7 @@ pub(crate) fn initialize(memory: &mut Memory, dmar: &Dmar) -> IommuStatus {
         return status();
     };
 
-    let Ok(host_slpt_root_phys) = memory.alloc_zeroed_frame() else {
+    let Ok(host_slpt_root_phys) = alloc_table_frame(memory) else {
         return status();
     };
     let hhdm = memory.hhdm();
@@ -1321,7 +1334,7 @@ fn map_single_page(
         let next_phys = if entry & SLPT_RW != 0 {
             entry & SLPT_ADDR_MASK
         } else {
-            let Ok(new_frame) = memory.alloc_zeroed_frame() else {
+            let Ok(new_frame) = alloc_table_frame(memory) else {
                 for &(parent, p_idx, child) in created[..created_len].iter().rev() {
                     write_table_u64(hhdm, parent, p_idx, 0);
                     memory.free_frame(child);

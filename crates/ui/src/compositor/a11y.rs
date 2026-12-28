@@ -100,8 +100,18 @@ pub const fn ui_font_px_for_scale(scale_pct: u16) -> u32 {
     }
 }
 
-/// Draws a focused semantic node ring obeying [`A11yConfig`] and HiDPI `scale_pct`.
-pub(super) fn draw_focus_ring(target: &mut Surface, rect: Rect, a11y: A11yConfig, scale_pct: u16) {
+/// Focus ring corner radius (dp), matching the UI kit control radius.
+const FOCUS_RING_RADIUS: u32 = 6;
+
+/// Draws a focused semantic node ring in `accent`, obeying [`A11yConfig`] and HiDPI
+/// `scale_pct`. High contrast keeps its fixed double ring.
+pub(super) fn draw_focus_ring(
+    target: &mut Surface,
+    rect: Rect,
+    accent: Color,
+    a11y: A11yConfig,
+    scale_pct: u16,
+) {
     if !a11y.focus_ring || rect.is_empty() {
         return;
     }
@@ -119,7 +129,9 @@ pub(super) fn draw_focus_ring(target: &mut Surface, rect: Rect, a11y: A11yConfig
         } else {
             2
         };
-        target.draw_rect_outline(rect, t, Color::FOCUS_RING);
+        let radius = super::shell_theme::dp(FOCUS_RING_RADIUS, u32::from(scale_pct));
+        let clip = target.bounds();
+        crate::draw::stroke_rounded_rect(target, rect, radius, t, accent, clip);
     }
 }
 
@@ -311,6 +323,7 @@ impl Desktop {
         reverse: bool,
     ) -> Result<Option<ScreenReaderEntry>, UiError> {
         self.activate_window(window_id)?;
+        self.focus_visible = true;
         let focused = if reverse {
             self.focus_prev(window_id)?
         } else {

@@ -2,7 +2,7 @@
 use super::{
     Error, cpu,
     physical::Physical,
-    tables::{self, ADDRESS, HUGE, NX, PCD, PRESENT, PWT, USER, WRITE},
+    tables::{self, ADDRESS, DeviceCaching, HUGE, NX, PRESENT, USER, WRITE},
 };
 use core::marker::PhantomData;
 use rustic_kernel::memory::{PAGE_SIZE, PagePermissions, VirtualPage, canonical};
@@ -155,7 +155,7 @@ impl AddressSpace {
         result
     }
 
-    /// Maps one uncached (`PWT | PCD | NX`), writable MMIO page at `address`
+    /// Maps one writable, non-executable device page with `caching` at `address`
     /// backed by `physical` without allocating or owning `physical`.
     /// On error, rolls back only newly allocated page-table levels.
     pub(super) fn map_mmio_page(
@@ -164,6 +164,7 @@ impl AddressSpace {
         address: u64,
         physical: u64,
         user: bool,
+        caching: DeviceCaching,
     ) -> Result<(), Error> {
         if self.root == 0
             || !canonical(address)
@@ -185,7 +186,7 @@ impl AddressSpace {
             return Err(Error::AlreadyMapped);
         }
         let branch_flags = PRESENT | WRITE | if user { USER } else { NX };
-        let leaf_flags = PRESENT | WRITE | PWT | PCD | NX | if user { USER } else { 0 };
+        let leaf_flags = PRESENT | WRITE | caching.leaf_bits() | NX | if user { USER } else { 0 };
         let mut created = [(0, 0, 0); 3];
         let mut count = 0;
         let result = (|| {

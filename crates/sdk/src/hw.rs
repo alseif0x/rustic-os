@@ -423,7 +423,7 @@ mod guest {
     /// Bounds- and alignment-checked handle to an exclusively mapped UEFI GOP
     /// linear framebuffer in Ring 3.
     ///
-    /// Mapped uncached (`PWT | PCD | NX`) in this process's MMIO window and
+    /// Mapped write-combining and non-executable in this process's MMIO window and
     /// automatically unmapped by the kernel when the owning process exits.
     pub struct Framebuffer {
         info: FramebufferInfo,
@@ -455,7 +455,7 @@ mod guest {
             if len == 0 {
                 return Err(Error::Size);
             }
-            // SAFETY: FB_MAP passes zero integer arguments; kernel maps uncached framebuffer pages.
+            // SAFETY: FB_MAP passes zero integer arguments; kernel maps write-combining framebuffer pages.
             let base = Error::decode(unsafe { arch::call(abi::FB_MAP, 0, 0, 0) })?;
             if base == 0 || !base.is_multiple_of(abi::PAGE_SIZE) {
                 return Err(Error::Protocol);
@@ -492,7 +492,7 @@ mod guest {
         }
 
         /// Writes a contiguous row of 32-bit pixels at 4-byte-aligned `byte_offset`
-        /// using volatile stores (safe for uncached MMIO with zero Rust references).
+        /// using volatile stores into the write-combining framebuffer (zero Rust references).
         pub fn write_row_u32(&self, byte_offset: usize, pixels: &[u32]) -> Result<(), Error> {
             if !byte_offset.is_multiple_of(4) {
                 return Err(Error::Address);
@@ -513,9 +513,11 @@ mod guest {
             let dst = unsafe { self.ptr.as_ptr().add(byte_offset) }.cast::<u32>();
             for (i, &pixel) in pixels.iter().enumerate() {
                 // SAFETY: `i < pixels.len()`, so `dst.add(i)` is within the bounds-checked range;
-                // volatile store creates no Rust reference to uncached MMIO memory.
+                // volatile store creates no Rust reference to framebuffer memory.
                 unsafe { dst.add(i).write_volatile(pixel) };
             }
+            // Drain write-combining buffers so the row reaches the display promptly.
+            core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
             Ok(())
         }
 
@@ -535,9 +537,11 @@ mod guest {
             let dst = unsafe { self.ptr.as_ptr().add(byte_offset) };
             for (i, &byte) in bytes.iter().enumerate() {
                 // SAFETY: `i < bytes.len()`, so `dst.add(i)` is within the bounds-checked range;
-                // volatile byte store creates no Rust reference to uncached MMIO memory.
+                // volatile byte store creates no Rust reference to framebuffer memory.
                 unsafe { dst.add(i).write_volatile(byte) };
             }
+            // Drain write-combining buffers so the row reaches the display promptly.
+            core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
             Ok(())
         }
     }

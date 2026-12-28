@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Uncached kernel and user MMIO page mapping (`PWT | PCD | NX`).
+//! Uncached MMIO and write-combining framebuffer page mapping (always `NX`).
 //!
 //! Kernel MMIO mappings live in dedicated PML4 slot 480 (`KERNEL_MMIO_BASE`),
 //! disjoint from HHDM and the kernel ELF image. Mapped physical device frames
 //! are never owned or released by the RAM frame allocator.
 
-use super::{Error, Memory, UserSpace, user};
+use super::{Error, Memory, UserSpace, tables::DeviceCaching, user};
 use alloc::vec::Vec;
 use rustic_kernel::memory::{FrameError, PAGE_SIZE};
 
@@ -14,7 +14,7 @@ use rustic_kernel::memory::{FrameError, PAGE_SIZE};
 /// single-page accesses (`with_mmio_page`) that reclaim their page tables immediately.
 pub(super) const KERNEL_MMIO_BASE: u64 = 0xffff_f000_0000_0000;
 const KERNEL_MMIO_END: u64 = 0xffff_f080_0000_0000;
-const KERNEL_MMIO_SCRATCH: u64 = KERNEL_MMIO_END - PAGE_SIZE;
+pub(super) const KERNEL_MMIO_SCRATCH: u64 = KERNEL_MMIO_END - PAGE_SIZE;
 const MAX_PHYSICAL_READ_BYTES: usize = 4 * 1024 * 1024;
 
 impl Memory {
@@ -23,6 +23,20 @@ impl Memory {
     /// the virtual base address. Atomic on error: any page-table levels allocated
     /// by this call are rolled back without modifying `mmio_next` or `physical`.
     pub(crate) fn map_mmio(&mut self, physical: u64, pages: u64) -> Result<u64, Error> {
+        self.map_device(physical, pages, DeviceCaching::Uncached)
+    }
+
+    /// Like [`Memory::map_mmio`], but write-combining. Only for framebuffer memory.
+    pub(crate) fn map_framebuffer(&mut self, physical: u64, pages: u64) -> Result<u64, Error> {
+        self.map_device(physical, pages, DeviceCaching::WriteCombining)
+    }
+
+    fn map_device(
+        &mut self,
+        physical: u64,
+        pages: u64,
+        caching: DeviceCaching,
+    ) -> Result<u64, Error> {
         if pages == 0 || !physical.is_multiple_of(PAGE_SIZE) {
             return Err(Error::InvalidAddress);
         }
@@ -45,6 +59,7 @@ impl Memory {
                     base + offset,
                     physical + offset,
                     false,
+                    caching,
                 )?;
                 mapped += 1;
             }
@@ -111,8 +126,13 @@ impl Memory {
         if !physical.is_multiple_of(PAGE_SIZE) {
             return Err(Error::InvalidAddress);
         }
-        self.kernel
-            .map_mmio_page(&mut self.physical, KERNEL_MMIO_SCRATCH, physical, false)?;
+        self.kernel.map_mmio_page(
+            &mut self.physical,
+            KERNEL_MMIO_SCRATCH,
+            physical,
+            false,
+            DeviceCaching::Uncached,
+        )?;
         let out = f(KERNEL_MMIO_SCRATCH);
         self.kernel
             .unmap_address_keep_frame(&mut self.physical, KERNEL_MMIO_SCRATCH)
@@ -132,6 +152,28 @@ impl Memory {
         physical: u64,
         pages: u64,
     ) -> Result<(), Error> {
+        self.map_user_device(space, base, physical, pages, DeviceCaching::Uncached)
+    }
+
+    /// Like [`Memory::map_user_mmio`], but write-combining. Only for framebuffer memory.
+    pub(crate) fn map_user_framebuffer(
+        &mut self,
+        space: &mut UserSpace,
+        base: u64,
+        physical: u64,
+        pages: u64,
+    ) -> Result<(), Error> {
+        self.map_user_device(space, base, physical, pages, DeviceCaching::WriteCombining)
+    }
+
+    fn map_user_device(
+        &mut self,
+        space: &mut UserSpace,
+        base: u64,
+        physical: u64,
+        pages: u64,
+        caching: DeviceCaching,
+    ) -> Result<(), Error> {
         if space.inner.is_active() || pages == 0 || !physical.is_multiple_of(PAGE_SIZE) {
             return Err(Error::InvalidAddress);
         }
@@ -149,6 +191,7 @@ impl Memory {
                     page.address(),
                     physical + mapped * PAGE_SIZE,
                     true,
+                    caching,
                 )?;
                 mapped += 1;
             }

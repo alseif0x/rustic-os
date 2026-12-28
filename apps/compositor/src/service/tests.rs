@@ -7,7 +7,7 @@ use alloc::vec;
 use rustic_ui::WindowChrome;
 use rustic_ui::{Role, SemanticNode};
 
-struct MockGopSink {
+pub(super) struct MockGopSink {
     width: u32,
     height: u32,
     pitch: u32,
@@ -16,7 +16,7 @@ struct MockGopSink {
 }
 
 impl MockGopSink {
-    fn new(width: u32, height: u32) -> Self {
+    pub(super) fn new(width: u32, height: u32) -> Self {
         let pitch = width * 4;
         Self {
             width,
@@ -1221,16 +1221,17 @@ fn compositor_service_shell_config_partial_updates_theme_and_invalid_rejections(
     use rustic_ui::ThemeMode;
 
     let mut svc = CompositorService::new(640, 480, MockGopSink::new(640, 480));
-    assert_eq!(svc.shell_config_packed(), 0);
+    let factory = rustic_ui::ShellConfig::default().pack_u64();
+    assert_eq!(svc.shell_config_packed(), factory);
     assert_eq!(svc.desktop().theme(), ThemeMode::Dark);
 
     let initial = svc.dispatch(Request::Ext(ExtRequest::GetShellConfig), None);
-    assert_eq!((initial.status, initial.w1), (UI_STATUS_OK, 0));
+    assert_eq!((initial.status, initial.w1), (UI_STATUS_OK, factory));
 
-    // Partial update 1: set accent=azure (1) + layout=taskbar (1); theme bit unset so theme stays Dark.
+    // Partial update 1: set accent=emerald (2) + layout=taskbar (1); theme bit unset so theme stays Dark.
     let blits_before = svc.blits();
     let patch1 = pack_shell_config(
-        1,
+        2,
         3,
         1,
         2,
@@ -1239,7 +1240,7 @@ fn compositor_service_shell_config_partial_updates_theme_and_invalid_rejections(
         SHELL_CFG_MASK_ACCENT | SHELL_CFG_MASK_LAYOUT,
     );
     let rep1 = svc.dispatch(Request::Ext(ExtRequest::SetShellConfig(patch1)), None);
-    let expected1 = pack_shell_config(1, 0, 1, 0, 0, 0, 0);
+    let expected1 = pack_shell_config(2, 1, 1, 0, 0, 0, 0);
     assert_eq!((rep1.status, rep1.w1), (UI_STATUS_OK, expected1));
     assert_eq!(svc.shell_config_packed(), expected1);
     assert_eq!(svc.desktop().theme(), ThemeMode::Dark);
@@ -1260,7 +1261,7 @@ fn compositor_service_shell_config_partial_updates_theme_and_invalid_rejections(
             | SHELL_CFG_MASK_THEME,
     );
     let rep2 = svc.dispatch(Request::Ext(ExtRequest::SetShellConfig(patch2)), None);
-    let expected2 = pack_shell_config(1, 2, 1, 2, 1, 0, 0);
+    let expected2 = pack_shell_config(2, 2, 1, 2, 1, 0, 0);
     assert_eq!((rep2.status, rep2.w1), (UI_STATUS_OK, expected2));
     assert_eq!(svc.shell_config_packed(), expected2);
     assert_eq!(svc.desktop().theme(), ThemeMode::Light);

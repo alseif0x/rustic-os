@@ -126,6 +126,9 @@ fn pci_enable(
     if flags & abi::DISABLE_INTX != 0 {
         set_bits |= PCI_CMD_INTX_DISABLE;
     }
+    if flags & abi::ENABLE_MEM != 0 {
+        pcie::power_up(bdf);
+    }
     if set_bits != 0 {
         pcie::set_command_bits(memory, mcfg, bdf, set_bits, 0);
     }
@@ -259,7 +262,7 @@ fn fb_map(
         return Err(Error::Invalid);
     }
     let (va_base, phys_base, pages) = hw.prepare_fb_map(owner).map_err(Error::from)?;
-    match memory.map_user_mmio(space, va_base, phys_base, pages) {
+    match memory.map_user_framebuffer(space, va_base, phys_base, pages) {
         Ok(()) => {
             crate::drivers::fb_console::release_to_userspace();
             Ok(va_base)

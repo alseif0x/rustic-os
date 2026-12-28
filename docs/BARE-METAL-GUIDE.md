@@ -199,3 +199,16 @@ python3 tools/boot.py iso \
 
 - **First Boot with Secure Boot ENABLED (10-second one-time MOK enrollment):** Your laptop's UEFI trusts Microsoft-signed `/EFI/BOOT/BOOTX64.EFI` (`shimx64.efi.signed`), which launches blue MokManager (`mmx64.efi`). Choose **Enroll key from disk** → select the USB drive → select **`RUSTICOS-MOK.cer`** → **Continue** → **Yes** → **Reboot**. From the second boot onward, RusticOS boots directly with Secure Boot **ON** and full cryptographic verification (`shim` → MOK-signed Limine → BLAKE2b-512 `limine.conf` → `kernel.elf` & `rootfs.rfs`). With Secure Boot OFF, `shim` chains transparently into Limine with zero prompts.
 - **BIOS Settings for ASUS UX3402Z:** Enable **Intel VT-x + Intel VT-d** (for `driver-vm-srv` PCIe `02:80` Wi-Fi isolation at virtual slot `00:02.0`, `BAR0 = 0xFE00_0000`) and disable **Intel VMD** if you plan to install onto the internal NVMe SSD. Note that full stock Linux `iwlwifi` bring-up on physical CNVi silicon and Intel SOF DSP audio (vs legacy HDA) are active bare-metal bring-up paths that may require board-specific iteration from live `HwDiag` / `dmesg` logs.
+- **"0 disks" in the live installer:** if the hardware card says the SSD is hidden by Intel VMD, disable VMD in the BIOS setup. An existing Windows installation may stop booting after that change unless its storage driver was prepared first.
+- **Touchpad diagnostics:** when the touchpad driver cannot start, the same card shows `touchpad: E<code>`:
+
+  | Code | Meaning |
+  | --- | --- |
+  | `E3` | No known I2C controller in the PCI inventory |
+  | `E4` | The kernel refused the claim or enable |
+  | `E5` | `BAR0` cannot be mapped (left unassigned by firmware, no safe gap found) |
+  | `E6` | Registers read as all-ones (function still powered down) |
+  | `E7` | The function is not a working DesignWare controller |
+  | `E8` | No device answered on any bus |
+  | `E9` | The I2C bus is stuck |
+  | `E10` | A device answered but rejected HID initialization |

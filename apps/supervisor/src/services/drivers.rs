@@ -743,15 +743,17 @@ fn close_opt_ep(ep: Option<u64>) {
     }
 }
 
+/// Spawns and probes one input driver; `Err` carries its exit code when known.
 fn probe_one_input_driver(
     me: u64,
     driver_id: u64,
     allow_zero_devices: bool,
-) -> Option<InputDriverProbe> {
-    let input_pid = runtime::control([abi::SPAWN, driver_id, 0, 0, 0, 0, 0, 0]).ok()?[0];
+) -> Result<InputDriverProbe, Option<u64>> {
+    let input_pid =
+        runtime::control([abi::SPAWN, driver_id, 0, 0, 0, 0, 0, 0]).map_err(|_| None)?[0];
     let Ok(pair) = runtime::control([abi::CONNECT, me, input_pid, 0, 0, 0, 0, 0]) else {
         kill_and_reap(input_pid);
-        return None;
+        return Err(None);
     };
     let (sup_ep, drv_ep) = (pair[0], pair[1]);
 
@@ -779,14 +781,14 @@ fn probe_one_input_driver(
         close_opt_ep(sup_net_ep);
         close_opt_ep(sup_audio_ep);
         kill_and_reap(input_pid);
-        return None;
+        return Err(None);
     }
 
     let probe_ep = Endpoint::from_bootstrap(sup_ep);
     if let Some(words) = probe_driver_info_words(&probe_ep, input_pid)
         && (allow_zero_devices || words[1] > 0)
     {
-        return Some(InputDriverProbe {
+        return Ok(InputDriverProbe {
             pid: input_pid,
             driver_id,
             sup_ep,
@@ -800,27 +802,31 @@ fn probe_one_input_driver(
     close_opt_ep(sup_blk_ep);
     close_opt_ep(sup_net_ep);
     close_opt_ep(sup_audio_ep);
-    reap_with_grace(input_pid, SHUTDOWN_GRACE_TICKS);
-    None
+    Err(reap_exit_code(input_pid, SHUTDOWN_GRACE_TICKS))
 }
 
-pub(super) fn start_input_drivers(me: u64) -> Vec<InputDriverProbe> {
+/// Starts every working input driver. The second value is the touchpad driver's exit code when
+/// it gave up, so the live installer can show why a laptop pad is dead.
+pub(super) fn start_input_drivers(me: u64) -> (Vec<InputDriverProbe>, Option<u64>) {
     // Prefer paravirtualized VirtIO input exclusively when present (QEMU/VM CI fast path).
-    if let Some(virtio) = probe_one_input_driver(me, abi::VIRTIO_INPUT_DRV, false) {
-        return vec![virtio];
+    if let Ok(virtio) = probe_one_input_driver(me, abi::VIRTIO_INPUT_DRV, false) {
+        return (vec![virtio], None);
     }
     // Bare-metal PC/laptop: collect every working input driver concurrently (up to 3).
     let mut probes = Vec::with_capacity(3);
+    let mut touchpad_exit = None;
     for (driver_id, allow_zero) in [
         (abi::XHCI_DRV, true),
         (abi::I2C_HID_DRV, false),
         (abi::PS2_DRV, false),
     ] {
-        if let Some(probe) = probe_one_input_driver(me, driver_id, allow_zero) {
-            probes.push(probe);
+        match probe_one_input_driver(me, driver_id, allow_zero) {
+            Ok(probe) => probes.push(probe),
+            Err(exit) if driver_id == abi::I2C_HID_DRV => touchpad_exit = exit,
+            Err(_) => {}
         }
     }
-    probes
+    (probes, touchpad_exit)
 }
 
 pub(super) fn start_usb_storage_driver(me: u64) -> Option<UsbStorageHandle> {
@@ -1279,6 +1285,23 @@ pub(super) fn start_audio_driver(
     None
 }
 
+/// PCI RAID class (`01:04`) used by Intel VMD / RST storage remapping.
+const PCI_CLASS_STORAGE: u8 = 0x01;
+const PCI_SUBCLASS_RAID: u8 = 0x04;
+const PCI_VENDOR_INTEL: u16 = 0x8086;
+
+/// True when Intel VMD/RST owns the storage bus. NVMe drives behind it are absent from
+/// normal PCI enumeration, so "no disks" then means a firmware setting, not a missing SSD.
+fn intel_vmd_present() -> bool {
+    rustic_sdk::hw::list_pci_devices().is_ok_and(|devices| {
+        devices.iter().any(|dev| {
+            dev.vendor_id == PCI_VENDOR_INTEL
+                && dev.class == PCI_CLASS_STORAGE
+                && dev.subclass == PCI_SUBCLASS_RAID
+        })
+    })
+}
+
 pub(super) fn publish_live_hardware_inventory(
     me: u64,
     root_driver_id: u64,
@@ -1286,6 +1309,7 @@ pub(super) fn publish_live_hardware_inventory(
     net_drv_id: Option<u64>,
     audio_drv_id: Option<u64>,
     input_drv_ids: &[u64],
+    touchpad_exit: Option<u64>,
 ) {
     let mut disks_csv = String::new();
     let mut disk_gpt_csv = String::new();
@@ -1334,11 +1358,15 @@ pub(super) fn publish_live_hardware_inventory(
         "live=1\n\
          disks={disks_csv}\n\
          disk_gpt={disk_gpt_csv}\n\
+         vmd={}\n\
          net_drv={}\n\
          audio_drv={}\n\
-         input_drv={input_label}\n",
+         input_drv={input_label}\n\
+         touchpad_err={}\n",
+        u8::from(intel_vmd_present()),
         net_drv_id.map_or("none", driver_short_name),
         audio_drv_id.map_or("none", driver_short_name),
+        touchpad_exit.unwrap_or(0),
     );
     let req = CallRequest {
         service: String::from("sys"),

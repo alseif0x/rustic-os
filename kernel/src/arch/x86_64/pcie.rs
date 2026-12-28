@@ -6,20 +6,26 @@
 //! configuration ports if `MCFG` is absent. BAR sizing only runs on non-bridge
 //! Type-0 endpoints under `IF=0` while temporarily masking I/O and memory decode.
 
-use super::{interrupts::Mask, io, memory::Memory};
+use super::{apic, interrupts::Mask, io, memory::Memory};
 use alloc::vec::Vec;
 use rustic_kernel::{
     acpi::McfgEntry,
     memory::PAGE_SIZE,
     pci::{
-        Bar, Bdf, PciDevice, VIRTIO_VENDOR_ID, decode_bar32, decode_bar64, ecam_bus_address,
-        ecam_offset, walk_capabilities,
+        Bar, BarKind, Bdf, CAP_ID_POWER_MANAGEMENT, PciDevice, PhysRange, VIRTIO_VENDOR_ID,
+        decode_bar32, decode_bar64, ecam_bus_address, ecam_offset, find_capability, place_bar,
+        walk_capabilities,
     },
 };
 
 const ECAM_BUS_PAGES: u64 = 256;
 const CONFIG_ADDRESS_PORT: u16 = 0x0cf8;
 const CONFIG_DATA_PORT: u16 = 0x0cfc;
+const PCI_CMD_MEMORY_SPACE: u16 = 1 << 1;
+const PMCSR_STATE_MASK: u16 = 0b11;
+/// Write-1-to-clear: must be written as zero to leave a pending wake event alone.
+const PMCSR_PME_STATUS: u16 = 1 << 15;
+const D3_RECOVERY_MS: u64 = 10;
 const PCI_CLASS_BRIDGE: u8 = 0x06;
 const PCI_SUBCLASS_HOST_BRIDGE: u8 = 0x00;
 
@@ -162,7 +168,170 @@ pub(crate) fn enumerate(memory: &mut Memory, mcfg: &[McfgEntry]) -> Vec<PciDevic
     for &entry in mcfg {
         scan_ecam_segment(memory, entry, &mut devices);
     }
+    // A single segment keeps every `Bdf` unambiguous for the legacy-port accesses below.
+    if mcfg.iter().all(|entry| entry.segment_group == 0) {
+        assign_unset_bars(mcfg, memory.address_limit_bytes(), &mut devices);
+    }
     devices
+}
+
+/// Places memory BARs of bus-0 functions that firmware left at zero.
+///
+/// Only touches functions whose memory decode is off, so nothing responds at the new address
+/// until the owning driver calls `PCI_ENABLE`.
+fn assign_unset_bars(mcfg: &[McfgEntry], ram_limit_bytes: u64, devices: &mut [PciDevice]) {
+    const FOUR_GIB: u64 = 1 << 32;
+    let is_unset = |bar: &Bar| bar.kind != BarKind::Io && bar.address == 0 && bar.size != 0;
+    if !devices
+        .iter()
+        .any(|d| d.bdf.bus == 0 && d.bars.iter().flatten().any(is_unset))
+    {
+        return;
+    }
+    let root = BusAccess::Legacy { bus: 0 };
+    let mut routed = Vec::new();
+    let mut reserved: Vec<PhysRange> = mcfg
+        .iter()
+        .filter_map(|entry| {
+            let start = ecam_bus_address(entry.base_address, entry.start_bus)?;
+            let buses = u64::from(entry.end_bus.saturating_sub(entry.start_bus)) + 1;
+            PhysRange::from_len(start, buses << 20)
+        })
+        .collect();
+    // Exclude managed RAM ranges from BAR placement (below 4 GiB when all RAM fits under
+    // 4 GiB, or `[4 GiB, ram_limit)` on > 4 GiB machines so high RAM is never overlapped).
+    if ram_limit_bytes > FOUR_GIB {
+        reserved.extend(PhysRange::from_len(FOUR_GIB, ram_limit_bytes - FOUR_GIB));
+    } else if ram_limit_bytes > 0 {
+        reserved.extend(PhysRange::from_len(0, ram_limit_bytes));
+    }
+    for dev in devices.iter() {
+        let ranges = dev
+            .bars
+            .iter()
+            .flatten()
+            .filter(|bar| bar.kind != BarKind::Io && bar.address != 0)
+            .filter_map(|bar| PhysRange::from_len(bar.address, bar.size));
+        if dev.bdf.bus == 0 {
+            routed.extend(ranges);
+            if dev.header_type & 0x7f == 1 {
+                routed.extend(bridge_windows(&root, dev.bdf).into_iter().flatten());
+            }
+        } else {
+            reserved.extend(ranges);
+        }
+    }
+
+    for dev in devices.iter_mut().filter(|d| d.bdf.bus == 0) {
+        let Bdf {
+            device, function, ..
+        } = dev.bdf;
+        if root.read_u16(device, function, 0x04) & PCI_CMD_MEMORY_SPACE != 0 {
+            continue;
+        }
+        for bar in dev.bars.iter_mut().flatten().filter(|bar| is_unset(bar)) {
+            let is_64bit = bar.kind == BarKind::Memory64;
+            let Some(address) = place_bar(bar.size, is_64bit, &routed, &reserved) else {
+                continue;
+            };
+            let offset = 0x10 + u16::from(bar.index) * 4;
+            root.write_u32(device, function, offset, address as u32);
+            if is_64bit {
+                root.write_u32(device, function, offset + 4, (address >> 32) as u32);
+            }
+            // Trust only what the function latched.
+            let low = u64::from(root.read_u32(device, function, offset) & 0xffff_fff0);
+            let high = if is_64bit {
+                u64::from(root.read_u32(device, function, offset + 4)) << 32
+            } else {
+                0
+            };
+            if high | low == address {
+                bar.address = address;
+                routed.extend(PhysRange::from_len(address, bar.size.max(PAGE_SIZE)));
+            } else {
+                // Restore zero so a rejected BAR never leaves half-written bits latched.
+                root.write_u32(device, function, offset, 0);
+                if is_64bit {
+                    root.write_u32(device, function, offset + 4, 0);
+                }
+            }
+        }
+    }
+}
+
+/// Decodes the memory and prefetchable windows a PCI-to-PCI bridge forwards.
+fn bridge_windows(access: &BusAccess, bdf: Bdf) -> [Option<PhysRange>; 2] {
+    let read = |offset| access.read_u32(bdf.device, bdf.function, offset);
+    let window = |raw: u32, base_high: u32, limit_high: u32| {
+        let base = (u64::from(base_high) << 32) | u64::from((raw & 0xfff0) << 16);
+        let limit = (u64::from(limit_high) << 32) | u64::from(raw & 0xfff0_0000) | 0xf_ffff;
+        (base != 0 && base < limit).then_some(PhysRange {
+            start: base,
+            end: limit + 1,
+        })
+    };
+    let prefetch = read(0x24);
+    let (base_high, limit_high) = if prefetch & 0xf == 1 {
+        (read(0x28), read(0x2c))
+    } else {
+        (0, 0)
+    };
+    [
+        window(read(0x20), 0, 0),
+        window(prefetch, base_high, limit_high),
+    ]
+}
+
+/// Brings a function out of D1/D2/D3hot, preserving its BARs and Command register.
+///
+/// Firmware may leave idle functions asleep, where MMIO reads as all-ones. Busy-waits the
+/// 10 ms the PCI PM specification requires, at most once per sleeping function.
+pub(crate) fn power_up(bdf: Bdf) {
+    if bdf.device >= 32 || bdf.function >= 8 {
+        return;
+    }
+    let access = BusAccess::Legacy { bus: bdf.bus };
+    let (device, function) = (bdf.device, bdf.function);
+    let read = |offset| access.read_u32(device, function, offset);
+    let status = (read(0x04) >> 16) as u16;
+    let Some(cap) = find_capability(
+        read,
+        status,
+        (read(0x34) & 0xff) as u8,
+        CAP_ID_POWER_MANAGEMENT,
+    ) else {
+        return;
+    };
+    let pmcsr_offset = u16::from(cap) + 4;
+    let pmcsr = access.read_u16(device, function, pmcsr_offset);
+    if pmcsr == u16::MAX || pmcsr & PMCSR_STATE_MASK == 0 {
+        return;
+    }
+    let command = access.read_u16(device, function, 0x04);
+    let bars: [u32; 6] = core::array::from_fn(|i| read(0x10 + i as u16 * 4));
+    access.write_u16(
+        device,
+        function,
+        pmcsr_offset,
+        pmcsr & !(PMCSR_STATE_MASK | PMCSR_PME_STATUS),
+    );
+    let tsc_khz = apic::tsc_khz();
+    if tsc_khz != 0 {
+        let start = apic::read_tsc();
+        let wait = tsc_khz.saturating_mul(D3_RECOVERY_MS);
+        while apic::read_tsc().wrapping_sub(start) < wait {
+            core::hint::spin_loop();
+        }
+    } else {
+        for _ in 0..500_000 {
+            core::hint::spin_loop();
+        }
+    }
+    for (i, bar) in bars.into_iter().enumerate() {
+        access.write_u32(device, function, 0x10 + i as u16 * 4, bar);
+    }
+    access.write_u16(device, function, 0x04, command);
 }
 
 /// Performs an atomic 16-bit read-modify-write on a PCIe function's Command

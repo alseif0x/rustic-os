@@ -343,7 +343,8 @@ pub(super) fn render_v5_window_complete(
         };
     if !client_rect.is_empty() {
         if win.client_surface.is_some() {
-            if let Some(fid) = win.tree.focused_node()
+            if win.active
+                && let Some(fid) = win.tree.focused_node()
                 && let Some(node) = win.tree.get(fid)
                 && !node.bounds.is_empty()
             {
@@ -354,10 +355,14 @@ pub(super) fn render_v5_window_complete(
                     node.bounds.h,
                 );
                 if let Some(vis) = abs.intersect(client_rect) {
-                    draw_focus_ring(target, vis, a11y, scale_pct);
+                    draw_focus_ring(target, vis, palette.accent, a11y, scale_pct);
                 }
             }
         } else {
+            let a11y = A11yConfig {
+                focus_ring: a11y.focus_ring && win.active,
+                ..a11y
+            };
             for id in win.tree.ordered_ids() {
                 if let Some(node) = win.tree.get(id) {
                     render_semantic_node(
@@ -528,6 +533,6 @@ fn render_semantic_node(
         }
     }
     if node.focused {
-        draw_focus_ring(target, vis, a11y, scale_pct);
+        draw_focus_ring(target, vis, pal.accent, a11y, scale_pct);
     }
 }

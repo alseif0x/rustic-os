@@ -32,7 +32,7 @@ fn fit_line(text: &str, max_px: u64, px_size: u16) -> String {
 }
 
 fn approx_text_w(text: &str, px_size: u16) -> u64 {
-    (text.chars().count() as u64).saturating_mul((u64::from(px_size) * 58 / 100).max(6))
+    rustic_sdk::ui_kit::text_width(text, px_size, rustic_sdk::ui_kit::WEIGHT_MEDIUM)
 }
 
 fn timezone_offset_secs(tz: &str) -> i64 {

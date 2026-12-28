@@ -479,26 +479,32 @@ fn interactive_eight_edge_resize_dynamic_cursors_and_downward_drag_unmaximize() 
 #[test]
 fn theme_wallpaper_auto_pairing_and_packed_shell_config() {
     let mut desktop = Desktop::new(1024, 768);
-    assert_eq!(desktop.shell_config().wallpaper, WallpaperPreset::EmberDusk);
+    assert_eq!(
+        desktop.shell_config().wallpaper,
+        WallpaperPreset::NordicFjord
+    );
 
-    // Switching Dark -> Light auto-pairs EmberDusk -> AlabasterDawn; Dark switches back.
+    // Switching Dark -> Light auto-pairs NordicFjord -> AlabasterDawn; Dark switches back.
     desktop.set_theme(ThemeMode::Light);
     assert_eq!(
         desktop.shell_config().wallpaper,
         WallpaperPreset::AlabasterDawn
     );
     desktop.set_theme(ThemeMode::Dark);
-    assert_eq!(desktop.shell_config().wallpaper, WallpaperPreset::EmberDusk);
+    assert_eq!(
+        desktop.shell_config().wallpaper,
+        WallpaperPreset::NordicFjord
+    );
 
     // Explicit wallpaper override is preserved across theme toggles.
     desktop.set_shell_config(ShellConfig {
-        wallpaper: WallpaperPreset::NordicFjord,
+        wallpaper: WallpaperPreset::MonolithCarbon,
         ..desktop.shell_config()
     });
     desktop.set_theme(ThemeMode::Light);
     assert_eq!(
         desktop.shell_config().wallpaper,
-        WallpaperPreset::NordicFjord
+        WallpaperPreset::MonolithCarbon
     );
 
     // Packed wire patch honors partial mask bits 0..6.
@@ -511,7 +517,7 @@ fn theme_wallpaper_auto_pairing_and_packed_shell_config() {
     assert_eq!(desktop.shell_config().accent, AccentPreset::EmeraldMoss);
     assert_eq!(
         desktop.shell_config().wallpaper,
-        WallpaperPreset::NordicFjord
+        WallpaperPreset::MonolithCarbon
     );
     assert_eq!(
         desktop.shell_config().layout_mode,

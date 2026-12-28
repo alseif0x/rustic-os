@@ -12,6 +12,9 @@ use rustic_sdk::{
 
 const IDLE_WAIT_TICKS: u64 = 50;
 const INPUT_WAIT_TICKS: u64 = 4;
+/// While the user is interacting, drivers are polled every tick so motion stays smooth.
+const INPUT_ACTIVE_WAIT_TICKS: u64 = 1;
+const INPUT_ACTIVE_WINDOW_TICKS: u64 = 50;
 const ANIM_WAIT_TICKS: u64 = 2;
 const INPUT_OP_INFO: u64 = 2;
 const INPUT_OP_POLL: u64 = 3;
@@ -588,6 +591,7 @@ pub fn run(client_ep: u64, expected_pid: u64, packed_driver_eps: u64) -> u64 {
     };
 
     let mut service = CompositorService::new(width, height, sink);
+    let mut last_input_tick: Option<u64> = None;
     let mut input_clients: Vec<InputClient> = Vec::with_capacity(input_eps.len());
     let mut total_dev_count: u64 = 0;
     for ep in input_eps {
@@ -651,6 +655,9 @@ pub fn run(client_ep: u64, expected_pid: u64, packed_driver_eps: u64) -> u64 {
             pending_input_blit = true;
         }
         let now_tick = sdk_runtime::clock();
+        if got_input {
+            last_input_tick = Some(now_tick);
+        }
         if service.sync_clock_ms(now_tick.saturating_mul(10)) {
             pending_input_blit = true;
         }
@@ -678,6 +685,10 @@ pub fn run(client_ep: u64, expected_pid: u64, packed_driver_eps: u64) -> u64 {
             Err(rustic_sdk::Error::Ipc(ipc_abi::Error::WouldBlock)) => {
                 let wait_ticks = if service.has_active_animations() {
                     ANIM_WAIT_TICKS
+                } else if last_input_tick
+                    .is_some_and(|t| now_tick.saturating_sub(t) < INPUT_ACTIVE_WINDOW_TICKS)
+                {
+                    INPUT_ACTIVE_WAIT_TICKS
                 } else if !input_clients.is_empty() {
                     INPUT_WAIT_TICKS
                 } else {

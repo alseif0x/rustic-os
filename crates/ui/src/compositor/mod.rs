@@ -60,6 +60,8 @@ pub struct Desktop {
     last_damage: Vec<Rect>,
     pointer: PointerState,
     modifiers: Modifiers,
+    /// Keyboard navigation is in use, so the focused control must show its ring.
+    focus_visible: bool,
     keymap: Keymap,
     dead_key: Option<DeadKey>,
     drag: Option<DragMode>,
@@ -121,6 +123,7 @@ impl Desktop {
             last_damage: Vec::new(),
             pointer: PointerState::default(),
             modifiers: Modifiers::default(),
+            focus_visible: false,
             keymap: Keymap::Us,
             dead_key: None,
             drag: None,
@@ -285,18 +288,18 @@ impl Desktop {
         self.theme
     }
 
-    /// Switches the active desktop visual theme, automatically matching `EmberDusk` <-> `AlabasterDawn`
+    /// Switches the active desktop visual theme, swapping a dark wallpaper for `AlabasterDawn` and back
     /// unless a wallpaper was explicitly overridden, and repaints the full desktop surface.
     pub fn set_theme(&mut self, theme: ThemeMode) {
         self.theme = theme;
         if !self.wallpaper_explicit {
             match (theme, self.shell_config.wallpaper) {
-                (ThemeMode::Light, WallpaperPreset::EmberDusk) => {
+                (ThemeMode::Light, WallpaperPreset::EmberDusk | WallpaperPreset::NordicFjord) => {
                     self.shell_config.wallpaper = WallpaperPreset::AlabasterDawn;
                     self.wallpaper_dirty = true;
                 }
                 (ThemeMode::Dark, WallpaperPreset::AlabasterDawn) => {
-                    self.shell_config.wallpaper = WallpaperPreset::EmberDusk;
+                    self.shell_config.wallpaper = WallpaperPreset::default();
                     self.wallpaper_dirty = true;
                 }
                 _ => {}
@@ -1350,6 +1353,10 @@ impl Desktop {
             for (win, corner_mode) in self.windows.iter().zip(modes) {
                 if win.visible && win.workspace == self.active_workspace {
                     let hovered_btn = hovered.and_then(|(wid, b)| (wid == win.id).then_some(b));
+                    let ring_a11y = A11yConfig {
+                        focus_ring: a11y.focus_ring && (self.focus_visible || a11y.high_contrast),
+                        ..a11y
+                    };
                     render_v5_window_complete(
                         &mut self.surface,
                         &mut self.typography,
@@ -1360,7 +1367,7 @@ impl Desktop {
                         corner_mode,
                         controls_side,
                         hovered_btn,
-                        a11y,
+                        ring_a11y,
                         scale_pct,
                     );
                 }
