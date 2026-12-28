@@ -1,0 +1,19 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Pure `#![no_std]` RusticOS Continuum causal recovery and Multiverse engine:
+//! - Conservative revision-indexed Impact Graph & bounded `RecoveryPlan` (`#354`)
+//! - Allowlisted zero-egress CoW What-If Replay over `RusticFS` branches (`#355`)
+//! - Exact-approval atomic 3-way Promotion with crash recovery & `fsck` verification (`#356`)
+//! - Isolated multi-branch Multiverse trials & selective side-by-side merge (`#302`)
+//!
+//! Zero kernel changes, zero `RusticFS` on-disk format changes (`ADR-0005`),
+//! zero coarse tiers (`ADR-0002`), and zero AI/LLM dependencies (100% offline & Clean Edition safe).
+#![no_std]
+#![forbid(unsafe_code)]
+
+extern crate alloc;
+
+pub mod fixture5;
+pub mod impact;
+pub mod multiverse;
+pub mod promotion;
+pub mod replay;

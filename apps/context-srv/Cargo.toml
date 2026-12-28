@@ -20,6 +20,7 @@ native = []
 
 [dependencies]
 rustic-agent = { path = "../../crates/agent" }
+rustic-continuum = { path = "../../crates/continuum" }
 rustic-rbus = { path = "../../crates/rbus" }
 rustic-sdk = { path = "../../crates/sdk" }
 

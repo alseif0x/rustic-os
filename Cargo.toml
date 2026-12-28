@@ -13,6 +13,7 @@ members = [
     "crates/rbus",
     "crates/agent",
     "crates/agent-tools",
+    "crates/continuum",
     "crates/crypto",
     "crates/pkg",
     "crates/net",

@@ -1,0 +1,18 @@
+# SPDX-License-Identifier: Apache-2.0
+[package]
+name = "rustic-continuum"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+rustic-agent = { path = "../agent" }
+rustic-crypto = { path = "../crypto" }
+rustic-rbus = { path = "../rbus" }
+rustic-rusticfs = { path = "../rusticfs" }
+
+[lints]
+workspace = true
