@@ -44,7 +44,7 @@ fn result_icon(item: &SearchResult) -> u16 {
             "demo3d" => icon::BOLT,
             _ => icon::HEX_LOGO,
         },
-        ResultTarget::LinuxApp(id) | ResultTarget::WindowsApp(id) => {
+        ResultTarget::LinuxApp(id) | ResultTarget::WindowsApp(id) | ResultTarget::MacOsApp(id) => {
             if id.contains("term") || id.contains("putty") {
                 icon::TERMINAL
             } else if id.contains("code") || id.contains("ide") {
@@ -89,6 +89,7 @@ fn result_shortcut_or_badge(item: &SearchResult) -> (&'static str, BadgeTone) {
         },
         ResultTarget::LinuxApp(_) => ("[Linux]", BadgeTone::Info),
         ResultTarget::WindowsApp(_) => ("[Win]", BadgeTone::Warning),
+        ResultTarget::MacOsApp(_) => ("[MAC]", BadgeTone::Accent),
         ResultTarget::OpenUrl(_) => ("URL", BadgeTone::Accent),
         ResultTarget::File(_) => match item.badge {
             "PKG" => ("PKG", BadgeTone::Success),
@@ -307,4 +308,186 @@ pub fn build_scene(state: &LauncherState, win_w: u64, win_h: u64) -> (Vec<Value>
     );
 
     sb.finish("Spotlight", cw, ch)
+}
+
+#[cfg(test)]
+mod tests {
+    use alloc::{collections::VecDeque, string::String, vec, vec::Vec};
+    use rustic_sdk::rbus::{CallRequest, CallResponse, RBusError, Value};
+
+    use crate::app::{LauncherBus, LauncherConfig, NODE_QUERY, execute, parse_guest_apps_tsv};
+
+    struct MockMacLauncherBus {
+        events: VecDeque<(&'static str, u64, &'static str)>,
+        apps_tsv: String,
+        launched: Vec<(String, String)>,
+        last_nodes: Vec<Value>,
+        last_cmds: Vec<Value>,
+    }
+
+    impl MockMacLauncherBus {
+        fn new(tsv: &str, events: impl Into<VecDeque<(&'static str, u64, &'static str)>>) -> Self {
+            Self {
+                events: events.into(),
+                apps_tsv: String::from(tsv),
+                launched: Vec::new(),
+                last_nodes: Vec::new(),
+                last_cmds: Vec::new(),
+            }
+        }
+    }
+
+    impl LauncherBus for MockMacLauncherBus {
+        fn call(&mut self, req: &CallRequest) -> Result<CallResponse, RBusError> {
+            let ok = |payload: Value| {
+                Ok(CallResponse {
+                    status: Ok(()),
+                    new_version: None,
+                    payload,
+                    audit_seq: 1,
+                })
+            };
+            match (req.service.as_str(), req.action.as_str()) {
+                ("ui", "shell_config") => Err(RBusError::NotFound),
+                ("ui", "open") => ok(Value::Map(vec![(
+                    String::from("window_id"),
+                    Value::U64(11),
+                )])),
+                ("ui", "set_scene") => {
+                    if let Some(Value::List(nodes)) = req.arg("nodes") {
+                        self.last_nodes = nodes.clone();
+                    }
+                    if let Some(Value::List(cmds)) = req.arg("cmds") {
+                        assert!(cmds.len() < 160, "launcher cmds bloated: {}", cmds.len());
+                        self.last_cmds = cmds.clone();
+                    }
+                    ok(Value::Map(Vec::new()))
+                }
+                ("ui", "poll_event") => {
+                    if let Some((action, node_id, arg)) = self.events.pop_front() {
+                        ok(Value::Map(vec![
+                            (String::from("has_event"), Value::Bool(true)),
+                            (String::from("action"), Value::Str(String::from(action))),
+                            (String::from("node_id"), Value::U64(node_id)),
+                            (String::from("arg"), Value::Str(String::from(arg))),
+                        ]))
+                    } else {
+                        ok(Value::Map(vec![(
+                            String::from("has_event"),
+                            Value::Bool(false),
+                        )]))
+                    }
+                }
+                ("apps", "list") => {
+                    let count = self
+                        .apps_tsv
+                        .lines()
+                        .filter(|l| !l.trim().is_empty())
+                        .count() as u64;
+                    ok(Value::Map(vec![
+                        (String::from("count"), Value::U64(count)),
+                        (String::from("apps"), Value::Str(self.apps_tsv.clone())),
+                        (String::from("procs"), Value::Str(String::new())),
+                    ]))
+                }
+                ("apps", "launch") => {
+                    let app_id = req.arg("app_id").and_then(Value::as_str).unwrap_or("");
+                    let domain = req.arg("domain").and_then(Value::as_str).unwrap_or("linux");
+                    self.launched
+                        .push((String::from(app_id), String::from(domain)));
+                    ok(Value::Map(vec![
+                        (String::from("ok"), Value::Bool(true)),
+                        (String::from("queued"), Value::Bool(true)),
+                        (String::from("request_id"), Value::U64(1)),
+                        (String::from("app_id"), Value::Str(String::from(app_id))),
+                        (String::from("domain"), Value::Str(String::from(domain))),
+                    ]))
+                }
+                _ => ok(Value::Map(Vec::new())),
+            }
+        }
+        fn sleep_briefly(&mut self) {}
+    }
+
+    #[test]
+    fn spotlight_discovers_macos_apps_by_name_and_keywords_and_launches() {
+        let tsv = "gimp\tGIMP\t/usr/bin/gimp\tlinux\tgimp\tGraphics\n\
+                   notepadpp\tNotepad++\tnotepad++.exe\twindows\tnotepadpp\tEditor\n\
+                   demotool\tDemo Tool\t/var/apps/mac/demotool/Applications/DemoTool.app\tmacos\tdemotool\tUtility\n\
+                   machcli\tMach CLI\t/var/apps/mac/machcli/bin/machcli\tmacos\tmachcli\t\n\
+                   demotool\tDuplicate Demo\t/dup\tmacos\tdup\tUtility\n\
+                   other\tOther OS\t/bin/other\tplan9\tother\tUtility\n";
+
+        let parsed = parse_guest_apps_tsv(tsv);
+        assert_eq!(parsed.len(), 4);
+        assert!(
+            parsed
+                .iter()
+                .any(|a| a.id == "demotool" && a.domain == "macos")
+        );
+        assert!(
+            parsed
+                .iter()
+                .any(|a| a.id == "machcli" && a.domain == "macos")
+        );
+
+        // Match by name -> renders [MAC] badge pill + Result:MAC:Demo Tool and launches domain="macos".
+        let mut by_name = MockMacLauncherBus::new(
+            tsv,
+            [
+                ("set_value", NODE_QUERY, "demotool"),
+                ("submit", NODE_QUERY, "demotool"),
+            ],
+        );
+        execute(&mut by_name, &LauncherConfig::default()).unwrap();
+        assert_eq!(
+            by_name.launched,
+            vec![(String::from("demotool"), String::from("macos"))]
+        );
+        assert!(by_name.last_cmds.iter().any(|c| {
+            c.get("text")
+                .and_then(Value::as_str)
+                .is_some_and(|t| t == "[MAC]")
+        }));
+        assert!(
+            by_name
+                .last_nodes
+                .iter()
+                .any(|n| { n.get("name").and_then(Value::as_str) == Some("Result:MAC:Demo Tool") })
+        );
+
+        // Empty categories formats detail as "macOS App (<id>)".
+        let mut by_empty_cat = MockMacLauncherBus::new(
+            tsv,
+            [
+                ("set_value", NODE_QUERY, "machcli"),
+                ("submit", NODE_QUERY, "machcli"),
+            ],
+        );
+        execute(&mut by_empty_cat, &LauncherConfig::default()).unwrap();
+        assert_eq!(
+            by_empty_cat.launched,
+            vec![(String::from("machcli"), String::from("macos"))]
+        );
+        assert!(by_empty_cat.last_nodes.iter().any(|n| {
+            n.get("text")
+                .and_then(Value::as_str)
+                .is_some_and(|t| t.contains("macOS App (machcli)"))
+        }));
+
+        // Match by domain keywords: "darling", "macos", "darwin", and "mac".
+        for kw in ["darling", "macos", "darwin", "mac"] {
+            let mut kw_bus = MockMacLauncherBus::new(
+                tsv,
+                [("set_value", NODE_QUERY, kw), ("submit", NODE_QUERY, kw)],
+            );
+            execute(&mut kw_bus, &LauncherConfig::default()).unwrap();
+            assert_eq!(
+                kw_bus.launched.len(),
+                1,
+                "keyword `{kw}` should match a macOS app"
+            );
+            assert_eq!(kw_bus.launched[0].1, "macos");
+        }
+    }
 }

@@ -8,7 +8,7 @@
 
 use alloc::{format, string::String, vec, vec::Vec};
 use rustic_sdk::{
-    rbus::Value,
+    rbus::{CallResponse, Value},
     ui_kit::{
         BadgeTone, ButtonStyle, FAMILY_SANS, SceneBuilder, ThemePalette, WEIGHT_BOLD,
         WEIGHT_REGULAR, center_text_y,
@@ -17,6 +17,7 @@ use rustic_sdk::{
 
 use super::actions::set_default_browser;
 use super::scene::{begin_settings_shell, choice_style, finish_settings_shell, fit_line};
+use super::scene_compat_mac as mac;
 use super::{SettingsBus, SettingsState, SettingsTab, rbus_req};
 
 pub const NODE_TAB_COMPAT: u64 = 150;
@@ -85,6 +86,7 @@ pub struct CompatState {
     pub prefix_page: usize,
     pub apps: Vec<CompatAppRow>,
     pub app_page: usize,
+    pub mac: mac::MacCompatState,
 }
 
 impl Default for CompatState {
@@ -115,6 +117,7 @@ impl Default for CompatState {
             prefix_page: 0,
             apps: Vec::new(),
             app_page: 0,
+            mac: mac::MacCompatState::default(),
         }
     }
 }
@@ -136,6 +139,7 @@ impl CompatState {
             .prefix_page
             .min(self.prefix_total_pages().saturating_sub(1));
         self.app_page = self.app_page.min(self.app_total_pages().saturating_sub(1));
+        self.mac.clamp_pages();
     }
 
     pub fn step_prefix_page(&mut self, forward: bool) {
@@ -211,13 +215,10 @@ pub fn parse_compat_apps_tsv(tsv: &str) -> Vec<CompatAppRow> {
         if id.is_empty() || name.is_empty() {
             continue;
         }
-        let domain = if cols
-            .get(3)
-            .is_some_and(|d| d.trim().eq_ignore_ascii_case("windows"))
-        {
-            "windows"
-        } else {
-            "linux"
+        let domain = match cols.get(3).map(|d| d.trim()) {
+            Some(d) if d.eq_ignore_ascii_case("windows") => "windows",
+            Some(d) if d.eq_ignore_ascii_case("macos") => "macos",
+            _ => "linux",
         };
         rows.push(CompatAppRow {
             id: String::from(id),
@@ -231,13 +232,13 @@ pub fn parse_compat_apps_tsv(tsv: &str) -> Vec<CompatAppRow> {
     rows
 }
 
-fn read_bool(p: &Value, key: &str, dst: &mut bool) {
+pub(super) fn read_bool(p: &Value, key: &str, dst: &mut bool) {
     if let Some(b) = p.get(key).and_then(Value::as_bool) {
         *dst = b;
     }
 }
 
-fn read_str(p: &Value, key: &str, dst: &mut String, allow_empty: bool) {
+pub(super) fn read_str(p: &Value, key: &str, dst: &mut String, allow_empty: bool) {
     if let Some(s) = p.get(key).and_then(Value::as_str)
         && (allow_empty || !s.is_empty())
     {
@@ -245,7 +246,7 @@ fn read_str(p: &Value, key: &str, dst: &mut String, allow_empty: bool) {
     }
 }
 
-fn read_u64(p: &Value, key: &str, dst: &mut u64, positive_only: bool) {
+pub(super) fn read_u64(p: &Value, key: &str, dst: &mut u64, positive_only: bool) {
     if let Some(n) = p.get(key).and_then(Value::as_u64)
         && (!positive_only || n > 0)
     {
@@ -289,6 +290,7 @@ pub(super) fn apply_apps_status_payload(state: &mut SettingsState, payload: &Val
     read_bool(payload, "linux_enabled", &mut c.linux_enabled);
     read_bool(payload, "windows_enabled", &mut c.windows_enabled);
     read_u64(payload, "ram_mib", &mut c.ram_mib, true);
+    mac::apply_mac_status_payload(&mut c.mac, payload);
 
     if payload.get("firefox_available").is_some() {
         state.firefox_available = c.firefox_available;
@@ -343,6 +345,7 @@ pub fn refresh_compat(bus: &mut impl SettingsBus, state: &mut SettingsState) {
             .unwrap_or(c.prefixes.len() as u64);
         c.clamp_pages();
     }
+    mac::refresh_mac_prefixes(bus, &mut state.compat.mac);
     if let Ok(resp) = bus.call(&rbus_req(
         "apps",
         "list",
@@ -364,7 +367,7 @@ pub fn refresh_compat(bus: &mut impl SettingsBus, state: &mut SettingsState) {
     }
 }
 
-fn resp_err_detail<'a>(resp: &'a rustic_sdk::rbus::CallResponse, fallback: &'a str) -> &'a str {
+pub(super) fn resp_err_detail<'a>(resp: &'a CallResponse, fallback: &'a str) -> &'a str {
     resp.payload
         .get("error")
         .and_then(Value::as_str)
@@ -465,10 +468,10 @@ fn launch_compat_app(bus: &mut impl SettingsBus, state: &mut SettingsState, visi
                 .get("request_id")
                 .and_then(Value::as_u64)
                 .unwrap_or(0);
-            let dom = if app.domain == "windows" {
-                "Win"
-            } else {
-                "Linux"
+            let dom = match app.domain.as_str() {
+                "windows" => "Win",
+                "macos" => "Mac",
+                _ => "Linux",
             };
             state.status_line = format!("Launched {} [{dom}] (req #{req_id})", app.name);
         }
@@ -508,7 +511,7 @@ pub(super) fn handle_compat_click(
         NODE_BTN_COMPAT_BROWSER_LITE => set_default_browser(bus, state, "browser-tab"),
         NODE_BTN_COMPAT_REFRESH => {
             refresh_compat(bus, state);
-            state.status_line = String::from("Refreshed Linux & Windows App-Domains");
+            state.status_line = String::from("Refreshed Linux, Windows & macOS App-Domains");
         }
         NODE_BTN_COMPAT_PFX_PREV | NODE_BTN_COMPAT_PFX_NEXT => {
             state
@@ -542,13 +545,14 @@ pub(super) fn handle_compat_click(
         {
             launch_compat_app(bus, state, (id - NODE_BTN_COMPAT_APP_LAUNCH_BASE) as usize);
         }
+        id if mac::handle_mac_click(id, bus, state) => {}
         _ => return false,
     }
     true
 }
 
 #[allow(clippy::too_many_arguments)]
-fn draw_pager(
+pub(super) fn draw_pager(
     sb: &mut SceneBuilder,
     pal: &ThemePalette,
     ids: (u64, u64),
@@ -767,7 +771,7 @@ fn draw_linux_card(
     }
 }
 
-fn draw_windows_card(
+pub(super) fn draw_windows_card(
     sb: &mut SceneBuilder,
     pal: &ThemePalette,
     c: &CompatState,
@@ -795,11 +799,7 @@ fn draw_windows_card(
     } else {
         format!("Windows App-Domain (Wine): {vm_st} | Prefixes: {pfx_total}")
     };
-    let hdr_w = if show_pager {
-        inner_w.saturating_sub(124)
-    } else {
-        inner_w
-    };
+    let hdr_w = mac::domain_header_width(inner_w, show_pager);
     let hdr_fg = if c.windows_running {
         pal.success
     } else {
@@ -814,6 +814,8 @@ fn draw_windows_card(
         hdr_fg,
         &fit_line(&hdr, hdr_w),
     );
+    let (dom, sw_y) = (c.mac.active_domain, card_y + 4);
+    mac::draw_domain_switcher(sb, pal, dom, inner_x, inner_w, sw_y, show_pager);
     if show_pager {
         draw_pager(
             sb,
@@ -978,7 +980,7 @@ fn draw_apps_card(
             app_page + 1
         )
     } else {
-        format!("Discovered Linux & Windows Apps ({app_total})")
+        format!("Discovered Apps ({app_total})")
     };
     let hdr_w = if show_pager {
         inner_w.saturating_sub(124)
@@ -1017,7 +1019,7 @@ fn draw_apps_card(
             FAMILY_SANS,
             pal.text_muted,
             &fit_line(
-                "No Linux or Windows apps discovered yet (click Refresh to query apps.list).",
+                "No Linux, Windows, or macOS apps discovered yet (click Refresh to query apps.list).",
                 inner_w,
             ),
         );
@@ -1039,10 +1041,10 @@ fn draw_apps_card(
             pal.bg_elevated
         };
         sb.rounded_rect(inner_x, row_y, info_w, 22, 6, bg);
-        let (dom_lbl, dom_tone) = if app.domain == "windows" {
-            ("[Win]", BadgeTone::Warning)
-        } else {
-            ("[Linux]", BadgeTone::Info)
+        let (dom_lbl, dom_tone) = match app.domain.as_str() {
+            "windows" => ("[Win]", BadgeTone::Warning),
+            "macos" => ("[MAC]", BadgeTone::Accent),
+            _ => ("[Linux]", BadgeTone::Info),
         };
         sb.badge(dom_lbl, dom_tone, inner_x + 4, row_y + 2, badge_w, 18, pal);
         let label = if app.categories.is_empty() {
@@ -1078,9 +1080,9 @@ pub(super) fn build_compat_scene(
     w: u64,
     h: u64,
 ) -> (Vec<Value>, Vec<Value>) {
-    let (mut sb, pal, lay) = begin_settings_shell(state, w, h, "Compatibility (Linux & Windows)");
+    let (mut sb, pal, lay) = begin_settings_shell(state, w, h, "Compat (Linux, Windows & macOS)");
     draw_linux_card(&mut sb, &pal, state, lay.main_x, lay.main_w, 32);
-    draw_windows_card(&mut sb, &pal, &state.compat, lay.main_x, lay.main_w, 148);
+    mac::draw_compat_domain_card(&mut sb, &pal, &state.compat, lay.main_x, lay.main_w, 148);
     draw_apps_card(&mut sb, &pal, &state.compat, lay.main_x, lay.main_w, 292);
     finish_settings_shell(sb, &pal, &lay, state)
 }

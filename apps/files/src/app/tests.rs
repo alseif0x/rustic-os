@@ -31,6 +31,7 @@ struct MockFilesBus {
     scenes: Vec<(Vec<Value>, Vec<Value>)>,
     closed_windows: Vec<u64>,
     opened_files: Vec<String>,
+    vfs_read_paths: Vec<String>,
     clipboard: String,
     poll_not_found_after_empty: bool,
     shell_config: Option<Value>,
@@ -66,6 +67,7 @@ impl MockFilesBus {
             scenes: Vec::new(),
             closed_windows: Vec::new(),
             opened_files: Vec::new(),
+            vfs_read_paths: Vec::new(),
             clipboard: String::new(),
             poll_not_found_after_empty: false,
             shell_config: None,
@@ -317,6 +319,7 @@ impl FilesBus for MockFilesBus {
             }
             ("vfs", "read") => {
                 let path = req.arg("path").and_then(Value::as_str).unwrap_or("");
+                self.vfs_read_paths.push(String::from(path));
                 if let Some(bytes) = self.fs.files.get(path).cloned() {
                     let size = bytes.len() as u64;
                     let content = match String::from_utf8(bytes) {
@@ -943,5 +946,292 @@ fn compat_files_render_badges_hints_and_dispatch_sys_open_file() {
         MockFilesBus::find_node_by_name(desktop_nodes, "compat_hint")
             .and_then(|n| n.get("text").and_then(Value::as_str)),
         Some("Launch in Linux App-Domain")
+    );
+}
+
+#[test]
+fn macos_compat_badges_icons_colors_and_hints_classify_app_dmg_and_pkg() {
+    use rustic_sdk::ui_kit::icon;
+
+    for valid_app in ["Demo.app", "DEMO.APP", "Demo.app/", "/work/My App.App/"] {
+        assert!(
+            paths::is_macos_app_bundle(valid_app),
+            "expected .app bundle: {valid_app}"
+        );
+        assert_eq!(
+            paths::compat_file_badge(valid_app),
+            Some(("[macOS]", "macOS App Bundle (Darling)"))
+        );
+        assert_eq!(
+            paths::compat_launch_hint(valid_app),
+            Some("Launch in isolated Darling prefix")
+        );
+    }
+
+    for valid_dmg in ["App.dmg", "/home/alice/Downloads/MyApp.DMG"] {
+        assert!(!paths::is_macos_app_bundle(valid_dmg));
+        assert_eq!(
+            paths::compat_file_badge(valid_dmg),
+            Some(("[DMG]", "macOS Disk Image (Darling)"))
+        );
+        assert_eq!(
+            paths::compat_launch_hint(valid_dmg),
+            Some("Mount & run in isolated Darling prefix")
+        );
+    }
+
+    for valid_pkg in ["Setup.pkg", "/home/alice/Downloads/Installer.Pkg"] {
+        assert!(!paths::is_macos_app_bundle(valid_pkg));
+        assert_eq!(
+            paths::compat_file_badge(valid_pkg),
+            Some(("[PKG]", "macOS Installer Package (Darling)"))
+        );
+        assert_eq!(
+            paths::compat_launch_hint(valid_pkg),
+            Some("Install in isolated Darling prefix")
+        );
+    }
+
+    for plain in [
+        "",
+        ".app",
+        ".app/",
+        ".dmg",
+        ".pkg",
+        "foo.app.txt",
+        "disk.dmg.bak",
+        "setup.pkg.old",
+        "app",
+        "dmg",
+        "pkg",
+    ] {
+        assert!(
+            !paths::is_macos_app_bundle(plain),
+            "unexpected .app match: {plain}"
+        );
+        assert_eq!(
+            paths::compat_file_badge(plain),
+            None,
+            "unexpected compat badge: {plain}"
+        );
+        assert_eq!(
+            paths::compat_launch_hint(plain),
+            None,
+            "unexpected compat hint: {plain}"
+        );
+    }
+
+    // `.app` bundle directories use package styling rather than plain folder styling.
+    let app_dir = DirRow {
+        name: String::from("Demo.app"),
+        is_dir: true,
+        size: 0,
+    };
+    assert_eq!(paths::file_badge_color(&app_dir), BADGE_PKG_COLOR);
+    assert_eq!(paths::file_icon_id(&app_dir), icon::PACKAGE);
+
+    let app_file = DirRow {
+        name: String::from("DemoFile.app"),
+        is_dir: false,
+        size: 16,
+    };
+    assert_eq!(paths::file_badge_color(&app_file), BADGE_PKG_COLOR);
+    assert_eq!(paths::file_icon_id(&app_file), icon::PACKAGE);
+
+    let dmg_file = DirRow {
+        name: String::from("Disk.dmg"),
+        is_dir: false,
+        size: 32,
+    };
+    assert_eq!(paths::file_badge_color(&dmg_file), BADGE_PKG_COLOR);
+    assert_eq!(paths::file_icon_id(&dmg_file), icon::PACKAGE);
+
+    let pkg_file = DirRow {
+        name: String::from("Setup.pkg"),
+        is_dir: false,
+        size: 64,
+    };
+    assert_eq!(paths::file_badge_color(&pkg_file), BADGE_PKG_COLOR);
+    assert_eq!(paths::file_icon_id(&pkg_file), icon::PACKAGE);
+
+    // Regular directories keep folder icon and color.
+    let regular_dir = DirRow {
+        name: String::from("subdir"),
+        is_dir: true,
+        size: 0,
+    };
+    assert_eq!(paths::file_badge_color(&regular_dir), BADGE_DIR_COLOR);
+    assert_eq!(paths::file_icon_id(&regular_dir), icon::FOLDER);
+}
+
+#[test]
+fn macos_app_dir_dmg_and_pkg_preview_without_dir_read_launch_and_render_badges() {
+    let mut bus = MockFilesBus::new();
+    bus.fs.dirs.insert(String::from("/work/Demo.app"));
+    bus.fs.dirs.insert(String::from("/work/subdir"));
+    bus.fs.files.insert(
+        String::from("/work/Single.app"),
+        vec![0xCF, 0xFA, 0xED, 0xFE],
+    );
+    bus.fs.files.insert(
+        String::from("/work/AppDisk.dmg"),
+        vec![b'k', b'o', b'l', b'y', 0, 1],
+    );
+    bus.fs.files.insert(
+        String::from("/work/Setup.pkg"),
+        vec![b'x', b'a', b'r', b'!', 0, 1, 2, 3],
+    );
+
+    // Enter `/work`. Sorted entries:
+    // 0: Demo.app (dir), 1: subdir (dir), 2: AppDisk.dmg, 3: Setup.pkg, 4: Single.app, 5: welcome.txt.
+    bus.push_click(NODE_ENTRY_BASE + 1);
+    // Single-click regular directory `subdir` -> navigates into `/work/subdir`, then `[Up]` back.
+    bus.push_click(NODE_ENTRY_BASE + 1);
+    bus.push_click(NODE_UP);
+    // Single-click `Demo.app` (dir) -> previews metadata (no `vfs.read`!), second click launches it!
+    bus.push_click(NODE_ENTRY_BASE);
+    bus.push_click(NODE_ENTRY_BASE);
+    // Right-click `Demo.app` (dir) -> Open also launches via `sys.open_file` instead of navigating.
+    bus.steps.push_back(MockStep::Event {
+        node_id: NODE_ENTRY_BASE,
+        action: "context_menu",
+        arg: String::from("40,70"),
+    });
+    bus.push_click(NODE_CTX_OPEN);
+    // Single-click `AppDisk.dmg` (index 2) -> preview, then `[Open]` button.
+    bus.push_click(NODE_ENTRY_BASE + 2);
+    bus.push_click(NODE_OPEN_FILE);
+    // Single-click `Setup.pkg` (index 3) -> preview, then double-click to launch.
+    bus.push_click(NODE_ENTRY_BASE + 3);
+    bus.push_click(NODE_ENTRY_BASE + 3);
+    // Single-click `Single.app` (file, index 4) -> preview, then `[Open]` button.
+    bus.push_click(NODE_ENTRY_BASE + 4);
+    bus.push_click(NODE_OPEN_FILE);
+    bus.push_close();
+
+    let report = execute(&FilesConfig::default(), &mut bus).unwrap();
+    assert_eq!(report.cwd, "/work");
+    assert_eq!(
+        bus.opened_files,
+        vec![
+            String::from("/work/Demo.app"),
+            String::from("/work/Demo.app"),
+            String::from("/work/AppDisk.dmg"),
+            String::from("/work/Setup.pkg"),
+            String::from("/work/Single.app"),
+        ]
+    );
+    // Previewing `.app` bundle dirs (and `.dmg`/`.pkg`) must NEVER issue `vfs.read` on them.
+    assert!(
+        bus.vfs_read_paths.is_empty(),
+        "expected no vfs.read calls on macOS bundles/images, saw {:?}",
+        bus.vfs_read_paths
+    );
+
+    // Scene 1: `/work` listing renders `[macOS]` on Demo.app dir, `[DIR]` on subdir, `[DMG]`, `[PKG]`.
+    let (list_nodes, list_cmds) = &bus.scenes[1];
+    assert_eq!(
+        MockFilesBus::find_node_by_name(list_nodes, "Demo.app")
+            .and_then(|n| n.get("text").and_then(Value::as_str)),
+        Some("[macOS] Demo.app")
+    );
+    assert_eq!(
+        MockFilesBus::find_node_by_name(list_nodes, "subdir")
+            .and_then(|n| n.get("text").and_then(Value::as_str)),
+        Some("[DIR] subdir")
+    );
+    assert_eq!(
+        MockFilesBus::find_node_by_name(list_nodes, "AppDisk.dmg")
+            .and_then(|n| n.get("text").and_then(Value::as_str)),
+        Some("[DMG] AppDisk.dmg (6 B)")
+    );
+    assert_eq!(
+        MockFilesBus::find_node_by_name(list_nodes, "Setup.pkg")
+            .and_then(|n| n.get("text").and_then(Value::as_str)),
+        Some("[PKG] Setup.pkg (8 B)")
+    );
+    assert_eq!(
+        MockFilesBus::find_node_by_name(list_nodes, "Single.app")
+            .and_then(|n| n.get("text").and_then(Value::as_str)),
+        Some("[macOS] Single.app (4 B)")
+    );
+    for badge in ["[macOS]", "[DMG]", "[PKG]"] {
+        assert!(
+            list_cmds
+                .iter()
+                .any(|c| c.get("text").and_then(Value::as_str) == Some(badge)),
+            "expected badge draw command `{badge}`"
+        );
+    }
+
+    // Scene 2: clicking `subdir` entered `/work/subdir`.
+    assert_eq!(
+        MockFilesBus::find_node_by_name(&bus.scenes[2].0, "path")
+            .and_then(|n| n.get("text").and_then(Value::as_str)),
+        Some("Path: /work/subdir")
+    );
+
+    // Scene 4: single-clicking `Demo.app` dir stayed in `/work` and previewed bundle metadata.
+    let app_dir_nodes = &bus.scenes[4].0;
+    assert_eq!(
+        MockFilesBus::find_node_by_name(app_dir_nodes, "path")
+            .and_then(|n| n.get("text").and_then(Value::as_str)),
+        Some("Path: /work")
+    );
+    assert_eq!(
+        MockFilesBus::find_node_by_name(app_dir_nodes, "preview_title")
+            .and_then(|n| n.get("text").and_then(Value::as_str)),
+        Some("Preview: [macOS] /work/Demo.app")
+    );
+    assert_eq!(
+        MockFilesBus::find_node_by_name(app_dir_nodes, "compat_badge")
+            .and_then(|n| n.get("text").and_then(Value::as_str)),
+        Some("[macOS] macOS App Bundle (Darling)")
+    );
+    assert_eq!(
+        MockFilesBus::find_node_by_name(app_dir_nodes, "compat_hint")
+            .and_then(|n| n.get("text").and_then(Value::as_str)),
+        Some("Launch in isolated Darling prefix")
+    );
+    assert_eq!(
+        MockFilesBus::find_node_by_name(app_dir_nodes, "preview_0")
+            .and_then(|n| n.get("text").and_then(Value::as_str)),
+        Some("[macOS App Bundle (Darling): bundle directory]")
+    );
+
+    // Scene 8: `AppDisk.dmg` preview shows `[DMG]` badge and mount hint.
+    let dmg_nodes = &bus.scenes[8].0;
+    assert_eq!(
+        MockFilesBus::find_node_by_name(dmg_nodes, "preview_title")
+            .and_then(|n| n.get("text").and_then(Value::as_str)),
+        Some("Preview: [DMG] /work/AppDisk.dmg")
+    );
+    assert_eq!(
+        MockFilesBus::find_node_by_name(dmg_nodes, "compat_badge")
+            .and_then(|n| n.get("text").and_then(Value::as_str)),
+        Some("[DMG] macOS Disk Image (Darling)")
+    );
+    assert_eq!(
+        MockFilesBus::find_node_by_name(dmg_nodes, "compat_hint")
+            .and_then(|n| n.get("text").and_then(Value::as_str)),
+        Some("Mount & run in isolated Darling prefix")
+    );
+
+    // Scene 10: `Setup.pkg` preview shows `[PKG]` badge and install hint.
+    let pkg_nodes = &bus.scenes[10].0;
+    assert_eq!(
+        MockFilesBus::find_node_by_name(pkg_nodes, "preview_title")
+            .and_then(|n| n.get("text").and_then(Value::as_str)),
+        Some("Preview: [PKG] /work/Setup.pkg")
+    );
+    assert_eq!(
+        MockFilesBus::find_node_by_name(pkg_nodes, "compat_badge")
+            .and_then(|n| n.get("text").and_then(Value::as_str)),
+        Some("[PKG] macOS Installer Package (Darling)")
+    );
+    assert_eq!(
+        MockFilesBus::find_node_by_name(pkg_nodes, "compat_hint")
+            .and_then(|n| n.get("text").and_then(Value::as_str)),
+        Some("Install in isolated Darling prefix")
     );
 }

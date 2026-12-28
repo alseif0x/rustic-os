@@ -55,7 +55,11 @@ pub(super) fn is_tar_gz_path(path: &str) -> bool {
 
 pub(super) fn file_badge_color(entry: &DirRow) -> u32 {
     if entry.is_dir {
-        return BADGE_DIR_COLOR;
+        return if is_macos_app_bundle(&entry.name) {
+            BADGE_PKG_COLOR
+        } else {
+            BADGE_DIR_COLOR
+        };
     }
     let ext = entry.name.rsplit('.').next().unwrap_or("");
     if ext.eq_ignore_ascii_case("png")
@@ -89,7 +93,11 @@ pub(super) fn file_badge_color(entry: &DirRow) -> u32 {
 
 pub(super) fn file_icon_id(entry: &DirRow) -> u16 {
     if entry.is_dir {
-        return icon::FOLDER;
+        return if is_macos_app_bundle(&entry.name) {
+            icon::PACKAGE
+        } else {
+            icon::FOLDER
+        };
     }
     let ext = entry.name.rsplit('.').next().unwrap_or("");
     if is_tar_gz_path(&entry.name)
@@ -150,7 +158,14 @@ fn has_nonempty_stem_ext(name: &str, ext: &str) -> bool {
             .is_some_and(|tail| tail.eq_ignore_ascii_case(ext))
 }
 
-/// Returns `(compact_badge, human_label)` for Windows/Linux App-Domain compatibility files.
+/// Returns `true` when `name` refers to a macOS `.app` application bundle
+/// (case-insensitive, non-empty stem, optional trailing `/`).
+pub(super) fn is_macos_app_bundle(name: &str) -> bool {
+    let trimmed = name.trim().trim_end_matches('/');
+    has_nonempty_stem_ext(trimmed, ".app")
+}
+
+/// Returns `(compact_badge, human_label)` for Windows/Linux/macOS App-Domain compatibility files.
 pub(super) fn compat_file_badge(name: &str) -> Option<(&'static str, &'static str)> {
     if has_nonempty_stem_ext(name, ".exe") {
         Some(("[Win]", "Windows App (Wine/Proton)"))
@@ -158,17 +173,29 @@ pub(super) fn compat_file_badge(name: &str) -> Option<(&'static str, &'static st
         Some(("[MSI]", "Windows Installer (Wine)"))
     } else if has_nonempty_stem_ext(name, ".desktop") {
         Some(("[Linux]", "Linux Desktop App"))
+    } else if is_macos_app_bundle(name) {
+        Some(("[macOS]", "macOS App Bundle (Darling)"))
+    } else if has_nonempty_stem_ext(name, ".dmg") {
+        Some(("[DMG]", "macOS Disk Image (Darling)"))
+    } else if has_nonempty_stem_ext(name, ".pkg") {
+        Some(("[PKG]", "macOS Installer Package (Darling)"))
     } else {
         None
     }
 }
 
-/// Returns the launch hint displayed in the preview pane for Windows/Linux compatibility files.
+/// Returns the launch hint displayed in the preview pane for Windows/Linux/macOS compatibility files.
 pub(super) fn compat_launch_hint(name: &str) -> Option<&'static str> {
     if has_nonempty_stem_ext(name, ".exe") || has_nonempty_stem_ext(name, ".msi") {
         Some("Launch in isolated Wine/Proton prefix")
     } else if has_nonempty_stem_ext(name, ".desktop") {
         Some("Launch in Linux App-Domain")
+    } else if is_macos_app_bundle(name) {
+        Some("Launch in isolated Darling prefix")
+    } else if has_nonempty_stem_ext(name, ".dmg") {
+        Some("Mount & run in isolated Darling prefix")
+    } else if has_nonempty_stem_ext(name, ".pkg") {
+        Some("Install in isolated Darling prefix")
     } else {
         None
     }

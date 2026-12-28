@@ -173,10 +173,10 @@ pub(crate) fn format_app_vm_args(
     vfs_ep: u64,
 ) -> String {
     let home = normalize_app_vm_home(user_home);
-    let dom = if domain.trim() == "windows" {
-        "windows"
-    } else {
-        "linux"
+    let dom = match domain.trim() {
+        "windows" => "windows",
+        "macos" => "macos",
+        _ => "linux",
     };
     let clamped_ram = ram_mib.clamp(MIN_APP_VM_RAM_MIB, MAX_APP_VM_RAM_MIB);
     format!("home={home} domain={dom} ram_mib={clamped_ram} vfs_ep={vfs_ep}")
@@ -210,7 +210,7 @@ pub(crate) fn win_app_vm_srv_grants(
     app_vm_srv_grants_for_bundle(user_home, WIN_APP_DOMAIN_BUNDLE_SCOPE)
 }
 
-fn app_vm_srv_grants_for_bundle(
+pub(super) fn app_vm_srv_grants_for_bundle(
     user_home: &str,
     bundle_scope: &str,
 ) -> Vec<(ResourceScope, ActionMask, ConfirmationPolicy)> {
@@ -373,9 +373,11 @@ pub(crate) struct AppsStatusSnapshot {
     pub(crate) default_browser: String,
     pub(crate) linux_running: bool,
     pub(crate) windows_running: bool,
+    pub(crate) macos_running: bool,
     pub(crate) firefox_available: bool,
     pub(crate) bundle_present: bool,
     pub(crate) linux_enabled: bool,
+    pub(crate) macos_enabled: bool,
     pub(crate) ram_mib: u64,
     pub(crate) pending_count: u64,
 }
@@ -386,9 +388,11 @@ impl Default for AppsStatusSnapshot {
             default_browser: String::from("auto"),
             linux_running: false,
             windows_running: false,
+            macos_running: false,
             firefox_available: false,
             bundle_present: false,
             linux_enabled: true,
+            macos_enabled: false,
             ram_mib: DEFAULT_APP_VM_RAM_MIB,
             pending_count: 0,
         }
@@ -397,31 +401,12 @@ impl Default for AppsStatusSnapshot {
 
 impl AppsStatusSnapshot {
     pub(crate) fn from_payload(payload: &Value) -> Self {
+        let flag = |key, default| payload.get(key).and_then(Value::as_bool).unwrap_or(default);
         let default_browser = payload
             .get("default_browser")
             .and_then(Value::as_str)
             .map(String::from)
             .unwrap_or_else(|| String::from("auto"));
-        let linux_running = payload
-            .get("linux_running")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-        let windows_running = payload
-            .get("windows_running")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-        let firefox_available = payload
-            .get("firefox_available")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-        let bundle_present = payload
-            .get("bundle_present")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-        let linux_enabled = payload
-            .get("linux_enabled")
-            .and_then(Value::as_bool)
-            .unwrap_or(true);
         let ram_mib = payload
             .get("ram_mib")
             .and_then(Value::as_u64)
@@ -433,11 +418,13 @@ impl AppsStatusSnapshot {
             .unwrap_or(0);
         Self {
             default_browser,
-            linux_running,
-            windows_running,
-            firefox_available,
-            bundle_present,
-            linux_enabled,
+            linux_running: flag("linux_running", false),
+            windows_running: flag("windows_running", false),
+            macos_running: flag("macos_running", false),
+            firefox_available: flag("firefox_available", false),
+            bundle_present: flag("bundle_present", false),
+            linux_enabled: flag("linux_enabled", true),
+            macos_enabled: flag("macos_enabled", false),
             ram_mib,
             pending_count,
         }
@@ -527,7 +514,11 @@ mod guest {
     /// when the Linux App-Domain bundle exists on disk but `app-vm-srv` is not running yet.
     const APP_DOMAIN_PENDING_POLL_TICKS: u64 = 100;
 
-    fn is_named_job_live(jobs: &mut Vec<TrackedJob>, rbus: &mut RBusStack, job_name: &str) -> bool {
+    pub(in super::super) fn is_named_job_live(
+        jobs: &mut Vec<TrackedJob>,
+        rbus: &mut RBusStack,
+        job_name: &str,
+    ) -> bool {
         let mut idx = 0usize;
         while idx < jobs.len() {
             if jobs[idx].name == job_name {
@@ -559,7 +550,7 @@ mod guest {
             && vfs.client.stat(WIN_APP_BUNDLE_BZIMAGE).is_ok()
     }
 
-    fn query_apps_status(rbus: &mut RBusStack) -> AppsStatusSnapshot {
+    pub(in super::super) fn query_apps_status(rbus: &mut RBusStack) -> AppsStatusSnapshot {
         let req = build_apps_status_request();
         match rbus.client.call(&req) {
             Ok(resp) if resp.status.is_ok() => AppsStatusSnapshot::from_payload(&resp.payload),
@@ -568,7 +559,7 @@ mod guest {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn spawn_app_domain_vm(
+    pub(in super::super) fn spawn_app_domain_vm(
         me: u64,
         vfs: &mut VfsStack,
         rbus: &mut RBusStack,
@@ -646,10 +637,10 @@ mod guest {
         };
 
         let subject = SubjectId::new(DEFAULT_BOOT_GEN, child_pid);
-        let grants = if domain == "windows" {
-            win_app_vm_srv_grants(&user_home)
-        } else {
-            app_vm_srv_grants(&user_home)
+        let grants = match domain {
+            "windows" => win_app_vm_srv_grants(&user_home),
+            "macos" => super::super::mac_app_domain::mac_app_vm_srv_grants(&user_home),
+            _ => app_vm_srv_grants(&user_home),
         };
         for (scope, actions, confirmation) in grants {
             let payload = GrantIssuePayload {
@@ -975,7 +966,15 @@ mod guest {
         pending_rbus: &[PendingRBusChild],
         desktop_session: &mut DesktopSessionState,
     ) {
-        if desktop_session.login_gate_active || is_app_vm_job_live(jobs, rbus) {
+        use super::super::mac_app_domain::{
+            MAC_APP_VM_JOB_NAME, ensure_macos_app_domain_running, has_macos_app_bundle,
+        };
+        if desktop_session.login_gate_active {
+            return;
+        }
+        let linux_live = is_app_vm_job_live(jobs, rbus);
+        let mac_live = is_named_job_live(jobs, rbus, MAC_APP_VM_JOB_NAME);
+        if linux_live && mac_live {
             return;
         }
         let now = runtime::clock();
@@ -986,20 +985,27 @@ mod guest {
             return;
         }
         desktop_session.last_app_domain_poll_tick = now;
-        if !has_linux_app_bundle(vfs) {
+        let has_linux = !linux_live && has_linux_app_bundle(vfs);
+        let has_mac = !mac_live && has_macos_app_bundle(vfs);
+        if !has_linux && !has_mac {
             return;
         }
         let status = query_apps_status(rbus);
-        if status.pending_count > 0 && status.linux_enabled {
-            let _ = ensure_linux_app_domain_running(me, vfs, rbus, jobs, pending_rbus);
+        if status.pending_count > 0 {
+            if has_linux && status.linux_enabled {
+                let _ = ensure_linux_app_domain_running(me, vfs, rbus, jobs, pending_rbus);
+            }
+            if has_mac && (status.macos_enabled || !has_linux) {
+                let _ = ensure_macos_app_domain_running(me, vfs, rbus, jobs, pending_rbus);
+            }
         }
     }
 }
 
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
 pub(super) use guest::{
-    autostart_linux, launch_default_browser_app, launch_linux_desktop_file,
-    launch_windows_executable, poll_pending,
+    autostart_linux, is_named_job_live, launch_default_browser_app, launch_linux_desktop_file,
+    launch_windows_executable, poll_pending, query_apps_status, spawn_app_domain_vm,
 };
 
 #[cfg(test)]
