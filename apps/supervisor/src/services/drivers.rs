@@ -1323,6 +1323,7 @@ fn intel_vmd_present() -> bool {
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn publish_live_hardware_inventory(
     me: u64,
     root_driver_id: u64,
@@ -1331,6 +1332,7 @@ pub(super) fn publish_live_hardware_inventory(
     audio_drv_id: Option<u64>,
     input_drv_ids: &[u64],
     touchpad_exit: Option<u64>,
+    driver_vm: Option<&driver_vm::DriverVmHandle>,
 ) {
     let mut disks_csv = String::new();
     let mut disk_gpt_csv = String::new();
@@ -1345,23 +1347,23 @@ pub(super) fn publish_live_hardware_inventory(
             let _ = ep.close();
             reap_with_grace(blk_pid, SHUTDOWN_GRACE_TICKS);
             let drv = driver_short_name(driver_id);
-            let mib = (sectors * 512) / (1024 * 1024);
-            if !disks_csv.is_empty() {
-                disks_csv.push(',');
-            }
-            disks_csv.push_str(&format!("{drv}:{sectors}:{mib}"));
-            if !disk_gpt_csv.is_empty() {
-                disk_gpt_csv.push(',');
-            }
-            disk_gpt_csv.push_str(&format!(
-                "{drv}:{}:{}:{}:{}:{}",
-                u8::from(gpt.has_gpt),
-                u8::from(gpt.has_esp),
-                gpt.part_count,
-                gpt.free_mib,
-                gpt.os_label
-            ));
+            driver_vm::append_probed_disk_csv(
+                &mut disks_csv,
+                &mut disk_gpt_csv,
+                drv,
+                sectors,
+                &gpt,
+            );
         }
+    }
+    if let Some((sectors, gpt)) = driver_vm::probe_driver_vm_disk(driver_vm) {
+        driver_vm::append_probed_disk_csv(
+            &mut disks_csv,
+            &mut disk_gpt_csv,
+            "driver-vm",
+            sectors,
+            &gpt,
+        );
     }
     let mut input_csv = String::new();
     for (idx, &id) in input_drv_ids.iter().enumerate() {

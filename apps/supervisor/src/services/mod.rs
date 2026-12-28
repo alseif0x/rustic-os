@@ -205,6 +205,7 @@ pub(super) struct RuntimeControl<'a> {
     pub(super) shell_channel_token: u64,
     pub(super) vfs: &'a mut Option<VfsStack>,
     pub(super) rbus: &'a mut Option<RBusStack>,
+    pub(super) driver_vm: &'a mut Option<driver_vm::DriverVmHandle>,
     pub(super) net_pids: Option<(u64, u64, u64)>,
     pub(super) input_drv_pids: [Option<u64>; 3],
     pub(super) gpu_drv_pid: Option<u64>,
@@ -707,6 +708,7 @@ impl KernelControl for RuntimeControl<'_> {
             vfs,
             None,
             requested_driver,
+            self.driver_vm.as_mut(),
             true,
             &mut self.shell_dead,
         )?;
@@ -821,6 +823,7 @@ pub fn run() -> u64 {
             audio_drv_id,
             &input_drv_ids,
             touchpad_exit,
+            driver_vm.as_ref(),
         );
     }
 
@@ -985,6 +988,7 @@ pub fn run() -> u64 {
         &mut vfs,
         &mut rbus,
         &mut net,
+        &mut driver_vm,
         &mut input_drv_pids,
         gpu_drv_pid,
         &mut usb_storage,
@@ -1094,6 +1098,7 @@ fn serve(
     vfs: &mut Option<VfsStack>,
     rbus: &mut Option<RBusStack>,
     net: &mut Option<NetStack>,
+    driver_vm: &mut Option<driver_vm::DriverVmHandle>,
     input_drv_pids: &mut Vec<u64>,
     gpu_drv_pid: Option<u64>,
     usb_storage: &mut Option<UsbStorageHandle>,
@@ -1141,6 +1146,7 @@ fn serve(
                             shell_channel_token: channel.token(),
                             vfs,
                             rbus,
+                            driver_vm,
                             net_pids,
                             input_drv_pids: input_pids_array(input_drv_pids),
                             gpu_drv_pid,
@@ -1223,6 +1229,7 @@ fn serve(
                         rbus_stack,
                         net,
                         usb_storage,
+                        driver_vm.as_mut(),
                         audio_drv_pid,
                         audio_drv_id,
                         services,

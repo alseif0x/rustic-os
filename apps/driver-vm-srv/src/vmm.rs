@@ -31,8 +31,71 @@ pub const EXTERNAL_BZIMAGE_MAX_EXT_INTR: u32 = 8_192;
 pub const WIFI_PASSTHROUGH_BAR0_GPA: u32 = 0xFE00_0000;
 /// Fallback BAR0 size (`16 KiB`) if firmware reports zero size for a passthrough Wi-Fi NIC.
 pub const DEFAULT_WIFI_BAR0_SIZE: u32 = 16 * 1024;
+/// Virtual PCI slot for passthrough Network (Wi-Fi / exotic Ethernet, `00:02.0`).
+pub const NET_PASSTHROUGH_SLOT: u8 = 2;
+/// Virtual PCI slot for passthrough Storage (Intel VMD / RAID / SAS, `00:03.0`).
+pub const STORAGE_PASSTHROUGH_SLOT: u8 = 3;
 /// Virtual PCI INTx IRQ line advertised on slot `00:02.0` for passthrough Wi-Fi.
 pub const WIFI_PASSTHROUGH_IRQ_LINE: u8 = 11;
+/// Virtual PCI INTx IRQ line advertised on slot `00:03.0` for passthrough VMD/RAID storage.
+pub const STORAGE_PASSTHROUGH_IRQ_LINE: u8 = 10;
+/// Maximum single passthrough PCI BAR window mapped into guest EPT (`64 MiB`, covers VMD CFGBAR).
+pub const MAX_PASSTHROUGH_BAR_BYTES: u64 = 64 * 1024 * 1024;
+
+const PLATFORM_MMIO_RESERVED_START: u64 = 0xFEC0_0000;
+const BAR64_HIGH_WINDOW_START: u64 = 0x0000_0001_0000_0000;
+const BAR32_FALLBACK_START: u64 = 0xE000_0000;
+
+/// Multi-slot guest physical BAR allocator ensuring disjoint, power-of-two aligned MMIO
+/// windows across slot `00:02.0` (Net) and slot `00:03.0` (Intel VMD / RAID) without
+/// colliding with RAM, ECAM, VirtIO-MMIO, IOAPIC (`0xFEC0_0000`), or LAPIC (`0xFEE0_0000`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BarGpaAllocator {
+    next_bar_gpa: u64,
+    next_bar32_fallback: u64,
+}
+
+impl Default for BarGpaAllocator {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl BarGpaAllocator {
+    pub const fn new() -> Self {
+        Self {
+            next_bar_gpa: WIFI_PASSTHROUGH_BAR0_GPA as u64,
+            next_bar32_fallback: BAR32_FALLBACK_START,
+        }
+    }
+
+    pub fn alloc(&mut self, raw_size: u64, is_64bit: bool) -> Option<u64> {
+        if raw_size > MAX_PASSTHROUGH_BAR_BYTES {
+            return None;
+        }
+        let align = raw_size.max(4096).next_power_of_two();
+        let cand = self.next_bar_gpa.next_multiple_of(align);
+        let end = cand.checked_add(align)?;
+        if end <= PLATFORM_MMIO_RESERVED_START || (is_64bit && cand >= BAR64_HIGH_WINDOW_START) {
+            self.next_bar_gpa = end;
+            return Some(cand);
+        }
+        if is_64bit {
+            let hi_base = self.next_bar_gpa.max(BAR64_HIGH_WINDOW_START);
+            let hi_cand = hi_base.next_multiple_of(align);
+            let hi_end = hi_cand.checked_add(align)?;
+            self.next_bar_gpa = hi_end;
+            return Some(hi_cand);
+        }
+        let lo_cand = self.next_bar32_fallback.next_multiple_of(align);
+        let lo_end = lo_cand.checked_add(align)?;
+        if lo_end <= u64::from(WIFI_PASSTHROUGH_BAR0_GPA) {
+            self.next_bar32_fallback = lo_end;
+            return Some(lo_cand);
+        }
+        None
+    }
+}
 
 /// Returns descending guest-RAM allocation candidates (page-aligned bytes).
 ///
@@ -335,9 +398,10 @@ pub(crate) mod guest_hw {
         linux_boot::{DEFAULT_CMDLINE, build_bzimage_virtio_microguest, load_linux_bzimage_chunks},
         pci_bus::{VirtualPciBar, VirtualPciBus, VirtualPciDevice},
         protocol::{
-            PCI_CLASS_NETWORK, PCI_SUBCLASS_ETHERNET, PCI_SUBCLASS_OTHER_NET,
-            build_embedded_driver_guest_code, identify_exotic_ethernet_pci, identify_wifi_pci,
-            is_native_ethernet_pci,
+            PCI_CLASS_NETWORK, PCI_CLASS_STORAGE, PCI_SUBCLASS_ETHERNET, PCI_SUBCLASS_OTHER_NET,
+            PCI_SUBCLASS_RAID, PCI_SUBCLASS_SAS, build_embedded_driver_guest_code,
+            identify_exotic_ethernet_pci, identify_storage_pci, identify_wifi_pci,
+            is_native_ethernet_pci, is_vmd_or_raid_storage_pci,
         },
     };
     use alloc::format;
@@ -348,8 +412,7 @@ pub(crate) mod guest_hw {
         vmo::{MAX_PAGES, Vmo, VmoMapping},
     };
 
-    const MAX_PASSTHROUGH_BAR_BYTES: u64 = 64 * 1024 * 1024;
-    const EXOTIC_ETH_SCAN_LIMIT: u64 = 8;
+    const PCI_CLASS_SCAN_LIMIT: u64 = 8;
 
     pub(crate) struct HardwareVcpu<'a>(pub(crate) &'a Vm);
 
@@ -420,7 +483,23 @@ pub(crate) mod guest_hw {
         pub(crate) net_pci_info: Option<PciDeviceInfo>,
         pub(crate) net_subclass: u8,
         pub(crate) net_linux_drv: &'static str,
+        pub(crate) storage_pci: Option<PciDevice>,
+        pub(crate) storage_pci_info: Option<PciDeviceInfo>,
+        pub(crate) storage_subclass: u8,
+        pub(crate) storage_linux_drv: &'static str,
         pub(crate) report: DriverDomainReport,
+    }
+
+    impl ProbedHardware {
+        pub(crate) const fn primary_linux_drv(&self) -> &'static str {
+            if self.net_pci.is_some() {
+                self.net_linux_drv
+            } else if self.storage_pci.is_some() {
+                self.storage_linux_drv
+            } else {
+                self.net_linux_drv
+            }
+        }
     }
 
     pub(crate) fn probe_hardware(driver_domain_pkg: bool) -> ProbedHardware {
@@ -433,6 +512,9 @@ pub(crate) mod guest_hw {
             bt_backend: String::from("hci-standby"),
             bt_controller_addr: String::from("00:00:00:00:00:00"),
             net_kind: String::from("none"),
+            storage_pci: String::from("none"),
+            storage_sectors: 0,
+            storage_model: String::from("none"),
             ..DriverDomainReport::default()
         };
 
@@ -469,7 +551,7 @@ pub(crate) mod guest_hw {
         if net_pci.is_none() {
             let eth_class_subclass =
                 (u16::from(PCI_CLASS_NETWORK) << 8) | u16::from(PCI_SUBCLASS_ETHERNET);
-            for idx in 0..EXOTIC_ETH_SCAN_LIMIT {
+            for idx in 0..PCI_CLASS_SCAN_LIMIT {
                 let dev = match PciDevice::find(hw_abi::PCI_MATCH_CLASS, eth_class_subclass, idx) {
                     Ok(d) => d,
                     Err(HwError::NotFound | HwError::Denied) => break,
@@ -501,19 +583,63 @@ pub(crate) mod guest_hw {
             report.net_kind = String::from("virtual");
         }
 
+        // 3. Independently probe Intel VMD (`0x01/0x04`) and exotic RAID/SAS (`0x01/0x07`)
+        //    storage controllers for slot `00:03.0` passthrough (`M98`).
+        let mut storage_pci: Option<PciDevice> = None;
+        let mut storage_pci_info: Option<PciDeviceInfo> = None;
+        let mut storage_subclass = PCI_SUBCLASS_RAID;
+        let mut storage_linux_drv = "vmd";
+        'storage_scan: for subclass in [PCI_SUBCLASS_RAID, PCI_SUBCLASS_SAS] {
+            let class_subclass = (u16::from(PCI_CLASS_STORAGE) << 8) | u16::from(subclass);
+            for idx in 0..PCI_CLASS_SCAN_LIMIT {
+                let dev = match PciDevice::find(hw_abi::PCI_MATCH_CLASS, class_subclass, idx) {
+                    Ok(d) => d,
+                    Err(HwError::NotFound | HwError::Denied) => break,
+                    Err(_) => continue,
+                };
+                let Ok(info) = dev.info() else {
+                    let _ = dev.release();
+                    continue;
+                };
+                if !is_vmd_or_raid_storage_pci(
+                    info.vendor_id,
+                    info.device_id,
+                    PCI_CLASS_STORAGE,
+                    subclass,
+                ) {
+                    let _ = dev.release();
+                    continue;
+                }
+                let (label, drv) = identify_storage_pci(info.vendor_id, info.device_id);
+                report.storage_pci = format!(
+                    "{label} ({:04x}:{:04x} @{:02x}:{:02x}.{})",
+                    info.vendor_id, info.device_id, info.bus, info.device, info.function
+                );
+                storage_subclass = subclass;
+                storage_linux_drv = drv;
+                storage_pci_info = Some(info);
+                storage_pci = Some(dev);
+                break 'storage_scan;
+            }
+        }
+
         ProbedHardware {
             caps,
             net_pci,
             net_pci_info,
             net_subclass,
             net_linux_drv,
+            storage_pci,
+            storage_pci_info,
+            storage_subclass,
+            storage_linux_drv,
             report,
         }
     }
 
     /// Re-claims an exact PCIe function by `(vendor_id, device_id, BDF)` after `release()`.
     pub(crate) fn reclaim_pci_by_bdf(target: PciDeviceInfo) -> Option<PciDevice> {
-        for idx in 0..EXOTIC_ETH_SCAN_LIMIT {
+        for idx in 0..PCI_CLASS_SCAN_LIMIT {
             let dev = match PciDevice::find(target.vendor_id, target.device_id, idx) {
                 Ok(d) => d,
                 Err(HwError::NotFound | HwError::Denied) => break,
@@ -563,68 +689,111 @@ pub(crate) mod guest_hw {
         }
     }
 
-    pub(crate) fn attach_passthrough_net(
+    #[allow(clippy::too_many_arguments)]
+    fn attach_one_passthrough_slot(
         vm: &Vm,
-        vtd_enabled: bool,
-        net_pci: Option<&PciDevice>,
-        net_pci_info: Option<PciDeviceInfo>,
-        net_subclass: u8,
+        pci_bus: &mut VirtualPciBus,
+        slot_irqs: &mut Vec<(u8, IrqHandle)>,
+        bar_alloc: &mut BarGpaAllocator,
+        slot: u8,
+        dev: &PciDevice,
+        info_opt: Option<PciDeviceInfo>,
+        class: u8,
+        subclass: u8,
+        irq_line: u8,
+        irq_pin: u8,
+    ) -> bool {
+        if vm.attach_pci(dev.handle()).is_err() {
+            return false;
+        }
+        let _ = dev.enable(hw_abi::ENABLE_MEM | hw_abi::ENABLE_BUS_MASTER);
+        if let Ok(irq) = dev.bind_irq(0) {
+            slot_irqs.push((slot, irq));
+        }
+        if let Some(info) = info_opt {
+            let mut vdev = VirtualPciDevice::new(slot, info.vendor_id, info.device_id)
+                .with_subsys(info.vendor_id, info.device_id)
+                .with_class(class, subclass, 0, 0)
+                .with_irq(irq_line, irq_pin);
+            let mut idx = 0usize;
+            let mut mapped_any = false;
+            while idx < hw_abi::MAX_BARS {
+                let bar = info.bars[idx];
+                if bar.is_mmio() && bar.address != 0 {
+                    let raw_size = bar.size.max(4096);
+                    let is_64bit = bar.kind == hw_abi::BAR_MEM64 && idx + 1 < 6;
+                    if let Some(bar_gpa) = bar_alloc.alloc(raw_size, is_64bit)
+                        && let Ok(mapped_bytes) = vm.map_pci_bar(bar_gpa, idx as u8, dev.handle())
+                    {
+                        let size = mapped_bytes
+                            .max(bar.size)
+                            .clamp(4096, MAX_PASSTHROUGH_BAR_BYTES);
+                        let _ = vdev.set_bar(
+                            idx,
+                            VirtualPciBar {
+                                base_gpa: bar_gpa,
+                                size,
+                                is_64bit,
+                                prefetchable: bar.prefetchable,
+                            },
+                        );
+                        mapped_any = true;
+                        idx += if is_64bit { 2 } else { 1 };
+                        continue;
+                    }
+                }
+                idx += 1;
+            }
+            if mapped_any {
+                let _ = pci_bus.add_device(vdev);
+            }
+        }
+        true
+    }
+
+    pub(crate) fn attach_passthrough_devices(
+        vm: &Vm,
+        hw: &ProbedHardware,
     ) -> (bool, VirtualPciBus, Vec<(u8, IrqHandle)>) {
         let mut pci_bus = VirtualPciBus::new();
         let mut slot_irqs = Vec::new();
+        let mut bar_alloc = BarGpaAllocator::new();
         let mut passthrough_bound = false;
-        if let Some(dev) = net_pci
-            && vtd_enabled
-            && vm.attach_pci(dev.handle()).is_ok()
-        {
-            let _ = dev.enable(hw_abi::ENABLE_MEM | hw_abi::ENABLE_BUS_MASTER);
-            passthrough_bound = true;
-            if let Ok(irq) = dev.bind_irq(0) {
-                slot_irqs.push((2u8, irq));
+
+        if hw.report.vtd_enabled {
+            if let Some(dev) = hw.net_pci.as_ref()
+                && attach_one_passthrough_slot(
+                    vm,
+                    &mut pci_bus,
+                    &mut slot_irqs,
+                    &mut bar_alloc,
+                    NET_PASSTHROUGH_SLOT,
+                    dev,
+                    hw.net_pci_info,
+                    PCI_CLASS_NETWORK,
+                    hw.net_subclass,
+                    WIFI_PASSTHROUGH_IRQ_LINE,
+                    1,
+                )
+            {
+                passthrough_bound = true;
             }
-            if let Some(info) = net_pci_info {
-                let mut vdev = VirtualPciDevice::new(2, info.vendor_id, info.device_id)
-                    .with_subsys(info.vendor_id, info.device_id)
-                    .with_class(PCI_CLASS_NETWORK, net_subclass, 0, 0)
-                    .with_irq(WIFI_PASSTHROUGH_IRQ_LINE, 1);
-                let mut next_bar_gpa = u64::from(WIFI_PASSTHROUGH_BAR0_GPA);
-                let mut idx = 0usize;
-                let mut mapped_any = false;
-                while idx < hw_abi::MAX_BARS {
-                    let bar = info.bars[idx];
-                    if bar.is_mmio() && bar.address != 0 {
-                        let raw_size = bar.size.max(4096);
-                        if raw_size <= MAX_PASSTHROUGH_BAR_BYTES {
-                            let align = raw_size.next_power_of_two();
-                            let bar_gpa = next_bar_gpa.next_multiple_of(align);
-                            if let Ok(mapped_bytes) =
-                                vm.map_pci_bar(bar_gpa, idx as u8, dev.handle())
-                            {
-                                let size = mapped_bytes
-                                    .max(bar.size)
-                                    .clamp(4096, MAX_PASSTHROUGH_BAR_BYTES);
-                                let is_64bit = bar.kind == hw_abi::BAR_MEM64 && idx + 1 < 6;
-                                let _ = vdev.set_bar(
-                                    idx,
-                                    VirtualPciBar {
-                                        base_gpa: bar_gpa,
-                                        size,
-                                        is_64bit,
-                                        prefetchable: bar.prefetchable,
-                                    },
-                                );
-                                next_bar_gpa = bar_gpa.saturating_add(size.next_power_of_two());
-                                mapped_any = true;
-                                idx += if is_64bit { 2 } else { 1 };
-                                continue;
-                            }
-                        }
-                    }
-                    idx += 1;
-                }
-                if mapped_any {
-                    let _ = pci_bus.add_device(vdev);
-                }
+            if let Some(dev) = hw.storage_pci.as_ref()
+                && attach_one_passthrough_slot(
+                    vm,
+                    &mut pci_bus,
+                    &mut slot_irqs,
+                    &mut bar_alloc,
+                    STORAGE_PASSTHROUGH_SLOT,
+                    dev,
+                    hw.storage_pci_info,
+                    PCI_CLASS_STORAGE,
+                    hw.storage_subclass,
+                    STORAGE_PASSTHROUGH_IRQ_LINE,
+                    2,
+                )
+            {
+                passthrough_bound = true;
             }
         }
         (passthrough_bound, pci_bus, slot_irqs)
@@ -693,13 +862,7 @@ pub(crate) mod guest_hw {
             gpa = gpa.saturating_add(mapping.len() as u64);
         }
 
-        let (passthrough_bound, pci_bus, slot_irqs) = attach_passthrough_net(
-            &vm,
-            hw.report.vtd_enabled,
-            hw.net_pci.as_ref(),
-            hw.net_pci_info,
-            hw.net_subclass,
-        );
+        let (passthrough_bound, pci_bus, slot_irqs) = attach_passthrough_devices(&vm, hw);
         let mut bus = VirtioMmioBus::new();
         bus.set_auto_loopback_reply(auto_loopback);
         let devices = PlatformDevices::with_pci_bus(pci_bus);
@@ -767,6 +930,7 @@ pub(crate) mod guest_hw {
                 prepare_bzimage_vm(&mut hw, bz_bytes, initrd_opt, is_external, auto_loopback)
             else {
                 drop(hw.net_pci);
+                drop(hw.storage_pci);
                 return hw.report;
             };
 
@@ -806,12 +970,17 @@ pub(crate) mod guest_hw {
                     false
                 }
             };
-            hw.report.backend =
-                format_backend(ok, prep.passthrough_bound, is_external, hw.net_linux_drv);
+            hw.report.backend = format_backend(
+                ok,
+                prep.passthrough_bound,
+                is_external,
+                hw.primary_linux_drv(),
+            );
 
             let _ = prep.vm.destroy();
             release_guest_ram_chunks(prep.ram_chunks);
             drop(hw.net_pci);
+            drop(hw.storage_pci);
             return hw.report;
         }
 
@@ -864,6 +1033,7 @@ pub(crate) mod guest_hw {
         let _ = mapping.unmap();
         let _ = vmo.close();
         drop(hw.net_pci);
+        drop(hw.storage_pci);
         hw.report
     }
 }
@@ -1094,5 +1264,31 @@ mod tests {
         ));
         assert_eq!(report.guest_exits, 2_501);
         assert_eq!(report.guest_log.len(), 2_500);
+    }
+
+    #[test]
+    fn bar_gpa_allocator_keeps_multi_slot_net_and_vmd_bars_disjoint_and_safe() {
+        let mut alloc = BarGpaAllocator::new();
+
+        // Slot 00:02.0 Wi-Fi AX211: 16 KiB 64-bit BAR0 -> 0xFE00_0000.
+        let wifi_bar0 = alloc.alloc(16 * 1024, true).unwrap();
+        assert_eq!(wifi_bar0, 0xFE00_0000);
+
+        // Slot 00:03.0 Intel VMD: 32 MiB CFGBAR + 32 MiB MEMBAR1 + 1 MiB MEMBAR2 (all 64-bit).
+        // Must jump cleanly over IOAPIC (0xFEC0_0000) / LAPIC (0xFEE0_0000) to >= 4 GiB!
+        let vmd_cfgbar = alloc.alloc(32 * 1024 * 1024, true).unwrap();
+        let vmd_membar1 = alloc.alloc(32 * 1024 * 1024, true).unwrap();
+        let vmd_membar2 = alloc.alloc(1024 * 1024, true).unwrap();
+        assert_eq!(vmd_cfgbar, 0x0000_0001_0000_0000);
+        assert_eq!(vmd_membar1, 0x0000_0001_0200_0000);
+        assert_eq!(vmd_membar2, 0x0000_0001_0400_0000);
+
+        // Subsequent 32-bit BAR falls back into clean 0xE000_0000..0xFE00_0000 window.
+        let raid_bar32 = alloc.alloc(64 * 1024, false).unwrap();
+        assert_eq!(raid_bar32, 0xE000_0000);
+        assert!(raid_bar32 + 64 * 1024 <= u64::from(WIFI_PASSTHROUGH_BAR0_GPA));
+
+        // Oversized BAR (> 64 MiB) is rejected.
+        assert_eq!(alloc.alloc(128 * 1024 * 1024, true), None);
     }
 }

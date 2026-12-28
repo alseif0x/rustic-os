@@ -44,6 +44,9 @@ pub(crate) struct WifiDomainState {
     pub l2_bridged_rx: u64,
     pub restart_count: u64,
     pub net_kind: String,
+    pub storage_pci: String,
+    pub storage_sectors: u64,
+    pub storage_model: String,
     pub connected: bool,
     pub ssid: String,
     pub bssid: String,
@@ -61,6 +64,8 @@ impl WifiDomainState {
             guest_kind: String::from("none"),
             virtio_mac: String::from("none"),
             net_kind: String::from("none"),
+            storage_pci: String::from("none"),
+            storage_model: String::from("none"),
             security: String::from("none"),
             ..Self::default()
         }
@@ -132,6 +137,18 @@ impl WifiDomainState {
                 Value::U64(self.restart_count),
             ),
             (String::from("net_kind"), Value::Str(self.net_kind.clone())),
+            (
+                String::from("storage_pci"),
+                Value::Str(self.storage_pci.clone()),
+            ),
+            (
+                String::from("storage_sectors"),
+                Value::U64(self.storage_sectors),
+            ),
+            (
+                String::from("storage_model"),
+                Value::Str(self.storage_model.clone()),
+            ),
             (String::from("connected"), Value::Bool(self.connected)),
             (String::from("ssid"), Value::Str(self.ssid.clone())),
             (String::from("bssid"), Value::Str(self.bssid.clone())),
@@ -167,6 +184,17 @@ impl WifiDomainState {
                 .collect(),
         )
     }
+}
+
+fn clamp_str(raw: &str, max_bytes: usize) -> String {
+    if raw.len() <= max_bytes {
+        return String::from(raw);
+    }
+    let mut end = max_bytes;
+    while end > 0 && !raw.is_char_boundary(end) {
+        end -= 1;
+    }
+    String::from(&raw[..end])
 }
 
 fn validate_ssid(raw: &str) -> Result<String, ExecFailure> {
@@ -318,6 +346,24 @@ pub(super) fn wifi_action_descs() -> Vec<ActionDesc> {
                 ("l2_bridged_rx", U64, false, "Bridged L2 Ethernet RX frames"),
                 ("restart_count", U64, false, "Driver-Domain VM FLR restarts"),
                 ("net_kind", Str, false, "Driver-Domain NIC kind"),
+                (
+                    "storage_pci",
+                    Str,
+                    false,
+                    "Detected PCIe Intel VMD/RAID storage controller",
+                ),
+                (
+                    "storage_sectors",
+                    U64,
+                    false,
+                    "Primary Driver-Domain guest block disk 512B sectors",
+                ),
+                (
+                    "storage_model",
+                    Str,
+                    false,
+                    "Primary Driver-Domain guest block disk model",
+                ),
             ],
         ),
     ]
@@ -583,6 +629,15 @@ impl<F: BrokerFs> BrokerEngine<F> {
             && s.len() <= 32
         {
             self.wifi.net_kind = String::from(s);
+        }
+        if let Some(s) = req.arg("storage_pci").and_then(Value::as_str) {
+            self.wifi.storage_pci = clamp_str(s, 64);
+        }
+        if let Some(v) = req.arg("storage_sectors").and_then(Value::as_u64) {
+            self.wifi.storage_sectors = v;
+        }
+        if let Some(s) = req.arg("storage_model").and_then(Value::as_str) {
+            self.wifi.storage_model = clamp_str(s, 64);
         }
         if let Some(aps) = req.arg("networks").and_then(Value::as_str) {
             self.wifi.networks = parse_ap_lines(aps);
@@ -1265,5 +1320,113 @@ mod tests {
         );
         assert_eq!(failed.status, Err(RBusError::Io));
         assert!(!engine.wifi.connected);
+    }
+
+    #[test]
+    fn m98_storage_domain_telemetry_defaults_updates_and_clamping() {
+        let mut engine = BrokerEngine::new(MockFs::new());
+
+        // 1. Schema exposes optional M98 storage-domain parameters on net.set_wifi_domain.
+        let set_desc = engine
+            .schema
+            .find_action("net", "set_wifi_domain")
+            .expect("net.set_wifi_domain schema");
+        for (name, expected_kind) in [
+            ("storage_pci", rustic_rbus::ParamType::Str),
+            ("storage_sectors", rustic_rbus::ParamType::U64),
+            ("storage_model", rustic_rbus::ParamType::Str),
+        ] {
+            let p = set_desc
+                .params
+                .iter()
+                .find(|p| p.name == name)
+                .expect("M98 storage param registered");
+            assert_eq!(p.kind, expected_kind);
+            assert!(!p.required);
+        }
+
+        // 2. Initial defaults in net.wifi_status.
+        let init = net_call(&mut engine, ADMIN, "wifi_status", Vec::new(), 1);
+        assert_eq!(init.status, Ok(()));
+        assert_eq!(
+            init.payload.get("storage_pci").and_then(Value::as_str),
+            Some("none")
+        );
+        assert_eq!(
+            init.payload.get("storage_sectors").and_then(Value::as_u64),
+            Some(0)
+        );
+        assert_eq!(
+            init.payload.get("storage_model").and_then(Value::as_str),
+            Some("none")
+        );
+
+        // 3. Valid update populates storage_pci, storage_sectors, and storage_model.
+        let updated = net_call(
+            &mut engine,
+            ADMIN,
+            "set_wifi_domain",
+            vec![
+                (
+                    String::from("storage_pci"),
+                    Value::Str(String::from("Intel VMD Alder Lake (8086:467f @00:0e.0)")),
+                ),
+                (String::from("storage_sectors"), Value::U64(1_048_576)),
+                (
+                    String::from("storage_model"),
+                    Value::Str(String::from("NVMe-VMD")),
+                ),
+            ],
+            2,
+        );
+        assert_eq!(updated.status, Ok(()));
+        assert_eq!(
+            updated.payload.get("storage_pci").and_then(Value::as_str),
+            Some("Intel VMD Alder Lake (8086:467f @00:0e.0)")
+        );
+        assert_eq!(
+            updated
+                .payload
+                .get("storage_sectors")
+                .and_then(Value::as_u64),
+            Some(1_048_576)
+        );
+        assert_eq!(
+            updated.payload.get("storage_model").and_then(Value::as_str),
+            Some("NVMe-VMD")
+        );
+
+        // 4. Over-length storage_pci and storage_model (>64 bytes) are clamped safely <= 64 bytes.
+        let long_pci = "P".repeat(90);
+        let mut long_model = "M".repeat(63);
+        long_model.push('é'); // 2-byte UTF-8 char straddling byte 64 boundary
+        long_model.push_str("trailing");
+        let clamped = net_call(
+            &mut engine,
+            ADMIN,
+            "set_wifi_domain",
+            vec![
+                (String::from("storage_pci"), Value::Str(long_pci)),
+                (String::from("storage_model"), Value::Str(long_model)),
+            ],
+            3,
+        );
+        assert_eq!(clamped.status, Ok(()));
+        let status = net_call(&mut engine, ADMIN, "wifi_status", Vec::new(), 4);
+        assert_eq!(status.status, Ok(()));
+        let got_pci = status
+            .payload
+            .get("storage_pci")
+            .and_then(Value::as_str)
+            .expect("storage_pci");
+        let got_model = status
+            .payload
+            .get("storage_model")
+            .and_then(Value::as_str)
+            .expect("storage_model");
+        assert_eq!(got_pci.len(), 64);
+        assert_eq!(got_pci, &"P".repeat(64));
+        assert_eq!(got_model.len(), 63);
+        assert_eq!(got_model, &"M".repeat(63));
     }
 }

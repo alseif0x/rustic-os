@@ -34,11 +34,31 @@ pub const OP_BT_HCI_TX: u16 = 0x0032;
 pub const OP_BT_HCI_RX: u16 = 0x0033;
 pub const OP_BLOCK_LIST_REQ: u16 = 0x0040;
 pub const OP_BLOCK_LIST_RESP: u16 = 0x0041;
+pub const OP_BLOCK_READ_REQ: u16 = 0x0042;
+pub const OP_BLOCK_READ_RESP: u16 = 0x0043;
+pub const OP_BLOCK_WRITE_REQ: u16 = 0x0044;
+pub const OP_BLOCK_WRITE_RESP: u16 = 0x0045;
+pub const OP_BLOCK_FLUSH_REQ: u16 = 0x0046;
+pub const OP_BLOCK_FLUSH_RESP: u16 = 0x0047;
+pub const OP_BLOCK_DISCARD_REQ: u16 = 0x0048;
+pub const OP_BLOCK_DISCARD_RESP: u16 = 0x0049;
 pub const OP_AUDIO_LIST_REQ: u16 = 0x0050;
 pub const OP_AUDIO_LIST_RESP: u16 = 0x0051;
 pub const OP_INPUT_LIST_REQ: u16 = 0x0060;
 pub const OP_INPUT_LIST_RESP: u16 = 0x0061;
 pub const OP_SHUTDOWN_REQ: u16 = 0x00FF;
+
+/// `DD-CTRL v1` binary block status codes (matching `tools/driver_domain/agent/protocol.h`).
+pub const DD_BLK_STATUS_OK: u8 = 0;
+pub const DD_BLK_STATUS_INVALID: u8 = 1;
+pub const DD_BLK_STATUS_RANGE: u8 = 2;
+pub const DD_BLK_STATUS_IO: u8 = 3;
+pub const DD_BLK_STATUS_UNSUPPORTED: u8 = 4;
+
+/// Binary block framing constants (12-byte header + up to 8 x 512B sectors = 4108 <= 8192).
+pub const DD_BLK_SECTOR_BYTES: usize = 512;
+pub const DD_BLK_MAX_SECTORS: u16 = 8;
+pub const DD_BLK_REQ_HDR_LEN: usize = 12;
 
 /// Standard IEEE 802.3 CRC-32 (`0xEDB88320` reflected poly; `crc32(b"123456789") == 0xCBF43926`).
 pub fn crc32(data: &[u8]) -> u32 {
@@ -146,6 +166,54 @@ pub fn parse_net_status(payload: &str) -> DdNetStatus {
     st
 }
 
+/// Guest block device entry parsed from `OP_BLOCK_LIST_RESP`
+/// (`name\tsectors\tsector_size\tmodel[\tro]\n`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DdBlockDevice {
+    pub name: String,
+    pub sectors: u64,
+    pub sector_size: u32,
+    pub model: String,
+    pub read_only: bool,
+}
+
+/// Parses tab-delimited `OP_BLOCK_LIST_RESP` lines (`name\tsectors\tsector_size\tmodel[\tro]`).
+pub fn parse_block_list(payload: &str) -> Vec<DdBlockDevice> {
+    let mut out = Vec::new();
+    for raw in payload.lines() {
+        let line = raw.trim_end_matches('\r');
+        if line.is_empty() {
+            continue;
+        }
+        let mut cols = line.split('\t');
+        let (Some(name), Some(sec_s), Some(lbs_s), Some(model)) =
+            (cols.next(), cols.next(), cols.next(), cols.next())
+        else {
+            continue;
+        };
+        let Ok(sectors) = sec_s.trim().parse::<u64>() else {
+            continue;
+        };
+        let Ok(sector_size) = lbs_s.trim().parse::<u32>() else {
+            continue;
+        };
+        if name.is_empty() || sector_size == 0 {
+            continue;
+        }
+        let read_only = cols
+            .next()
+            .is_some_and(|ro| matches!(ro.trim(), "1" | "true"));
+        out.push(DdBlockDevice {
+            name: String::from(name.trim()),
+            sectors,
+            sector_size,
+            model: String::from(model.trim()),
+            read_only,
+        });
+    }
+    out
+}
+
 /// Validation failure returned by [`decode_frame`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DdCtrlError {
@@ -174,8 +242,14 @@ pub enum DdCtrlMsg {
     DmesgTailResp(String),
     NetScanReq,
     NetScanResp(String),
-    NetConnectReq { ssid: String, psk: String },
-    NetConnectResp { ok: bool, detail: String },
+    NetConnectReq {
+        ssid: String,
+        psk: String,
+    },
+    NetConnectResp {
+        ok: bool,
+        detail: String,
+    },
     NetDisconnectReq,
     NetStatusReq,
     NetStatusResp(DdNetStatus),
@@ -185,6 +259,42 @@ pub enum DdCtrlMsg {
     BtHciRx(Vec<u8>),
     BlockListReq,
     BlockListResp(String),
+    BlockReadReq {
+        dev_idx: u8,
+        count: u16,
+        sector: u64,
+    },
+    BlockReadResp {
+        status: u8,
+        count: u16,
+        sector: u64,
+        data: Vec<u8>,
+    },
+    BlockWriteReq {
+        dev_idx: u8,
+        count: u16,
+        sector: u64,
+        data: Vec<u8>,
+    },
+    BlockWriteResp {
+        status: u8,
+        count: u16,
+        sector: u64,
+    },
+    BlockFlushReq {
+        dev_idx: u8,
+    },
+    BlockFlushResp {
+        status: u8,
+    },
+    BlockDiscardReq {
+        dev_idx: u8,
+        count: u16,
+        sector: u64,
+    },
+    BlockDiscardResp {
+        status: u8,
+    },
     AudioListReq,
     AudioListResp(String),
     InputListReq,
@@ -209,6 +319,18 @@ fn truncate_utf8(s: &str, max_bytes: usize) -> &[u8] {
 
 fn le_u32(b: &[u8]) -> u32 {
     u32::from_le_bytes([b[0], b[1], b[2], b[3]])
+}
+
+fn le_u64(b: &[u8]) -> u64 {
+    u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]])
+}
+
+fn encode_blk_hdr(first: u8, count: u16, sector: u64) -> [u8; DD_BLK_REQ_HDR_LEN] {
+    let mut hdr = [0u8; DD_BLK_REQ_HDR_LEN];
+    hdr[0] = first;
+    hdr[2..4].copy_from_slice(&count.to_le_bytes());
+    hdr[4..12].copy_from_slice(&sector.to_le_bytes());
+    hdr
 }
 
 fn encode_payload(msg: &DdCtrlMsg) -> (u16, Vec<u8>) {
@@ -261,6 +383,59 @@ fn encode_payload(msg: &DdCtrlMsg) -> (u16, Vec<u8>) {
         M::BtHciRx(d) => (OP_BT_HCI_RX, d[..d.len().min(MAX_DD_PAYLOAD)].to_vec()),
         M::BlockListReq => (OP_BLOCK_LIST_REQ, Vec::new()),
         M::BlockListResp(s) => (OP_BLOCK_LIST_RESP, utf8(s)),
+        M::BlockReadReq {
+            dev_idx,
+            count,
+            sector,
+        } => (
+            OP_BLOCK_READ_REQ,
+            encode_blk_hdr(*dev_idx, *count, *sector).to_vec(),
+        ),
+        M::BlockReadResp {
+            status,
+            count,
+            sector,
+            data,
+        } => {
+            let max_data = MAX_DD_PAYLOAD - DD_BLK_REQ_HDR_LEN;
+            let take = data.len().min(max_data);
+            let mut p = Vec::with_capacity(DD_BLK_REQ_HDR_LEN + take);
+            p.extend_from_slice(&encode_blk_hdr(*status, *count, *sector));
+            p.extend_from_slice(&data[..take]);
+            (OP_BLOCK_READ_RESP, p)
+        }
+        M::BlockWriteReq {
+            dev_idx,
+            count,
+            sector,
+            data,
+        } => {
+            let max_data = MAX_DD_PAYLOAD - DD_BLK_REQ_HDR_LEN;
+            let take = data.len().min(max_data);
+            let mut p = Vec::with_capacity(DD_BLK_REQ_HDR_LEN + take);
+            p.extend_from_slice(&encode_blk_hdr(*dev_idx, *count, *sector));
+            p.extend_from_slice(&data[..take]);
+            (OP_BLOCK_WRITE_REQ, p)
+        }
+        M::BlockWriteResp {
+            status,
+            count,
+            sector,
+        } => (
+            OP_BLOCK_WRITE_RESP,
+            encode_blk_hdr(*status, *count, *sector).to_vec(),
+        ),
+        M::BlockFlushReq { dev_idx } => (OP_BLOCK_FLUSH_REQ, alloc::vec![*dev_idx]),
+        M::BlockFlushResp { status } => (OP_BLOCK_FLUSH_RESP, alloc::vec![*status]),
+        M::BlockDiscardReq {
+            dev_idx,
+            count,
+            sector,
+        } => (
+            OP_BLOCK_DISCARD_REQ,
+            encode_blk_hdr(*dev_idx, *count, *sector).to_vec(),
+        ),
+        M::BlockDiscardResp { status } => (OP_BLOCK_DISCARD_RESP, alloc::vec![*status]),
         M::AudioListReq => (OP_AUDIO_LIST_REQ, Vec::new()),
         M::AudioListResp(s) => (OP_AUDIO_LIST_RESP, utf8(s)),
         M::InputListReq => (OP_INPUT_LIST_REQ, Vec::new()),
@@ -329,6 +504,100 @@ fn decode_msg(opcode: u16, p: &[u8]) -> Result<DdCtrlMsg, DdCtrlError> {
         OP_BT_HCI_RX => Ok(M::BtHciRx(p.to_vec())),
         OP_BLOCK_LIST_REQ => empty(M::BlockListReq),
         OP_BLOCK_LIST_RESP => Ok(M::BlockListResp(owned()?)),
+        OP_BLOCK_READ_REQ => {
+            if p.len() != DD_BLK_REQ_HDR_LEN {
+                return Err(DdCtrlError::InvalidPayload);
+            }
+            Ok(M::BlockReadReq {
+                dev_idx: p[0],
+                count: u16::from_le_bytes([p[2], p[3]]),
+                sector: le_u64(&p[4..12]),
+            })
+        }
+        OP_BLOCK_READ_RESP => {
+            if p.len() < DD_BLK_REQ_HDR_LEN {
+                return Err(DdCtrlError::InvalidPayload);
+            }
+            let status = p[0];
+            let count = u16::from_le_bytes([p[2], p[3]]);
+            let sector = le_u64(&p[4..12]);
+            let data = &p[DD_BLK_REQ_HDR_LEN..];
+            if status == DD_BLK_STATUS_OK {
+                if count == 0
+                    || count > DD_BLK_MAX_SECTORS
+                    || data.len() != usize::from(count) * DD_BLK_SECTOR_BYTES
+                {
+                    return Err(DdCtrlError::InvalidPayload);
+                }
+            } else if !data.is_empty() {
+                return Err(DdCtrlError::InvalidPayload);
+            }
+            Ok(M::BlockReadResp {
+                status,
+                count,
+                sector,
+                data: data.to_vec(),
+            })
+        }
+        OP_BLOCK_WRITE_REQ => {
+            if p.len() < DD_BLK_REQ_HDR_LEN {
+                return Err(DdCtrlError::InvalidPayload);
+            }
+            let dev_idx = p[0];
+            let count = u16::from_le_bytes([p[2], p[3]]);
+            let sector = le_u64(&p[4..12]);
+            let data = &p[DD_BLK_REQ_HDR_LEN..];
+            if count == 0
+                || count > DD_BLK_MAX_SECTORS
+                || data.len() != usize::from(count) * DD_BLK_SECTOR_BYTES
+            {
+                return Err(DdCtrlError::InvalidPayload);
+            }
+            Ok(M::BlockWriteReq {
+                dev_idx,
+                count,
+                sector,
+                data: data.to_vec(),
+            })
+        }
+        OP_BLOCK_WRITE_RESP => {
+            if p.len() != DD_BLK_REQ_HDR_LEN {
+                return Err(DdCtrlError::InvalidPayload);
+            }
+            Ok(M::BlockWriteResp {
+                status: p[0],
+                count: u16::from_le_bytes([p[2], p[3]]),
+                sector: le_u64(&p[4..12]),
+            })
+        }
+        OP_BLOCK_FLUSH_REQ => {
+            if p.len() != 1 {
+                return Err(DdCtrlError::InvalidPayload);
+            }
+            Ok(M::BlockFlushReq { dev_idx: p[0] })
+        }
+        OP_BLOCK_FLUSH_RESP => {
+            if p.len() != 1 {
+                return Err(DdCtrlError::InvalidPayload);
+            }
+            Ok(M::BlockFlushResp { status: p[0] })
+        }
+        OP_BLOCK_DISCARD_REQ => {
+            if p.len() != DD_BLK_REQ_HDR_LEN {
+                return Err(DdCtrlError::InvalidPayload);
+            }
+            Ok(M::BlockDiscardReq {
+                dev_idx: p[0],
+                count: u16::from_le_bytes([p[2], p[3]]),
+                sector: le_u64(&p[4..12]),
+            })
+        }
+        OP_BLOCK_DISCARD_RESP => {
+            if p.len() != 1 {
+                return Err(DdCtrlError::InvalidPayload);
+            }
+            Ok(M::BlockDiscardResp { status: p[0] })
+        }
         OP_AUDIO_LIST_REQ => empty(M::AudioListReq),
         OP_AUDIO_LIST_RESP => Ok(M::AudioListResp(owned()?)),
         OP_INPUT_LIST_REQ => empty(M::InputListReq),
@@ -502,6 +771,46 @@ mod tests {
         rt(M::BtHciRx(vec![4, 14, 4, 1, 3, 12, 0]));
         rt(M::BlockListReq);
         rt(M::BlockListResp(s("nvme0n1\t1000215216\t512\tNVMe")));
+        rt(M::BlockReadReq {
+            dev_idx: 0,
+            count: 8,
+            sector: 2048,
+        });
+        rt(M::BlockReadResp {
+            status: DD_BLK_STATUS_OK,
+            count: 2,
+            sector: 64,
+            data: vec![0x5Au8; 1024],
+        });
+        rt(M::BlockReadResp {
+            status: DD_BLK_STATUS_RANGE,
+            count: 0,
+            sector: 999_999,
+            data: Vec::new(),
+        });
+        rt(M::BlockWriteReq {
+            dev_idx: 1,
+            count: 1,
+            sector: 32,
+            data: vec![0xC3u8; 512],
+        });
+        rt(M::BlockWriteResp {
+            status: DD_BLK_STATUS_OK,
+            count: 1,
+            sector: 32,
+        });
+        rt(M::BlockFlushReq { dev_idx: 0 });
+        rt(M::BlockFlushResp {
+            status: DD_BLK_STATUS_OK,
+        });
+        rt(M::BlockDiscardReq {
+            dev_idx: 0,
+            count: 16,
+            sector: 128,
+        });
+        rt(M::BlockDiscardResp {
+            status: DD_BLK_STATUS_UNSUPPORTED,
+        });
         rt(M::AudioListReq);
         rt(M::AudioListResp(s("0\tsof-hda-dsp\tsnd_sof_pci")));
         rt(M::InputListReq);
@@ -595,5 +904,90 @@ mod tests {
             (9876, 12, 32768)
         );
         assert!(i.has_net && i.has_bt && i.has_blk && i.has_audio && !i.has_input);
+    }
+
+    #[test]
+    fn block_list_parser_and_binary_block_wire_validation() {
+        let parsed = parse_block_list(
+            "nvme0n1\t1000215216\t512\tWD PC SN740\n\
+             sda\t204800\t512\tMegaRAID LD0\t1\r\n\
+             sdb\t4096\t512\tWritableDisk\t0\n\
+             badline\tnotanumber\t512\tBroken\n\
+             empty\t100\t0\tZeroLbs\n",
+        );
+        assert_eq!(
+            parsed,
+            vec![
+                DdBlockDevice {
+                    name: String::from("nvme0n1"),
+                    sectors: 1_000_215_216,
+                    sector_size: 512,
+                    model: String::from("WD PC SN740"),
+                    read_only: false,
+                },
+                DdBlockDevice {
+                    name: String::from("sda"),
+                    sectors: 204_800,
+                    sector_size: 512,
+                    model: String::from("MegaRAID LD0"),
+                    read_only: true,
+                },
+                DdBlockDevice {
+                    name: String::from("sdb"),
+                    sectors: 4096,
+                    sector_size: 512,
+                    model: String::from("WritableDisk"),
+                    read_only: false,
+                },
+            ]
+        );
+
+        // Verify byte-exact wire layout of BlockReadReq (dev_idx=2, count=8, sector=0x0102030405060708).
+        let wire = encode_frame(
+            5,
+            &M::BlockReadReq {
+                dev_idx: 2,
+                count: 8,
+                sector: 0x0102_0304_0506_0708,
+            },
+        );
+        assert_eq!(wire.len(), DD_MIN_FRAME_LEN + 12);
+        assert_eq!(&wire[6..8], &OP_BLOCK_READ_REQ.to_le_bytes());
+        assert_eq!(
+            &wire[DD_HDR_LEN..DD_HDR_LEN + 12],
+            &[2, 0, 8, 0, 8, 7, 6, 5, 4, 3, 2, 1]
+        );
+
+        // Max 8-sector read response (4108-byte payload) fits comfortably within MAX_DD_PAYLOAD.
+        let max_read = M::BlockReadResp {
+            status: DD_BLK_STATUS_OK,
+            count: 8,
+            sector: 0,
+            data: vec![0xEE; 4096],
+        };
+        let encoded_max = encode_frame(6, &max_read);
+        assert_eq!(encoded_max.len(), DD_MIN_FRAME_LEN + 4108);
+        assert_eq!(decode_frame(&encoded_max), Ok(fr(6, max_read)));
+
+        // Malformed BlockReadResp (OK with mismatched byte count) is rejected.
+        let mut bad_read = encode_frame(
+            7,
+            &M::BlockReadResp {
+                status: DD_BLK_STATUS_OK,
+                count: 1,
+                sector: 0,
+                data: vec![0; 512],
+            },
+        );
+        bad_read[DD_HDR_LEN + 2] = 2; // claim 2 sectors while payload has 512 bytes
+        resign(&mut bad_read);
+        assert_eq!(decode_frame(&bad_read), Err(E::InvalidPayload));
+
+        // Malformed BlockFlushReq (wrong length) is rejected.
+        let mut bad_flush = encode_frame(8, &M::BlockFlushReq { dev_idx: 0 });
+        bad_flush[12..16].copy_from_slice(&0u32.to_le_bytes());
+        bad_flush.remove(DD_HDR_LEN);
+        resign(&mut bad_flush);
+        assert_eq!(decode_frame(&bad_flush), Err(E::InvalidPayload));
     }
 }

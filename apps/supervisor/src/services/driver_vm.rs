@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Ring-3 VT-x / VT-d Driver Domain VM lifecycle manager (`M72`/`M95`).
 
-use alloc::{string::String, vec};
+use alloc::{format, string::String, vec};
 use rustic_sdk::{
     Error,
     abi::{ipc, runtime as abi},
@@ -14,9 +14,9 @@ use rustic_sdk::{
     vfs::VfsRights,
 };
 
-use super::drivers::probe_driver_info_words;
+use super::drivers::{probe_blk_geometry, probe_driver_info_words};
 use super::{
-    NET_OP_EXIT, PROBE_TIMEOUT_TICKS, RBusStack, SHUTDOWN_GRACE_TICKS, VfsStack,
+    BLK_OP_EXIT, NET_OP_EXIT, PROBE_TIMEOUT_TICKS, RBusStack, SHUTDOWN_GRACE_TICKS, VfsStack,
     connect_unprivileged_rbus, kill_and_reap, reap_with_grace, send_driver_exit, try_reap,
 };
 
@@ -29,6 +29,7 @@ pub(crate) struct DriverVmHandle {
     pub(super) pid: u64,
     ctrl_ep: Endpoint,
     pub(super) net_ep: Option<u64>,
+    pub(super) blk_ep: Option<u64>,
     subject: SubjectId,
 }
 
@@ -86,13 +87,14 @@ fn attach_rpc_to_rbus(me: u64, rbus: &mut RBusStack, sup_rpc_ep: u64, child_pid:
 /// Spawns builtin `driver-vm-srv` (`DRIVER_VM_SRV = 23`) with least-privilege capabilities:
 /// - `service:net` (`READ | WRITE | ADMIN`) RBus grant
 /// - optional read-only VFS endpoint strictly confined to `/var/pkg`
-/// - packed `(ctrl_ep, net_ep, rpc_ep)` passed as `START` arg 2
+/// - packed `(ctrl_ep, net_ep, rpc_ep, blk_ep)` passed as `START` arg 2
 ///
 /// Behavior:
 /// - If an external Linux `bzImage` boots persistently, `driver-vm-srv` publishes telemetry
 ///   and sends [`DRV_VM_OP_READY`]; `sup_rpc_ep` is moved to `rbus-broker` via
 ///   `broker.attach_driver_vm`, and this function returns `Some(DriverVmHandle)` holding
-///   `net_ep` for optional `net-srv` L2 attachment until [`stop_driver_vm`] runs at shutdown.
+///   `net_ep` for optional `net-srv` L2 attachment and `blk_ep` for VMD/RAID storage
+///   probing and installation until [`stop_driver_vm`] runs at shutdown.
 /// - If the embedded microguest or standby path runs (e.g. CI VMs), `driver-vm-srv`
 ///   publishes telemetry, tears down all VM/VMO frames, closes its endpoints, and exits
 ///   immediately; this function closes all supervisor-side endpoints, reaps it, revokes the
@@ -182,9 +184,24 @@ pub(super) fn start_driver_vm(
     };
     let (sup_rpc_ep, drv_rpc_ep) = (rpc_pair[0], rpc_pair[1]);
 
+    let Ok(blk_pair) = runtime::control([abi::CONNECT, me, child_pid, 0, 0, 0, 0, 0]) else {
+        close_ep_token(sup_rpc_ep);
+        close_ep_token(sup_net_ep);
+        close_ep_token(sup_ctrl_token);
+        let _ = rbus.client.revoke_subject(subject);
+        kill_and_reap(child_pid);
+        return None;
+    };
+    let (sup_blk_ep, drv_blk_ep) = (blk_pair[0], blk_pair[1]);
+
     let ctrl_ep = Endpoint::from_bootstrap(sup_ctrl_token);
     let max_u16 = u64::from(u16::MAX);
-    if child_ctrl_ep > max_u16 || drv_net_ep > max_u16 || drv_rpc_ep > max_u16 {
+    if child_ctrl_ep > max_u16
+        || drv_net_ep > max_u16
+        || drv_rpc_ep > max_u16
+        || drv_blk_ep > max_u16
+    {
+        close_ep_token(sup_blk_ep);
         close_ep_token(sup_rpc_ep);
         close_ep_token(sup_net_ep);
         let _ = ctrl_ep.close();
@@ -193,8 +210,10 @@ pub(super) fn start_driver_vm(
         return None;
     }
 
-    let packed_ctrl =
-        (child_ctrl_ep & 0xFFFF) | ((drv_net_ep & 0xFFFF) << 16) | ((drv_rpc_ep & 0xFFFF) << 32);
+    let packed_ctrl = (child_ctrl_ep & 0xFFFF)
+        | ((drv_net_ep & 0xFFFF) << 16)
+        | ((drv_rpc_ep & 0xFFFF) << 32)
+        | ((drv_blk_ep & 0xFFFF) << 48);
 
     if runtime::control([
         abi::START,
@@ -208,6 +227,7 @@ pub(super) fn start_driver_vm(
     ])
     .is_err()
     {
+        close_ep_token(sup_blk_ep);
         close_ep_token(sup_rpc_ep);
         close_ep_token(sup_net_ep);
         let _ = ctrl_ep.close();
@@ -229,12 +249,14 @@ pub(super) fn start_driver_vm(
                         pid: child_pid,
                         ctrl_ep,
                         net_ep: Some(sup_net_ep),
+                        blk_ep: Some(sup_blk_ep),
                         subject,
                     });
                 }
             }
             Err(Error::Ipc(ipc::Error::WouldBlock)) => {
                 if try_reap(child_pid) {
+                    close_ep_token(sup_blk_ep);
                     close_ep_token(sup_rpc_ep);
                     close_ep_token(sup_net_ep);
                     let _ = ctrl_ep.close();
@@ -255,6 +277,7 @@ pub(super) fn start_driver_vm(
         }
     }
 
+    close_ep_token(sup_blk_ep);
     close_ep_token(sup_rpc_ep);
     close_ep_token(sup_net_ep);
     let _ = ctrl_ep.close();
@@ -297,6 +320,62 @@ pub(super) fn close_unused_driver_vm_net(driver_vm: &mut Option<DriverVmHandle>)
     }
 }
 
+/// Appends one probed target disk and its GPT summary to the hardware-inventory CSV strings.
+pub(super) fn append_probed_disk_csv(
+    disks_csv: &mut String,
+    disk_gpt_csv: &mut String,
+    drv: &str,
+    sectors: u64,
+    gpt: &super::disk_probe::DiskGptProbe,
+) {
+    let mib = (sectors.saturating_mul(512)) / (1024 * 1024);
+    if !disks_csv.is_empty() {
+        disks_csv.push(',');
+    }
+    disks_csv.push_str(&format!("{drv}:{sectors}:{mib}"));
+    if !disk_gpt_csv.is_empty() {
+        disk_gpt_csv.push(',');
+    }
+    disk_gpt_csv.push_str(&format!(
+        "{drv}:{}:{}:{}:{}:{}",
+        u8::from(gpt.has_gpt),
+        u8::from(gpt.has_esp),
+        gpt.part_count,
+        gpt.free_mib,
+        gpt.os_label
+    ));
+}
+
+/// Probes geometry and UEFI GPT layout of a live `driver-vm-srv` VMD/RAID block disk without
+/// closing `blk_ep` or sending [`BLK_OP_EXIT`], leaving the endpoint reusable for installation.
+pub(super) fn probe_driver_vm_disk(
+    driver_vm: Option<&DriverVmHandle>,
+) -> Option<(u64, super::disk_probe::DiskGptProbe)> {
+    let vm = driver_vm?;
+    let sup_blk_ep = vm.blk_ep?;
+    let ep = Endpoint::from_bootstrap(sup_blk_ep);
+    let sectors = probe_blk_geometry(&ep, vm.pid)?;
+    let gpt = super::disk_probe::probe_disk_gpt(&ep, vm.pid, sectors);
+    Some((sectors, gpt))
+}
+
+/// Takes ownership of the live `driver-vm-srv` `BLK_OP_*` endpoint for `/bin/installer.elf`.
+///
+/// Restores `vm.blk_ep` when `BLK_OP_GEOMETRY` reports no ready disk (`sectors == 0`).
+pub(super) fn take_driver_vm_blk(
+    driver_vm: Option<&mut DriverVmHandle>,
+) -> Option<(u64, u64, u64)> {
+    let vm = driver_vm?;
+    let sup_blk_ep = vm.blk_ep.take()?;
+    let ep = Endpoint::from_bootstrap(sup_blk_ep);
+    if let Some(sectors) = probe_blk_geometry(&ep, vm.pid) {
+        Some((vm.pid, sup_blk_ep, sectors))
+    } else {
+        vm.blk_ep = Some(sup_blk_ep);
+        None
+    }
+}
+
 /// Gracefully signals [`DRV_VM_OP_EXIT`] to a live persistent Driver Domain VM,
 /// reaps the process cleanly so all VM/VMO frames are reclaimed, and revokes its RBus grant.
 pub(super) fn stop_driver_vm(mut handle: Option<DriverVmHandle>, rbus: Option<&mut RBusStack>) {
@@ -306,6 +385,11 @@ pub(super) fn stop_driver_vm(mut handle: Option<DriverVmHandle>, rbus: Option<&m
     if let Some(nep) = handle.net_ep.take() {
         let ep = Endpoint::from_bootstrap(nep);
         send_driver_exit(&ep, NET_OP_EXIT);
+        let _ = ep.close();
+    }
+    if let Some(bep) = handle.blk_ep.take() {
+        let ep = Endpoint::from_bootstrap(bep);
+        send_driver_exit(&ep, BLK_OP_EXIT);
         let _ = ep.close();
     }
     send_driver_exit(&handle.ctrl_ep, DRV_VM_OP_EXIT);

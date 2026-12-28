@@ -413,6 +413,7 @@ pub(super) fn poll_sys_control(
     rbus: &mut RBusStack,
     net: &mut Option<NetStack>,
     usb_storage: &mut Option<UsbStorageHandle>,
+    driver_vm: Option<&mut driver_vm::DriverVmHandle>,
     audio_drv_pid: &mut Option<u64>,
     audio_drv_id: &mut Option<u64>,
     services: &mut ServiceEndpoints,
@@ -655,6 +656,7 @@ pub(super) fn poll_sys_control(
             vfs,
             Some(rbus),
             requested_driver,
+            driver_vm,
             false,
             &mut shell_dead,
         );

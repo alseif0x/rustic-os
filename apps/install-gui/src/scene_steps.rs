@@ -17,11 +17,20 @@ use crate::{
         NODE_BTN_POWEROFF, NODE_BTN_PROFILE_FULL, NODE_BTN_PROFILE_MIN, NODE_BTN_REBOOT,
         NODE_BTN_THEME_DARK, NODE_BTN_THEME_LIGHT, NODE_BTN_TZ_BASE, NODE_INPUT_HOST,
         NODE_INPUT_KEYTEST, NODE_INPUT_NET_DNS, NODE_INPUT_NET_GW, NODE_INPUT_NET_IP,
-        NODE_INPUT_NET_MASK, NODE_INPUT_USER, NODE_INPUT_VAULT, WizardState,
+        NODE_INPUT_NET_MASK, NODE_INPUT_USER, NODE_INPUT_VAULT, WizardState, disk_display_name,
+        is_vmd_driver_domain_disk,
     },
     i18n::{Lang, TIMEZONES, live_mode_banner, tr},
     scene::{NODE_LIVE_BANNER, draw_input, fit_line},
 };
+
+const fn vmd_driver_domain_info(lang: Lang) -> &'static str {
+    tr(
+        lang,
+        "SSD detectado vía Intel VMD Driver-Domain (sin tocar la BIOS)",
+        "SSD detected via Intel VMD Driver-Domain (no BIOS change needed)",
+    )
+}
 
 fn choice_style(active: bool) -> ButtonStyle {
     if active {
@@ -191,32 +200,42 @@ pub(crate) fn render_step_language(
         22,
         pal,
     );
+    let has_vmd_dd = state.disks.iter().any(is_vmd_driver_domain_disk);
+    let (hw_line1, hw_line1_color) = if state.disks.is_empty() && state.vmd_active {
+        (
+            String::from(tr(
+                lang,
+                "SSD oculto por Intel VMD: desactiva VMD en la BIOS (si usas Windows, preparalo antes).",
+                "SSD hidden by Intel VMD: disable VMD in the BIOS (prepare Windows first if installed).",
+            )),
+            pal.text_secondary,
+        )
+    } else if has_vmd_dd {
+        (String::from(vmd_driver_domain_info(lang)), pal.success)
+    } else {
+        (
+            format!(
+                "{}: {} | {}: {}",
+                tr(lang, "Discos", "Disks"),
+                state.disks.len(),
+                tr(lang, "Pantalla", "Display"),
+                state.display_info
+            ),
+            pal.text_secondary,
+        )
+    };
     sb.text_px(
         x + 14,
         312,
         12,
-        WEIGHT_REGULAR,
+        if has_vmd_dd {
+            WEIGHT_MEDIUM
+        } else {
+            WEIGHT_REGULAR
+        },
         FAMILY_SANS,
-        pal.text_secondary,
-        &fit_line(
-            &if state.disks.is_empty() && state.vmd_active {
-                String::from(tr(
-                    lang,
-                    "SSD oculto por Intel VMD: desactiva VMD en la BIOS (si usas Windows, preparalo antes).",
-                    "SSD hidden by Intel VMD: disable VMD in the BIOS (prepare Windows first if installed).",
-                ))
-            } else {
-                format!(
-                    "{}: {} | {}: {}",
-                    tr(lang, "Discos", "Disks"),
-                    state.disks.len(),
-                    tr(lang, "Pantalla", "Display"),
-                    state.display_info
-                )
-            },
-            inner_w,
-            12,
-        ),
+        hw_line1_color,
+        &fit_line(&hw_line1, inner_w, 12),
     );
     sb.text_px(
         x + 14,
@@ -828,18 +847,19 @@ pub(crate) fn render_step_disk_account(
             },
         );
     } else {
-        let disk_w = (inner_w.saturating_sub(16)) / 3;
+        let cols = state.disks.len().clamp(1, 3) as u64;
+        let disk_w = (inner_w.saturating_sub((cols - 1) * 8)) / cols;
         for (idx, disk) in state.disks.iter().take(3).enumerate() {
             let bx = x + 14 + (idx as u64) * (disk_w + 8);
-            let label = if disk.has_gpt && disk.part_count > 0 {
-                format!(
-                    "{} {}M [{}]",
-                    disk.driver.to_ascii_uppercase(),
-                    disk.mib,
-                    disk.os_label
-                )
+            let drv_label = if is_vmd_driver_domain_disk(disk) {
+                String::from("Intel VMD Driver-Domain")
             } else {
-                format!("{} ({} MiB)", disk.driver.to_ascii_uppercase(), disk.mib)
+                disk.driver.to_ascii_uppercase()
+            };
+            let label = if disk.has_gpt && disk.part_count > 0 {
+                format!("{} {}M [{}]", drv_label, disk.mib, disk.os_label)
+            } else {
+                format!("{} ({} MiB)", drv_label, disk.mib)
             };
             let fit = fit_line(&label, disk_w.saturating_sub(14), 12);
             sb.button(
@@ -916,7 +936,7 @@ pub(crate) fn render_step_disk_account(
         };
         sb.text_px(
             x + 14,
-            158,
+            156,
             12,
             WEIGHT_MEDIUM,
             FAMILY_SANS,
@@ -943,13 +963,24 @@ pub(crate) fn render_step_disk_account(
         };
         sb.text_px(
             x + 14,
-            180,
+            174,
             11,
             WEIGHT_REGULAR,
             FAMILY_SANS,
             pal.text_muted,
             &fit_line(&plan_line, inner_w, 11),
         );
+        if state.disks.iter().any(is_vmd_driver_domain_disk) {
+            sb.text_px(
+                x + 14,
+                191,
+                11,
+                WEIGHT_MEDIUM,
+                FAMILY_SANS,
+                pal.success,
+                &fit_line(vmd_driver_domain_info(lang), inner_w, 11),
+            );
+        }
     }
 
     // Card 2: Hostname, user account, and /vault passphrase (y = 218..374).
@@ -1060,7 +1091,7 @@ pub(crate) fn render_step_summary_install(
     let disk_desc = state
         .disks
         .get(state.selected_disk)
-        .map(|d| format!("{} ({} MiB)", d.driver.to_ascii_uppercase(), d.mib))
+        .map(|d| format!("{} ({} MiB)", disk_display_name(d, lang), d.mib))
         .unwrap_or_else(|| String::from("auto"));
 
     sb.card(pal, x, 48, w, 166, 12);
@@ -1250,5 +1281,105 @@ pub(crate) fn render_step_summary_install(
             36,
             pal,
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::parse_hw_summary;
+    use crate::scene::build_scene;
+    use alloc::vec::Vec;
+    use rustic_sdk::rbus::Value;
+
+    fn extract_texts(cmds: &[Value]) -> Vec<&str> {
+        cmds.iter()
+            .filter_map(|c| c.get("text").and_then(Value::as_str))
+            .collect()
+    }
+
+    #[test]
+    fn vmd_driver_domain_shows_success_copy_and_hides_bios_warning() {
+        for (lang, expected_info) in [
+            (
+                Lang::Es,
+                "SSD detectado vía Intel VMD Driver-Domain (sin tocar la BIOS)",
+            ),
+            (
+                Lang::En,
+                "SSD detected via Intel VMD Driver-Domain (no BIOS change needed)",
+            ),
+        ] {
+            let mut state = WizardState {
+                lang,
+                ..WizardState::default()
+            };
+            parse_hw_summary(
+                "live=1\ndisks=driver-vm:1048576:512\ndisk_gpt=driver-vm:1:1:3:256000:Windows\nvmd=1\n",
+                &mut state,
+            );
+
+            // Step 0 (Hardware card): shows VMD Driver-Domain info, NOT BIOS warning.
+            state.step = 0;
+            let (_, cmds0) = build_scene(&state, 860, 560);
+            let texts0 = extract_texts(&cmds0);
+            assert!(
+                texts0.contains(&expected_info),
+                "step 0 missing VMD info for {lang:?}"
+            );
+            assert!(
+                !texts0
+                    .iter()
+                    .any(|t| t.contains("desactiva VMD") || t.contains("disable VMD")),
+                "step 0 should not show BIOS VMD warning when driver-vm disk is present"
+            );
+
+            // Step 5 (Disk selection): labels disk as Intel VMD Driver-Domain + shows info line.
+            state.step = 5;
+            let (_, cmds5) = build_scene(&state, 860, 560);
+            let texts5 = extract_texts(&cmds5);
+            assert!(
+                texts5.contains(&expected_info),
+                "step 5 missing VMD info for {lang:?}"
+            );
+            assert!(
+                texts5
+                    .iter()
+                    .any(|t| t.contains("Intel VMD Driver-Domain") && t.contains("512M")),
+                "step 5 disk button missing Intel VMD Driver-Domain label"
+            );
+
+            // Step 6 (Summary): displays friendly disk name.
+            state.step = 6;
+            let (_, cmds6) = build_scene(&state, 860, 560);
+            let texts6 = extract_texts(&cmds6);
+            assert!(
+                texts6
+                    .iter()
+                    .any(|t| t.contains("NVMe / RAID (Intel VMD Driver-Domain)")),
+                "step 6 summary missing friendly VMD disk label"
+            );
+        }
+    }
+
+    #[test]
+    fn vmd_bios_warning_still_shown_when_no_disks_detected() {
+        let mut state = WizardState {
+            lang: Lang::En,
+            ..WizardState::default()
+        };
+        parse_hw_summary("live=1\ndisks=\nvmd=1\n", &mut state);
+
+        state.step = 0;
+        let (_, cmds0) = build_scene(&state, 860, 560);
+        let texts0 = extract_texts(&cmds0);
+        assert!(texts0.iter().any(|t| t.contains("disable VMD in the BIOS")));
+        assert!(!texts0.iter().any(|t| t.contains("no BIOS change needed")));
+
+        state.step = 5;
+        let (_, cmds5) = build_scene(&state, 860, 560);
+        let texts5 = extract_texts(&cmds5);
+        assert!(texts5.iter().any(|t| t.contains("Disable VMD in the BIOS")));
+        assert!(!texts5.iter().any(|t| t.contains("no BIOS change needed")));
     }
 }

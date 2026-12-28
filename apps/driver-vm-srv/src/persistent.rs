@@ -44,6 +44,7 @@ pub const fn compute_idle_wait_ticks(
 mod guest {
     use super::compute_idle_wait_ticks;
     use crate::{
+        blk_ipc::GuestBlkIpcServer,
         devices::PlatformDevices,
         guest_mem::{ChunkedGuestMem, GuestMem},
         linux_boot::{
@@ -57,8 +58,8 @@ mod guest {
         vmm::{
             guest_hw::{
                 HardwareIrqForwarder, HardwareVcpu, PreparedBzImageVm, ProbedHardware,
-                alloc_guest_ram_chunks, attach_passthrough_net, format_backend, prepare_bzimage_vm,
-                probe_hardware, reclaim_pci_by_bdf, release_guest_ram_chunks,
+                alloc_guest_ram_chunks, attach_passthrough_devices, format_backend,
+                prepare_bzimage_vm, probe_hardware, reclaim_pci_by_bdf, release_guest_ram_chunks,
             },
             guest_ram_candidates,
         },
@@ -84,6 +85,7 @@ mod guest {
         pub ctrl_ep: Endpoint,
         pub net_ep: Option<Endpoint>,
         pub rpc_ep: Option<Endpoint>,
+        pub blk_ep: Option<Endpoint>,
     }
 
     impl DriverVmEndpoints {
@@ -93,6 +95,9 @@ mod guest {
                 let _ = ep.close();
             }
             if let Some(ep) = self.rpc_ep {
+                let _ = ep.close();
+            }
+            if let Some(ep) = self.blk_ep {
                 let _ = ep.close();
             }
         }
@@ -270,13 +275,7 @@ mod guest {
             gpa = gpa.saturating_add(mapping.len() as u64);
         }
 
-        let (passthrough_bound, pci_bus, slot_irqs) = attach_passthrough_net(
-            &vm,
-            hw.report.vtd_enabled,
-            hw.net_pci.as_ref(),
-            hw.net_pci_info,
-            hw.net_subclass,
-        );
+        let (passthrough_bound, pci_bus, slot_irqs) = attach_passthrough_devices(&vm, hw);
         let mut bus = VirtioMmioBus::new();
         bus.set_auto_loopback_reply(false);
         let devices = PlatformDevices::with_pci_bus(pci_bus);
@@ -316,10 +315,15 @@ mod guest {
         }
 
         // Quiesce passthrough hardware via FLR prior to first VM attachment & record FLR capability.
-        let flr_supported = hw
+        let net_flr = hw
             .net_pci
             .as_ref()
             .is_some_and(|pci| pci.reset_flr().unwrap_or(false));
+        let storage_flr = hw
+            .storage_pci
+            .as_ref()
+            .is_some_and(|pci| pci.reset_flr().unwrap_or(false));
+        let flr_supported = net_flr || storage_flr;
 
         let Some(prep) = prepare_bzimage_vm_from_vfs(
             &mut hw,
@@ -332,6 +336,7 @@ mod guest {
             on_report(&hw.report);
             endpoints.close_all();
             drop(hw.net_pci);
+            drop(hw.storage_pci);
             return;
         };
 
@@ -375,16 +380,22 @@ mod guest {
             return;
         }
 
-        let flr_supported = hw
+        let net_flr = hw
             .net_pci
             .as_ref()
             .is_some_and(|pci| pci.reset_flr().unwrap_or(false));
+        let storage_flr = hw
+            .storage_pci
+            .as_ref()
+            .is_some_and(|pci| pci.reset_flr().unwrap_or(false));
+        let flr_supported = net_flr || storage_flr;
 
         let (bz_bytes, initrd_opt) = external_bzimage;
         let Some(prep) = prepare_bzimage_vm(&mut hw, bz_bytes, initrd_opt, true, false) else {
             on_report(&hw.report);
             endpoints.close_all();
             drop(hw.net_pci);
+            drop(hw.storage_pci);
             return;
         };
 
@@ -415,6 +426,8 @@ mod guest {
         report.l2_bridged_rx = 0;
         report.dd_agent_ready = false;
         report.dd_kernel_ver.clear();
+        report.storage_sectors = 0;
+        report.storage_model = String::from("none");
         report.restart_count = restart_count;
     }
 
@@ -430,6 +443,7 @@ mod guest {
         let ctrl_ep = endpoints.ctrl_ep;
         let mut net_server = GuestNetIpcServer::new(endpoints.net_ep, chip_code);
         let mut rpc_server = GuestRpcIpcServer::new(endpoints.rpc_ep);
+        let mut blk_server = GuestBlkIpcServer::new(endpoints.blk_ep);
         let mut restart_count = 0u64;
         let mut ready_signaled = false;
         let mut current_prep = Some(initial_prep);
@@ -450,12 +464,13 @@ mod guest {
                 &mut prep.ram_chunks,
                 &mut rt,
                 &mut forwarder,
-                hw.net_linux_drv,
+                hw.primary_linux_drv(),
                 prep.passthrough_bound,
                 rpc_flags,
                 &ctrl_ep,
                 &mut net_server,
                 &mut rpc_server,
+                &mut blk_server,
                 &mut ready_signaled,
                 pending_restart_reply.take(),
                 &mut on_report,
@@ -470,12 +485,20 @@ mod guest {
                 EpochExit::Restart { rpc_corr } => {
                     let mut flr_done = false;
                     if let Some(pci) = hw.net_pci.take() {
-                        flr_done = pci.reset_flr().unwrap_or(false);
-                        if flr_done {
+                        if pci.reset_flr().unwrap_or(false) {
+                            flr_done = true;
                             flr_supported = true;
                         }
                         let _ = pci.release();
                         hw.net_pci = hw.net_pci_info.and_then(reclaim_pci_by_bdf);
+                    }
+                    if let Some(pci) = hw.storage_pci.take() {
+                        if pci.reset_flr().unwrap_or(false) {
+                            flr_done = true;
+                            flr_supported = true;
+                        }
+                        let _ = pci.release();
+                        hw.storage_pci = hw.storage_pci_info.and_then(reclaim_pci_by_bdf);
                     }
                     restart_count = restart_count.saturating_add(1);
                     reset_report_for_restart(&mut hw.report, restart_count);
@@ -493,8 +516,10 @@ mod guest {
 
         net_server.close();
         rpc_server.close();
+        blk_server.close();
         let _ = ctrl_ep.close();
         drop(hw.net_pci);
+        drop(hw.storage_pci);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -503,12 +528,13 @@ mod guest {
         ram_chunks: &mut [(rustic_sdk::vmo::Vmo, rustic_sdk::vmo::VmoMapping)],
         rt: &mut DriverDomainRuntime,
         forwarder: &mut HardwareIrqForwarder<'_>,
-        net_linux_drv: &str,
+        primary_linux_drv: &str,
         passthrough_bound: bool,
         rpc_flags: RpcRuntimeFlags,
         ctrl_ep: &Endpoint,
         net_server: &mut GuestNetIpcServer,
         rpc_server: &mut GuestRpcIpcServer,
+        blk_server: &mut GuestBlkIpcServer,
         ready_signaled: &mut bool,
         pending_restart_reply: Option<(u64, bool)>,
         on_report: &mut impl FnMut(&DriverDomainReport),
@@ -537,7 +563,7 @@ mod guest {
         let boot_ok = !matches!(boot_res, RunSliceResult::Stopped);
         rt.sync_report_snapshot();
         rt.report.vm_running = boot_ok;
-        rt.report.backend = format_backend(boot_ok, passthrough_bound, true, net_linux_drv);
+        rt.report.backend = format_backend(boot_ok, passthrough_bound, true, primary_linux_drv);
         // Only push RBus telemetry before `DRV_VM_OP_READY` (before `rbus-broker` or `net-srv`
         // attach to `rpc_ep`/`net_ep`). Once ready, `driver-vm-srv` acts strictly as a leaf
         // server (`rbus-broker -> net-srv -> driver-vm-srv`) and never blocks on an upward
@@ -600,9 +626,21 @@ mod guest {
                 return EpochExit::Done;
             }
 
+            let blk_poll = blk_server.poll_requests(rt, &mut mem, &mut runner, forwarder);
+            if blk_poll.vm_stopped {
+                rt.sync_report_snapshot();
+                rt.report.vm_running = false;
+                rt.report.backend = String::from("vtx-exit-error");
+                return EpochExit::Done;
+            }
+
             let has_lapic_irq = rt.inject_pending_lapic_irq();
             let has_hw_irq = forwarder.poll_hardware_wakeup();
-            if has_hw_irq || net_injected || rpc_poll.injected_guest_work {
+            if has_hw_irq
+                || net_injected
+                || rpc_poll.injected_guest_work
+                || blk_poll.injected_guest_work
+            {
                 rt.halted = false;
             }
             if rt.halted && !has_lapic_irq && !has_hw_irq {
@@ -618,10 +656,13 @@ mod guest {
                 if let Some(tok) = rpc_server.token() {
                     wait_tokens.push(tok);
                 }
+                if let Some(tok) = blk_server.token() {
+                    wait_tokens.push(tok);
+                }
                 forwarder.append_wait_tokens(&mut wait_tokens);
                 // On `Error::Closed`, re-poll endpoints on the next iteration so a closed
-                // `net_ep`/`rpc_ep` detaches cleanly without killing the live VM; only a
-                // closed `ctrl_ep` exits the loop.
+                // `net_ep`/`rpc_ep`/`blk_ep` detaches cleanly without killing the live VM;
+                // only a closed `ctrl_ep` exits the loop.
                 let _ = sdk_runtime::wait_set(&wait_tokens, wait_ticks);
                 continue;
             }

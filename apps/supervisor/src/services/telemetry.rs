@@ -45,6 +45,7 @@ pub(super) fn parse_requested_disk_driver(plan_text: &str) -> Option<u64> {
                 "ahci" | "ahci-drv" => Some(abi::AHCI_DRV),
                 "nvme" | "nvme-drv" => Some(abi::NVME_DRV),
                 "virtio" | "virtio-blk" | "virtio-blk-drv" => Some(abi::VIRTIO_BLK_DRV),
+                "driver-vm" | "driver-vm-srv" | "vmd" => Some(abi::DRIVER_VM_SRV),
                 _ => None,
             };
         }
@@ -84,6 +85,7 @@ pub(super) fn run_installer_process(
     vfs: &mut VfsStack,
     mut rbus_progress: Option<&mut RBusStack>,
     requested_driver: Option<u64>,
+    mut driver_vm: Option<&mut driver_vm::DriverVmHandle>,
     grant_console: bool,
     shell_dead: &mut bool,
 ) -> Result<InstallOutcome, ControlError> {
@@ -98,23 +100,49 @@ pub(super) fn run_installer_process(
     };
 
     let mut target = None;
-    for driver_id in candidates {
-        if driver_id == vfs.root_driver_id {
-            continue;
+    if requested_driver != Some(abi::DRIVER_VM_SRV) {
+        for driver_id in candidates {
+            if driver_id == vfs.root_driver_id {
+                continue;
+            }
+            if let Some(req_id) = requested_driver
+                && driver_id != req_id
+            {
+                continue;
+            }
+            if let Some(probed) = spawn_and_probe_block_driver(me, driver_id) {
+                target = Some((driver_id, probed.0, probed.1, probed.2));
+                break;
+            }
         }
-        if let Some(req_id) = requested_driver
-            && driver_id != req_id
-        {
-            continue;
-        }
-        if let Some(probed) = spawn_and_probe_block_driver(me, driver_id) {
-            target = Some((driver_id, probed.0, probed.1, probed.2));
-            break;
-        }
+    }
+    if target.is_none()
+        && (requested_driver == Some(abi::DRIVER_VM_SRV) || requested_driver.is_none())
+        && let Some((blk_pid, sup_blk_ep, sectors)) =
+            driver_vm::take_driver_vm_blk(driver_vm.as_deref_mut())
+    {
+        target = Some((abi::DRIVER_VM_SRV, blk_pid, sup_blk_ep, sectors));
     }
     let Some((target_driver, blk_pid, sup_blk_ep, target_sectors)) = target else {
         drop(elf_vmo);
         return Err(ControlError::Failed);
+    };
+    let target_is_shared_driver_vm = target_driver == abi::DRIVER_VM_SRV;
+    let cleanup_pre_move = |driver_vm: Option<&mut driver_vm::DriverVmHandle>| {
+        if target_is_shared_driver_vm {
+            if let Some(vm) = driver_vm {
+                vm.blk_ep = Some(sup_blk_ep);
+            } else {
+                let ep = Endpoint::from_bootstrap(sup_blk_ep);
+                send_driver_exit(&ep, BLK_OP_EXIT);
+                let _ = ep.close();
+            }
+        } else {
+            let ep = Endpoint::from_bootstrap(sup_blk_ep);
+            send_driver_exit(&ep, BLK_OP_EXIT);
+            let _ = ep.close();
+            reap_with_grace(blk_pid, SHUTDOWN_GRACE_TICKS);
+        }
     };
 
     let Ok(spawned) = runtime::control([
@@ -128,10 +156,7 @@ pub(super) fn run_installer_process(
         0,
     ]) else {
         drop(elf_vmo);
-        let ep = Endpoint::from_bootstrap(sup_blk_ep);
-        send_driver_exit(&ep, BLK_OP_EXIT);
-        let _ = ep.close();
-        reap_with_grace(blk_pid, SHUTDOWN_GRACE_TICKS);
+        cleanup_pre_move(driver_vm);
         return Err(ControlError::Failed);
     };
     let child_pid = spawned[0];
@@ -140,10 +165,7 @@ pub(super) fn run_installer_process(
     let Ok(vfs_pair) = runtime::control([abi::CONNECT, vfs.vfs_pid, child_pid, 0, 0, 0, 0, 0])
     else {
         kill_and_reap(child_pid);
-        let ep = Endpoint::from_bootstrap(sup_blk_ep);
-        send_driver_exit(&ep, BLK_OP_EXIT);
-        let _ = ep.close();
-        reap_with_grace(blk_pid, SHUTDOWN_GRACE_TICKS);
+        cleanup_pre_move(driver_vm);
         return Err(ControlError::Failed);
     };
     let (vfs_ep, child_vfs_ep) = (vfs_pair[0], vfs_pair[1]);
@@ -160,10 +182,7 @@ pub(super) fn run_installer_process(
     {
         let _ = runtime::control([abi::CLOSE_ENDPOINT, vfs.vfs_pid, vfs_ep, 0, 0, 0, 0, 0]);
         kill_and_reap(child_pid);
-        let ep = Endpoint::from_bootstrap(sup_blk_ep);
-        send_driver_exit(&ep, BLK_OP_EXIT);
-        let _ = ep.close();
-        reap_with_grace(blk_pid, SHUTDOWN_GRACE_TICKS);
+        cleanup_pre_move(driver_vm);
         return Err(ControlError::Failed);
     }
 
@@ -178,10 +197,7 @@ pub(super) fn run_installer_process(
         0,
     ]) else {
         kill_and_reap(child_pid);
-        let ep = Endpoint::from_bootstrap(sup_blk_ep);
-        send_driver_exit(&ep, BLK_OP_EXIT);
-        let _ = ep.close();
-        reap_with_grace(blk_pid, SHUTDOWN_GRACE_TICKS);
+        cleanup_pre_move(driver_vm);
         return Err(ControlError::Failed);
     };
     let child_blk_ep = moved_blk[0];
@@ -189,7 +205,9 @@ pub(super) fn run_installer_process(
     if grant_console && runtime::control([abi::CONSOLE_GRANT, child_pid, 0, 0, 0, 0, 0, 0]).is_err()
     {
         kill_and_reap(child_pid);
-        reap_with_grace(blk_pid, VFS_SHUTDOWN_GRACE_TICKS);
+        if !target_is_shared_driver_vm {
+            reap_with_grace(blk_pid, VFS_SHUTDOWN_GRACE_TICKS);
+        }
         return Err(ControlError::Failed);
     }
     if runtime::control([
@@ -208,7 +226,9 @@ pub(super) fn run_installer_process(
             let _ = runtime::control([abi::CONSOLE_GRANT, shell_pid, 0, 0, 0, 0, 0, 0]);
         }
         kill_and_reap(child_pid);
-        reap_with_grace(blk_pid, VFS_SHUTDOWN_GRACE_TICKS);
+        if !target_is_shared_driver_vm {
+            reap_with_grace(blk_pid, VFS_SHUTDOWN_GRACE_TICKS);
+        }
         return Err(ControlError::Failed);
     }
 
@@ -243,7 +263,9 @@ pub(super) fn run_installer_process(
     if grant_console && !*shell_dead {
         let _ = runtime::control([abi::CONSOLE_GRANT, shell_pid, 0, 0, 0, 0, 0, 0]);
     }
-    reap_with_grace(blk_pid, VFS_SHUTDOWN_GRACE_TICKS);
+    if !target_is_shared_driver_vm {
+        reap_with_grace(blk_pid, VFS_SHUTDOWN_GRACE_TICKS);
+    }
     Ok(InstallOutcome {
         exit_kind,
         exit_code,

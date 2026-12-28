@@ -6,7 +6,7 @@
 //! bindings via [`PciIrqForwarder`], injects LAPIC interrupts respecting `RFLAGS.IF` and
 //! `VCPU_FLAG_IRQ_WINDOW`, and supports clean non-busy `HLT` idle/resume cycles.
 
-use alloc::string::String;
+use alloc::{collections::VecDeque, string::String, vec::Vec};
 use rustic_sdk::vm::{
     EXIT_CPUID, EXIT_CR_ACCESS, EXIT_EPT_VIOLATION, EXIT_EXTERNAL_INTERRUPT, EXIT_HLT,
     EXIT_INTERRUPT_WINDOW, EXIT_IO, EXIT_MSR_READ, EXIT_MSR_WRITE, EXIT_PREEMPTION_TIMER,
@@ -15,7 +15,10 @@ use rustic_sdk::vm::{
 
 use crate::{
     dataplane::{DriverControlMsg, WifiDataPlaneBridge},
-    dd_ctrl::{DdAgentInfo, DdCtrlMsg, DdCtrlStream, encode_frame},
+    dd_ctrl::{
+        DdAgentInfo, DdBlockDevice, DdCtrlFrame, DdCtrlMsg, DdCtrlStream, encode_frame,
+        parse_block_list,
+    },
     devices::PlatformDevices,
     guest_mem::GuestMem,
     mmio_decode::handle_platform_mmio_exit,
@@ -25,6 +28,7 @@ use crate::{
 };
 
 const RFLAGS_IF: u64 = 1 << 9;
+const MAX_PENDING_BLOCK_RESPS: usize = 64;
 
 /// Callback boundary invoked when a guest enables, retargets, or disables MSI on a
 /// passthrough PCIe slot so the host VMM can bind hardware PCIe IRQs to guest vectors.
@@ -79,6 +83,9 @@ pub struct DriverDomainRuntime {
     pub dd_agent_info: DdAgentInfo,
     pub dd_pci_list: String,
     pub dd_block_list: String,
+    pub dd_block_devices: Vec<DdBlockDevice>,
+    pub dd_block_list_gen: u64,
+    pub dd_block_resps: VecDeque<DdCtrlFrame>,
     pub dd_audio_list: String,
     pub dd_input_list: String,
     pub next_ctrl_seq: u32,
@@ -104,6 +111,9 @@ impl DriverDomainRuntime {
             dd_agent_info: DdAgentInfo::default(),
             dd_pci_list: String::new(),
             dd_block_list: String::new(),
+            dd_block_devices: Vec::new(),
+            dd_block_list_gen: 0,
+            dd_block_resps: VecDeque::new(),
             dd_audio_list: String::new(),
             dd_input_list: String::new(),
             next_ctrl_seq: 1,
@@ -121,6 +131,15 @@ impl DriverDomainRuntime {
         let frame = encode_frame(seq, msg);
         self.bus.push_console_rx(&frame);
         seq
+    }
+
+    /// Removes and returns the queued binary block response matching `expected_seq`, if arrived.
+    pub fn pop_block_resp(&mut self, expected_seq: u32) -> Option<DdCtrlMsg> {
+        let pos = self
+            .dd_block_resps
+            .iter()
+            .position(|f| f.seq == expected_seq)?;
+        self.dd_block_resps.remove(pos).map(|f| f.msg)
     }
 
     /// Advances Local APIC timers by `delta_ns` nanoseconds at guest TSC `tsc_now`.
@@ -218,7 +237,27 @@ impl DriverDomainRuntime {
                     }
                 }
                 DdCtrlMsg::PciListResp(s) => self.dd_pci_list = s,
-                DdCtrlMsg::BlockListResp(s) => self.dd_block_list = s,
+                DdCtrlMsg::BlockListResp(s) => {
+                    self.dd_block_devices = parse_block_list(&s);
+                    self.dd_block_list = s;
+                    self.dd_block_list_gen = self.dd_block_list_gen.saturating_add(1);
+                    if let Some(primary) = self.dd_block_devices.first() {
+                        self.report.storage_sectors = primary.sectors;
+                        self.report.storage_model = primary.model.clone();
+                    }
+                }
+                msg @ (DdCtrlMsg::BlockReadResp { .. }
+                | DdCtrlMsg::BlockWriteResp { .. }
+                | DdCtrlMsg::BlockFlushResp { .. }
+                | DdCtrlMsg::BlockDiscardResp { .. }) => {
+                    if self.dd_block_resps.len() >= MAX_PENDING_BLOCK_RESPS {
+                        self.dd_block_resps.pop_front();
+                    }
+                    self.dd_block_resps.push_back(DdCtrlFrame {
+                        seq: frame.seq,
+                        msg,
+                    });
+                }
                 DdCtrlMsg::AudioListResp(s) => self.dd_audio_list = s,
                 DdCtrlMsg::InputListResp(s) => self.dd_input_list = s,
                 DdCtrlMsg::NetScanResp(aps) => {
@@ -275,6 +314,10 @@ impl DriverDomainRuntime {
         self.report.vmresume_count = u64::from(self.vcpu.vmresume_count);
         self.report.virtio_mac = VirtioMmioBus::format_mac(stats.mac);
         self.report.dd_agent_ready = self.dd_agent_ready;
+        if let Some(primary) = self.dd_block_devices.first() {
+            self.report.storage_sectors = primary.sectors;
+            self.report.storage_model = primary.model.clone();
+        }
         ensure_honest_bt_defaults(&mut self.report);
     }
 
@@ -528,6 +571,12 @@ pub(crate) fn ensure_honest_bt_defaults(report: &mut DriverDomainReport) {
     }
     if report.bt_controller_addr.is_empty() {
         report.bt_controller_addr = String::from("00:00:00:00:00:00");
+    }
+    if report.storage_pci.is_empty() {
+        report.storage_pci = String::from("none");
+    }
+    if report.storage_model.is_empty() {
+        report.storage_model = String::from("none");
     }
 }
 
