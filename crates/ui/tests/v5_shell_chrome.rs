@@ -55,13 +55,12 @@ fn make_window(title: &str, bounds: Rect, flags: u8, client_fill: Option<Color>)
 #[test]
 fn shell_config_pack_unpack_lossless_and_invalid_rejected() {
     let def = ShellConfig::default();
-    assert_eq!(def.accent, AccentPreset::EmberCopper);
-    assert_eq!(def.wallpaper, WallpaperPreset::EmberDusk);
+    assert_eq!(def.accent, AccentPreset::DeepinAzure);
+    assert_eq!(def.wallpaper, WallpaperPreset::NordicFjord);
     assert_eq!(def.layout_mode, ShellLayoutMode::FloatingDock);
     assert_eq!(def.top_bar_mode, TopBarMode::Adaptive);
     assert_eq!(def.controls_side, WindowControlsSide::Right);
-    assert_eq!(def.pack_u64(), 0);
-    assert_eq!(ShellConfig::unpack_u64(0), Some(def));
+    assert_eq!(ShellConfig::unpack_u64(def.pack_u64()), Some(def));
 
     let wallpapers = [
         WallpaperPreset::EmberDusk,
@@ -134,11 +133,11 @@ fn shell_palette_dark_light_high_contrast_and_dp_scaling() {
     );
     assert_eq!(
         AccentPreset::DeepinAzure.primary(true),
-        Color::rgb(0x2E, 0x8B, 0xFF)
+        Color::rgb(0x3B, 0x7A, 0xD6)
     );
     assert_eq!(
         AccentPreset::DeepinAzure.hover(true),
-        Color::rgb(0x52, 0xA1, 0xFF)
+        Color::rgb(0x5A, 0x93, 0xE3)
     );
     assert_eq!(
         AccentPreset::EmeraldMoss.primary(true),
@@ -179,9 +178,9 @@ fn shell_palette_dark_light_high_contrast_and_dp_scaling() {
     assert!(!hc_dark.is_light());
     assert!(hc_light.is_light());
 
-    // Light Mode MUST use bright #FFFFFF / #F7F9FC, NEVER dark navy.
+    // Light Mode MUST use bright #FFFFFF / #F3F4F6, NEVER dark navy.
     assert_eq!(light.window_bg, Color::rgb(0xFF, 0xFF, 0xFF));
-    assert_eq!(light.title_active, Color::rgb(0xF7, 0xF9, 0xFC));
+    assert_eq!(light.title_active, Color::rgb(0xF3, 0xF4, 0xF6));
     assert!(luma(light.canvas_bg) > 220.0);
     assert!(luma(light.title_inactive) > 225.0);
     assert!(luma(light.text_primary) < 40.0);
@@ -593,7 +592,7 @@ fn render_v5_windows_floating_maximized_overlay_fullscreen_dark_and_light() {
         // 3. Top-snapped window: square top corners, rounded bottom corners [0, 0, r, r].
         assert_eq!(
             v5_window_radii(0, WindowCornerMode::TopSnapped, 100),
-            [0, 0, 12, 12]
+            [0, 0, 8, 8]
         );
         let mut snap_surf = Surface::new(640, 400, palette.canvas_bg);
         let snap_bounds = Rect::new(0, 0, 320, 340);
@@ -616,7 +615,7 @@ fn render_v5_windows_floating_maximized_overlay_fullscreen_dark_and_light() {
         assert_eq!(snap_surf.get_pixel(0, 0), Some(palette.border_active));
         assert_eq!(snap_surf.get_pixel(0, 339), Some(palette.canvas_bg));
 
-        // 4. Frameless overlay (e.g. Spotlight): 16dp rounded, floating shadow, 1px hairline border, no titlebar.
+        // 4. Frameless overlay (e.g. Spotlight): 10dp rounded, floating shadow, 1px hairline border, no titlebar.
         let mut ov_surf = Surface::new(640, 400, palette.canvas_bg);
         let ov_bounds = Rect::new(140, 90, 360, 200);
         let ov_fill = Color::rgb(0x28, 0x34, 0x48);

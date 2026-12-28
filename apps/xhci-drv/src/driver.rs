@@ -2,7 +2,7 @@
 //! Isolated Ring-3 PCIe USB xHCI 1.2 host controller and USB HID Boot Keyboard /
 //! Mouse driver (`#![forbid(unsafe_code)]`).
 
-use alloc::{collections::VecDeque, vec::Vec};
+use alloc::{boxed::Box, collections::VecDeque, vec::Vec};
 use core::sync::atomic::{Ordering, fence};
 use rustic_sdk::{
     hw::{self, DISABLE_INTX, DmaBuffer, ENABLE_BUS_MASTER, ENABLE_MEM, MmioBar, PciDevice},
@@ -16,21 +16,23 @@ use crate::{
     },
     msc::parse_msc_bot_config,
     msc_io::MscDevice,
+    port_policy::{ControllerRank, PortFailures},
     protocol::{
         CAP_CAPLENGTH, CAP_DBOFF, CAP_HCCPARAMS1, CAP_HCSPARAMS1, CAP_HCSPARAMS2, CAP_RTSOFF,
         CC_SHORT_PACKET, CC_SUCCESS, CMD_RING_OFFSET, CTRL_DATA_OFFSET, DCBAA_OFFSET,
         DEV_EP0_RING_REL, DEV_INT_RING_REL, DEV_OUT_CTX_REL, DEV_REPORT_BUF_REL, DMA_PAGES,
         EP_TYPE_CONTROL, EP_TYPE_INTERRUPT_IN, ERDP_EHB, ERST_OFFSET, EVENT_RING_OFFSET,
         INPUT_CTX_OFFSET, IR_ERDP, IR_ERSTBA, IR_ERSTSZ, IR_IMAN, IR0_OFFSET, MAX_EVENT_QUEUE,
-        MAX_HID_DEVICES, MAX_PCI_SCAN_INDEX, MAX_POLL_EVENTS, MAX_SCRATCHPAD_PAGES, OP_CONFIG,
-        OP_CRCR, OP_DCBAAP, OP_DNCTRL, OP_PORT_STRIDE, OP_PORTSC_BASE, OP_USBCMD, OP_USBSTS,
-        PAGE_BYTES, PORTSC_CCS, PORTSC_CSC, PORTSC_PED, PORTSC_PP, PORTSC_PR, PORTSC_PRC,
-        RING_TRBS, SCRATCH_ARRAY_OFFSET, SCRATCH_PAGES_OFFSET, TRB_BYTES, TRB_TYPE_CMD_COMPLETION,
-        TRB_TYPE_TRANSFER_EVENT, Trb, USB_CLASS_SUBCLASS, USBCMD_HCRST, USBCMD_INTE, USBCMD_RS,
-        USBLEGCTLSTS_OFFSET, USBLEGSUP_BIOS_OWNED, USBLEGSUP_OS_OWNED, USBSTS_CNR, USBSTS_HCH,
-        VirtioInputEvent, XECP_ID_LEGACY_SUPPORT, XECP_MAX_CHAIN, clear_usblegctlsts_smis, dci_in,
-        default_ep0_mps, dev_slot_base, encode_xhci_interval, xecp_initial_offset, xecp_step,
+        MAX_HID_DEVICES, MAX_PCI_SCAN_INDEX, MAX_POLL_EVENTS, OP_CONFIG, OP_CRCR, OP_DCBAAP,
+        OP_DNCTRL, OP_PORT_STRIDE, OP_PORTSC_BASE, OP_USBCMD, OP_USBSTS, PAGE_BYTES, PORTSC_CCS,
+        PORTSC_CSC, PORTSC_PED, PORTSC_PP, PORTSC_PR, PORTSC_PRC, RING_TRBS, TRB_BYTES,
+        TRB_TYPE_CMD_COMPLETION, TRB_TYPE_TRANSFER_EVENT, Trb, USB_CLASS_SUBCLASS, USBCMD_HCRST,
+        USBCMD_INTE, USBCMD_RS, USBLEGCTLSTS_OFFSET, USBLEGSUP_BIOS_OWNED, USBLEGSUP_OS_OWNED,
+        USBSTS_CNR, USBSTS_HCH, VirtioInputEvent, XECP_ID_LEGACY_SUPPORT, XECP_MAX_CHAIN,
+        clear_usblegctlsts_smis, dci_in, default_ep0_mps, dev_slot_base, encode_xhci_interval,
+        xecp_initial_offset, xecp_step,
     },
+    scratchpad::{MAX_SCRATCHPAD_PAGES, scratchpad_chunks, scratchpad_count},
     uac::parse_uac1_config,
     uac_io::UacAudioDevice,
     usb_net::{decode_usb_mac_string, parse_usb_net_config_with_ids},
@@ -41,6 +43,19 @@ use rustic_ui::hid_report::{HidReportKind, HidReportLayout, HidReportTranslator}
 const RESET_POLL_BUDGET: usize = 500_000;
 const EVENT_SPIN_BUDGET: usize = 200_000;
 const EVENT_WAIT_TICKS: u64 = 150;
+/// Intel controllers must not be touched for 1 ms after `HCRST`; two 100 Hz ticks
+/// guarantee at least one full 10 ms period.
+const POST_RESET_TICKS: u64 = 2;
+/// Upper bound for root ports to report a connection after the controller starts.
+const PORT_CONNECT_TICKS: u64 = 30;
+/// USB 2.0 §7.1.7.3 connect debounce (100 ms) once any port reports a device.
+const PORT_DEBOUNCE_TICKS: u64 = 10;
+/// Port probing across all controllers starts no new port after this long. One mute device
+/// can take about 4.5 s more, which still fits the supervisor's 10 s probe timeout; ports
+/// left over are picked up by [`XhciDriver::poll_hotplug`].
+const OPEN_BUDGET_TICKS: u64 = 300;
+/// The device answered but exposes no interface this driver supports.
+const UNSUPPORTED_DEVICE: DriverError = DriverError::Protocol(3);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DriverError {
@@ -94,10 +109,13 @@ impl ProducerRing {
     }
 }
 
+/// `(dma, scratchpad, op_base, db_base, ir0_base, ctx_size)` of a running controller.
+type ControllerParts = (DmaBuffer, Vec<DmaBuffer>, usize, usize, usize, usize);
+
 enum HidDeviceState {
     Keyboard(KeyboardState),
     Mouse(MouseState),
-    Report(HidReportTranslator),
+    Report(Box<HidReportTranslator>),
 }
 
 struct HidEndpoint {
@@ -114,12 +132,17 @@ pub struct XhciDriver {
     dev: PciDevice,
     pub(crate) bar0: Option<MmioBar>,
     pub(crate) dma: DmaBuffer,
+    /// Controller-owned scratchpad array and pages; freed only after `dma` users stop.
+    _scratchpad: Vec<DmaBuffer>,
     op_base: usize,
     pub(crate) db_base: usize,
     ir0_base: usize,
     pub(crate) ctx_size: usize,
     max_ports: u8,
     probed_ports: u32,
+    port_failures: PortFailures,
+    /// Slot enabled by the probe in progress, to be disabled if that probe fails.
+    pending_slot: Option<u8>,
     pub(crate) cmd_ring: ProducerRing,
     ev_deq: usize,
     ev_cycle: bool,
@@ -140,8 +163,14 @@ impl XhciDriver {
     /// Claims and initializes the first PCIe xHCI USB controller (`0C:03`).
     /// When `allow_empty` is `false`, requires at least one attached USB HID, MSC, or USB-Net
     /// device; when `allow_empty` is `true`, keeps the controller open for runtime USB hotplug.
+    ///
+    /// Laptops expose several controllers (Thunderbolt first, then the PCH that owns the
+    /// USB-A ports), so one with attached devices always wins over an empty one, and the best
+    /// empty one is kept for hotplug.
     pub fn open(allow_empty: bool) -> Result<Self, DriverError> {
+        let deadline = sdk_runtime::clock().saturating_add(OPEN_BUDGET_TICKS);
         let mut last_err = DriverError::NotFound;
+        let mut fallback: Option<(ControllerRank, Self)> = None;
         for index in 0..MAX_PCI_SCAN_INDEX {
             let dev = match PciDevice::find(
                 rustic_sdk::abi::hw::PCI_MATCH_CLASS,
@@ -152,18 +181,34 @@ impl XhciDriver {
                 Err(hw::Error::NotFound | hw::Error::Denied) => break,
                 Err(_) => continue,
             };
-            match Self::init_controller(dev, allow_empty) {
-                Ok(driver) => return Ok(driver),
+            let mut driver = match Self::init_controller(dev) {
+                Ok(driver) => driver,
                 Err(err) => {
                     last_err = err;
                     continue;
                 }
+            };
+            let probe_err = driver.probe_all_ports(deadline);
+            if driver.has_devices() {
+                if let Some((_, empty)) = fallback {
+                    empty.shutdown();
+                }
+                return Ok(driver);
+            }
+            last_err = probe_err;
+            let rank = driver.rank();
+            if allow_empty && fallback.as_ref().is_none_or(|(best, _)| rank > *best) {
+                if let Some((_, worse)) = fallback.replace((rank, driver)) {
+                    worse.shutdown();
+                }
+            } else {
+                driver.shutdown();
             }
         }
-        Err(last_err)
+        fallback.map(|(_, driver)| driver).ok_or(last_err)
     }
 
-    fn init_controller(dev: PciDevice, allow_empty: bool) -> Result<Self, DriverError> {
+    fn init_controller(dev: PciDevice) -> Result<Self, DriverError> {
         if dev
             .enable(ENABLE_MEM | ENABLE_BUS_MASTER | DISABLE_INTX)
             .is_err()
@@ -180,7 +225,7 @@ impl XhciDriver {
             }
         };
 
-        let init = (|| -> Result<(DmaBuffer, usize, usize, usize, usize), DriverError> {
+        let init = (|| -> Result<ControllerParts, DriverError> {
             let cap0 = bar0
                 .read32(CAP_CAPLENGTH)
                 .map_err(|_| DriverError::Hardware(3))?;
@@ -243,6 +288,7 @@ impl XhciDriver {
 
             bar0.write32(caplen + OP_USBCMD, USBCMD_HCRST)
                 .map_err(|_| DriverError::Hardware(5))?;
+            spin_ticks(POST_RESET_TICKS);
             for _ in 0..RESET_POLL_BUDGET {
                 let c = bar0
                     .read32(caplen + OP_USBCMD)
@@ -267,22 +313,7 @@ impl XhciDriver {
             let dma = DmaBuffer::alloc(DMA_PAGES).map_err(|_| DriverError::Hardware(7))?;
             let dma_phys = dma.phys();
 
-            // Wire optional scratchpad buffers (`MaxScratchpadBufs`).
-            let scratch_lo = ((hcsparams2 >> 27) & 0x1f) as usize;
-            let scratch_hi = ((hcsparams2 >> 21) & 0x1f) as usize;
-            let scratch_count = (scratch_hi << 5) | scratch_lo;
-            if scratch_count > 0 {
-                if scratch_count > MAX_SCRATCHPAD_PAGES {
-                    return Err(DriverError::Hardware(8));
-                }
-                for i in 0..scratch_count {
-                    let page_phys = dma_phys + (SCRATCH_PAGES_OFFSET + i * PAGE_BYTES) as u64;
-                    dma.write64(SCRATCH_ARRAY_OFFSET + i * 8, page_phys)
-                        .map_err(|_| DriverError::Hardware(8))?;
-                }
-                dma.write64(DCBAA_OFFSET, dma_phys + SCRATCH_ARRAY_OFFSET as u64)
-                    .map_err(|_| DriverError::Hardware(8))?;
-            }
+            let scratchpad = alloc_scratchpad(&dma, scratchpad_count(hcsparams2))?;
 
             // Program MaxSlotsEn, DNCTRL, DCBAAP, CRCR.
             let enabled_slots = max_slots.clamp(1, 16);
@@ -330,10 +361,10 @@ impl XhciDriver {
                 core::hint::spin_loop();
             }
 
-            Ok((dma, caplen, dboff, ir0_base, ctx_size))
+            Ok((dma, scratchpad, caplen, dboff, ir0_base, ctx_size))
         })();
 
-        let (dma, op_base, db_base, ir0_base, ctx_size) = match init {
+        let (dma, scratchpad, op_base, db_base, ir0_base, ctx_size) = match init {
             Ok(parts) => parts,
             Err(err) => {
                 let _ = dev.release();
@@ -342,16 +373,19 @@ impl XhciDriver {
         };
 
         let max_ports = ((bar0.read32(CAP_HCSPARAMS1).unwrap_or(0) >> 24) & 0xff) as u8;
-        let mut driver = Self {
+        let driver = Self {
             dev,
             bar0: Some(bar0),
             dma,
+            _scratchpad: scratchpad,
             op_base,
             db_base,
             ir0_base,
             ctx_size,
             max_ports,
             probed_ports: 0,
+            port_failures: PortFailures::default(),
+            pending_slot: None,
             cmd_ring: ProducerRing::new(CMD_RING_OFFSET),
             ev_deq: 0,
             ev_cycle: true,
@@ -368,38 +402,94 @@ impl XhciDriver {
             uac_dev: None,
         };
 
-        let mut first_port_err = DriverError::NotFound;
-        for port_id in 1..=max_ports {
-            if driver.next_slot_idx >= MAX_HID_DEVICES {
-                break;
-            }
-            match driver.probe_port(port_id) {
-                Ok(()) => {
-                    if port_id <= 32 {
-                        driver.probed_ports |= 1u32 << (port_id - 1);
-                    }
-                }
-                Err(err) => {
-                    if first_port_err == DriverError::NotFound && err != DriverError::NotFound {
-                        first_port_err = err;
-                    }
-                }
-            }
-        }
-
-        if !allow_empty
-            && driver.devices.is_empty()
-            && driver.msc_count == 0
-            && driver.usb_net_count == 0
-            && driver.uac_dev.is_none()
-        {
-            driver.shutdown();
-            return Err(first_port_err);
-        }
+        driver.wait_for_port_connections();
         Ok(driver)
     }
 
+    /// Probes every root port until `deadline`, returning the first meaningful error.
+    fn probe_all_ports(&mut self, deadline: u64) -> DriverError {
+        let mut first_err = DriverError::NotFound;
+        for port_id in 1..=self.max_ports {
+            if self.next_slot_idx >= MAX_HID_DEVICES || sdk_runtime::clock() >= deadline {
+                break;
+            }
+            match self.probe_port(port_id) {
+                Ok(()) => {
+                    if port_id <= 32 {
+                        self.probed_ports |= 1u32 << (port_id - 1);
+                    }
+                }
+                Err(err) if first_err == DriverError::NotFound => first_err = err,
+                Err(_) => {}
+            }
+        }
+        first_err
+    }
+
+    fn has_devices(&self) -> bool {
+        !self.devices.is_empty()
+            || self.msc_count > 0
+            || self.usb_net_count > 0
+            || self.uac_dev.is_some()
+    }
+
+    fn rank(&self) -> ControllerRank {
+        let connected = (0..usize::from(self.max_ports))
+            .filter(|port| self.port_connected(*port))
+            .count();
+        ControllerRank {
+            connected_ports: connected as u8,
+            total_ports: self.max_ports,
+        }
+    }
+
+    fn port_connected(&self, port_index: usize) -> bool {
+        self.bar0.as_ref().is_some_and(|bar0| {
+            bar0.read32(self.op_base + OP_PORTSC_BASE + port_index * OP_PORT_STRIDE)
+                .is_ok_and(|portsc| portsc & PORTSC_CCS != 0)
+        })
+    }
+
+    /// Root ports lose their connect state on `HCRST` and take real time to report it.
+    fn wait_for_port_connections(&self) {
+        let deadline = sdk_runtime::clock().saturating_add(PORT_CONNECT_TICKS);
+        while sdk_runtime::clock() < deadline {
+            if (0..usize::from(self.max_ports)).any(|port| self.port_connected(port)) {
+                spin_ticks(PORT_DEBOUNCE_TICKS);
+                return;
+            }
+            spin_ticks(1);
+        }
+    }
+
+    /// Probes one port. On failure its device slot is returned to the controller, so
+    /// unsupported devices (webcams, Bluetooth) cannot use up the few enabled slots.
     fn probe_port(&mut self, port_id: u8) -> Result<(), DriverError> {
+        let slot_idx = self.next_slot_idx;
+        self.pending_slot = None;
+        let result = self.probe_port_device(port_id);
+        let slot = self.pending_slot.take();
+        let Err(err) = result else {
+            self.port_failures.clear(port_id);
+            return Ok(());
+        };
+        if err != DriverError::NotFound {
+            self.port_failures
+                .record(port_id, err == UNSUPPORTED_DEVICE);
+        }
+        if let Some(slot_id) = slot
+            && self
+                .run_command(Trb::disable_slot(slot_id, self.cmd_ring.cycle))
+                .is_ok()
+        {
+            // Only now is the controller done with the slot's memory.
+            let _ = self.dma.write64(DCBAA_OFFSET + usize::from(slot_id) * 8, 0);
+            self.next_slot_idx = slot_idx;
+        }
+        result
+    }
+
+    fn probe_port_device(&mut self, port_id: u8) -> Result<(), DriverError> {
         let portsc_off = self.op_base + OP_PORTSC_BASE + usize::from(port_id - 1) * OP_PORT_STRIDE;
         let bar0 = self.bar0.as_ref().ok_or(DriverError::Hardware(12))?;
         let portsc = bar0
@@ -449,6 +539,7 @@ impl XhciDriver {
         if slot_id == 0 {
             return Err(DriverError::Hardware(16));
         }
+        self.pending_slot = Some(slot_id);
 
         let dev_idx = self.next_slot_idx;
         let slot_base = dev_slot_base(dev_idx).ok_or(DriverError::Hardware(17))?;
@@ -636,7 +727,7 @@ impl XhciDriver {
                         hid_rep,
                     );
                 }
-                return Err(DriverError::Protocol(3));
+                return Err(UNSUPPORTED_DEVICE);
             }
         };
         self.next_slot_idx += 1;
@@ -858,7 +949,7 @@ impl XhciDriver {
             report_len,
             report_offset: report_off,
             int_ring: ProducerRing::new(int_ring_off),
-            state: HidDeviceState::Report(HidReportTranslator::new(layout)),
+            state: HidDeviceState::Report(Box::new(HidReportTranslator::new(layout))),
         };
         self.arm_interrupt_in(&mut ep)?;
         self.devices.push(ep);
@@ -881,7 +972,14 @@ impl XhciDriver {
             };
             let connected = (portsc & PORTSC_CCS) != 0;
             let was_probed = (self.probed_ports & bit) != 0;
-            if connected && !was_probed && self.next_slot_idx < MAX_HID_DEVICES {
+            if !connected {
+                self.port_failures.clear(port_id);
+            }
+            if connected
+                && !was_probed
+                && self.next_slot_idx < MAX_HID_DEVICES
+                && self.port_failures.may_probe(port_id)
+            {
                 if self.probe_port(port_id).is_ok() {
                     self.probed_ports |= bit;
                 }
@@ -1181,6 +1279,40 @@ fn read_trb(dma: &DmaBuffer, offset: usize) -> Result<Trb, DriverError> {
         .read32(offset + 8)
         .map_err(|_| DriverError::Hardware(32))?;
     Ok(Trb::new(param, status, control))
+}
+
+fn spin_ticks(ticks: u64) {
+    let deadline = sdk_runtime::clock().saturating_add(ticks);
+    while sdk_runtime::clock() < deadline {
+        core::hint::spin_loop();
+    }
+}
+
+/// Allocates the scratchpad pages and pointer array, publishing it in `DCBAA[0]`.
+fn alloc_scratchpad(dma: &DmaBuffer, count: usize) -> Result<Vec<DmaBuffer>, DriverError> {
+    let err = |_| DriverError::Hardware(8);
+    let mut buffers = Vec::new();
+    if count == 0 {
+        return Ok(buffers);
+    }
+    if count > MAX_SCRATCHPAD_PAGES {
+        return Err(DriverError::Hardware(8));
+    }
+    let array = DmaBuffer::alloc(1).map_err(err)?;
+    let mut slot = 0usize;
+    for pages in scratchpad_chunks(count) {
+        let chunk = DmaBuffer::alloc(pages as u64).map_err(err)?;
+        for page in 0..pages {
+            array
+                .write64(slot * 8, chunk.phys() + (page * PAGE_BYTES) as u64)
+                .map_err(err)?;
+            slot += 1;
+        }
+        buffers.push(chunk);
+    }
+    dma.write64(DCBAA_OFFSET, array.phys()).map_err(err)?;
+    buffers.push(array);
+    Ok(buffers)
 }
 
 fn perform_bios_handoff(bar0: &MmioBar, hccparams1: u32) -> Result<(), DriverError> {

@@ -18,8 +18,8 @@ pub const WIN_FLAG_ALWAYS_ON_TOP: u64 = 1 << 4;
 /// Selectable Aurora Forge v5 accent presets (lockstep with `rustic_ui::AccentPreset`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum AccentKind {
-    #[default]
     Copper,
+    #[default]
     Azure,
     Emerald,
     Amethyst,
@@ -57,11 +57,11 @@ impl AccentKind {
 
     pub fn from_name(name: &str) -> Self {
         match name {
-            "azure" | "blue" => Self::Azure,
+            "ember" | "copper" => Self::Copper,
             "emerald" | "green" => Self::Emerald,
             "amethyst" | "purple" => Self::Amethyst,
             "graphite" | "slate" => Self::Graphite,
-            _ => Self::Copper,
+            _ => Self::Azure,
         }
     }
 
@@ -69,7 +69,7 @@ impl AccentKind {
     pub const fn colors(self) -> (u32, u32, u32, u32) {
         match self {
             Self::Copper => (0xFFE8_703A, 0xFFF2_8452, 0x38E8_703A, 0x24E8_703A),
-            Self::Azure => (0xFF3B_82F6, 0xFF60_A5FA, 0x383B_82F6, 0x243B_82F6),
+            Self::Azure => (0xFF3B_7AD6, 0xFF5A_93E3, 0x333B_7AD6, 0x1F3B_7AD6),
             Self::Emerald => (0xFF22_C55E, 0xFF4A_DE80, 0x3822_C55E, 0x2422_C55E),
             Self::Amethyst => (0xFFA8_55F7, 0xFFC0_84FC, 0x38A8_55F7, 0x24A8_55F7),
             Self::Graphite => (0xFF64_748B, 0xFF94_A3B8, 0x3864_748B, 0x2464_748B),
@@ -116,18 +116,18 @@ impl ThemePalette {
             Self {
                 dark: true,
                 accent_kind,
-                bg_window: 0xFF12_151C,
-                bg_surface: 0xFF17_1B24,
-                bg_elevated: 0xFF1E_2430,
-                bg_sidebar: 0xFF0E_1117,
-                bg_input: 0xFF0B_0E14,
-                bg_row_alt: 0xFF15_1922,
-                bg_hover: 0xFF25_2C3B,
-                border_subtle: 0xFF26_2E3E,
-                border_strong: 0xFF3A_455B,
-                text_primary: 0xFFF3_F5F8,
-                text_secondary: 0xFFA9_B3C4,
-                text_muted: 0xFF70_7C92,
+                bg_window: 0xFF1B_1D21,
+                bg_surface: 0xFF22_252A,
+                bg_elevated: 0xFF2C_3036,
+                bg_sidebar: 0xFF17_191C,
+                bg_input: 0xFF14_161A,
+                bg_row_alt: 0xFF1F_2226,
+                bg_hover: 0xFF31_363D,
+                border_subtle: 0xFF30_343A,
+                border_strong: 0xFF4A_515B,
+                text_primary: 0xFFE8_EAED,
+                text_secondary: 0xFFB4_BAC3,
+                text_muted: 0xFF8A_919C,
                 text_on_accent: 0xFFFF_FFFF,
                 accent,
                 accent_hover,
@@ -145,10 +145,10 @@ impl ThemePalette {
             Self {
                 dark: false,
                 accent_kind,
-                bg_window: 0xFFF4_F6FA,
+                bg_window: 0xFFF7_F7F8,
                 bg_surface: 0xFFFF_FFFF,
-                bg_elevated: 0xFFEB_EFF5,
-                bg_sidebar: 0xFFE8_EDF5,
+                bg_elevated: 0xFFEE_EFF1,
+                bg_sidebar: 0xFFEE_EFF1,
                 bg_input: 0xFFFF_FFFF,
                 bg_row_alt: 0xFFF8_FAFC,
                 bg_hover: 0xFFDF_E6F0,
@@ -174,11 +174,11 @@ impl ThemePalette {
     }
 
     pub const fn dark() -> Self {
-        Self::for_theme(true, AccentKind::Copper)
+        Self::for_theme(true, AccentKind::Azure)
     }
 
     pub const fn light() -> Self {
-        Self::for_theme(false, AccentKind::Copper)
+        Self::for_theme(false, AccentKind::Azure)
     }
 }
 
@@ -197,8 +197,8 @@ impl Default for ShellThemeSnapshot {
     fn default() -> Self {
         Self {
             dark: true,
-            accent: AccentKind::Copper,
-            wallpaper: String::from("ember"),
+            accent: AccentKind::Azure,
+            wallpaper: String::from("fjord"),
             layout_mode: String::from("dock"),
             top_bar_mode: String::from("adaptive"),
             controls_side: String::from("right"),

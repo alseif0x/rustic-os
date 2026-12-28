@@ -348,8 +348,8 @@ fn ui_shell_config_actions_partial_updates_authority_and_validation() {
             get0.payload.get("controls").and_then(Value::as_str),
         ),
         (
-            Some("ember"),
-            Some("ember"),
+            Some("azure"),
+            Some("fjord"),
             Some("dock"),
             Some("adaptive"),
             Some("right"),
@@ -361,7 +361,7 @@ fn ui_shell_config_actions_partial_updates_authority_and_validation() {
         ADMIN,
         &req(
             "set_shell_config",
-            &[("accent", "azure"), ("layout", "taskbar")],
+            &[("accent", "emerald"), ("layout", "taskbar")],
         ),
         3,
     );
@@ -375,8 +375,8 @@ fn ui_shell_config_actions_partial_updates_authority_and_validation() {
             set1.payload.get("controls").and_then(Value::as_str),
         ),
         (
-            Some("azure"),
-            Some("ember"),
+            Some("emerald"),
+            Some("fjord"),
             Some("taskbar"),
             Some("adaptive"),
             Some("right"),
@@ -389,7 +389,7 @@ fn ui_shell_config_actions_partial_updates_authority_and_validation() {
         &req(
             "set_shell_config",
             &[
-                ("wallpaper", "fjord"),
+                ("wallpaper", "carbon"),
                 ("topbar", "floating"),
                 ("controls", "left"),
                 ("theme", "light"),
@@ -408,8 +408,8 @@ fn ui_shell_config_actions_partial_updates_authority_and_validation() {
             set2.payload.get("controls").and_then(Value::as_str),
         ),
         (
-            Some("azure"),
-            Some("fjord"),
+            Some("emerald"),
+            Some("carbon"),
             Some("taskbar"),
             Some("floating"),
             Some("left"),

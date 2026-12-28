@@ -515,10 +515,10 @@ fn shell_mode_omits_bulky_header_banner_and_syncs_dark_and_light_canvas() {
         dark_nodes[1].get("name").and_then(Value::as_str),
         Some("banner")
     );
-    // Canvas is Obsidian Mist (#12151C) with zero duplicate HEADER_BANNER text drawn.
+    // Canvas is Obsidian Mist (#14161A) with zero duplicate HEADER_BANNER text drawn.
     assert_eq!(
         dark_cmds[0].get("color").and_then(Value::as_u64),
-        Some(0xFF12_151C)
+        Some(0xFF14_161A)
     );
     assert!(
         !dark_cmds.iter().any(|c| {

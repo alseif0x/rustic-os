@@ -422,9 +422,9 @@ impl WindowChrome {
 
     /// Aurora Forge v5 logical title bar (`34dp`), floating radius (`12dp`), and resize band (`6dp`).
     pub const V5_TITLE_BAR_HEIGHT: u32 = 34;
-    pub const V5_CORNER_RADIUS: u32 = 12;
+    pub const V5_CORNER_RADIUS: u32 = 8;
     pub const V5_RESIZE_EDGE_PX: i32 = 6;
-    pub const V5_OVERLAY_CORNER_RADIUS: u32 = 16;
+    pub const V5_OVERLAY_CORNER_RADIUS: u32 = 10;
     pub const V5_CAPSULE_WIDTH: u32 = 26;
     pub const V5_CAPSULE_HEIGHT: u32 = 22;
     pub const V5_CAPSULE_RADIUS: u32 = 6;

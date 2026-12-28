@@ -109,8 +109,8 @@ fn sample_u8(stops: &[GradientStop], t_u8: u8) -> Color {
 /// Built-in Aurora Forge procedural wallpaper presets.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum WallpaperPreset {
-    #[default]
     EmberDusk,
+    #[default]
     NordicFjord,
     AlabasterDawn,
     MonolithCarbon,
@@ -334,12 +334,8 @@ const PRESETS: [PresetSpec; 4] = [
         ],
     ),
     (
-        [(0, 0xFF08_111B), (128, 0xFF0D_1E2E), (255, 0xFF10_2433)],
-        &[
-            (30, 26, 54, 42, 0x421D_A69A),
-            (68, 22, 42, 34, 0x3438_98D8),
-            (74, 80, 48, 44, 0x381E_3A6E),
-        ],
+        [(0, 0xFF13_171C), (128, 0xFF1A_2028), (255, 0xFF12_151A)],
+        &[(28, 18, 62, 52, 0x3438_5470), (78, 84, 54, 48, 0x2A2C_4058)],
     ),
     (
         [(0, 0xFFF4_F1EC), (130, 0xFFE9_EEF5), (255, 0xFFE2_E8F2)],

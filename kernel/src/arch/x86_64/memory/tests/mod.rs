@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 mod allocation;
+mod device;
 pub(super) use allocation::with_free_frames;
 mod faults;
 mod spaces;
@@ -45,6 +46,7 @@ pub(super) fn verify(memory: &mut Memory) {
     );
     allocation::pages(memory);
     splitting::verify(memory);
+    device::verify(memory);
     spaces::verify(memory);
     allocation::user_rollback(memory);
     verify_kernel_heap(memory);

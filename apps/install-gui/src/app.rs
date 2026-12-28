@@ -160,6 +160,10 @@ pub struct WizardState {
     pub audio_drv: String,
     pub input_drv: String,
     pub disks: Vec<DetectedDisk>,
+    /// Intel VMD/RST is hiding NVMe drives from normal PCI enumeration.
+    pub vmd_active: bool,
+    /// Touchpad driver exit code when it failed to start (`0` = no failure reported).
+    pub touchpad_err: u64,
     pub selected_disk: usize,
     pub install_mode: String,
     pub profile: String,
@@ -200,6 +204,8 @@ impl Default for WizardState {
             audio_drv: String::from("none"),
             input_drv: String::from("none"),
             disks: Vec::new(),
+            vmd_active: false,
+            touchpad_err: 0,
             selected_disk: 0,
             install_mode: String::from("erase"),
             profile: String::from("full"),
@@ -363,6 +369,10 @@ pub fn parse_hw_summary(summary: &str, state: &mut WizardState) {
             }
         } else if let Some(csv) = line.strip_prefix("disk_gpt=") {
             gpt_lines.push(csv);
+        } else if let Some(v) = line.strip_prefix("vmd=") {
+            state.vmd_active = v == "1";
+        } else if let Some(v) = line.strip_prefix("touchpad_err=") {
+            state.touchpad_err = v.parse().unwrap_or(0);
         } else if let Some(v) = line.strip_prefix("net_drv=") {
             state.net_drv = String::from(v);
         } else if let Some(v) = line.strip_prefix("audio_drv=") {
@@ -1230,6 +1240,16 @@ mod tests {
         assert!(bus.theme_calls.contains(&String::from("light")));
         assert!(bus.status_polls >= 1);
         assert_eq!(plan.install_mode, "erase");
+    }
+
+    #[test]
+    fn vmd_flag_is_parsed_and_defaults_to_absent() {
+        let mut state = WizardState::default();
+        parse_hw_summary("live=1\ndisks=\nvmd=1\ntouchpad_err=5\n", &mut state);
+        assert!(state.vmd_active && state.disks.is_empty());
+        assert_eq!(state.touchpad_err, 5);
+        parse_hw_summary("live=1\ndisks=\nvmd=0\n", &mut state);
+        assert!(!state.vmd_active);
     }
 
     #[test]

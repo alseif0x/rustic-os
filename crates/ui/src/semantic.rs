@@ -147,6 +147,19 @@ impl SemanticNode {
                 .iter()
                 .any(|a| matches!(a.as_str(), "focus" | "click" | "set_value" | "submit"))
     }
+
+    /// Returns `true` if `Enter`/`Space` should click this node: buttons, links and any
+    /// other clickable role, except text fields and documents that consume raw keys.
+    pub fn is_pressable(&self) -> bool {
+        match self.role {
+            Role::Button | Role::Link => true,
+            Role::TextInput | Role::Document => false,
+            _ => {
+                self.actions.iter().any(|a| a == "click")
+                    && !self.actions.iter().any(|a| a == "key")
+            }
+        }
+    }
 }
 
 /// Rooted semantic UI hierarchy for one window.

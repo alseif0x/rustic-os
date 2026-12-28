@@ -310,7 +310,7 @@ impl FilesState {
     ) {
         sb.card(pal, x, y, w, h, 10);
         let hdr_text = truncate_chars(
-            "Files & Directories",
+            "Contents",
             (w.saturating_sub(72) / u64::from(CHAR_WIDTH)).max(6) as usize,
         );
         sb.text_px(

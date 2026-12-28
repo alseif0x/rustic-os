@@ -17,7 +17,7 @@ const fn argb(v: u32) -> Color {
 /// `(dark_primary, dark_hover, light_primary, light_hover)` RGB table per [`AccentPreset`].
 const ACCENT_HEX: [(u32, u32, u32, u32); 5] = [
     (0xE8_703A, 0xF3_8552, 0xD9_5F28, 0xE8_703A), // EmberCopper
-    (0x2E_8BFF, 0x52_A1FF, 0x1D_73E8, 0x2E_8BFF), // DeepinAzure
+    (0x3B_7AD6, 0x5A_93E3, 0x2B_66BF, 0x3B_7AD6), // DeepinAzure
     (0x10_B981, 0x34_D399, 0x05_9669, 0x10_B981), // EmeraldMoss
     (0x8B_5CF6, 0xA7_8BFA, 0x7C_3AED, 0x8B_5CF6), // Amethyst
     (0x94_A3B8, 0xCB_D5E1, 0x47_5569, 0x64_748B), // Graphite
@@ -47,8 +47,8 @@ macro_rules! impl_u8_codec {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 #[repr(u8)]
 pub enum AccentPreset {
-    #[default]
     EmberCopper = 0,
+    #[default]
     DeepinAzure = 1,
     EmeraldMoss = 2,
     Amethyst = 3,
@@ -241,18 +241,18 @@ impl ShellConfig {
 type PaletteTable = [(u32, u32, u32); 6];
 
 const DARK_TABLE: PaletteTable = [
-    (0xFF0B0E14, 0xFF131822, 0xFF19202D),
-    (0xFF121720, 0xFF333F52, 0xFF262F3F),
-    (0x26FFFFFF, 0xC6141A26, 0x22FFFFFF),
-    (0x12FFFFFF, 0x2EFFFFFF, 0xFFF1F5F9),
-    (0xFFB8C4D4, 0xFF7E8B9F, 0xFF38BDF8),
+    (0xFF0F1114, 0xFF1B1D21, 0xFF25282D),
+    (0xFF1B1D21, 0xFF454B54, 0xFF30343A),
+    (0x14FFFFFF, 0xDC1A1C20, 0x1CFFFFFF),
+    (0x00FFFFFF, 0x1EFFFFFF, 0xFFE8EAED),
+    (0xFFB4BAC3, 0xFF8A919C, 0xFF6FA8DC),
     (0xFF22C55E, 0xFFF59E0B, 0xFFEF4444),
 ];
 const LIGHT_TABLE: PaletteTable = [
-    (0xFFEEF1F7, 0xFFFFFFFF, 0xFFF7F9FC),
-    (0xFFEEF2F7, 0xFFC5CFDE, 0xFFD5DCE6),
+    (0xFFE9EBEE, 0xFFFFFFFF, 0xFFF3F4F6),
+    (0xFFFAFAFB, 0xFFB9BFC7, 0xFFD3D7DC),
     (0xD2FFFFFF, 0xD6F8FAFC, 0x1C0F172A),
-    (0x0E0F172A, 0x220F172A, 0xFF0F172A),
+    (0x000F172A, 0x160F172A, 0xFF1B1D21),
     (0xFF334155, 0xFF64748B, 0xFF0284C7),
     (0xFF15803D, 0xFFB45309, 0xFFDC2626),
 ];
@@ -330,7 +330,7 @@ impl ShellPalette {
                 accent.primary(true),
                 accent.hover(true),
                 accent.subtle_tint(true),
-                115,
+                40,
             )
         } else {
             (
@@ -338,7 +338,7 @@ impl ShellPalette {
                 accent.primary(false),
                 accent.hover(false),
                 accent.subtle_tint(false),
-                110,
+                40,
             )
         };
         Self::build(t, a, h, s, mix)

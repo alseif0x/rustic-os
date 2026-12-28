@@ -370,6 +370,7 @@ pub(crate) fn handle_tlb_shootdown_ipi() {
 /// # Safety
 /// Calling AP executes at ring 0 with IF=0; BSP already validated CPU NX support.
 unsafe fn configure_ap_paging_protection() {
+    super::memory::program_pat();
     let bsp = super::memory::hardening_status();
     let (ap_smep, ap_smap, ap_umip) = if core::arch::x86_64::__cpuid(0).eax >= 7 {
         let leaf7 = core::arch::x86_64::__cpuid_count(7, 0);
@@ -440,6 +441,7 @@ unsafe extern "C" fn ap_entry(cpu: &Cpu) -> ! {
         user_cpu::initialize();
         fpu::enable_hardware();
     }
+    assert!(super::memory::pat_programmed(), "AP PAT layout");
     apic::enable_local();
     assert_eq!(
         apic::lapic_id(),

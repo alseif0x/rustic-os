@@ -718,8 +718,8 @@ pub(crate) fn cmd_ui_shell(
     };
     let line = format!(
         "shell accent={} wallpaper={} layout={} topbar={} controls={}\n",
-        s("accent", "ember"),
-        s("wallpaper", "ember"),
+        s("accent", "azure"),
+        s("wallpaper", "fjord"),
         s("layout", "dock"),
         s("topbar", "adaptive"),
         s("controls", "right"),

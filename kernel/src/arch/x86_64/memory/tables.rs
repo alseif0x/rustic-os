@@ -9,8 +9,30 @@ pub(super) const USER: u64 = 4;
 pub(super) const PWT: u64 = 1 << 3;
 pub(super) const PCD: u64 = 1 << 4;
 pub(super) const HUGE: u64 = 1 << 7;
+/// Page Attribute Table selector in a 4 KiB leaf (same bit as `HUGE` in upper levels).
+pub(super) const PAT_4K: u64 = 1 << 7;
 pub(super) const GLOBAL: u64 = 1 << 8;
 pub(super) const NX: u64 = 1 << 63;
+
+/// Cache attribute of a device mapping.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum DeviceCaching {
+    /// Strongly ordered, for device registers.
+    Uncached,
+    /// Stores merge into bursts, for framebuffers: write-mostly memory without side effects,
+    /// where one bus transaction per pixel makes a full repaint visibly crawl down the screen.
+    WriteCombining,
+}
+
+impl DeviceCaching {
+    /// 4 KiB leaf bits selecting `UC` (entry 3) or `WC` (entry 5) as set by `cpu::program_pat`.
+    pub(super) const fn leaf_bits(self) -> u64 {
+        match self {
+            Self::Uncached => PWT | PCD,
+            Self::WriteCombining => PAT_4K | PWT,
+        }
+    }
+}
 
 pub(super) fn index(address: u64, level: usize) -> usize {
     ((address >> (12 + (level - 1) * 9)) & 511) as usize

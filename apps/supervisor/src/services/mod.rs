@@ -53,7 +53,10 @@ use rustic_sdk::{
 
 pub(super) const SHUTDOWN_GRACE_TICKS: u64 = 200;
 pub(super) const VFS_SHUTDOWN_GRACE_TICKS: u64 = 400;
-pub(super) const PROBE_TIMEOUT_TICKS: u64 = 200;
+/// Ceiling for a driver to answer its first request. A driver that finds no hardware exits
+/// at once, so this only bounds real bring-up: USB enumeration of several laptop ports or
+/// an NVMe `CAP.TO` wait legitimately takes seconds on bare metal.
+pub(super) const PROBE_TIMEOUT_TICKS: u64 = 1_000;
 pub(super) const USB_HOTPLUG_POLL_TICKS: u64 = 100;
 pub(super) const MAX_JOBS: usize = 16;
 
@@ -727,8 +730,10 @@ pub fn run() -> u64 {
     let mut rbus = vfs.as_mut().and_then(|stack| start_rbus_broker(me, stack));
     let mcp = rbus.as_mut().and_then(|broker| start_mcp_stack(me, broker));
     let mut usb_storage: Option<UsbStorageHandle> = None;
+    let mut touchpad_exit = None;
     let comp_stack = rbus.as_mut().and_then(|broker| {
-        let mut input_drvs = start_input_drivers(me);
+        let mut input_drvs;
+        (input_drvs, touchpad_exit) = start_input_drivers(me);
         let mut xhci_aux: Option<XhciAuxEndpoints> = None;
         for probe in &mut input_drvs {
             if probe.driver_id == abi::XHCI_DRV {
@@ -816,6 +821,7 @@ pub fn run() -> u64 {
             net_drv_id,
             audio_drv_id,
             &input_drv_ids,
+            touchpad_exit,
         );
     }
 
@@ -1341,6 +1347,22 @@ pub(super) fn reap_with_grace(pid: u64, grace_ticks: u64) {
             break;
         }
         let _ = runtime::clock();
+    }
+}
+
+/// Reaps `pid` like [`reap_with_grace`], returning its exit code if it ended by itself.
+pub(super) fn reap_exit_code(pid: u64, grace_ticks: u64) -> Option<u64> {
+    let deadline = runtime::clock().saturating_add(grace_ticks);
+    loop {
+        match runtime::control([abi::REAP, pid, 0, 0, 0, 0, 0, 0]) {
+            Ok(words) => return Some(words[1]),
+            Err(abi::Error::NotFound) => return None,
+            Err(_) if runtime::clock() >= deadline => {
+                kill_and_reap(pid);
+                return None;
+            }
+            Err(_) => {}
+        }
     }
 }
 

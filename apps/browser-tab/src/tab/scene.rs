@@ -8,7 +8,7 @@ use alloc::vec::Vec;
 
 use rustic_sdk::rbus::Value;
 use rustic_sdk::ui_kit::{
-    FAMILY_SANS, ThemePalette, WEIGHT_BOLD, WEIGHT_MEDIUM, WEIGHT_REGULAR, center_text_y, icon,
+    FAMILY_SANS, ThemePalette, WEIGHT_MEDIUM, WEIGHT_REGULAR, center_text_y, icon,
 };
 use rustic_ui::{Color, Surface, draw_text};
 use rustic_web::{DrawCmd, WebPage, WebSemanticNode};
@@ -506,19 +506,6 @@ pub(super) fn encode_browser_scene_v6(
         }
     }
 
-    // Subtle rounded viewport frame around the rendered web canvas.
-    if client_w > 12 && page_h > 12 {
-        cmds.push(cmd_rounded_border(
-            1,
-            u64::from(top_chrome) + 1,
-            u64::from(client_w.saturating_sub(2)),
-            u64::from(page_h.saturating_sub(2)),
-            8,
-            1,
-            pal.border_subtle,
-        ));
-    }
-
     // Crisp right-edge visual scrollbar track & thumb whenever page exceeds viewport height.
     let content_h = page.layout().content_height;
     if content_h > page_h && client_w > 16 {
@@ -569,7 +556,7 @@ pub(super) fn encode_browser_scene_v6(
             pal.bg_elevated
         };
         let border = if is_active {
-            pal.accent
+            pal.border_strong
         } else {
             pal.border_subtle
         };
@@ -596,9 +583,9 @@ pub(super) fn encode_browser_scene_v6(
                 center_text_y(3, 22, 12),
                 12,
                 if is_active {
-                    WEIGHT_BOLD
-                } else {
                     WEIGHT_MEDIUM
+                } else {
+                    WEIGHT_REGULAR
                 },
                 FAMILY_SANS,
                 fg,
@@ -612,7 +599,7 @@ pub(super) fn encode_browser_scene_v6(
     push_chrome_icon_btn(&mut cmds, new_tab_x, 3, 22, 22, icon::PLUS, false, pal);
     push_chrome_icon_btn(&mut cmds, close_tab_x, 3, 22, 22, icon::CLOSE, false, pal);
     let (bm_bg, bm_bd, bm_fg) = if bookmark_count > 0 {
-        (pal.warning_soft, pal.warning, pal.warning)
+        (pal.bg_elevated, pal.border_subtle, pal.warning)
     } else {
         (pal.bg_elevated, pal.border_subtle, pal.text_secondary)
     };
@@ -625,9 +612,9 @@ pub(super) fn encode_browser_scene_v6(
         3,
         28,
         22,
-        pal.success_soft,
-        pal.success,
-        pal.success,
+        pal.bg_elevated,
+        pal.border_subtle,
+        pal.text_secondary,
         "DL",
     );
     push_chrome_pill_btn(
@@ -636,9 +623,9 @@ pub(super) fn encode_browser_scene_v6(
         3,
         32,
         22,
-        pal.info_soft,
-        pal.info,
-        pal.info,
+        pal.bg_elevated,
+        pal.border_subtle,
+        pal.text_secondary,
         "Lib",
     );
     push_chrome_icon_btn(
@@ -700,7 +687,7 @@ pub(super) fn encode_browser_scene_v6(
     let (sec_icon, sec_color) = if is_https {
         (icon::LOCK, pal.success)
     } else {
-        (icon::SHIELD, pal.accent)
+        (icon::SHIELD, pal.text_muted)
     };
     cmds.push(cmd_icon(108, nav_y + 6, 14, sec_icon, sec_color));
     let max_url_chars = (url_w.saturating_sub(32) / 7).max(4) as usize;
@@ -717,7 +704,7 @@ pub(super) fn encode_browser_scene_v6(
         ));
     }
 
-    // Copper/accent primary [Go] pill button.
+    // Accent primary [Go] pill button.
     push_chrome_pill_btn(
         &mut cmds,
         go_x_u64,
@@ -970,8 +957,8 @@ fn push_chrome_icon_btn(
     } else {
         (pal.bg_elevated, pal.border_subtle, pal.text_primary)
     };
-    cmds.push(cmd_rounded_rect(x, y, w, h, 7, bg));
-    cmds.push(cmd_rounded_border(x, y, w, h, 7, 1, border));
+    cmds.push(cmd_rounded_rect(x, y, w, h, 6, bg));
+    cmds.push(cmd_rounded_border(x, y, w, h, 6, 1, border));
     let sz = (h.min(w).saturating_sub(8)).clamp(12, 16) as u16;
     let ix = x + w.saturating_sub(u64::from(sz)) / 2;
     let iy = y + h.saturating_sub(u64::from(sz)) / 2;
@@ -990,15 +977,15 @@ fn push_chrome_pill_btn(
     fg: u32,
     label: &str,
 ) {
-    cmds.push(cmd_rounded_rect(x, y, w, h, 7, bg));
-    cmds.push(cmd_rounded_border(x, y, w, h, 7, 1, border));
-    let approx_w = (label.chars().count() as u64).saturating_mul(7);
+    cmds.push(cmd_rounded_rect(x, y, w, h, 6, bg));
+    cmds.push(cmd_rounded_border(x, y, w, h, 6, 1, border));
+    let approx_w = rustic_sdk::ui_kit::text_width(label, 11, WEIGHT_MEDIUM);
     let tx = (x + w.saturating_sub(approx_w) / 2).max(x + 4);
     cmds.push(cmd_text_px(
         tx,
         center_text_y(y, h, 11),
         11,
-        WEIGHT_BOLD,
+        WEIGHT_MEDIUM,
         FAMILY_SANS,
         fg,
         label,

@@ -5,6 +5,8 @@ use alloc::vec::Vec;
 
 pub const MAX_CAPABILITIES: usize = 48;
 
+/// PCI Power Management capability identifier.
+pub const CAP_ID_POWER_MANAGEMENT: u8 = 0x01;
 pub const CAP_ID_MSI: u8 = 0x05;
 pub const CAP_ID_VENDOR: u8 = 0x09;
 pub const CAP_ID_MSIX: u8 = 0x11;
@@ -41,6 +43,33 @@ pub struct MsixCap {
 pub struct MsiCap {
     pub cap_offset: u8,
     pub is_64bit: bool,
+}
+
+/// Returns the config offset of the first capability `id`, tolerating malformed lists.
+pub fn find_capability(
+    read_u32: impl Fn(u16) -> u32,
+    status: u16,
+    cap_ptr: u8,
+    id: u8,
+) -> Option<u8> {
+    if status & PCI_STATUS_CAP_LIST == 0 {
+        return None;
+    }
+    let mut offset = cap_ptr & !0x03;
+    for _ in 0..MAX_CAPABILITIES {
+        if offset < 0x40 {
+            return None;
+        }
+        let header = read_u32(u16::from(offset));
+        if header == u32::MAX {
+            return None;
+        }
+        if (header & 0xff) as u8 == id {
+            return Some(offset);
+        }
+        offset = ((header >> 8) & 0xfc) as u8;
+    }
+    None
 }
 
 /// Walks a PCI function's standard capability linked list (`0x40..0x100`) using

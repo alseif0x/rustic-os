@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+use super::super::msr;
 use super::Error;
 use core::sync::atomic::{AtomicBool, Ordering};
 
@@ -57,6 +58,25 @@ pub(super) fn root() -> u64 {
     value & 0x000f_ffff_ffff_f000
 }
 
+const PAT_LAYOUT: u64 = 0x0007_0105_0007_0406;
+
+/// Programs this CPU's Page Attribute Table: entries 0-3 keep their reset types (`WB`, `WT`,
+/// `UC-`, `UC`), 4 is `WP` and 5 is `WC`. Limine 12.8.0 hands over the same entries 0-5, so no
+/// live mapping changes type and the cache/TLB flush sequence for a PAT change is not needed.
+///
+/// Must run on every CPU before it uses a write-combining mapping.
+pub(crate) fn program_pat() {
+    // SAFETY: Ring 0 with IF=0 during CPU bring-up. PAT exists on every x86_64 CPU, all
+    // eight types are architecturally valid, and entries used by live mappings are unchanged.
+    unsafe { msr::write(msr::IA32_PAT, PAT_LAYOUT) };
+}
+
+/// Whether this CPU runs with the layout the device mapping bits rely on.
+pub(crate) fn pat_programmed() -> bool {
+    // SAFETY: Ring 0; IA32_PAT is readable on every x86_64 CPU.
+    unsafe { msr::read(msr::IA32_PAT) == PAT_LAYOUT }
+}
+
 pub(super) fn protection() -> Result<(), Error> {
     let cr4: u64;
     let mut cr0: u64;
@@ -98,6 +118,7 @@ pub(super) fn protection() -> Result<(), Error> {
         cr0 |= 1 << 16;
         core::arch::asm!("mov cr0, {}", in(reg) cr0, options(nostack));
     }
+    program_pat();
     SMEP_ENABLED.store(hardening.smep, Ordering::Release);
     SMAP_ENABLED.store(hardening.smap, Ordering::Release);
     UMIP_ENABLED.store(hardening.umip, Ordering::Release);

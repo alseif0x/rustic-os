@@ -103,6 +103,8 @@ pub struct LoginState {
     pub error_flash: bool,
     pub initial_setup: bool,
     pub authenticated: bool,
+    /// Pull keyboard focus back to `focused_input` on the next redraw (after a failed sign-in).
+    pub refocus: bool,
 }
 
 impl LoginState {
@@ -112,6 +114,7 @@ impl LoginState {
             lang: String::from("en"),
             theme: String::from("dark"),
             keymap: String::from("us"),
+            refocus: false,
             shell_theme: ShellThemeSnapshot::default(),
             wall_secs: 0,
             hostname: String::from("rustic-os"),
@@ -405,6 +408,7 @@ fn attempt_login(bus: &mut impl LoginBus, state: &mut LoginState) {
             state.error_flash = true;
             state.password.clear();
             state.focused_input = NODE_INPUT_PASS;
+            state.refocus = true;
             state.status_line = if state.lang == "es" {
                 String::from("Credenciales incorrectas. Intentalo de nuevo.")
             } else {
@@ -575,6 +579,13 @@ pub fn execute(bus: &mut impl LoginBus, cfg: &LoginConfig) -> Result<(), &'stati
             state.wall_secs = now;
         }
 
+        if core::mem::take(&mut state.refocus) {
+            // The compositor leaves focus where the user put it while the declared focus is
+            // unchanged; releasing it first makes the next declaration a real request.
+            let target = core::mem::take(&mut state.focused_input);
+            push_scene(bus, window_id, &state, w, h)?;
+            state.focused_input = target;
+        }
         if handled_any || clock_changed {
             push_scene(bus, window_id, &state, w, h)?;
             continue;

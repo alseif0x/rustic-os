@@ -5,6 +5,7 @@
 //! and reusable v5 rounded/vector-icon/typography widgets shared across all 15 RusticOS GUI apps.
 
 pub mod scene;
+pub mod text_metrics;
 pub mod tokens;
 pub mod trusted;
 
@@ -13,6 +14,7 @@ pub use scene::{
     GRADIENT_VERTICAL, SHADOW_ACTIVE, SHADOW_CARD, SHADOW_FLOATING, SHADOW_WINDOW, SceneBuilder,
     WEIGHT_BOLD, WEIGHT_MEDIUM, WEIGHT_REGULAR, center_text_y,
 };
+pub use text_metrics::text_width;
 pub use tokens::{
     AccentKind, ShellThemeSnapshot, ThemePalette, WIN_FLAG_ALWAYS_ON_TOP, WIN_FLAG_CENTERED,
     WIN_FLAG_FRAMELESS, WIN_FLAG_FULLSCREEN, WIN_FLAG_OVERLAY, icon, open_window_request,

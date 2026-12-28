@@ -30,14 +30,14 @@ pub const DEFAULT_WIN_H: u64 = 440;
 pub const DEFAULT_MAX_EVENTS: usize = 0;
 
 /// Terminal surface palette (Aurora Forge Dark defaults, ARGB8888).
-pub const BG_COLOR: u32 = 0xFF12_151C;
-pub const HEADER_BG_COLOR: u32 = 0xFF17_1B24;
-pub const DIVIDER_COLOR: u32 = 0xFF26_2E3E;
-pub const HEADER_TEXT_COLOR: u32 = 0xFFE8_703A;
-pub const OUTPUT_TEXT_COLOR: u32 = 0xFFEC_F0F6;
-pub const PROMPT_TEXT_COLOR: u32 = 0xFFE8_703A;
+pub const BG_COLOR: u32 = 0xFF14_161A;
+pub const HEADER_BG_COLOR: u32 = 0xFF22_252A;
+pub const DIVIDER_COLOR: u32 = 0xFF30_343A;
+pub const HEADER_TEXT_COLOR: u32 = 0xFFB4_BAC3;
+pub const OUTPUT_TEXT_COLOR: u32 = 0xFFD8_DBE0;
+pub const PROMPT_TEXT_COLOR: u32 = 0xFF5A_93E3;
 pub const INPUT_TEXT_COLOR: u32 = 0xFFF8_FAFC;
-pub const CURSOR_COLOR: u32 = 0xFFE8_703A;
+pub const CURSOR_COLOR: u32 = 0xFF5A_93E3;
 
 /// Top header banner displayed inside the terminal surface.
 pub const HEADER_BANNER: &str = "RusticOS VT100/256 PTY Terminal (type 'help', 'ansi', 'edit')";

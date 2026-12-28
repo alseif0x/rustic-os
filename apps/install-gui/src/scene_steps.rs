@@ -171,7 +171,15 @@ pub(crate) fn render_step_language(
         ),
     );
     sb.badge(
-        &format!("{} {}", state.disks.len(), tr(lang, "discos", "disks")),
+        &format!(
+            "{} {}",
+            state.disks.len(),
+            if state.disks.len() == 1 {
+                tr(lang, "disco", "disk")
+            } else {
+                tr(lang, "discos", "disks")
+            }
+        ),
         if state.disks.is_empty() {
             BadgeTone::Warning
         } else {
@@ -191,13 +199,21 @@ pub(crate) fn render_step_language(
         FAMILY_SANS,
         pal.text_secondary,
         &fit_line(
-            &format!(
-                "{}: {} | {}: {}",
-                tr(lang, "Discos", "Disks"),
-                state.disks.len(),
-                tr(lang, "Pantalla", "Display"),
-                state.display_info
-            ),
+            &if state.disks.is_empty() && state.vmd_active {
+                String::from(tr(
+                    lang,
+                    "SSD oculto por Intel VMD: desactiva VMD en la BIOS (si usas Windows, preparalo antes).",
+                    "SSD hidden by Intel VMD: disable VMD in the BIOS (prepare Windows first if installed).",
+                ))
+            } else {
+                format!(
+                    "{}: {} | {}: {}",
+                    tr(lang, "Discos", "Disks"),
+                    state.disks.len(),
+                    tr(lang, "Pantalla", "Display"),
+                    state.display_info
+                )
+            },
             inner_w,
             12,
         ),
@@ -211,11 +227,16 @@ pub(crate) fn render_step_language(
         pal.text_muted,
         &fit_line(
             &format!(
-                "{}: {} | Audio: {} | Input: {}",
+                "{}: {} | Audio: {} | Input: {}{}",
                 tr(lang, "Red", "Net"),
                 state.net_drv,
                 state.audio_drv,
-                state.input_drv
+                state.input_drv,
+                if state.touchpad_err == 0 {
+                    String::new()
+                } else {
+                    format!(" (touchpad: E{})", state.touchpad_err)
+                }
             ),
             inner_w,
             12,
@@ -792,11 +813,19 @@ pub(crate) fn render_step_disk_account(
             WEIGHT_MEDIUM,
             FAMILY_SANS,
             pal.danger,
-            tr(
-                lang,
-                "No se detectaron discos duros libres (SATA/NVMe/VirtIO).",
-                "No free hard disks detected (SATA/NVMe/VirtIO).",
-            ),
+            if state.vmd_active {
+                tr(
+                    lang,
+                    "SSD oculto por Intel VMD. Desactiva VMD en la BIOS.",
+                    "SSD hidden by Intel VMD. Disable VMD in the BIOS setup.",
+                )
+            } else {
+                tr(
+                    lang,
+                    "No se detectaron discos duros libres (SATA/NVMe/VirtIO).",
+                    "No free hard disks detected (SATA/NVMe/VirtIO).",
+                )
+            },
         );
     } else {
         let disk_w = (inner_w.saturating_sub(16)) / 3;

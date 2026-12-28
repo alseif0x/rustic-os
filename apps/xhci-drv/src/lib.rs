@@ -16,7 +16,9 @@ pub mod msc;
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
 mod msc_io;
 pub mod net_proto;
+pub mod port_policy;
 pub mod protocol;
+pub mod scratchpad;
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
 pub mod server;
 pub mod uac;

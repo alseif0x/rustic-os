@@ -7,6 +7,7 @@ use alloc::vec::Vec;
 
 use crate::rbus::Value;
 
+use super::text_metrics::text_width;
 use super::tokens::ThemePalette;
 
 /// Semantic button emphasis styles in Aurora Forge v5.
@@ -337,8 +338,8 @@ impl SceneBuilder {
         pal: &ThemePalette,
     ) {
         if active {
-            self.rounded_rect(x, y, w, h, 8, pal.accent_soft);
-            self.rounded_border(x, y, w, h, 8, 1, pal.accent);
+            self.rounded_rect(x, y, w, h, 6, pal.bg_hover);
+            self.rounded_rect(x, y + h / 4, 3, h / 2, 1, pal.accent);
         }
         let fg = if active {
             if pal.dark {
@@ -353,7 +354,11 @@ impl SceneBuilder {
         let iy = y + h.saturating_sub(u64::from(icon_sz)) / 2;
         self.icon(x + 10, iy, icon_sz, icon_id, fg);
         let ty = center_text_y(y, h, 13);
-        let weight = if active { WEIGHT_BOLD } else { WEIGHT_MEDIUM };
+        let weight = if active {
+            WEIGHT_MEDIUM
+        } else {
+            WEIGHT_REGULAR
+        };
         self.text_px(x + 34, ty, 13, weight, FAMILY_SANS, fg, label);
         self.push_node(
             id,
@@ -361,7 +366,7 @@ impl SceneBuilder {
             name,
             label,
             "",
-            active,
+            false,
             (x, y, w, h),
             &["click"],
         );
@@ -393,7 +398,7 @@ impl SceneBuilder {
         pal: &ThemePalette,
     ) {
         let (bg, border, fg, weight) = match style {
-            ButtonStyle::Primary => (pal.accent, pal.accent, pal.text_on_accent, WEIGHT_BOLD),
+            ButtonStyle::Primary => (pal.accent, pal.accent, pal.text_on_accent, WEIGHT_MEDIUM),
             ButtonStyle::Secondary => (
                 pal.bg_elevated,
                 pal.border_subtle,
@@ -406,16 +411,18 @@ impl SceneBuilder {
                 pal.text_secondary,
                 WEIGHT_MEDIUM,
             ),
-            ButtonStyle::ActivePill => (pal.accent_soft, pal.accent, pal.text_primary, WEIGHT_BOLD),
-            ButtonStyle::Success => (pal.success_soft, pal.success, pal.success, WEIGHT_BOLD),
-            ButtonStyle::Warning => (pal.warning_soft, pal.warning, pal.warning, WEIGHT_BOLD),
-            ButtonStyle::Danger => (pal.danger_soft, pal.danger, pal.danger, WEIGHT_BOLD),
+            ButtonStyle::ActivePill => {
+                (pal.accent_soft, pal.accent, pal.text_primary, WEIGHT_MEDIUM)
+            }
+            ButtonStyle::Success => (pal.success_soft, pal.success, pal.success, WEIGHT_MEDIUM),
+            ButtonStyle::Warning => (pal.warning_soft, pal.warning, pal.warning, WEIGHT_MEDIUM),
+            ButtonStyle::Danger => (pal.danger_soft, pal.danger, pal.danger, WEIGHT_MEDIUM),
         };
-        let radius = if h <= 24 { 6 } else { 8 };
+        let radius = if h <= 24 { 4 } else { 6 };
         self.rounded_rect(x, y, w, h, radius, bg);
         self.rounded_border(x, y, w, h, radius, 1, border);
         let px: u16 = if h <= 24 { 12 } else { 13 };
-        let approx_w = (label.chars().count() as u64).saturating_mul(u64::from(px) * 58 / 100);
+        let approx_w = text_width(label, px, weight);
         let tx = x + w.saturating_sub(approx_w) / 2;
         let ty = center_text_y(y, h, px);
         self.text_px(tx.max(x + 6), ty, px, weight, FAMILY_SANS, fg, label);
@@ -425,7 +432,8 @@ impl SceneBuilder {
             name,
             label,
             "",
-            style == ButtonStyle::Primary || style == ButtonStyle::ActivePill,
+            // Selection is not focus: only the default action seeds initial focus.
+            style == ButtonStyle::Primary,
             (x, y, w, h),
             &["click"],
         );
@@ -451,8 +459,8 @@ impl SceneBuilder {
         } else {
             (pal.bg_elevated, pal.border_subtle, pal.text_primary)
         };
-        self.rounded_rect(x, y, w, h, 8, bg);
-        self.rounded_border(x, y, w, h, 8, 1, border);
+        self.rounded_rect(x, y, w, h, 6, bg);
+        self.rounded_border(x, y, w, h, 6, 1, border);
         let sz = (h.min(w).saturating_sub(10)).clamp(12, 20) as u16;
         let ix = x + w.saturating_sub(u64::from(sz)) / 2;
         let iy = y + h.saturating_sub(u64::from(sz)) / 2;
@@ -463,7 +471,7 @@ impl SceneBuilder {
             name,
             label,
             "",
-            active,
+            false,
             (x, y, w, h),
             &["click"],
         );
@@ -485,13 +493,13 @@ impl SceneBuilder {
         h: u64,
         pal: &ThemePalette,
     ) {
-        self.rounded_rect(x, y, w, h, 8, pal.bg_input);
+        self.rounded_rect(x, y, w, h, 6, pal.bg_input);
         let (border, thick) = if focused {
             (pal.accent, 2)
         } else {
             (pal.border_subtle, 1)
         };
-        self.rounded_border(x, y, w, h, 8, thick, border);
+        self.rounded_border(x, y, w, h, 6, thick, border);
         let display: String = if value.is_empty() {
             String::from(placeholder)
         } else if masked {
@@ -551,10 +559,10 @@ impl SceneBuilder {
         };
         let r = (h / 2).min(12) as u16;
         self.rounded_rect(x, y, w, h, r, bg);
-        let approx_w = (label.chars().count() as u64).saturating_mul(7);
+        let approx_w = text_width(label, 11, WEIGHT_MEDIUM);
         let tx = x + w.saturating_sub(approx_w) / 2;
         let ty = center_text_y(y, h, 11);
-        self.text_px(tx.max(x + 6), ty, 11, WEIGHT_BOLD, FAMILY_SANS, fg, label);
+        self.text_px(tx.max(x + 6), ty, 11, WEIGHT_MEDIUM, FAMILY_SANS, fg, label);
     }
 
     /// Draws a rounded progress bar (`pct` clamped to `0..=100`).
@@ -587,7 +595,7 @@ mod tests {
         assert!(dark.dark && !light.dark);
         assert_ne!(dark.bg_window, light.bg_window);
         assert_ne!(dark.text_primary, light.text_primary);
-        assert_eq!(dark.accent, 0xFFE8_703A);
+        assert_eq!(dark.accent, 0xFF3B_7AD6);
 
         let payload = Value::Map(vec![
             (String::from("theme"), Value::Str(String::from("light"))),

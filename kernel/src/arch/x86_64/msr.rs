@@ -5,6 +5,8 @@ pub(crate) const IA32_SYSENTER_CS: u32 = 0x0000_0174;
 pub(crate) const IA32_SYSENTER_ESP: u32 = 0x0000_0175;
 pub(crate) const IA32_SYSENTER_EIP: u32 = 0x0000_0176;
 
+pub(crate) const IA32_PAT: u32 = 0x0000_0277;
+
 pub(crate) const IA32_EFER: u32 = 0xc000_0080;
 pub(crate) const IA32_STAR: u32 = 0xc000_0081;
 pub(crate) const IA32_LSTAR: u32 = 0xc000_0082;

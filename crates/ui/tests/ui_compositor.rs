@@ -231,18 +231,25 @@ fn semantic_tree_focus_actions_and_visible_focus_ring() {
 
     desktop.set_window_tree(wid, tree).expect("set tree");
 
-    // Render with TextInput focused -> focus ring appears on TextInput, not Button.
-    {
+    // Programmatic focus alone draws no ring; keyboard navigation reveals it in the accent.
+    let accent = desktop.shell_palette().accent;
+    let ring_at = |desktop: &mut Desktop, rect: Rect| {
         let (surf, _) = desktop.render();
+        surf.get_pixel(client.x + rect.x + (rect.w / 2) as i32, client.y + rect.y) == Some(accent)
+    };
+    assert!(!ring_at(&mut desktop, input_rect));
+    for expected in [button_id, link_id, input_id] {
+        let _ = desktop.handle_input(InputEvent::Key {
+            code: KEY_TAB,
+            pressed: true,
+        });
         assert_eq!(
-            surf.get_pixel(client.x + input_rect.x, client.y + input_rect.y),
-            Some(Color::FOCUS_RING)
-        );
-        assert_ne!(
-            surf.get_pixel(client.x + button_rect.x, client.y + button_rect.y),
-            Some(Color::FOCUS_RING)
+            desktop.window(wid).expect("win").tree.focused_node(),
+            Some(expected)
         );
     }
+    assert!(ring_at(&mut desktop, input_rect));
+    assert!(!ring_at(&mut desktop, button_rect));
 
     // Dispatch set_value on TextInput.
     let ev_set = desktop
@@ -271,17 +278,8 @@ fn semantic_tree_focus_actions_and_visible_focus_ring() {
         desktop.window(wid).expect("win").tree.focused_node(),
         Some(button_id)
     );
-    {
-        let (surf, _) = desktop.render();
-        assert_eq!(
-            surf.get_pixel(client.x + button_rect.x, client.y + button_rect.y),
-            Some(Color::FOCUS_RING)
-        );
-        assert_ne!(
-            surf.get_pixel(client.x + input_rect.x, client.y + input_rect.y),
-            Some(Color::FOCUS_RING)
-        );
-    }
+    assert!(ring_at(&mut desktop, button_rect));
+    assert!(!ring_at(&mut desktop, input_rect));
 
     // Negative action checks.
     assert_eq!(
