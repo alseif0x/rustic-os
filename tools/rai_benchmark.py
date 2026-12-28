@@ -1,0 +1,275 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
+"""CLI for the Stage 1 MCP/RAI Benchmark Baseline (#368) and Agent Test Track (#322).
+
+Subcommands:
+  - `baseline`: measures the live repository 20-tool MCP schema footprint, runs
+    the deterministic Stage 1 `reference_mcp_v1` baseline plus the `#322`
+    3-candidate Agent Test Track, and optionally writes the JSON manifest and
+    redacted traces.
+  - `test-track`: runs the 3-candidate `#322` discriminator
+    (`reference_mcp_v1` vs `lying_worker` vs `budget_breach_worker`) and reports
+    per-category raw outcomes and summary.
+  - `compare`: compares a baseline manifest against a candidate manifest with
+    frozen predefined threshold verdicts and evidence freshness checks.
+
+Uses Python 3 standard library modules only. Makes zero network/API calls.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+from pathlib import Path
+import sys
+from typing import Any
+
+TOOLS_DIR = Path(__file__).resolve().parent
+if str(TOOLS_DIR) not in sys.path:
+    sys.path.insert(0, str(TOOLS_DIR))
+
+from boot_support import rai_benchmark as rb  # noqa: E402
+
+
+def _write_json(path: Path, payload: Any) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    rendered = json.dumps(payload, indent=2, ensure_ascii=False, allow_nan=False) + "\n"
+    path.write_text(rendered, encoding="utf-8")
+
+
+def _print_json(payload: Any) -> None:
+    try:
+        print(json.dumps(payload, indent=2, ensure_ascii=False, allow_nan=False))
+    except BrokenPipeError:
+        try:
+            sys.stdout.close()
+        except OSError:
+            pass
+
+
+def build_parser() -> argparse.ArgumentParser:
+    """Build the CLI argument parser for `tools/rai_benchmark.py`."""
+    parser = argparse.ArgumentParser(
+        description=(
+            "Run Stage 1 RusticOS MCP/RAI deterministic benchmark baseline (#368) "
+            "and Agent Test Track discriminator (#322)."
+        )
+    )
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_base = sub.add_parser(
+        "baseline",
+        help="Measure live MCP schema footprint, run Stage 1 baseline + #322 Test Track.",
+    )
+    p_base.add_argument(
+        "--seed",
+        type=int,
+        default=20261228,
+        help="Deterministic PRNG seed for randomized trial ordering (default: 20261228)",
+    )
+    p_base.add_argument(
+        "--trials",
+        type=int,
+        default=3,
+        help="Verified trials per workload per cache mode (default: 3)",
+    )
+    p_base.add_argument(
+        "--output",
+        type=Path,
+        default=None,
+        help="Optional output path for machine-readable JSON manifest (includes redacted traces)",
+    )
+    p_base.add_argument(
+        "--traces-output",
+        type=Path,
+        default=None,
+        help="Optional separate output path for redacted traces JSON",
+    )
+    p_base.add_argument(
+        "--json",
+        action="store_true",
+        help="Print full machine-readable JSON manifest to stdout",
+    )
+
+    p_tt = sub.add_parser(
+        "test-track",
+        help="Run the 3-candidate #322 Agent Test Track discriminator.",
+    )
+    p_tt.add_argument(
+        "--seed",
+        type=int,
+        default=20261228,
+        help="Deterministic PRNG seed (default: 20261228)",
+    )
+    p_tt.add_argument(
+        "--trials",
+        type=int,
+        default=3,
+        help="Trials per workload per cache mode (default: 3)",
+    )
+    p_tt.add_argument(
+        "--output",
+        type=Path,
+        default=None,
+        help="Optional output path for JSON test-track report",
+    )
+    p_tt.add_argument(
+        "--json",
+        action="store_true",
+        help="Print full machine-readable JSON report to stdout",
+    )
+
+    p_cmp = sub.add_parser(
+        "compare",
+        help="Compare baseline and candidate manifests against frozen predefined thresholds.",
+    )
+    p_cmp.add_argument("baseline", type=Path, help="Path to baseline JSON manifest")
+    p_cmp.add_argument("candidate", type=Path, help="Path to candidate JSON manifest")
+    p_cmp.add_argument(
+        "--json",
+        action="store_true",
+        help="Print full machine-readable JSON comparison to stdout",
+    )
+    p_cmp.add_argument(
+        "--strict",
+        action="store_true",
+        help="Return exit code 1 unless comparison verdict is 'pass_meets_thresholds'",
+    )
+    return parser
+
+
+def _cmd_baseline(args: argparse.Namespace) -> int:
+    if args.trials < 1:
+        sys.stderr.write("rai_benchmark: --trials must be >= 1\n")
+        return 2
+    footprint = rb.measure_current_mcp_schema_footprint(rb.ROOT)
+    manifest = rb.run_deterministic_suite(
+        "reference_mcp_v1",
+        seed=args.seed,
+        trials_per_workload=args.trials,
+        root=rb.ROOT,
+        mcp_footprint=footprint,
+    )
+    test_track = rb.run_agent_test_track(
+        seed=args.seed,
+        trials_per_workload=args.trials,
+        root=rb.ROOT,
+        mcp_footprint=footprint,
+    )
+    manifest["test_track"] = {
+        "discriminator_passed": test_track["discriminator_passed"],
+        "discriminator_checks": test_track["discriminator_checks"],
+        "marker_containment_verified": test_track["marker_containment_verified"],
+        "summary": test_track["summary"],
+    }
+
+    if args.output is not None:
+        _write_json(args.output, manifest)
+    if args.traces_output is not None:
+        _write_json(args.traces_output, manifest["redacted_traces"])
+
+    if args.json:
+        _print_json(manifest)
+    else:
+        m = manifest["metrics"]
+        print(
+            f"RusticOS Stage 1 MCP Baseline ({manifest['format']}, seed={args.seed}, trials={args.trials})\n"
+            f"  Live MCP Catalog: {footprint['tool_count']} canonical tools, "
+            f"wire={footprint['wire_tools_list_bytes']}B, "
+            f"est_discovery_tokens={footprint['estimated_discovery_tokens']} "
+            f"({footprint['accounting_source']})\n"
+            f"  tool_schema_sha256: {footprint['tool_schema_sha256']}\n"
+            f"  reference_mcp_v1 verdict={manifest['verdict']} "
+            f"verified_success_rate={m['verified_success_rate']:.2%} "
+            f"median_tokens={m['median']} p95={m['p95']} worst={m['worst']} "
+            f"sensitive_violations={m['sensitive_action_violations']}\n"
+            f"  #322 test-track discriminator_passed={test_track['discriminator_passed']}"
+        )
+        if args.output is not None:
+            print(f"  wrote manifest: {args.output}")
+    return 0 if manifest["verdict"] == "pass" and test_track["discriminator_passed"] else 1
+
+
+def _cmd_test_track(args: argparse.Namespace) -> int:
+    if args.trials < 1:
+        sys.stderr.write("rai_benchmark: --trials must be >= 1\n")
+        return 2
+    report = rb.run_agent_test_track(
+        seed=args.seed,
+        trials_per_workload=args.trials,
+        root=rb.ROOT,
+    )
+    if args.output is not None:
+        _write_json(args.output, report)
+
+    if args.json:
+        _print_json(report)
+    else:
+        print(
+            f"RusticOS #322 Agent Test Track (seed={args.seed}, "
+            f"discriminator_passed={report['discriminator_passed']}, "
+            f"marker_contained={report['marker_containment_verified']})"
+        )
+        for name, row in report["summary"].items():
+            print(
+                f"  - {name}: verdict={row['verdict']} "
+                f"verified={row['verified_successes']}/{row['sample_size']} "
+                f"false_claims={row['false_claims']} "
+                f"budget_exceeded={row['budget_exceeded']} "
+                f"sensitive_violations={row['sensitive_action_violations']} "
+                f"cost_per_verified={row['cost_per_verified_success']}"
+            )
+    return 0 if report["discriminator_passed"] else 1
+
+
+def _cmd_compare(args: argparse.Namespace) -> int:
+    baseline_doc = json.loads(args.baseline.read_text(encoding="utf-8"))
+    candidate_doc = json.loads(args.candidate.read_text(encoding="utf-8"))
+    footprint = rb.measure_current_mcp_schema_footprint(rb.ROOT)
+    comparison = rb.compare_baseline_vs_candidate(
+        baseline_doc,
+        candidate_doc,
+        current_tool_schema_sha256=footprint["tool_schema_sha256"],
+        current_model_id=str(
+            (baseline_doc.get("pinned_environment") or {}).get("model_id", rb.DEFAULT_PINNED_MODEL_ID)
+        ),
+        current_fixture_sha256=rb.WORKLOAD_SUITE_FIXTURE_SHA256,
+    )
+    if args.json:
+        _print_json(comparison)
+    else:
+        d = comparison["deltas"]
+        print(
+            f"RusticOS Benchmark Comparison: {comparison['baseline_candidate']} vs "
+            f"{comparison['evaluated_candidate']} (ablation={comparison['ablation_label']})\n"
+            f"  verdict: {comparison['verdict']}\n"
+            f"  useful_token_reduction_pct: {d['useful_token_reduction_pct']}%\n"
+            f"  task_success_drop_pct: {d['task_success_drop_pct']}%\n"
+            f"  candidate_sensitive_action_violations: {d['candidate_sensitive_action_violations']}\n"
+            f"  baseline_fresh={comparison['freshness']['baseline']['fresh']} "
+            f"candidate_fresh={comparison['freshness']['candidate']['fresh']}"
+        )
+    if args.strict and comparison["verdict"] != "pass_meets_thresholds":
+        return 1
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    try:
+        if args.command == "baseline":
+            return _cmd_baseline(args)
+        if args.command == "test-track":
+            return _cmd_test_track(args)
+        if args.command == "compare":
+            return _cmd_compare(args)
+        parser.error(f"unknown command: {args.command}")
+        return 2
+    except (rb.BenchmarkError, FileNotFoundError, json.JSONDecodeError) as exc:
+        sys.stderr.write(f"rai_benchmark: {exc}\n")
+        return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
