@@ -73,6 +73,7 @@ members = [
     "apps/demo3d",
     "apps/sshd",
     "apps/app-vm-srv",
+    "apps/context-srv",
     "apps/redteam-probe",
     "tools/xtask",
     "tools/mkfs",
