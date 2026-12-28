@@ -14,6 +14,7 @@ pub mod commands;
 pub mod compat_cmds;
 pub mod diag_cmds;
 pub mod fs_cmds;
+pub mod intent_cmds;
 pub mod io;
 pub mod ios_cmds;
 pub mod jobs;

@@ -23,6 +23,7 @@ use rustic_rbus::{
 };
 
 use crate::engine::ExecFailure;
+use crate::intent_schema::IntentRuntimeState;
 
 /// Bounded maximum number of contracts retained in broker RAM.
 pub(crate) const MAX_RETAINED_CONTRACTS: usize = 64;
@@ -38,6 +39,7 @@ pub(crate) struct ContractRuntimeState {
     pub(crate) ledger: ReceiptLedger,
     pub(crate) deploy_targets: BTreeMap<String, MockDeployTarget>,
     pub(crate) autonomy: AutonomyState,
+    pub(crate) intents: IntentRuntimeState,
     pub(crate) lock_reset_epoch: u64,
 }
 
@@ -55,6 +57,7 @@ impl ContractRuntimeState {
             ledger: ReceiptLedger::new(),
             deploy_targets: BTreeMap::new(),
             autonomy: AutonomyState::new_with_defaults(0, SupplyChainFingerprint::default()),
+            intents: IntentRuntimeState::new(),
             lock_reset_epoch: 0,
         }
     }
@@ -66,6 +69,7 @@ impl ContractRuntimeState {
         self.ledger.clear();
         self.deploy_targets.clear();
         let _ = self.autonomy.switch_to_manual_mode();
+        let _ = self.intents.suspend_on_lock();
         self.lock_reset_epoch = self.lock_reset_epoch.saturating_add(1);
     }
 
@@ -73,6 +77,7 @@ impl ContractRuntimeState {
     /// and immediately revokes delegated autonomy to `Manual` mode.
     pub fn cancel_all_active(&mut self, reason: &str, tick: u64) -> u64 {
         let _ = self.autonomy.revoke_immediately(tick, reason);
+        let _ = self.intents.suspend_all_active(reason, tick);
         let mut count = 0u64;
         for c in &mut self.contracts {
             if c.status.allows_dispatch() && c.cancel_midway(reason, tick).is_ok() {
