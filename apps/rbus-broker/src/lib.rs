@@ -28,6 +28,8 @@ pub mod dynamic_services;
 pub mod edition;
 pub mod engine;
 pub mod index;
+pub mod intent_ops;
+mod intent_schema;
 pub mod js_ops;
 pub mod keyring;
 mod launch_args;

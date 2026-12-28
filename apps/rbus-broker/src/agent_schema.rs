@@ -226,6 +226,7 @@ pub(crate) fn register_agent_schema(registry: &mut SchemaRegistry) {
     ];
     actions.extend(crate::contract_schema::contract_and_receipt_action_descs());
     actions.extend(crate::autonomy_ops::autonomy_preset_action_descs());
+    actions.extend(crate::intent_schema::intent_action_descs());
     registry.register(ServiceDesc {
         name: String::from("agent"),
         version: String::from("0.1.0"),

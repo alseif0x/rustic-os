@@ -16,6 +16,7 @@ pub mod continuum_privacy;
 pub mod contract;
 mod contract_render;
 pub mod diff;
+pub mod intent;
 pub mod limits;
 pub mod mission;
 pub mod policy;
@@ -70,6 +71,20 @@ pub use contract::{
 
 pub use diff::{
     MAX_DIFF_LINE_LEN, MAX_DIFF_LINES, SideBySideDiff, SideBySideRow, compute_side_by_side_diff,
+};
+pub use intent::{
+    AttemptState, CancelIntentOutcome, CreateIntentOutcome, DEFAULT_INTENT_RETRY_LIMIT,
+    DEFAULT_INTENT_TIME_LIMIT_MS, EventEvaluation, HandoffOutcome, INTENT_SCHEMA_VERSION,
+    IncomingEvent, IntentAttempt, IntentError, IntentId, IntentLimits, IntentRecord,
+    IntentRecoveryReport, IntentState, IntentStore, MAX_ATTEMPTS_PER_INTENT, MAX_BACKOFF_TICKS,
+    MAX_BLOCKERS_PER_INTENT, MAX_CONSUMED_EVENT_IDS, MAX_IDLE_WAKEUPS, MAX_INTENT_IDEMPOTENCY_KEYS,
+    MAX_INTENT_TEXT_LEN, MAX_INTENT_TIME_LIMIT_MS, MAX_LINKED_MISSIONS, MAX_RETAINED_INTENTS,
+    MAX_SCOPES_PER_INTENT, MAX_SUCCESS_CHECKS, NewIntentParams, NewWaitCheckpointParams,
+    PauseIntentOutcome, PendingTransition, ResumeIntentOutcome, ResumePolicy, ServiceLease,
+    WaitCheckpoint, WaitEventKind, WaitPredicate, compute_next_backoff_ticks,
+    contains_forbidden_secret_or_grant, independent_step_allowed, is_coarse_tier_token,
+    parse_intent_store, recover_store_from_text, redact_intent_text, serialize_intent_store,
+    validate_scope_reference,
 };
 pub use limits::{
     AGGREGATE_DISK_PCT, DEFAULT_MISSION_STEPS, MAX_MISSION_COMMENT_LEN, MAX_MISSION_NAME_LEN,
