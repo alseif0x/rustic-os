@@ -23,6 +23,8 @@ pub const APP_CTRL_CRC_LEN: usize = 4;
 pub const APP_CTRL_MIN_FRAME_LEN: usize = APP_CTRL_HDR_LEN + APP_CTRL_CRC_LEN;
 pub const MAX_APP_CTRL_PAYLOAD: usize = 65_536;
 pub const MAX_APP_CTRL_STREAM_BUF: usize = 131_072;
+pub const MAX_WINE_PREFIX_NAME_LEN: usize = 48;
+pub const MAX_WINE_PREFIXES: usize = 64;
 
 pub const APP_OP_HELLO: u16 = 0x0001;
 pub const APP_OP_READY: u16 = 0x0002;
@@ -35,6 +37,10 @@ pub const APP_OP_LIST_PROCS_RESP: u16 = 0x0015;
 pub const APP_OP_KILL_REQ: u16 = 0x0016;
 pub const APP_OP_KILL_RESP: u16 = 0x0017;
 pub const APP_OP_CLIPBOARD_SYNC: u16 = 0x0020;
+pub const APP_OP_WINE_PREFIX_LIST_REQ: u16 = 0x0030;
+pub const APP_OP_WINE_PREFIX_LIST_RESP: u16 = 0x0031;
+pub const APP_OP_WINE_PREFIX_RESET_REQ: u16 = 0x0032;
+pub const APP_OP_WINE_PREFIX_RESET_RESP: u16 = 0x0033;
 pub const APP_OP_PING: u16 = 0x00FE;
 pub const APP_OP_PONG: u16 = 0x00FF;
 pub const APP_OP_SHUTDOWN_REQ: u16 = 0x0100;
@@ -70,12 +76,15 @@ pub struct ReadyInfo {
     pub wine: bool,
     pub home_mounted: bool,
     pub app_count: u32,
+    pub wine_runtime: String,
+    pub dxvk: bool,
+    pub wine_prefixes: u32,
 }
 
 impl ReadyInfo {
     pub fn to_payload(&self) -> String {
         let b = u8::from;
-        format!(
+        let mut out = format!(
             "kernel={}\ndistro={}\nwayland={}\nfirefox={}\nwine={}\nhome_mounted={}\napp_count={}\n",
             self.kernel,
             self.distro,
@@ -84,8 +93,59 @@ impl ReadyInfo {
             b(self.wine),
             b(self.home_mounted),
             self.app_count
+        );
+        if !self.wine_runtime.is_empty() || self.dxvk || self.wine_prefixes > 0 {
+            out.push_str(&format!(
+                "wine_runtime={}\ndxvk={}\nwine_prefixes={}\n",
+                self.wine_runtime,
+                b(self.dxvk),
+                self.wine_prefixes
+            ));
+        }
+        out
+    }
+}
+
+/// Isolated Wine prefix inventory entry (`prefix\truntime\tdxvk\texe_count\tstatus\n`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct WinePrefixEntry {
+    pub prefix: String,
+    pub runtime: String,
+    pub dxvk: bool,
+    pub exe_count: u32,
+    pub status: String,
+}
+
+/// Guest-to-host Wine prefix reset outcome (`APP_OP_WINE_PREFIX_RESET_RESP`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct WinePrefixResetResult {
+    pub ok: bool,
+    pub prefix: String,
+    pub error: String,
+}
+
+impl WinePrefixResetResult {
+    pub fn to_payload(&self) -> String {
+        let status = if self.ok { "ok" } else { "err" };
+        format!(
+            "status={status}\nprefix={}\nerror={}\n",
+            self.prefix, self.error
         )
     }
+}
+
+/// Validates an isolated Wine prefix name: 1..=48 ASCII `[a-zA-Z0-9._-]`,
+/// not starting with `.`, and containing neither `..` nor `/`.
+pub fn is_valid_wine_prefix_name(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    !bytes.is_empty()
+        && bytes.len() <= MAX_WINE_PREFIX_NAME_LEN
+        && bytes[0] != b'.'
+        && !name.contains("..")
+        && !name.contains('/')
+        && bytes
+            .iter()
+            .all(|&b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
 }
 
 /// Discovered guest `.desktop` application entry (`id\tname\texec\ticon\tcategories\n`).
@@ -250,6 +310,10 @@ pub enum AppCtrlMsg {
     KillReq(KillRequest),
     KillResp(KillResult),
     ClipboardSync(ClipboardSync),
+    WinePrefixListReq,
+    WinePrefixListResp(Vec<WinePrefixEntry>),
+    WinePrefixResetReq(String),
+    WinePrefixResetResp(WinePrefixResetResult),
     Ping,
     Pong,
     ShutdownReq,
@@ -282,6 +346,9 @@ pub fn parse_ready_info(payload: &str) -> ReadyInfo {
         "wine" => info.wine = on(v),
         "home_mounted" => info.home_mounted = on(v),
         "app_count" => info.app_count = v.parse().unwrap_or(0),
+        "wine_runtime" => info.wine_runtime = String::from(v),
+        "dxvk" => info.dxvk = on(v),
+        "wine_prefixes" => info.wine_prefixes = v.parse().unwrap_or(0),
         _ => {}
     });
     info
@@ -439,6 +506,105 @@ pub fn parse_clipboard_sync(payload: &str) -> Result<ClipboardSync, AppCtrlError
     })
 }
 
+/// Parses UTF-8 TSV `APP_OP_WINE_PREFIX_LIST_RESP` lines (`prefix\truntime\tdxvk\texe_count\tstatus\n`).
+pub fn parse_wine_prefix_list(payload: &str) -> Vec<WinePrefixEntry> {
+    let mut out = Vec::new();
+    for raw in payload.lines() {
+        if out.len() >= MAX_WINE_PREFIXES {
+            break;
+        }
+        let line = raw.trim_end_matches('\r');
+        if line.is_empty() {
+            continue;
+        }
+        let mut cols = line.split('\t');
+        let (Some(prefix), Some(runtime)) = (cols.next(), cols.next()) else {
+            continue;
+        };
+        let prefix = prefix.trim();
+        if !is_valid_wine_prefix_name(prefix) {
+            continue;
+        }
+        let dxvk = cols
+            .next()
+            .is_some_and(|v| matches!(v.trim(), "1" | "true"));
+        let exe_count = cols
+            .next()
+            .and_then(|v| v.trim().parse::<u32>().ok())
+            .unwrap_or(0);
+        let status = match cols.next().map(str::trim) {
+            Some(s) if !s.is_empty() => s,
+            _ => "ready",
+        };
+        out.push(WinePrefixEntry {
+            prefix: String::from(prefix),
+            runtime: String::from(runtime.trim()),
+            dxvk,
+            exe_count,
+            status: String::from(status),
+        });
+    }
+    out
+}
+
+/// Encodes isolated Wine prefix entries as UTF-8 TSV (`prefix\truntime\tdxvk\texe_count\tstatus\n`).
+pub fn encode_wine_prefix_list(entries: &[WinePrefixEntry]) -> String {
+    let mut out = String::new();
+    for e in entries.iter().take(MAX_WINE_PREFIXES) {
+        if !is_valid_wine_prefix_name(&e.prefix) {
+            continue;
+        }
+        let status = if e.status.is_empty() {
+            "ready"
+        } else {
+            e.status.as_str()
+        };
+        out.push_str(&format!(
+            "{}\t{}\t{}\t{}\t{}\n",
+            e.prefix,
+            e.runtime,
+            u8::from(e.dxvk),
+            e.exe_count,
+            status
+        ));
+    }
+    out
+}
+
+/// Encodes a validated `APP_OP_WINE_PREFIX_RESET_REQ` payload (`prefix=<name>\n`).
+pub fn encode_wine_prefix_reset_req(prefix: &str) -> Result<String, AppCtrlError> {
+    if !is_valid_wine_prefix_name(prefix) {
+        return Err(AppCtrlError::InvalidPayload);
+    }
+    Ok(format!("prefix={prefix}\n"))
+}
+
+/// Parses and validates an `APP_OP_WINE_PREFIX_RESET_REQ` payload (`prefix=<name>\n`).
+pub fn parse_wine_prefix_reset_req(payload: &str) -> Result<String, AppCtrlError> {
+    let mut prefix = String::new();
+    parse_kv(payload, |k, v| {
+        if k == "prefix" {
+            prefix = String::from(v);
+        }
+    });
+    if !is_valid_wine_prefix_name(&prefix) {
+        return Err(AppCtrlError::InvalidPayload);
+    }
+    Ok(prefix)
+}
+
+/// Parses an `APP_OP_WINE_PREFIX_RESET_RESP` payload (`status=ok|err\nprefix=<name>\nerror=<detail>\n`).
+pub fn parse_wine_prefix_reset_result(payload: &str) -> WinePrefixResetResult {
+    let mut res = WinePrefixResetResult::default();
+    parse_kv(payload, |k, v| match k {
+        "status" => res.ok = v == "ok",
+        "prefix" => res.prefix = String::from(v),
+        "error" => res.error = String::from(v),
+        _ => {}
+    });
+    res
+}
+
 fn truncate_utf8(s: &str, max_bytes: usize) -> &[u8] {
     let mut end = s.len().min(max_bytes);
     while end > 0 && !s.is_char_boundary(end) {
@@ -518,6 +684,14 @@ pub fn encode_frame(seq: u32, msg: &AppCtrlMsg) -> Vec<u8> {
         M::KillReq(req) => (APP_OP_KILL_REQ, req.to_payload()),
         M::KillResp(res) => (APP_OP_KILL_RESP, res.to_payload()),
         M::ClipboardSync(clip) => (APP_OP_CLIPBOARD_SYNC, clip.to_payload()),
+        M::WinePrefixListReq => (APP_OP_WINE_PREFIX_LIST_REQ, String::new()),
+        M::WinePrefixListResp(list) => {
+            (APP_OP_WINE_PREFIX_LIST_RESP, encode_wine_prefix_list(list))
+        }
+        M::WinePrefixResetReq(prefix) => {
+            (APP_OP_WINE_PREFIX_RESET_REQ, format!("prefix={prefix}\n"))
+        }
+        M::WinePrefixResetResp(res) => (APP_OP_WINE_PREFIX_RESET_RESP, res.to_payload()),
         M::Ping => (APP_OP_PING, String::new()),
         M::Pong => (APP_OP_PONG, String::new()),
         M::ShutdownReq => (APP_OP_SHUTDOWN_REQ, String::new()),
@@ -553,6 +727,14 @@ fn decode_msg(opcode: u16, p: &[u8]) -> Result<AppCtrlMsg, AppCtrlError> {
         APP_OP_KILL_REQ => Ok(M::KillReq(parse_kill_req(text()?)?)),
         APP_OP_KILL_RESP => Ok(M::KillResp(parse_kill_result(text()?))),
         APP_OP_CLIPBOARD_SYNC => Ok(M::ClipboardSync(parse_clipboard_sync(text()?)?)),
+        APP_OP_WINE_PREFIX_LIST_REQ => empty(M::WinePrefixListReq),
+        APP_OP_WINE_PREFIX_LIST_RESP => Ok(M::WinePrefixListResp(parse_wine_prefix_list(text()?))),
+        APP_OP_WINE_PREFIX_RESET_REQ => {
+            Ok(M::WinePrefixResetReq(parse_wine_prefix_reset_req(text()?)?))
+        }
+        APP_OP_WINE_PREFIX_RESET_RESP => Ok(M::WinePrefixResetResp(
+            parse_wine_prefix_reset_result(text()?),
+        )),
         APP_OP_PING => empty(M::Ping),
         APP_OP_PONG => empty(M::Pong),
         APP_OP_SHUTDOWN_REQ => empty(M::ShutdownReq),
@@ -664,6 +846,9 @@ mod tests {
             wine: false,
             home_mounted: true,
             app_count: 2,
+            wine_runtime: String::new(),
+            dxvk: false,
+            wine_prefixes: 0,
         };
         let apps = vec![
             DesktopAppEntry {
@@ -794,5 +979,148 @@ mod tests {
             ]
         );
         assert_eq!(stream.buffered_len(), 0);
+    }
+
+    #[test]
+    fn wine_prefix_name_validation_rejects_traversal_and_invalid_chars() {
+        let max_valid = "a".repeat(MAX_WINE_PREFIX_NAME_LEN);
+        let too_long = "a".repeat(MAX_WINE_PREFIX_NAME_LEN + 1);
+        for ok in ["notepadpp", "app-1", "App_v2.3", "0", max_valid.as_str()] {
+            assert!(is_valid_wine_prefix_name(ok), "expected valid `{ok}`");
+        }
+        for bad in [
+            "",
+            ".",
+            "..",
+            ".hidden",
+            "../home",
+            "a..b",
+            "foo/bar",
+            "foo\\bar",
+            "with space",
+            "bad;cmd",
+            "café",
+            too_long.as_str(),
+        ] {
+            assert!(!is_valid_wine_prefix_name(bad), "expected invalid `{bad}`");
+        }
+    }
+
+    #[test]
+    fn wine_prefix_opcodes_and_ready_wine_fields_roundtrip_and_reject_bad_payloads() {
+        let legacy_ready = parse_ready_info(
+            "kernel=6.12.10\ndistro=alpine-3.21\nwayland=1\nfirefox=1\nwine=0\nhome_mounted=1\napp_count=3\n",
+        );
+        assert_eq!(legacy_ready.wine_runtime, "");
+        assert!(!legacy_ready.dxvk);
+        assert_eq!(legacy_ready.wine_prefixes, 0);
+
+        let win_ready = ReadyInfo {
+            kernel: String::from("6.12.24-win"),
+            distro: String::from("debian-12"),
+            wayland: true,
+            firefox: false,
+            wine: true,
+            home_mounted: true,
+            app_count: 4,
+            wine_runtime: String::from("wine-wow64"),
+            dxvk: true,
+            wine_prefixes: 2,
+        };
+        let ready_wire = encode_frame(30, &AppCtrlMsg::Ready(win_ready.clone()));
+        assert_eq!(
+            decode_frame(&ready_wire),
+            Ok(AppCtrlFrame {
+                seq: 30,
+                msg: AppCtrlMsg::Ready(win_ready),
+            })
+        );
+
+        let prefixes = vec![
+            WinePrefixEntry {
+                prefix: String::from("notepadpp"),
+                runtime: String::from("wine-wow64"),
+                dxvk: true,
+                exe_count: 2,
+                status: String::from("ready"),
+            },
+            WinePrefixEntry {
+                prefix: String::from("installer-app"),
+                runtime: String::from("proton-ge"),
+                dxvk: false,
+                exe_count: 1,
+                status: String::from("ready"),
+            },
+        ];
+        assert_eq!(
+            encode_wine_prefix_list(&prefixes),
+            "notepadpp\twine-wow64\t1\t2\tready\ninstaller-app\tproton-ge\t0\t1\tready\n"
+        );
+        // Invalid prefix lines in TSV are skipped cleanly.
+        let parsed = parse_wine_prefix_list(
+            "../evil\twine-wow64\t1\t9\tready\n.dot\twine\t0\t0\tready\nnotepadpp\twine-wow64\t1\t2\tready\n",
+        );
+        assert_eq!(parsed, vec![prefixes[0].clone()]);
+
+        assert_eq!(
+            encode_wine_prefix_reset_req("notepadpp"),
+            Ok(String::from("prefix=notepadpp\n"))
+        );
+        assert_eq!(
+            encode_wine_prefix_reset_req("../home"),
+            Err(AppCtrlError::InvalidPayload)
+        );
+        assert_eq!(
+            encode_wine_prefix_reset_req(".hidden"),
+            Err(AppCtrlError::InvalidPayload)
+        );
+
+        let reset_ok = WinePrefixResetResult {
+            ok: true,
+            prefix: String::from("notepadpp"),
+            error: String::new(),
+        };
+        let reset_err = WinePrefixResetResult {
+            ok: false,
+            prefix: String::from("missing"),
+            error: String::from("not_found"),
+        };
+
+        let cases = [
+            (APP_OP_WINE_PREFIX_LIST_REQ, AppCtrlMsg::WinePrefixListReq),
+            (
+                APP_OP_WINE_PREFIX_LIST_RESP,
+                AppCtrlMsg::WinePrefixListResp(prefixes),
+            ),
+            (
+                APP_OP_WINE_PREFIX_RESET_REQ,
+                AppCtrlMsg::WinePrefixResetReq(String::from("notepadpp")),
+            ),
+            (
+                APP_OP_WINE_PREFIX_RESET_RESP,
+                AppCtrlMsg::WinePrefixResetResp(reset_ok),
+            ),
+            (
+                APP_OP_WINE_PREFIX_RESET_RESP,
+                AppCtrlMsg::WinePrefixResetResp(reset_err),
+            ),
+        ];
+        for (idx, (expected_op, msg)) in cases.into_iter().enumerate() {
+            let seq = 50 + idx as u32;
+            let wire = encode_frame(seq, &msg);
+            let raw = decode_raw_frame(&wire).unwrap();
+            assert_eq!(raw.opcode, expected_op);
+            assert_eq!(decode_frame(&wire), Ok(AppCtrlFrame { seq, msg }));
+        }
+
+        // Malformed reset request frames fail decoding with InvalidPayload.
+        let bad_reset = encode_frame(99, &AppCtrlMsg::WinePrefixResetReq(String::from("../home")));
+        assert_eq!(decode_frame(&bad_reset), Err(AppCtrlError::InvalidPayload));
+        let nonempty_list_req =
+            encode_raw_frame(APP_OP_WINE_PREFIX_LIST_REQ, 100, b"unexpected").unwrap();
+        assert_eq!(
+            decode_frame(&nonempty_list_req),
+            Err(AppCtrlError::InvalidPayload)
+        );
     }
 }

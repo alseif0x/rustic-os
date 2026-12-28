@@ -14,6 +14,7 @@
  */
 #include "protocol.h"
 
+#include <stdio.h>
 #include <string.h>
 
 /* =========================================================================
@@ -299,4 +300,123 @@ int app_stream_pop(app_stream_t *s, app_frame_t *out_frame) {
         s->bytes_resynced++;
     }
     return 0;
+}
+
+bool app_opcode_is_known(uint16_t opcode) {
+    switch (opcode) {
+        case APP_OP_HELLO:
+        case APP_OP_READY:
+        case APP_OP_LIST_APPS_REQ:
+        case APP_OP_LIST_APPS_RESP:
+        case APP_OP_LAUNCH_REQ:
+        case APP_OP_LAUNCH_RESP:
+        case APP_OP_LIST_PROCS_REQ:
+        case APP_OP_LIST_PROCS_RESP:
+        case APP_OP_KILL_REQ:
+        case APP_OP_KILL_RESP:
+        case APP_OP_CLIPBOARD_SYNC:
+        case APP_OP_WINE_PREFIX_LIST_REQ:
+        case APP_OP_WINE_PREFIX_LIST_RESP:
+        case APP_OP_WINE_PREFIX_RESET_REQ:
+        case APP_OP_WINE_PREFIX_RESET_RESP:
+        case APP_OP_PING:
+        case APP_OP_PONG:
+        case APP_OP_SHUTDOWN_REQ:
+            return true;
+        default:
+            return false;
+    }
+}
+
+static void sanitize_kv_val(const char *src, char *dst, size_t cap) {
+    if (!dst || cap == 0u) {
+        return;
+    }
+    if (!src) {
+        dst[0] = '\0';
+        return;
+    }
+    size_t w = 0u;
+    for (size_t i = 0u; src[i] != '\0' && w + 1u < cap; i++) {
+        unsigned char c = (unsigned char)src[i];
+        if (c >= 0x20u && c != 0x7Fu) {
+            dst[w++] = (char)c;
+        }
+    }
+    dst[w] = '\0';
+}
+
+int app_ctrl_parse_wine_prefix_reset_req(const char *payload,
+                                         size_t len,
+                                         char *out_prefix,
+                                         size_t out_cap) {
+    if (!out_prefix || out_cap == 0u) {
+        return APP_ERR_INVALID_ARG;
+    }
+    out_prefix[0] = '\0';
+    if (!payload || len == 0u) {
+        return APP_ERR_INVALID_ARG;
+    }
+
+    bool found = false;
+    size_t pos = 0u;
+    while (pos < len) {
+        size_t ls = pos;
+        while (pos < len && payload[pos] != '\n') {
+            pos++;
+        }
+        size_t ll = pos - ls;
+        if (pos < len && payload[pos] == '\n') {
+            pos++;
+        }
+        while (ll > 0u && payload[ls + ll - 1u] == '\r') {
+            ll--;
+        }
+        if (ll == 0u) {
+            continue;
+        }
+        const char *line = payload + ls;
+        const char *eq = memchr(line, '=', ll);
+        if (!eq) {
+            continue;
+        }
+        size_t kl = (size_t)(eq - line);
+        const char *val = eq + 1;
+        size_t vl = ll - kl - 1u;
+        if (kl == 6u && memcmp(line, "prefix", 6u) == 0) {
+            size_t copy_n = vl < (out_cap - 1u) ? vl : (out_cap - 1u);
+            if (copy_n > 0u) {
+                memcpy(out_prefix, val, copy_n);
+            }
+            out_prefix[copy_n] = '\0';
+            found = true;
+            break;
+        }
+    }
+
+    return found ? APP_OK : APP_ERR_INVALID_ARG;
+}
+
+size_t app_ctrl_format_wine_prefix_reset_resp(bool ok,
+                                              const char *prefix,
+                                              const char *error,
+                                              char *out,
+                                              size_t cap) {
+    if (!out || cap == 0u) {
+        return 0u;
+    }
+    char safe_prefix[128];
+    char safe_err[128];
+    sanitize_kv_val(prefix, safe_prefix, sizeof(safe_prefix));
+    sanitize_kv_val(ok ? "" : error, safe_err, sizeof(safe_err));
+
+    int n = snprintf(out, cap, "status=%s\nprefix=%s\nerror=%s\n",
+                     ok ? "ok" : "err",
+                     safe_prefix,
+                     safe_err);
+    if (n <= 0 || (size_t)n >= cap) {
+        out[0] = '\0';
+        return 0u;
+    }
+    return (size_t)n;
 }

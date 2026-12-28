@@ -24,11 +24,19 @@
 #include <unistd.h>
 
 static int g_tests_run = 0;
+static int g_wine_tests_run = 0;
 
 #define RUN_TEST(fn)                                    \
     do {                                                \
         fn();                                           \
         g_tests_run++;                                  \
+        printf("[PASS] %s\n", #fn);                     \
+    } while (0)
+
+#define RUN_WINE_TEST(fn)                               \
+    do {                                                \
+        fn();                                           \
+        g_wine_tests_run++;                             \
         printf("[PASS] %s\n", #fn);                     \
     } while (0)
 
@@ -74,6 +82,8 @@ static void test_app_ctrl_roundtrip_all_opcodes(void) {
         APP_OP_LIST_PROCS_REQ, APP_OP_LIST_PROCS_RESP,
         APP_OP_KILL_REQ, APP_OP_KILL_RESP,
         APP_OP_CLIPBOARD_SYNC,
+        APP_OP_WINE_PREFIX_LIST_REQ, APP_OP_WINE_PREFIX_LIST_RESP,
+        APP_OP_WINE_PREFIX_RESET_REQ, APP_OP_WINE_PREFIX_RESET_RESP,
         APP_OP_PING, APP_OP_PONG,
         APP_OP_SHUTDOWN_REQ
     };
@@ -380,6 +390,376 @@ static void test_proc_mgr_spawn_reap_and_kill_safety(void) {
     assert(strstr(tsv, "\tsleep-test\texited\t") != NULL);
 }
 
+static void test_wine_codec_and_prefix_validation(void) {
+    /* Verify all 4 new Wine opcodes are known and roundtrip on APP-CTRL v1 wire. */
+    assert(app_opcode_is_known(APP_OP_WINE_PREFIX_LIST_REQ));
+    assert(app_opcode_is_known(APP_OP_WINE_PREFIX_LIST_RESP));
+    assert(app_opcode_is_known(APP_OP_WINE_PREFIX_RESET_REQ));
+    assert(app_opcode_is_known(APP_OP_WINE_PREFIX_RESET_RESP));
+    assert(!app_opcode_is_known(0x9999u));
+
+    static uint8_t wire[APP_CTRL_MAX_FRAME];
+    static app_frame_t frame;
+    size_t wlen = 0u;
+
+    const char *reset_req_payload = "prefix=notepadpp\n";
+    assert(app_ctrl_encode(APP_OP_WINE_PREFIX_RESET_REQ, 701u,
+                           (const uint8_t *)reset_req_payload,
+                           (uint32_t)strlen(reset_req_payload),
+                           wire, sizeof(wire), &wlen) == APP_OK);
+    assert(app_ctrl_decode(wire, wlen, &frame) == APP_OK);
+    assert(frame.opcode == APP_OP_WINE_PREFIX_RESET_REQ);
+
+    char parsed_prefix[64];
+    assert(app_ctrl_parse_wine_prefix_reset_req((const char *)frame.payload,
+                                                frame.payload_len,
+                                                parsed_prefix,
+                                                sizeof(parsed_prefix)) == APP_OK);
+    assert(strcmp(parsed_prefix, "notepadpp") == 0);
+
+    char resp_buf[256];
+    size_t rlen = app_ctrl_format_wine_prefix_reset_resp(true, "notepadpp", "ignored",
+                                                         resp_buf, sizeof(resp_buf));
+    assert(rlen > 0u);
+    assert(strcmp(resp_buf, "status=ok\nprefix=notepadpp\nerror=\n") == 0);
+
+    rlen = app_ctrl_format_wine_prefix_reset_resp(false, "../home", "invalid_prefix",
+                                                  resp_buf, sizeof(resp_buf));
+    assert(strcmp(resp_buf, "status=err\nprefix=../home\nerror=invalid_prefix\n") == 0);
+    assert(app_ctrl_encode(APP_OP_WINE_PREFIX_RESET_RESP, 702u,
+                           (const uint8_t *)resp_buf, (uint32_t)rlen,
+                           wire, sizeof(wire), &wlen) == APP_OK);
+    assert(app_ctrl_decode(wire, wlen, &frame) == APP_OK);
+    assert(frame.opcode == APP_OP_WINE_PREFIX_RESET_RESP);
+
+    /* Strict prefix name validation: accept valid, reject traversal / leading dot / bad chars. */
+    assert(wine_prefix_name_valid("notepadpp"));
+    assert(wine_prefix_name_valid("installer-app_1.2"));
+    assert(wine_prefix_name_valid("A"));
+    assert(!wine_prefix_name_valid(""));
+    assert(!wine_prefix_name_valid("."));
+    assert(!wine_prefix_name_valid(".."));
+    assert(!wine_prefix_name_valid("../home"));
+    assert(!wine_prefix_name_valid("foo/bar"));
+    assert(!wine_prefix_name_valid("foo..bar"));
+    assert(!wine_prefix_name_valid(".hidden"));
+    assert(!wine_prefix_name_valid("has space"));
+    assert(!wine_prefix_name_valid("semi;colon"));
+    assert(!wine_prefix_name_valid("0123456789012345678901234567890123456789012345678")); /* 49 */
+    assert(wine_prefix_name_valid("012345678901234567890123456789012345678901234567"));   /* 48 */
+
+    /* Prefix derivation from app_id or executable stem. */
+    char derived[64];
+    wine_derive_prefix_name("", "/home/alice/Downloads/Notepad++ Setup.exe",
+                            derived, sizeof(derived));
+    assert(strcmp(derived, "notepad-setup") == 0);
+    wine_derive_prefix_name("MyApp_2.0", "/home/alice/foo.exe", derived, sizeof(derived));
+    assert(strcmp(derived, "myapp_2.0") == 0);
+    wine_derive_prefix_name("..", "...", derived, sizeof(derived));
+    assert(strcmp(derived, "default") == 0);
+}
+
+static void test_wine_runtime_dxvk_and_app_scan(void) {
+    char tmp_tmpl[] = "/tmp/rustic-wine-rt-XXXXXX";
+    char *root = mkdtemp(tmp_tmpl);
+    assert(root != NULL);
+
+    char sysroot[256];
+    char wine_root[256];
+    char home_dir[256];
+    char path[PATH_MAX];
+    snprintf(sysroot, sizeof(sysroot), "%s/sysroot", root);
+    snprintf(wine_root, sizeof(wine_root), "%s/wine", root);
+    snprintf(home_dir, sizeof(home_dir), "%s/home", root);
+    mkdir_p(sysroot);
+    mkdir_p(wine_root);
+    mkdir_p(home_dir);
+
+    /* Empty sysroot -> wine unavailable, runtime=none, dxvk=0. */
+    wine_runtime_info_t rt;
+    wine_detect_runtime(sysroot, NULL, &rt);
+    assert(!rt.available);
+    assert(strcmp(rt.runtime, "none") == 0);
+    assert(!rt.dxvk_available);
+
+    /* Add mock wine64 + msiexec + dxvk dll -> wine-wow64 + dxvk=1. */
+    snprintf(path, sizeof(path), "%s/usr/bin", sysroot);
+    mkdir_p(path);
+    snprintf(path, sizeof(path), "%s/usr/lib/dxvk", sysroot);
+    mkdir_p(path);
+
+    snprintf(path, sizeof(path), "%s/usr/bin/wine64", sysroot);
+    write_file_mode(path, "#!/bin/sh\nexit 0\n", 0755);
+    snprintf(path, sizeof(path), "%s/usr/bin/msiexec", sysroot);
+    write_file_mode(path, "#!/bin/sh\nexit 0\n", 0755);
+    snprintf(path, sizeof(path), "%s/usr/lib/dxvk/d3d11.dll", sysroot);
+    write_file_mode(path, "mock-dxvk", 0644);
+
+    wine_detect_runtime(sysroot, NULL, &rt);
+    assert(rt.available);
+    assert(strcmp(rt.runtime, "wine-wow64") == 0);
+    assert(rt.dxvk_available);
+    assert(strstr(rt.wine_bin, "wine64") != NULL);
+    assert(strstr(rt.msiexec_bin, "msiexec") != NULL);
+
+    /* Add proton binary -> proton-ge detected. */
+    snprintf(path, sizeof(path), "%s/opt/proton-ge", sysroot);
+    mkdir_p(path);
+    snprintf(path, sizeof(path), "%s/opt/proton-ge/proton", sysroot);
+    write_file_mode(path, "#!/bin/sh\nexit 0\n", 0755);
+
+    wine_detect_runtime(sysroot, NULL, &rt);
+    assert(rt.available);
+    assert(strcmp(rt.runtime, "proton-ge") == 0);
+    assert(rt.dxvk_available);
+
+    /* Cleanup. */
+    snprintf(path, sizeof(path), "%s/opt/proton-ge/proton", sysroot);
+    unlink(path);
+    snprintf(path, sizeof(path), "%s/opt/proton-ge", sysroot);
+    rmdir(path);
+    snprintf(path, sizeof(path), "%s/opt", sysroot);
+    rmdir(path);
+    snprintf(path, sizeof(path), "%s/usr/lib/dxvk/d3d11.dll", sysroot);
+    unlink(path);
+    snprintf(path, sizeof(path), "%s/usr/lib/dxvk", sysroot);
+    rmdir(path);
+    snprintf(path, sizeof(path), "%s/usr/lib", sysroot);
+    rmdir(path);
+    snprintf(path, sizeof(path), "%s/usr/bin/wine64", sysroot);
+    unlink(path);
+    snprintf(path, sizeof(path), "%s/usr/bin/msiexec", sysroot);
+    unlink(path);
+    snprintf(path, sizeof(path), "%s/usr/bin", sysroot);
+    rmdir(path);
+    snprintf(path, sizeof(path), "%s/usr", sysroot);
+    rmdir(path);
+    rmdir(sysroot);
+    rmdir(wine_root);
+    rmdir(home_dir);
+    rmdir(root);
+}
+
+static void test_wine_prefix_create_list_and_safe_reset(void) {
+    char tmp_tmpl[] = "/tmp/rustic-wine-pfx-XXXXXX";
+    char *root = mkdtemp(tmp_tmpl);
+    assert(root != NULL);
+
+    char sysroot[256];
+    char wine_root[256];
+    char home_dir[256];
+    char path[PATH_MAX];
+    snprintf(sysroot, sizeof(sysroot), "%s/sysroot", root);
+    snprintf(wine_root, sizeof(wine_root), "%s/wine", root);
+    snprintf(home_dir, sizeof(home_dir), "%s/home", root);
+    snprintf(path, sizeof(path), "%s/usr/bin", sysroot);
+    mkdir_p(path);
+    snprintf(path, sizeof(path), "%s/usr/lib/dxvk", sysroot);
+    mkdir_p(path);
+    mkdir_p(home_dir);
+
+    snprintf(path, sizeof(path), "%s/usr/bin/wine64", sysroot);
+    write_file_mode(path, "#!/bin/sh\nexit 0\n", 0755);
+    snprintf(path, sizeof(path), "%s/usr/lib/dxvk/d3d11.dll", sysroot);
+    write_file_mode(path, "mock-dxvk", 0644);
+
+    /* Precious file in /home that MUST survive every reset / symlink attack. */
+    char home_secret[PATH_MAX];
+    snprintf(home_secret, sizeof(home_secret), "%s/important.txt", home_dir);
+    write_file_mode(home_secret, "do-not-delete\n", 0644);
+
+    wine_mgr_t wm;
+    wine_mgr_init(&wm, sysroot, wine_root, home_dir);
+
+    char pfx_path[768];
+    char dxvk_path[800];
+    char err[64];
+
+    assert(wine_prefix_ensure(&wm, "notepadpp", pfx_path, sizeof(pfx_path),
+                              dxvk_path, sizeof(dxvk_path), err, sizeof(err)) == 0);
+    assert(wine_prefix_ensure(&wm, "installer-app", pfx_path, sizeof(pfx_path),
+                              dxvk_path, sizeof(dxvk_path), err, sizeof(err)) == 0);
+
+    /* Verify 0700 isolation on prefix dir. */
+    struct stat st;
+    snprintf(path, sizeof(path), "%s/notepadpp", wine_root);
+    assert(lstat(path, &st) == 0 && S_ISDIR(st.st_mode));
+    assert((st.st_mode & 0777) == 0700);
+
+    /* Populate Program Files .exe + .rustic-apps.tsv + dangerous symlink to /home inside prefix. */
+    snprintf(path, sizeof(path), "%s/notepadpp/drive_c/Program Files/Notepad++", wine_root);
+    mkdir_p(path);
+    snprintf(path, sizeof(path), "%s/notepadpp/drive_c/Program Files/Notepad++/notepad++.exe", wine_root);
+    write_file_mode(path, "MZ", 0755);
+
+    snprintf(path, sizeof(path), "%s/notepadpp/.rustic-apps.tsv", wine_root);
+    write_file_mode(path, "npp-helper\tNotepad Helper\t/var/apps/wine/notepadpp/helper.exe\twine\tUtility;\n", 0644);
+
+    snprintf(path, sizeof(path), "%s/notepadpp/drive_c/home-link", wine_root);
+    assert(symlink(home_dir, path) == 0);
+
+    /* Top-level symlink escape attempt inside wine_root. */
+    char evil_link[PATH_MAX];
+    snprintf(evil_link, sizeof(evil_link), "%s/evil-link", wine_root);
+    assert(symlink(home_dir, evil_link) == 0);
+
+    /* List prefixes: skips evil-link symlink, counts both .exe and .rustic-apps.tsv (2). */
+    wine_prefix_list_t list;
+    assert(wine_prefix_list(&wm, &list) == 0);
+    assert(list.count == 2u);
+    assert(strcmp(list.entries[0].prefix, "installer-app") == 0);
+    assert(list.entries[0].exe_count == 0u);
+    assert(strcmp(list.entries[1].prefix, "notepadpp") == 0);
+    assert(strcmp(list.entries[1].runtime, "wine-wow64") == 0);
+    assert(list.entries[1].dxvk == true);
+    assert(list.entries[1].exe_count == 2u);
+    assert(strcmp(list.entries[1].status, "ready") == 0);
+
+    char tsv[1024];
+    size_t tlen = wine_prefix_list_format_tsv(&list, tsv, sizeof(tsv));
+    assert(tlen > 0u);
+    assert(strstr(tsv, "notepadpp\twine-wow64\t1\t2\tready\n") != NULL);
+    assert(strstr(tsv, "installer-app\twine-wow64\t1\t0\tready\n") != NULL);
+
+    /* Windows app catalog scan finds both Program Files .exe and .rustic-apps.tsv. */
+    desktop_catalog_t cat;
+    memset(&cat, 0, sizeof(cat));
+    assert(wine_scan_desktop_apps(&wm, &cat) == 2u);
+
+    /* Reject traversal & top-level symlink reset. */
+    assert(wine_prefix_reset(&wm, "../home", err, sizeof(err)) != 0);
+    assert(strcmp(err, "invalid_prefix") == 0);
+    assert(wine_prefix_reset(&wm, "evil-link", err, sizeof(err)) != 0);
+    assert(strcmp(err, "symlink_rejected") == 0);
+    assert(wine_prefix_reset(&wm, "does-not-exist", err, sizeof(err)) != 0);
+    assert(strcmp(err, "prefix_not_found") == 0);
+
+    /* Safe reset of notepadpp removes notepadpp (including home-link symlink) without touching /home or installer-app! */
+    assert(wine_prefix_reset(&wm, "notepadpp", err, sizeof(err)) == 0);
+    snprintf(path, sizeof(path), "%s/notepadpp", wine_root);
+    assert(lstat(path, &st) != 0 && errno == ENOENT);
+    assert(stat(home_secret, &st) == 0 && S_ISREG(st.st_mode));
+
+    assert(wine_prefix_list(&wm, &list) == 0);
+    assert(list.count == 1u);
+    assert(strcmp(list.entries[0].prefix, "installer-app") == 0);
+
+    /* Cleanup temp tree. */
+    assert(wine_prefix_reset(&wm, "installer-app", err, sizeof(err)) == 0);
+    unlink(evil_link);
+    rmdir(wine_root);
+    unlink(home_secret);
+    rmdir(home_dir);
+    snprintf(path, sizeof(path), "%s/usr/lib/dxvk/d3d11.dll", sysroot);
+    unlink(path);
+    snprintf(path, sizeof(path), "%s/usr/lib/dxvk", sysroot);
+    rmdir(path);
+    snprintf(path, sizeof(path), "%s/usr/lib", sysroot);
+    rmdir(path);
+    snprintf(path, sizeof(path), "%s/usr/bin/wine64", sysroot);
+    unlink(path);
+    snprintf(path, sizeof(path), "%s/usr/bin", sysroot);
+    rmdir(path);
+    snprintf(path, sizeof(path), "%s/usr", sysroot);
+    rmdir(path);
+    rmdir(sysroot);
+    rmdir(root);
+}
+
+static void test_wine_exe_and_msi_launch_translation(void) {
+    char tmp_tmpl[] = "/tmp/rustic-wine-launch-XXXXXX";
+    char *root = mkdtemp(tmp_tmpl);
+    assert(root != NULL);
+
+    char sysroot[256];
+    char wine_root[256];
+    char home_dir[256];
+    char path[PATH_MAX];
+    snprintf(sysroot, sizeof(sysroot), "%s/sysroot", root);
+    snprintf(wine_root, sizeof(wine_root), "%s/wine", root);
+    snprintf(home_dir, sizeof(home_dir), "%s/home", root);
+    snprintf(path, sizeof(path), "%s/usr/bin", sysroot);
+    mkdir_p(path);
+    mkdir_p(home_dir);
+
+    snprintf(path, sizeof(path), "%s/usr/bin/wine64", sysroot);
+    write_file_mode(path, "#!/bin/sh\nexit 0\n", 0755);
+    snprintf(path, sizeof(path), "%s/usr/bin/msiexec", sysroot);
+    write_file_mode(path, "#!/bin/sh\nexit 0\n", 0755);
+
+    wine_mgr_t wm;
+    wine_mgr_init(&wm, sysroot, wine_root, home_dir);
+
+    char storage[2048];
+    char *argv[APP_MAX_LAUNCH_ARGV];
+    size_t argc = 0u;
+    wine_launch_plan_t plan;
+    char err[64];
+
+    /* 1. `.exe` translation -> `wine64 <target> <args...>` */
+    app_launch_req_t exe_req;
+    const char *exe_payload =
+        "app_id=notepadpp\nexec=/home/user/notepad++.EXE\narg=--multiInst /home/user/readme.txt\n"
+        "domain=windows\nprefix=notepadpp\n";
+    assert(proc_mgr_parse_launch_req(exe_payload, strlen(exe_payload), &exe_req) == 0);
+    assert(wine_prepare_launch(&wm, &exe_req, exe_req.exec, &plan,
+                               storage, sizeof(storage), argv, APP_MAX_LAUNCH_ARGV,
+                               &argc, err, sizeof(err)) == 0);
+    assert(!plan.is_msi);
+    assert(argc == 4u);
+    assert(strstr(argv[0], "/usr/bin/wine64") != NULL);
+    assert(strcmp(argv[1], "/home/user/notepad++.EXE") == 0);
+    assert(strcmp(argv[2], "--multiInst") == 0);
+    assert(strcmp(argv[3], "/home/user/readme.txt") == 0);
+    assert(argv[4] == NULL);
+    assert(strcmp(plan.prefix_name, "notepadpp") == 0);
+    assert(strstr(plan.prefix_path, "/notepadpp") != NULL);
+    assert(strstr(plan.dxvk_cache_path, "/notepadpp/dxvk") != NULL);
+
+    /* 2. `.msi` translation -> `msiexec /i <target> <args...>` */
+    app_launch_req_t msi_req;
+    const char *msi_payload =
+        "app_id=installer-app\nexec=/home/user/Setup.MSI\narg=/qn\ndomain=windows\nprefix=installer-app\n";
+    assert(proc_mgr_parse_launch_req(msi_payload, strlen(msi_payload), &msi_req) == 0);
+    assert(wine_prepare_launch(&wm, &msi_req, msi_req.exec, &plan,
+                               storage, sizeof(storage), argv, APP_MAX_LAUNCH_ARGV,
+                               &argc, err, sizeof(err)) == 0);
+    assert(plan.is_msi);
+    assert(argc == 4u);
+    assert(strstr(argv[0], "/usr/bin/msiexec") != NULL);
+    assert(strcmp(argv[1], "/i") == 0);
+    assert(strcmp(argv[2], "/home/user/Setup.MSI") == 0);
+    assert(strcmp(argv[3], "/qn") == 0);
+    assert(argv[4] == NULL);
+    assert(strcmp(plan.prefix_name, "installer-app") == 0);
+
+    /* 3. Traversal prefix rejected cleanly. */
+    app_launch_req_t bad_req;
+    const char *bad_payload =
+        "app_id=evil\nexec=/home/user/a.exe\ndomain=windows\nprefix=../home\n";
+    assert(proc_mgr_parse_launch_req(bad_payload, strlen(bad_payload), &bad_req) == 0);
+    assert(wine_prepare_launch(&wm, &bad_req, bad_req.exec, &plan,
+                               storage, sizeof(storage), argv, APP_MAX_LAUNCH_ARGV,
+                               &argc, err, sizeof(err)) != 0);
+    assert(strcmp(err, "invalid_prefix") == 0);
+
+    /* Cleanup. */
+    assert(wine_prefix_reset(&wm, "notepadpp", err, sizeof(err)) == 0);
+    assert(wine_prefix_reset(&wm, "installer-app", err, sizeof(err)) == 0);
+    rmdir(wine_root);
+    rmdir(home_dir);
+    snprintf(path, sizeof(path), "%s/usr/bin/wine64", sysroot);
+    unlink(path);
+    snprintf(path, sizeof(path), "%s/usr/bin/msiexec", sysroot);
+    unlink(path);
+    snprintf(path, sizeof(path), "%s/usr/bin", sysroot);
+    rmdir(path);
+    snprintf(path, sizeof(path), "%s/usr", sysroot);
+    rmdir(path);
+    rmdir(sysroot);
+    rmdir(root);
+}
+
 static int verify_app_ctrl_stdin(void) {
     static app_stream_t s;
     static app_frame_t f;
@@ -416,5 +796,13 @@ int main(int argc, char **argv) {
     RUN_TEST(test_proc_mgr_spawn_reap_and_kill_safety);
 
     printf("ALL %d C APP-AGENT UNIT TESTS PASSED\n", g_tests_run);
+
+    RUN_WINE_TEST(test_wine_codec_and_prefix_validation);
+    RUN_WINE_TEST(test_wine_runtime_dxvk_and_app_scan);
+    RUN_WINE_TEST(test_wine_prefix_create_list_and_safe_reset);
+    RUN_WINE_TEST(test_wine_exe_and_msi_launch_translation);
+
+    printf("ALL %d C WINE-MGR UNIT TESTS PASSED (TOTAL %d)\n",
+           g_wine_tests_run, g_tests_run + g_wine_tests_run);
     return 0;
 }

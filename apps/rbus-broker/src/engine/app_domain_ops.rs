@@ -176,6 +176,7 @@ pub enum PendingAppCommand {
         url: String,
         args: String,
         domain: String,
+        prefix: String,
     },
     Stop {
         request_id: u64,
@@ -186,6 +187,10 @@ pub enum PendingAppCommand {
         request_id: u64,
         direction: String,
         text: String,
+    },
+    ResetPrefix {
+        request_id: u64,
+        prefix: String,
     },
 }
 
@@ -198,6 +203,7 @@ impl PendingAppCommand {
                 url,
                 args,
                 domain,
+                prefix,
             } => Value::Map(vec![
                 ks("kind", "launch"),
                 ku("request_id", *request_id),
@@ -205,6 +211,7 @@ impl PendingAppCommand {
                 ks("url", url),
                 ks("args", args),
                 ks("domain", domain),
+                ks("prefix", prefix),
             ]),
             Self::Stop {
                 request_id,
@@ -226,6 +233,9 @@ impl PendingAppCommand {
                 ks("direction", direction),
                 ks("text", text),
             ]),
+            Self::ResetPrefix { request_id, prefix } => {
+                super::app_domain_wine::reset_prefix_cmd_value(*request_id, prefix)
+            }
         }
     }
 }
@@ -251,6 +261,7 @@ pub(crate) struct AppDomainState {
     pub clipboard_seq: u64,
     pub pending: Vec<PendingAppCommand>,
     pub next_request_id: u64,
+    pub wine: super::app_domain_wine::WineDomainMeta,
 }
 
 impl AppDomainState {
@@ -274,6 +285,7 @@ impl AppDomainState {
             clipboard_seq: 0,
             pending: Vec::new(),
             next_request_id: 1,
+            wine: super::app_domain_wine::WineDomainMeta::default(),
         }
     }
 
@@ -294,7 +306,7 @@ impl AppDomainState {
         self.procs.iter().filter(|p| p.state == "running").count() as u64
     }
 
-    fn alloc_request_id(&mut self) -> u64 {
+    pub(super) fn alloc_request_id(&mut self) -> u64 {
         let id = self.next_request_id;
         self.next_request_id = self.next_request_id.saturating_add(1);
         id
@@ -305,27 +317,27 @@ fn kv(k: &str, v: Value) -> (String, Value) {
     (String::from(k), v)
 }
 
-fn ks(k: &str, v: &str) -> (String, Value) {
+pub(super) fn ks(k: &str, v: &str) -> (String, Value) {
     (String::from(k), Value::Str(String::from(v)))
 }
 
-fn kb(k: &str, v: bool) -> (String, Value) {
+pub(super) fn kb(k: &str, v: bool) -> (String, Value) {
     (String::from(k), Value::Bool(v))
 }
 
-fn ku(k: &str, v: u64) -> (String, Value) {
+pub(super) fn ku(k: &str, v: u64) -> (String, Value) {
     (String::from(k), Value::U64(v))
 }
 
-fn invalid(detail: &'static str) -> ExecFailure {
+pub(super) fn invalid(detail: &'static str) -> ExecFailure {
     ExecFailure::with_detail(RBusError::Invalid, detail)
 }
 
-fn full(detail: &'static str) -> ExecFailure {
+pub(super) fn full(detail: &'static str) -> ExecFailure {
     ExecFailure::with_detail(RBusError::Full, detail)
 }
 
-fn ok_apps(payload: Value) -> Result<ExecSuccess, ExecFailure> {
+pub(super) fn ok_apps(payload: Value) -> Result<ExecSuccess, ExecFailure> {
     Ok((None, payload, String::from(APPS_RESOURCE)))
 }
 
@@ -442,7 +454,7 @@ fn parse_bool_flag(raw: &str) -> Option<bool> {
     }
 }
 
-fn opt_bool(req: &CallRequest, key: &str) -> Result<Option<bool>, ExecFailure> {
+pub(super) fn opt_bool(req: &CallRequest, key: &str) -> Result<Option<bool>, ExecFailure> {
     match req.arg(key) {
         None | Some(Value::Null) => Ok(None),
         Some(Value::Bool(b)) => Ok(Some(*b)),
@@ -458,7 +470,7 @@ fn opt_u64(req: &CallRequest, key: &str) -> Result<Option<u64>, ExecFailure> {
     }
 }
 
-fn opt_str<'a>(req: &'a CallRequest, key: &str) -> Result<Option<&'a str>, ExecFailure> {
+pub(super) fn opt_str<'a>(req: &'a CallRequest, key: &str) -> Result<Option<&'a str>, ExecFailure> {
     match req.arg(key) {
         None | Some(Value::Null) => Ok(None),
         Some(Value::Str(s)) => Ok(Some(s.as_str())),
@@ -466,7 +478,7 @@ fn opt_str<'a>(req: &'a CallRequest, key: &str) -> Result<Option<&'a str>, ExecF
     }
 }
 
-fn sanitize_tsv_cell(raw: &str, max_len: usize) -> String {
+pub(super) fn sanitize_tsv_cell(raw: &str, max_len: usize) -> String {
     let mut out = String::new();
     for ch in raw.chars() {
         if out.len() >= max_len {
@@ -644,7 +656,7 @@ impl<F: BrokerFs> BrokerEngine<F> {
     fn exec_apps_status(&mut self) -> Result<ExecSuccess, ExecFailure> {
         self.load_app_domain_config();
         let st = &self.app_domain;
-        ok_apps(Value::Map(vec![
+        let mut fields = vec![
             kb("linux_running", st.linux_running),
             kb("windows_running", st.windows_running),
             ku("vm_pid", st.vm_pid),
@@ -664,7 +676,9 @@ impl<F: BrokerFs> BrokerEngine<F> {
             kb("windows_enabled", st.config.windows_enabled),
             ku("ram_mib", st.config.ram_mib),
             ku("pending_count", st.pending.len() as u64),
-        ]))
+        ];
+        super::app_domain_wine::append_status_fields(&mut fields, &st.wine);
+        ok_apps(Value::Map(fields))
     }
 
     fn exec_apps_list(&self, req: &CallRequest) -> Result<ExecSuccess, ExecFailure> {
@@ -726,6 +740,7 @@ impl<F: BrokerFs> BrokerEngine<F> {
         if !validate_launch_args(args) {
             return Err(invalid("invalid_args"));
         }
+        let prefix = super::app_domain_wine::parse_opt_launch_prefix(req)?;
         if self.app_domain.pending.len() >= MAX_PENDING_COMMANDS {
             return Err(full("launch_queue_full"));
         }
@@ -737,6 +752,7 @@ impl<F: BrokerFs> BrokerEngine<F> {
             url: String::from(url),
             args: String::from(args),
             domain: String::from(domain),
+            prefix: prefix.clone(),
         });
         ok_apps(Value::Map(vec![
             kb("ok", true),
@@ -744,6 +760,7 @@ impl<F: BrokerFs> BrokerEngine<F> {
             ku("request_id", request_id),
             ks("app_id", app_id),
             ks("domain", domain),
+            ks("prefix", &prefix),
         ]))
     }
 
@@ -916,6 +933,7 @@ impl<F: BrokerFs> BrokerEngine<F> {
             self.app_domain.clipboard_direction = String::from("guest_to_host");
             self.app_domain.clipboard_seq = self.app_domain.clipboard_seq.saturating_add(1);
         }
+        super::app_domain_wine::apply_set_state_wine(&mut self.app_domain.wine, req)?;
 
         let drained: Vec<Value> = self
             .app_domain

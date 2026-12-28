@@ -70,6 +70,23 @@ static bool has_shell_metachar_or_ctrl(const char *s) {
     return false;
 }
 
+static bool has_shell_metachar_win_path(const char *s) {
+    if (!s) {
+        return false;
+    }
+    for (size_t i = 0u; s[i] != '\0'; i++) {
+        unsigned char c = (unsigned char)s[i];
+        if (c < 0x20u || c == 0x7Fu) {
+            return true;
+        }
+        if (c == ';' || c == '|' || c == '&' || c == '`' || c == '$' ||
+            c == '<' || c == '>') {
+            return true;
+        }
+    }
+    return false;
+}
+
 static bool is_valid_url(const char *url) {
     if (!url || url[0] == '\0') {
         return true;
@@ -101,21 +118,6 @@ static bool is_valid_prefix(const char *prefix) {
     for (size_t i = 0u; prefix[i] != '\0'; i++) {
         unsigned char c = (unsigned char)prefix[i];
         if (c < 0x20u || c == 0x7Fu) {
-            return false;
-        }
-    }
-    return true;
-}
-
-static bool ends_with_ci(const char *str, const char *suffix) {
-    size_t slen = strlen(str);
-    size_t suflen = strlen(suffix);
-    if (slen < suflen) {
-        return false;
-    }
-    const char *tail = str + (slen - suflen);
-    for (size_t i = 0u; i < suflen; i++) {
-        if (tolower((unsigned char)tail[i]) != tolower((unsigned char)suffix[i])) {
             return false;
         }
     }
@@ -184,6 +186,13 @@ void proc_mgr_init(proc_mgr_t *pm, const char *home_dir) {
     copy_cstr(pm->home_dir, sizeof(pm->home_dir),
               (home_dir && home_dir[0] != '\0') ? home_dir : "/home");
     copy_cstr(pm->wayland_display, sizeof(pm->wayland_display), "wayland-rustic");
+}
+
+void proc_mgr_set_wine(proc_mgr_t *pm, wine_mgr_t *wm) {
+    if (!pm) {
+        return;
+    }
+    pm->wine = wm;
 }
 
 int proc_mgr_parse_launch_req(const char *payload, size_t len, app_launch_req_t *out) {
@@ -290,7 +299,8 @@ int proc_mgr_spawn(proc_mgr_t *pm,
 
     (void)proc_mgr_reap(pm);
 
-    if (strcmp(req->domain, "linux") != 0 && strcmp(req->domain, "windows") != 0) {
+    const bool is_windows = (strcmp(req->domain, "windows") == 0);
+    if (!is_windows && strcmp(req->domain, "linux") != 0) {
         copy_cstr(err_buf, err_cap, "invalid_domain");
         return -1;
     }
@@ -305,7 +315,7 @@ int proc_mgr_spawn(proc_mgr_t *pm,
         copy_cstr(err_buf, err_cap, "invalid_url");
         return -1;
     }
-    if (!is_valid_prefix(req->prefix)) {
+    if (!is_windows && !is_valid_prefix(req->prefix)) {
         copy_cstr(err_buf, err_cap, "invalid_prefix");
         return -1;
     }
@@ -321,39 +331,61 @@ int proc_mgr_spawn(proc_mgr_t *pm,
         copy_cstr(err_buf, err_cap, "missing_exec");
         return -1;
     }
-    if (has_shell_metachar_or_ctrl(exec_cmd) || has_shell_metachar_or_ctrl(req->args)) {
+    if ((is_windows ? has_shell_metachar_win_path(exec_cmd) : has_shell_metachar_or_ctrl(exec_cmd)) ||
+        has_shell_metachar_or_ctrl(req->args)) {
         copy_cstr(err_buf, err_cap, "forbidden_shell_chars");
         return -1;
     }
 
-    char storage[1024];
+    char storage[2048];
     size_t storage_pos = 0u;
     char *argv[APP_MAX_LAUNCH_ARGV];
     size_t argc = 0u;
+    wine_launch_plan_t win_plan;
+    memset(&win_plan, 0, sizeof(win_plan));
 
-    /* Reserve room for optional final `url` element and trailing NULL. */
-    const size_t max_cmd_args = APP_MAX_LAUNCH_ARGV - 2u;
-
-    if (strcmp(req->domain, "windows") == 0 && ends_with_ci(exec_cmd, ".exe")) {
-        argv[argc++] = (char *)"wine";
-    }
-
-    if (split_argv_tokens(exec_cmd, storage, sizeof(storage), &storage_pos,
-                          argv, max_cmd_args, &argc) != 0 || argc == 0u) {
-        copy_cstr(err_buf, err_cap, "invalid_exec");
-        return -1;
-    }
-    if (req->args[0] != '\0') {
-        if (split_argv_tokens(req->args, storage, sizeof(storage), &storage_pos,
-                              argv, max_cmd_args, &argc) != 0) {
-            copy_cstr(err_buf, err_cap, "too_many_args");
+    if (is_windows) {
+        if (!pm->wine) {
+            copy_cstr(err_buf, err_cap, "wine_mgr_not_configured");
             return -1;
         }
+        if (wine_prepare_launch(pm->wine,
+                                req,
+                                exec_cmd,
+                                &win_plan,
+                                storage,
+                                sizeof(storage),
+                                argv,
+                                APP_MAX_LAUNCH_ARGV,
+                                &argc,
+                                err_buf,
+                                err_cap) != 0 || argc == 0u) {
+            if (err_buf && err_cap > 0u && err_buf[0] == '\0') {
+                copy_cstr(err_buf, err_cap, "wine_launch_prepare_failed");
+            }
+            return -1;
+        }
+    } else {
+        /* Reserve room for optional final `url` element and trailing NULL. */
+        const size_t max_cmd_args = APP_MAX_LAUNCH_ARGV - 2u;
+
+        if (split_argv_tokens(exec_cmd, storage, sizeof(storage), &storage_pos,
+                              argv, max_cmd_args, &argc) != 0 || argc == 0u) {
+            copy_cstr(err_buf, err_cap, "invalid_exec");
+            return -1;
+        }
+        if (req->args[0] != '\0') {
+            if (split_argv_tokens(req->args, storage, sizeof(storage), &storage_pos,
+                                  argv, max_cmd_args, &argc) != 0) {
+                copy_cstr(err_buf, err_cap, "too_many_args");
+                return -1;
+            }
+        }
+        if (req->url[0] != '\0') {
+            argv[argc++] = (char *)req->url;
+        }
+        argv[argc] = NULL;
     }
-    if (req->url[0] != '\0') {
-        argv[argc++] = (char *)req->url;
-    }
-    argv[argc] = NULL;
 
     proc_entry_t *slot = alloc_proc_slot(pm);
     if (!slot) {
@@ -379,13 +411,21 @@ int proc_mgr_spawn(proc_mgr_t *pm,
         close(err_pipe[0]);
 
         (void)setenv("WAYLAND_DISPLAY", pm->wayland_display, 1);
-        (void)setenv("MOZ_ENABLE_WAYLAND", "1", 1);
-        (void)setenv("GDK_BACKEND", "wayland", 1);
-        (void)setenv("QT_QPA_PLATFORM", "wayland", 1);
         (void)setenv("HOME", pm->home_dir, 1);
         (void)setenv("XDG_RUNTIME_DIR", "/run", 0);
-        if (req->prefix[0] != '\0') {
-            (void)setenv("WINEPREFIX", req->prefix, 1);
+        if (is_windows) {
+            (void)setenv("WINEPREFIX", win_plan.prefix_path, 1);
+            (void)setenv("WINEARCH", "win64", 1);
+            (void)setenv("WINEDLLOVERRIDES", "mscoree,mshtml=", 1);
+            (void)setenv("DXVK_STATE_CACHE_PATH", win_plan.dxvk_cache_path, 1);
+            (void)setenv("DXVK_LOG_LEVEL", "none", 1);
+        } else {
+            (void)setenv("MOZ_ENABLE_WAYLAND", "1", 1);
+            (void)setenv("GDK_BACKEND", "wayland", 1);
+            (void)setenv("QT_QPA_PLATFORM", "wayland", 1);
+            if (req->prefix[0] != '\0') {
+                (void)setenv("WINEPREFIX", req->prefix, 1);
+            }
         }
 
         int devnull = open("/dev/null", O_RDWR);
