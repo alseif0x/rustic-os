@@ -10,6 +10,7 @@ mod assistant_policy;
 mod child_binding;
 mod desktop;
 mod disk_probe;
+mod driver_probe;
 mod driver_vm;
 mod drivers;
 mod dyn_elf;

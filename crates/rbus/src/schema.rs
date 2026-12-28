@@ -6,7 +6,7 @@
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use crate::authority::ActionMask;
+use crate::authority::{ActionMask, is_valid_service_name};
 use crate::codec::{BinaryReader, BinaryWriter};
 use crate::error::RBusError;
 
@@ -83,7 +83,40 @@ pub struct ServiceDesc {
     pub actions: Vec<ActionDesc>,
 }
 
+/// Maximum UTF-8 byte length of a registered service or action identifier.
+pub const MAX_SCHEMA_NAME_BYTES: usize = 64;
+
 impl ServiceDesc {
+    /// Validates service, action, and parameter names and requires non-empty capability masks.
+    pub fn validate(&self) -> Result<(), RBusError> {
+        if !is_valid_schema_ident(&self.name) {
+            return Err(RBusError::Invalid);
+        }
+        for (idx, action) in self.actions.iter().enumerate() {
+            if !is_valid_schema_ident(&action.name) || action.required_action.is_empty() {
+                return Err(RBusError::Invalid);
+            }
+            if self.actions[..idx]
+                .iter()
+                .any(|prev| prev.name == action.name)
+            {
+                return Err(RBusError::Invalid);
+            }
+            for (pidx, param) in action.params.iter().enumerate() {
+                if !is_valid_schema_ident(&param.name) {
+                    return Err(RBusError::Invalid);
+                }
+                if action.params[..pidx]
+                    .iter()
+                    .any(|prev| prev.name == param.name)
+                {
+                    return Err(RBusError::Invalid);
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Encodes this [`ServiceDesc`] into a versioned binary VMO payload.
     pub fn encode(&self) -> Result<Vec<u8>, RBusError> {
         let mut w = BinaryWriter::new();
@@ -167,6 +200,18 @@ impl SchemaRegistry {
         }
     }
 
+    /// Removes a service descriptor by name, returning `true` if one existed.
+    pub fn unregister(&mut self, service: &str) -> bool {
+        let before = self.services.len();
+        self.services.retain(|s| s.name != service);
+        self.services.len() != before
+    }
+
+    /// Returns `true` when `service` is present in this registry.
+    pub fn contains(&self, service: &str) -> bool {
+        self.services.iter().any(|s| s.name == service)
+    }
+
     /// Lists all registered service names in registration order.
     pub fn list_services(&self) -> Vec<&str> {
         self.services.iter().map(|s| s.name.as_str()).collect()
@@ -230,6 +275,12 @@ impl SchemaRegistry {
         r.finish()?;
         Ok(registry)
     }
+}
+
+fn is_valid_schema_ident(name: &str) -> bool {
+    is_valid_service_name(name)
+        && name.len() <= MAX_SCHEMA_NAME_BYTES
+        && !name.chars().any(char::is_whitespace)
 }
 
 fn write_param_desc(w: &mut BinaryWriter, param: &ParamDesc) -> Result<(), RBusError> {

@@ -1,0 +1,470 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Keyboard modifier tracking, global shell shortcuts, semantic focus navigation,
+//! clipboard shortcuts, and text-input editing for [`Desktop`].
+
+#![forbid(unsafe_code)]
+
+use alloc::format;
+use alloc::string::String;
+use alloc::vec::Vec;
+
+use crate::input::{
+    KEY_LEFTALT, KEY_LEFTCTRL, KEY_LEFTMETA, KEY_LEFTSHIFT, KEY_RIGHTALT, KEY_RIGHTCTRL,
+    KEY_RIGHTMETA, KEY_RIGHTSHIFT, KeyKind, translate_key,
+};
+use crate::semantic::{Role, SemanticNode, WindowId};
+
+use super::*;
+
+impl Desktop {
+    pub(super) fn handle_key_event(
+        &mut self,
+        code: u16,
+        pressed: bool,
+        outcomes: &mut Vec<DesktopOutcome>,
+    ) {
+        match code {
+            KEY_LEFTSHIFT | KEY_RIGHTSHIFT => {
+                if pressed {
+                    self.super_tap_clean = false;
+                }
+                self.modifiers.shift = pressed;
+                return;
+            }
+            KEY_LEFTCTRL | KEY_RIGHTCTRL => {
+                if pressed {
+                    self.super_tap_clean = false;
+                }
+                self.modifiers.ctrl = pressed;
+                return;
+            }
+            KEY_LEFTALT => {
+                if pressed {
+                    self.super_tap_clean = false;
+                }
+                self.modifiers.alt = pressed;
+                if !pressed && self.alt_tab.take().is_some() {
+                    self.mark_full_dirty();
+                }
+                return;
+            }
+            KEY_RIGHTALT => {
+                if pressed {
+                    self.super_tap_clean = false;
+                }
+                self.modifiers.altgr = pressed;
+                return;
+            }
+            KEY_LEFTMETA | KEY_RIGHTMETA => {
+                if pressed && !self.modifiers.meta {
+                    self.super_tap_clean = true;
+                } else if !pressed && self.super_tap_clean {
+                    self.super_tap_clean = false;
+                    self.modifiers.meta = false;
+                    self.toggle_shell_overlay(ShellOverlayKind::MissionControl);
+                    return;
+                }
+                self.modifiers.meta = pressed;
+                return;
+            }
+            _ => {
+                if pressed {
+                    self.super_tap_clean = false;
+                }
+            }
+        }
+        if !pressed {
+            return;
+        }
+        let Some(kind) = translate_key(self.keymap, code, self.modifiers, &mut self.dead_key)
+        else {
+            return;
+        };
+        if kind == KeyKind::Escape {
+            if let Some(menu) = self.context_menu.take() {
+                self.mark_clamped_dirty(menu.rect);
+                return;
+            }
+            if self.dismiss_tray_popup() {
+                return;
+            }
+            if let Some(switcher) = self.alt_tab.take() {
+                if let Some(orig) = switcher.original
+                    && self.activate_window(orig).is_ok()
+                {
+                    outcomes.push(DesktopOutcome::WindowActivated(orig));
+                }
+                self.mark_full_dirty();
+                return;
+            }
+        }
+        if self.handle_m92_key(kind) {
+            return;
+        }
+        if kind == KeyKind::PrintScreen
+            || (matches!(kind, KeyKind::Char('s' | 'S'))
+                && self.modifiers.ctrl
+                && self.modifiers.shift
+                && !self.modifiers.alt)
+        {
+            outcomes.push(DesktopOutcome::LaunchRequested(String::from("screenshot")));
+            return;
+        }
+        if kind == KeyKind::Tab && self.modifiers.alt {
+            if let Some(next_id) = self.step_alt_tab(self.modifiers.shift) {
+                outcomes.push(DesktopOutcome::WindowActivated(next_id));
+            }
+            return;
+        }
+        if matches!(kind, KeyKind::Char('l' | 'L')) && self.modifiers.ctrl && self.modifiers.alt {
+            outcomes.push(DesktopOutcome::LaunchRequested(String::from("lock")));
+            return;
+        }
+        if kind == KeyKind::Char(' ') && self.modifiers.alt && !self.modifiers.ctrl {
+            outcomes.push(DesktopOutcome::LaunchRequested(String::from("launcher")));
+            return;
+        }
+        // Ctrl+Alt+1..4 switches virtual desktop; Ctrl+Alt+Shift+1..4 moves active window.
+        if self.modifiers.ctrl && self.modifiers.alt {
+            let target_ws = match code {
+                crate::input::KEY_1 => Some(0u8),
+                crate::input::KEY_2 => Some(1u8),
+                crate::input::KEY_3 => Some(2u8),
+                crate::input::KEY_4 => Some(3u8),
+                _ => None,
+            };
+            if let Some(ws) = target_ws {
+                if self.modifiers.shift
+                    && let Some(active_id) = self.active_window_id()
+                {
+                    let _ = self.move_window_to_workspace(active_id, ws);
+                }
+                if self.switch_workspace(ws)
+                    && let Some(active_id) = self.active_window_id()
+                {
+                    outcomes.push(DesktopOutcome::WindowActivated(active_id));
+                }
+                return;
+            }
+        }
+        if (self.modifiers.alt || self.modifiers.meta)
+            && !self.modifiers.ctrl
+            && let Some(snap) = match (self.modifiers.shift, kind) {
+                (false, KeyKind::Left) => Some(WindowSnap::Left),
+                (false, KeyKind::Right) => Some(WindowSnap::Right),
+                (false, KeyKind::Up) => Some(WindowSnap::Maximize),
+                (false, KeyKind::Down) => Some(WindowSnap::Restore),
+                (true, KeyKind::Left) => Some(WindowSnap::TopLeft),
+                (true, KeyKind::Right) => Some(WindowSnap::TopRight),
+                (true, KeyKind::Up) => Some(WindowSnap::BottomLeft),
+                (true, KeyKind::Down) => Some(WindowSnap::BottomRight),
+                _ => None,
+            }
+        {
+            if let Some(win_id) = self.active_window_id()
+                && let Ok(new_bounds) = self.snap_window(win_id, snap)
+            {
+                let client = WindowChrome::client_rect(new_bounds);
+                outcomes.push(DesktopOutcome::WindowResized {
+                    id: win_id,
+                    w: new_bounds.w,
+                    h: new_bounds.h,
+                });
+                outcomes.push(DesktopOutcome::Action(ActionEvent {
+                    window_id: win_id,
+                    node_id: 0,
+                    action: String::from("resize"),
+                    arg: format!("{}x{}", client.w, client.h),
+                }));
+            }
+            return;
+        }
+        let Some(win_id) = self.active_window_id() else {
+            return;
+        };
+        match kind {
+            KeyKind::Tab => {
+                self.focus_visible = true;
+                let focused_doc_wants_tab = self
+                    .window(win_id)
+                    .and_then(|w| w.tree.focused_node().and_then(|id| w.tree.get(id)))
+                    .is_some_and(|n| {
+                        n.role == Role::Document && n.actions.iter().any(|a| a == "key")
+                    });
+                if focused_doc_wants_tab {
+                    let node_id = self
+                        .window(win_id)
+                        .and_then(|w| w.tree.focused_node())
+                        .unwrap_or(0);
+                    outcomes.push(DesktopOutcome::Action(ActionEvent {
+                        window_id: win_id,
+                        node_id,
+                        action: String::from("key"),
+                        arg: String::from("Tab"),
+                    }));
+                } else if let Ok(Some(focused_id)) = if self.modifiers.shift {
+                    self.focus_prev(win_id)
+                } else {
+                    self.focus_next(win_id)
+                } {
+                    if self.a11y.screen_reader {
+                        let _ = self.record_screen_reader_focus(win_id, focused_id);
+                    }
+                    if self.a11y.magnifier_pct > 100 {
+                        self.mark_magnifier_dirty();
+                    }
+                    outcomes.push(DesktopOutcome::Action(ActionEvent {
+                        window_id: win_id,
+                        node_id: focused_id,
+                        action: String::from("focus"),
+                        arg: String::new(),
+                    }));
+                } else {
+                    let node_id = self
+                        .window(win_id)
+                        .and_then(|w| w.tree.focused_node())
+                        .unwrap_or(0);
+                    outcomes.push(DesktopOutcome::Action(ActionEvent {
+                        window_id: win_id,
+                        node_id,
+                        action: String::from("key"),
+                        arg: String::from("Tab"),
+                    }));
+                }
+            }
+            KeyKind::Backspace => {
+                if let Some(ev) = self.edit_focused_text_input(
+                    win_id,
+                    |v| {
+                        v.pop();
+                    },
+                    "key",
+                    String::from("Backspace"),
+                ) {
+                    outcomes.push(DesktopOutcome::Action(ev));
+                }
+            }
+            KeyKind::Enter => {
+                if let Some(ev) = self.activate_focused(win_id, "Enter", true) {
+                    outcomes.push(DesktopOutcome::Action(ev));
+                }
+            }
+            KeyKind::Char(' ')
+                if !self.modifiers.ctrl
+                    && !self.modifiers.alt
+                    && self.focused_is_pressable(win_id) =>
+            {
+                if let Some(ev) = self.activate_focused(win_id, " ", false) {
+                    outcomes.push(DesktopOutcome::Action(ev));
+                }
+            }
+            KeyKind::Char(ch) if self.modifiers.ctrl && matches!(ch, 'c' | 'C') => {
+                let focused = self
+                    .window(win_id)
+                    .and_then(|w| w.tree.focused_node())
+                    .unwrap_or(0);
+                let copied = self
+                    .window(win_id)
+                    .and_then(|w| w.tree.get(focused))
+                    .filter(|n| n.role == Role::TextInput)
+                    .map(|n| n.value.clone());
+                if let Some(text) = copied {
+                    self.set_clipboard(&text);
+                }
+                outcomes.push(DesktopOutcome::Action(ActionEvent {
+                    window_id: win_id,
+                    node_id: focused,
+                    action: String::from("clipboard_copy"),
+                    arg: self.clipboard.clone(),
+                }));
+            }
+            KeyKind::Char(ch) if self.modifiers.ctrl && matches!(ch, 'v' | 'V') => {
+                let clip_text = self.clipboard.clone();
+                let fallback = clip_text.clone();
+                if let Some(ev) = self.edit_focused_text_input(
+                    win_id,
+                    |v| v.push_str(&clip_text),
+                    "clipboard_paste",
+                    fallback,
+                ) {
+                    outcomes.push(DesktopOutcome::Action(ev));
+                }
+            }
+            KeyKind::Char(ch) if self.modifiers.ctrl && matches!(ch, 'x' | 'X') => {
+                let mut cut_text: Option<String> = None;
+                let ev = self.edit_focused_text_input(
+                    win_id,
+                    |v| {
+                        cut_text = Some(v.clone());
+                        v.clear();
+                    },
+                    "clipboard_cut",
+                    String::new(),
+                );
+                if let Some(text) = cut_text {
+                    self.set_clipboard(&text);
+                }
+                if let Some(ev) = ev {
+                    outcomes.push(DesktopOutcome::Action(ev));
+                }
+            }
+            KeyKind::Char(ch)
+                if self.modifiers.ctrl
+                    && !self.modifiers.alt
+                    && !self.modifiers.altgr
+                    && matches!(
+                        ch.to_ascii_lowercase(),
+                        'a' | 's' | 'f' | 'w' | 'r' | 'n' | 't' | 'l' | 'q' | 'd' | 'z' | 'y'
+                    ) =>
+            {
+                let focused = self
+                    .window(win_id)
+                    .and_then(|w| w.tree.focused_node())
+                    .unwrap_or(0);
+                let shortcut = match ch.to_ascii_lowercase() {
+                    'a' => "ctrl+a",
+                    's' => "ctrl+s",
+                    'f' => "ctrl+f",
+                    'w' => "ctrl+w",
+                    'r' => "ctrl+r",
+                    't' => "ctrl+t",
+                    'l' => "ctrl+l",
+                    'q' => "ctrl+q",
+                    'd' => "ctrl+d",
+                    'z' => "ctrl+z",
+                    'y' => "ctrl+y",
+                    _ => "ctrl+n",
+                };
+                outcomes.push(DesktopOutcome::Action(ActionEvent {
+                    window_id: win_id,
+                    node_id: focused,
+                    action: String::from("shortcut"),
+                    arg: String::from(shortcut),
+                }));
+            }
+            KeyKind::Char(ch) => {
+                let mut s = String::new();
+                s.push(ch);
+                if let Some(ev) = self.edit_focused_text_input(win_id, |v| v.push(ch), "key", s) {
+                    outcomes.push(DesktopOutcome::Action(ev));
+                }
+            }
+            KeyKind::Escape
+            | KeyKind::Delete
+            | KeyKind::Home
+            | KeyKind::End
+            | KeyKind::Up
+            | KeyKind::Down
+            | KeyKind::Left
+            | KeyKind::Right
+            | KeyKind::PageUp
+            | KeyKind::PageDown
+            | KeyKind::PrintScreen => {
+                let base = match kind {
+                    KeyKind::Escape => "Escape",
+                    KeyKind::Delete => "Delete",
+                    KeyKind::Home => "Home",
+                    KeyKind::End => "End",
+                    KeyKind::Up => "Up",
+                    KeyKind::Down => "Down",
+                    KeyKind::Left => "Left",
+                    KeyKind::Right => "Right",
+                    KeyKind::PageUp => "PageUp",
+                    KeyKind::PageDown => "PageDown",
+                    _ => "",
+                };
+                let arg = if self.modifiers.shift
+                    && matches!(
+                        kind,
+                        KeyKind::Home
+                            | KeyKind::End
+                            | KeyKind::Up
+                            | KeyKind::Down
+                            | KeyKind::Left
+                            | KeyKind::Right
+                            | KeyKind::PageUp
+                            | KeyKind::PageDown
+                    ) {
+                    format!("Shift+{base}")
+                } else {
+                    String::from(base)
+                };
+                let node_id = self
+                    .window(win_id)
+                    .and_then(|w| w.tree.focused_node())
+                    .unwrap_or(0);
+                outcomes.push(DesktopOutcome::Action(ActionEvent {
+                    window_id: win_id,
+                    node_id,
+                    action: String::from("key"),
+                    arg,
+                }));
+            }
+        }
+    }
+
+    /// True when the focused node reacts to a press, as opposed to consuming text or raw keys.
+    fn focused_is_pressable(&self, win_id: WindowId) -> bool {
+        self.window(win_id)
+            .and_then(|w| w.tree.focused_node().and_then(|id| w.tree.get(id)))
+            .is_some_and(SemanticNode::is_pressable)
+    }
+
+    /// Builds the event for activating the focused node from the keyboard: pressable nodes
+    /// click, text inputs submit (`Enter` only), anything else receives the raw key.
+    fn activate_focused(&self, win_id: WindowId, key: &str, submit: bool) -> Option<ActionEvent> {
+        let win = self.window(win_id)?;
+        let node = win.tree.focused_node().and_then(|id| win.tree.get(id));
+        let (action, arg) = match node {
+            Some(n) if n.is_pressable() => ("click", String::new()),
+            Some(n) if submit && n.role == Role::TextInput => ("submit", n.value.clone()),
+            _ => ("key", String::from(key)),
+        };
+        Some(ActionEvent {
+            window_id: win_id,
+            node_id: node.map_or(0, |n| n.id),
+            action: String::from(action),
+            arg,
+        })
+    }
+
+    fn edit_focused_text_input<F: FnOnce(&mut String)>(
+        &mut self,
+        win_id: WindowId,
+        mutate: F,
+        fallback_action: &'static str,
+        fallback_arg: String,
+    ) -> Option<ActionEvent> {
+        let mut dirty_bounds = None;
+        let ev = if let Some(win) = self.windows.iter_mut().find(|w| w.id == win_id) {
+            let focused = win.tree.focused_node();
+            if let Some(node_id) = focused
+                && let Some(node) = win.tree.get_mut(node_id)
+                && node.role == Role::TextInput
+            {
+                mutate(&mut node.value);
+                let new_val = node.value.clone();
+                dirty_bounds = Some(win.bounds);
+                Some(ActionEvent {
+                    window_id: win_id,
+                    node_id,
+                    action: String::from("set_value"),
+                    arg: new_val,
+                })
+            } else {
+                Some(ActionEvent {
+                    window_id: win_id,
+                    node_id: focused.unwrap_or(0),
+                    action: String::from(fallback_action),
+                    arg: fallback_arg,
+                })
+            }
+        } else {
+            None
+        };
+        if let Some(bounds) = dirty_bounds {
+            self.mark_clamped_dirty(bounds);
+        }
+        ev
+    }
+}

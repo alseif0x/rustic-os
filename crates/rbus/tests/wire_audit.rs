@@ -3,25 +3,26 @@
 //! and append-only audit log serialization.
 
 use rustic_rbus::{
-    ActionDesc, ActionMask, AuditEntry, AuditLog, AuditOutcome, AutonomyMode, CallRequest,
-    CallResponse, ConfirmationPolicy, GrantId, GrantIssuePayload, GrantRecord, GrantSummary,
-    JsonValue, ParamDesc, ParamType, RBUS_FRAME_BYTES, RBUS_WIRE_VERSION, RBusError, RBusOp,
-    RBusReply, RBusRequest, RBusRequestPayload, ResourceScope, SchemaRegistry, ServiceDesc,
-    SubjectId, Value, WIRE_MAX_VALUE_DEPTH, decode_entries, decode_grant_records,
-    decode_grant_summaries, decode_service_list, encode_entries, encode_grant_records,
+    AUDIT_WIRE_VERSION, AUDIT_WIRE_VERSION_V1, ActionDesc, ActionMask, AuditEntry, AuditLog,
+    AuditMeta, AuditOutcome, AutonomyMode, CallRequest, CallResponse, ConfirmationPolicy,
+    ForwardedCall, GrantId, GrantIssuePayload, GrantRecord, GrantSummary, JsonValue, ParamDesc,
+    ParamType, RBUS_FRAME_BYTES, RBUS_WIRE_VERSION, RBusError, RBusOp, RBusReply, RBusRequest,
+    RBusRequestPayload, ResourceScope, SchemaRegistry, ServiceDesc, SubjectId, Value,
+    WIRE_MAX_VALUE_DEPTH, decode_entries, decode_grant_records, decode_grant_summaries,
+    decode_service_list, encode_entries, encode_entries_v1, encode_grant_records,
     encode_grant_summaries, encode_service_list, format_entries_jsonl, parse_json,
 };
 
 #[test]
 fn error_codes_round_trip_and_display() {
-    for code in 1..=13u16 {
+    for code in 1..=14u16 {
         let err = RBusError::from_code(code).expect("valid error code");
         assert_eq!(err.code(), code);
         assert!(!err.as_str().is_empty());
         assert!(!format!("{err}").is_empty());
     }
     assert_eq!(RBusError::from_code(0), None);
-    assert_eq!(RBusError::from_code(14), None);
+    assert_eq!(RBusError::from_code(15), None);
     assert_eq!(RBusError::from_code(u16::MAX), None);
 }
 
@@ -125,6 +126,35 @@ fn control_frames_round_trip_all_ops_and_reject_malformed() {
                 boot_gen: 2,
                 pid: 42,
                 is_admin: true,
+            },
+        },
+        RBusRequest {
+            request_id: 13,
+            payload: RBusRequestPayload::RegisterService {
+                desc_offset: 64,
+                desc_len: 512,
+            },
+        },
+        RBusRequest {
+            request_id: 14,
+            payload: RBusRequestPayload::UnregisterService {
+                name_offset: 0,
+                name_len: 12,
+            },
+        },
+        RBusRequest {
+            request_id: 15,
+            payload: RBusRequestPayload::PollForward {
+                out_offset: 0,
+                out_capacity: 65_536,
+            },
+        },
+        RBusRequest {
+            request_id: 16,
+            payload: RBusRequestPayload::CompleteForward {
+                forward_id: 77,
+                resp_offset: 0,
+                resp_len: 256,
             },
         },
     ];
@@ -557,4 +587,153 @@ fn wire_string_limit_supports_128k_streaming_payloads() {
 
     let too_big = Value::Str("b".repeat(131_073));
     assert_eq!(too_big.encode(), Err(RBusError::TooLarge));
+}
+
+#[test]
+fn forwarded_call_codec_round_trips_and_rejects_malformed() {
+    let fwd = ForwardedCall {
+        forward_id: 42,
+        correlation_id: 9001,
+        caller_subject: SubjectId::new(1, 77),
+        caller_is_admin: false,
+        tick: 12_345,
+        request: CallRequest {
+            service: String::from("metrics"),
+            action: String::from("query"),
+            resource: String::from("service:metrics"),
+            args: vec![(String::from("window"), Value::U64(60))],
+            expected_version: Some(3),
+            idempotency_key: Some(88),
+            confirmed: false,
+        },
+    };
+    let encoded = fwd.encode().expect("encode ForwardedCall");
+    assert_eq!(ForwardedCall::decode(&encoded), Ok(fwd.clone()));
+
+    let mut bad_magic = encoded.clone();
+    bad_magic[0] = b'Z';
+    assert_eq!(
+        ForwardedCall::decode(&bad_magic),
+        Err(RBusError::ParseError)
+    );
+
+    let mut bad_ver = encoded.clone();
+    bad_ver[4] = 9;
+    assert_eq!(ForwardedCall::decode(&bad_ver), Err(RBusError::BadVersion));
+
+    assert_eq!(
+        ForwardedCall::decode(&encoded[..encoded.len() - 1]),
+        Err(RBusError::ParseError)
+    );
+    let mut with_trailer = encoded;
+    with_trailer.push(0);
+    assert_eq!(
+        ForwardedCall::decode(&with_trailer),
+        Err(RBusError::ParseError)
+    );
+}
+
+#[test]
+fn audit_v2_codec_and_jsonl_preserve_v1_backward_compatibility() {
+    assert_eq!(AUDIT_WIRE_VERSION_V1, 1);
+    assert_eq!(AUDIT_WIRE_VERSION, 2);
+
+    let mut log = AuditLog::new();
+    let subj = SubjectId::new(1, 20);
+    let delegator = SubjectId::new(1, 5);
+
+    // Default v1-style record omits all v2 JSON keys and carries default v2 fields.
+    let s1 = log.record(
+        100,
+        subj,
+        Some(GrantId(3)),
+        "vfs",
+        "read",
+        "/work/a.txt",
+        AuditOutcome::Allowed,
+        "ok",
+    );
+    assert_eq!(s1, 1);
+    let e1 = &log.entries()[0];
+    assert!(!e1.has_v2_fields());
+    let j1 = e1.to_json_line();
+    assert!(!j1.contains("correlation_id"));
+    assert!(!j1.contains("delegated_origin"));
+    assert!(!j1.contains("resource_class"));
+
+    // v2 record carries all additive observability fields.
+    let s2 = log.record_with_meta(
+        101,
+        subj,
+        Some(GrantId(4)),
+        "metrics",
+        "emit",
+        "service:metrics",
+        AuditOutcome::Allowed,
+        "forwarded_ok",
+        AuditMeta {
+            correlation_id: 777,
+            delegated_origin: Some(delegator),
+            resource_class: String::from("dynamic_forward"),
+            byte_count: 4096,
+            space_id: 2,
+            dropped_since_last: 5,
+        },
+    );
+    assert_eq!(s2, 2);
+    let e2 = &log.entries()[1];
+    assert!(e2.has_v2_fields());
+
+    // Wire v2 round-trips all fields losslessly.
+    let v2_bytes = encode_entries(log.entries()).expect("encode v2");
+    assert_eq!(u16::from_le_bytes([v2_bytes[4], v2_bytes[5]]), 2);
+    let decoded_v2 = decode_entries(&v2_bytes).expect("decode v2");
+    assert_eq!(decoded_v2, log.entries());
+
+    // Wire v1 decodes cleanly with default v2 fields.
+    let v1_bytes = encode_entries_v1(log.entries()).expect("encode v1");
+    assert_eq!(u16::from_le_bytes([v1_bytes[4], v1_bytes[5]]), 1);
+    let decoded_v1 = decode_entries(&v1_bytes).expect("decode v1");
+    assert_eq!(decoded_v1.len(), 2);
+    assert_eq!(decoded_v1[0], log.entries()[0]);
+    assert_eq!(decoded_v1[1].seq, 2);
+    assert_eq!(decoded_v1[1].correlation_id, 0);
+    assert_eq!(decoded_v1[1].delegated_origin, None);
+    assert!(decoded_v1[1].resource_class.is_empty());
+    assert_eq!(decoded_v1[1].byte_count, 0);
+    assert_eq!(decoded_v1[1].space_id, 0);
+    assert_eq!(decoded_v1[1].dropped_since_last, 0);
+
+    // v2 JSON line parses cleanly as RFC 8259 JSON with all v1 and v2 keys intact.
+    let parsed_v2 = parse_json(&e2.to_json_line()).expect("valid v2 JSON");
+    assert_eq!(parsed_v2.get("seq").and_then(JsonValue::as_u64), Some(2));
+    assert_eq!(
+        parsed_v2.get("correlation_id").and_then(JsonValue::as_u64),
+        Some(777)
+    );
+    assert_eq!(
+        parsed_v2
+            .get("delegated_origin")
+            .and_then(|o| o.get("pid"))
+            .and_then(JsonValue::as_u64),
+        Some(5)
+    );
+    assert_eq!(
+        parsed_v2.get("resource_class").and_then(JsonValue::as_str),
+        Some("dynamic_forward")
+    );
+    assert_eq!(
+        parsed_v2.get("byte_count").and_then(JsonValue::as_u64),
+        Some(4096)
+    );
+    assert_eq!(
+        parsed_v2.get("space_id").and_then(JsonValue::as_u64),
+        Some(2)
+    );
+    assert_eq!(
+        parsed_v2
+            .get("dropped_since_last")
+            .and_then(JsonValue::as_u64),
+        Some(5)
+    );
 }

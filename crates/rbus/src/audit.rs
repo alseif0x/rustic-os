@@ -11,8 +11,12 @@ use crate::error::RBusError;
 use crate::json::write_json_str;
 
 const AUDIT_WIRE_MAGIC: [u8; 4] = *b"RBAL";
-const AUDIT_WIRE_VERSION: u16 = 1;
-const AUDIT_ENTRY_MIN_BYTES: usize = 50;
+/// Legacy v1 binary audit wire version (accepted on decode for backward compatibility).
+pub const AUDIT_WIRE_VERSION_V1: u16 = 1;
+/// Current binary audit wire version (`AuditEntry v2` additive observability).
+pub const AUDIT_WIRE_VERSION: u16 = 2;
+const AUDIT_ENTRY_MIN_BYTES_V1: usize = 50;
+const AUDIT_ENTRY_MIN_BYTES_V2: usize = 83;
 
 /// Default maximum in-memory entries retained by [`AuditLog::new`].
 pub const DEFAULT_AUDIT_CAPACITY: usize = 4096;
@@ -76,6 +80,17 @@ impl AuditOutcome {
     }
 }
 
+/// Additive v2 observability metadata attached to an [`AuditEntry`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AuditMeta {
+    pub correlation_id: u64,
+    pub delegated_origin: Option<SubjectId>,
+    pub resource_class: String,
+    pub byte_count: u64,
+    pub space_id: u32,
+    pub dropped_since_last: u64,
+}
+
 /// One append-only audit record emitted by the `RBus` broker or a first-party service.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AuditEntry {
@@ -88,9 +103,85 @@ pub struct AuditEntry {
     pub resource: String,
     pub outcome: AuditOutcome,
     pub detail: String,
+    pub correlation_id: u64,
+    pub delegated_origin: Option<SubjectId>,
+    pub resource_class: String,
+    pub byte_count: u64,
+    pub space_id: u32,
+    pub dropped_since_last: u64,
 }
 
 impl AuditEntry {
+    /// Constructs an [`AuditEntry`] with default v2 observability metadata.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        seq: u64,
+        tick: u64,
+        subject: SubjectId,
+        grant_id: Option<GrantId>,
+        service: impl Into<String>,
+        action: impl Into<String>,
+        resource: impl Into<String>,
+        outcome: AuditOutcome,
+        detail: impl Into<String>,
+    ) -> Self {
+        Self::with_meta(
+            seq,
+            tick,
+            subject,
+            grant_id,
+            service,
+            action,
+            resource,
+            outcome,
+            detail,
+            AuditMeta::default(),
+        )
+    }
+
+    /// Constructs an [`AuditEntry`] with explicit v2 observability metadata.
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_meta(
+        seq: u64,
+        tick: u64,
+        subject: SubjectId,
+        grant_id: Option<GrantId>,
+        service: impl Into<String>,
+        action: impl Into<String>,
+        resource: impl Into<String>,
+        outcome: AuditOutcome,
+        detail: impl Into<String>,
+        meta: AuditMeta,
+    ) -> Self {
+        Self {
+            seq,
+            tick,
+            subject,
+            grant_id,
+            service: service.into(),
+            action: action.into(),
+            resource: resource.into(),
+            outcome,
+            detail: detail.into(),
+            correlation_id: meta.correlation_id,
+            delegated_origin: meta.delegated_origin,
+            resource_class: meta.resource_class,
+            byte_count: meta.byte_count,
+            space_id: meta.space_id,
+            dropped_since_last: meta.dropped_since_last,
+        }
+    }
+
+    /// Returns `true` if any additive v2 observability field is non-default.
+    pub fn has_v2_fields(&self) -> bool {
+        self.correlation_id != 0
+            || self.delegated_origin.is_some()
+            || !self.resource_class.is_empty()
+            || self.byte_count != 0
+            || self.space_id != 0
+            || self.dropped_since_last != 0
+    }
+
     /// Formats this audit entry as a single compact RFC 8259 JSON object line (no trailing `\n`).
     pub fn to_json_line(&self) -> String {
         let mut out = String::new();
@@ -133,7 +224,7 @@ impl AuditLog {
         }
     }
 
-    /// Appends a new audit record and returns its monotonic sequence number (`>= 1`).
+    /// Appends a new audit record with default v2 metadata and returns its monotonic sequence number (`>= 1`).
     #[allow(clippy::too_many_arguments)]
     pub fn record(
         &mut self,
@@ -146,6 +237,33 @@ impl AuditLog {
         outcome: AuditOutcome,
         detail: impl Into<String>,
     ) -> u64 {
+        self.record_with_meta(
+            tick,
+            subject,
+            grant_id,
+            service,
+            action,
+            resource,
+            outcome,
+            detail,
+            AuditMeta::default(),
+        )
+    }
+
+    /// Appends a new audit record with additive v2 observability metadata and returns its monotonic sequence number (`>= 1`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_with_meta(
+        &mut self,
+        tick: u64,
+        subject: SubjectId,
+        grant_id: Option<GrantId>,
+        service: impl Into<String>,
+        action: impl Into<String>,
+        resource: impl Into<String>,
+        outcome: AuditOutcome,
+        detail: impl Into<String>,
+        meta: AuditMeta,
+    ) -> u64 {
         let seq = self.next_seq;
         self.next_seq = self.next_seq.saturating_add(1);
 
@@ -154,17 +272,9 @@ impl AuditLog {
             self.entries.drain(..drop_count);
         }
 
-        self.entries.push(AuditEntry {
-            seq,
-            tick,
-            subject,
-            grant_id,
-            service: service.into(),
-            action: action.into(),
-            resource: resource.into(),
-            outcome,
-            detail: detail.into(),
-        });
+        self.entries.push(AuditEntry::with_meta(
+            seq, tick, subject, grant_id, service, action, resource, outcome, detail, meta,
+        ));
 
         seq
     }
@@ -215,7 +325,7 @@ impl AuditLog {
     }
 }
 
-/// Encodes a slice of [`AuditEntry`] records into a versioned binary payload suitable
+/// Encodes a slice of [`AuditEntry`] records into the current v2 binary payload suitable
 /// for shared-VMO transport and `/var/audit.log` persistence.
 pub fn encode_entries(entries: &[AuditEntry]) -> Result<Vec<u8>, RBusError> {
     let mut w = BinaryWriter::new();
@@ -223,21 +333,30 @@ pub fn encode_entries(entries: &[AuditEntry]) -> Result<Vec<u8>, RBusError> {
     w.write_u16(AUDIT_WIRE_VERSION)?;
     w.write_count(entries.len())?;
     for entry in entries {
-        w.write_u64(entry.seq)?;
-        w.write_u64(entry.tick)?;
-        w.write_u64(entry.subject.boot_gen)?;
-        w.write_u64(entry.subject.pid)?;
-        w.write_opt_u64(entry.grant_id.map(GrantId::raw))?;
-        w.write_str(&entry.service)?;
-        w.write_str(&entry.action)?;
-        w.write_str(&entry.resource)?;
-        w.write_u8(entry.outcome.code())?;
-        w.write_str(&entry.detail)?;
+        write_entry_v1_fields(&mut w, entry)?;
+        w.write_u64(entry.correlation_id)?;
+        write_opt_subject(&mut w, entry.delegated_origin)?;
+        w.write_str(&entry.resource_class)?;
+        w.write_u64(entry.byte_count)?;
+        w.write_u32(entry.space_id)?;
+        w.write_u64(entry.dropped_since_last)?;
     }
     Ok(w.into_vec())
 }
 
-/// Decodes a slice of [`AuditEntry`] records encoded by [`encode_entries`].
+/// Encodes a slice of [`AuditEntry`] records into legacy wire v1 format (v1 fields only).
+pub fn encode_entries_v1(entries: &[AuditEntry]) -> Result<Vec<u8>, RBusError> {
+    let mut w = BinaryWriter::new();
+    w.write_raw(&AUDIT_WIRE_MAGIC)?;
+    w.write_u16(AUDIT_WIRE_VERSION_V1)?;
+    w.write_count(entries.len())?;
+    for entry in entries {
+        write_entry_v1_fields(&mut w, entry)?;
+    }
+    Ok(w.into_vec())
+}
+
+/// Decodes a slice of [`AuditEntry`] records from either legacy wire v1 or current wire v2 bytes.
 pub fn decode_entries(bytes: &[u8]) -> Result<Vec<AuditEntry>, RBusError> {
     let mut r = BinaryReader::new(bytes)?;
     let magic = r.read_exact(4)?;
@@ -245,36 +364,88 @@ pub fn decode_entries(bytes: &[u8]) -> Result<Vec<AuditEntry>, RBusError> {
         return Err(RBusError::ParseError);
     }
     let version = r.read_u16()?;
-    if version != AUDIT_WIRE_VERSION {
-        return Err(RBusError::BadVersion);
-    }
-    let count = r.read_count(AUDIT_ENTRY_MIN_BYTES)?;
+    let min_bytes = match version {
+        AUDIT_WIRE_VERSION_V1 => AUDIT_ENTRY_MIN_BYTES_V1,
+        AUDIT_WIRE_VERSION => AUDIT_ENTRY_MIN_BYTES_V2,
+        _ => return Err(RBusError::BadVersion),
+    };
+    let count = r.read_count(min_bytes)?;
     let mut entries = Vec::with_capacity(count.min(64));
     for _ in 0..count {
-        let seq = r.read_u64()?;
-        let tick = r.read_u64()?;
-        let boot_gen = r.read_u64()?;
-        let pid = r.read_u64()?;
-        let grant_id = r.read_opt_u64()?.map(GrantId);
-        let service = r.read_str()?;
-        let action = r.read_str()?;
-        let resource = r.read_str()?;
-        let outcome = AuditOutcome::from_code(r.read_u8()?).ok_or(RBusError::ParseError)?;
-        let detail = r.read_str()?;
-        entries.push(AuditEntry {
-            seq,
-            tick,
-            subject: SubjectId::new(boot_gen, pid),
-            grant_id,
-            service,
-            action,
-            resource,
-            outcome,
-            detail,
-        });
+        let mut entry = read_entry_v1_fields(&mut r)?;
+        if version == AUDIT_WIRE_VERSION {
+            entry.correlation_id = r.read_u64()?;
+            entry.delegated_origin = read_opt_subject(&mut r)?;
+            entry.resource_class = r.read_str()?;
+            entry.byte_count = r.read_u64()?;
+            entry.space_id = r.read_u32()?;
+            entry.dropped_since_last = r.read_u64()?;
+        }
+        entries.push(entry);
     }
     r.finish()?;
     Ok(entries)
+}
+
+fn write_entry_v1_fields(w: &mut BinaryWriter, entry: &AuditEntry) -> Result<(), RBusError> {
+    w.write_u64(entry.seq)?;
+    w.write_u64(entry.tick)?;
+    w.write_u64(entry.subject.boot_gen)?;
+    w.write_u64(entry.subject.pid)?;
+    w.write_opt_u64(entry.grant_id.map(GrantId::raw))?;
+    w.write_str(&entry.service)?;
+    w.write_str(&entry.action)?;
+    w.write_str(&entry.resource)?;
+    w.write_u8(entry.outcome.code())?;
+    w.write_str(&entry.detail)?;
+    Ok(())
+}
+
+fn read_entry_v1_fields(r: &mut BinaryReader<'_>) -> Result<AuditEntry, RBusError> {
+    let seq = r.read_u64()?;
+    let tick = r.read_u64()?;
+    let boot_gen = r.read_u64()?;
+    let pid = r.read_u64()?;
+    let grant_id = r.read_opt_u64()?.map(GrantId);
+    let service = r.read_str()?;
+    let action = r.read_str()?;
+    let resource = r.read_str()?;
+    let outcome = AuditOutcome::from_code(r.read_u8()?).ok_or(RBusError::ParseError)?;
+    let detail = r.read_str()?;
+    Ok(AuditEntry::new(
+        seq,
+        tick,
+        SubjectId::new(boot_gen, pid),
+        grant_id,
+        service,
+        action,
+        resource,
+        outcome,
+        detail,
+    ))
+}
+
+fn write_opt_subject(w: &mut BinaryWriter, subject: Option<SubjectId>) -> Result<(), RBusError> {
+    match subject {
+        None => w.write_u8(0),
+        Some(s) => {
+            w.write_u8(1)?;
+            w.write_u64(s.boot_gen)?;
+            w.write_u64(s.pid)
+        }
+    }
+}
+
+fn read_opt_subject(r: &mut BinaryReader<'_>) -> Result<Option<SubjectId>, RBusError> {
+    match r.read_u8()? {
+        0 => Ok(None),
+        1 => {
+            let boot_gen = r.read_u64()?;
+            let pid = r.read_u64()?;
+            Ok(Some(SubjectId::new(boot_gen, pid)))
+        }
+        _ => Err(RBusError::ParseError),
+    }
 }
 
 /// Formats a slice of audit entries as newline-delimited JSON (JSONL).
@@ -309,5 +480,28 @@ fn append_entry_json(out: &mut String, entry: &AuditEntry) {
     write_json_str(out, entry.outcome.as_str());
     out.push_str(",\"detail\":");
     write_json_str(out, &entry.detail);
+    if entry.correlation_id != 0 {
+        let _ = write!(out, ",\"correlation_id\":{}", entry.correlation_id);
+    }
+    if let Some(origin) = entry.delegated_origin {
+        let _ = write!(
+            out,
+            ",\"delegated_origin\":{{\"boot_gen\":{},\"pid\":{}}}",
+            origin.boot_gen, origin.pid
+        );
+    }
+    if !entry.resource_class.is_empty() {
+        out.push_str(",\"resource_class\":");
+        write_json_str(out, &entry.resource_class);
+    }
+    if entry.byte_count != 0 {
+        let _ = write!(out, ",\"byte_count\":{}", entry.byte_count);
+    }
+    if entry.space_id != 0 {
+        let _ = write!(out, ",\"space_id\":{}", entry.space_id);
+    }
+    if entry.dropped_since_last != 0 {
+        let _ = write!(out, ",\"dropped_since_last\":{}", entry.dropped_since_last);
+    }
     out.push('}');
 }

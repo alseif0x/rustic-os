@@ -2,17 +2,18 @@
 //! Pure `#![no_std]` state machine and `RBus` controller for the 7-step RusticOS Installer GUI.
 
 use alloc::{format, string::String, vec, vec::Vec};
-use rustic_installer::install::InstallPlan;
 use rustic_sdk::{
     rbus::{CallRequest, CallResponse, RBusError, Value},
-    ui_kit::{
-        ShellThemeSnapshot, WIN_FLAG_CENTERED, open_window_request, parse_shell_config,
-        query_shell_config_request,
-    },
+    ui_kit::{WIN_FLAG_CENTERED, open_window_request},
 };
 
+pub use crate::install_state::{
+    DetectedDisk, WizardConfig, WizardState, disk_display_name, has_driver_domain_touchpad,
+    is_vmd_driver_domain_disk, parse_hw_summary, probe_hardware,
+};
 use crate::{
     i18n::{Lang, TIMEZONES, tr},
+    install_state::{refresh_net_status, sync_shell_theme},
     scene::build_scene,
 };
 
@@ -65,288 +66,12 @@ pub const NODE_BTN_INSTALL: u64 = 80;
 pub const NODE_BTN_REBOOT: u64 = 81;
 pub const NODE_BTN_POWEROFF: u64 = 82;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct DetectedDisk {
-    pub driver: String,
-    pub sectors: u64,
-    pub mib: u64,
-    pub has_gpt: bool,
-    pub has_esp: bool,
-    pub part_count: u32,
-    pub free_mib: u64,
-    pub os_label: String,
-}
-
-impl DetectedDisk {
-    /// Returns whether this disk has a valid existing GPT table with enough aligned free space
-    /// for a non-destructive Dual-Boot installation (`>= 64 MiB` with existing ESP, or `>= 128 MiB` without).
-    pub fn supports_dualboot(&self) -> bool {
-        if !self.has_gpt || self.part_count == 0 {
-            return false;
-        }
-        if self.has_esp {
-            self.free_mib >= 64
-        } else {
-            self.free_mib >= 128
-        }
-    }
-}
-
-/// Returns `true` when `disk` is exposed via the Ring-3 VT-d Intel VMD Driver-Domain VM.
-pub fn is_vmd_driver_domain_disk(disk: &DetectedDisk) -> bool {
-    disk.driver == "driver-vm"
-}
-
-/// Returns `true` when touchpad input is served by the Ring-3 VT-d Driver-Domain VM.
-pub fn has_driver_domain_touchpad(state: &WizardState) -> bool {
-    state.input_drv.contains("driver-vm")
-}
-
-/// Formats a user-facing disk label for summaries and status lines.
-pub fn disk_display_name(disk: &DetectedDisk, _lang: Lang) -> String {
-    if is_vmd_driver_domain_disk(disk) {
-        String::from("NVMe / RAID (Intel VMD Driver-Domain)")
-    } else {
-        disk.driver.to_ascii_uppercase()
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct WizardConfig {
-    pub x: u64,
-    pub y: u64,
-    pub w: u64,
-    pub h: u64,
-    pub max_idle_polls: u64,
-}
-
-impl Default for WizardConfig {
-    fn default() -> Self {
-        Self {
-            x: 210,
-            y: 110,
-            w: 860,
-            h: 560,
-            max_idle_polls: 0,
-        }
-    }
-}
-
-impl WizardConfig {
-    pub fn parse(raw: &str) -> Self {
-        let mut cfg = Self::default();
-        for tok in raw.split_whitespace() {
-            if let Some((k, v)) = tok.split_once('=')
-                && let Ok(n) = v.parse::<u64>()
-            {
-                match k {
-                    "win_x" => cfg.x = n,
-                    "win_y" => cfg.y = n,
-                    "win_w" => cfg.w = n.clamp(700, 1920),
-                    "win_h" => cfg.h = n.clamp(460, 1200),
-                    "max_polls" => cfg.max_idle_polls = n,
-                    _ => {}
-                }
-            }
-        }
-        cfg
-    }
-}
-
 pub trait WizardBus {
     fn call(&mut self, req: &CallRequest) -> Result<CallResponse, RBusError>;
     fn sleep_briefly(&mut self);
 }
 
-#[derive(Clone, Debug)]
-pub struct WizardState {
-    pub step: usize,
-    pub lang: Lang,
-    pub keymap: String,
-    pub key_test: String,
-    pub theme: String,
-    pub shell_theme: ShellThemeSnapshot,
-    pub tz_index: usize,
-    pub net_profile: String,
-    pub net_mode: String,
-    pub static_ip: String,
-    pub static_netmask: String,
-    pub static_gateway: String,
-    pub static_dns: String,
-    pub net_status: String,
-    pub display_info: String,
-    pub net_drv: String,
-    pub audio_drv: String,
-    pub input_drv: String,
-    pub disks: Vec<DetectedDisk>,
-    /// Intel VMD/RST is hiding NVMe drives from normal PCI enumeration.
-    pub vmd_active: bool,
-    /// Touchpad driver exit code when it failed to start (`0` = no failure reported).
-    pub touchpad_err: u64,
-    pub selected_disk: usize,
-    pub install_mode: String,
-    pub profile: String,
-    pub app_browser: bool,
-    pub app_ai: bool,
-    pub app_wasm: bool,
-    pub app_tools: bool,
-    pub ai_policy: String,
-    pub hostname: String,
-    pub username: String,
-    pub vault_pass: String,
-    pub focused_input: u64,
-    pub install_state: String,
-    pub install_percent: u64,
-    pub install_message: String,
-    pub status_line: String,
-}
-
-impl Default for WizardState {
-    fn default() -> Self {
-        Self {
-            step: 0,
-            lang: Lang::Es,
-            keymap: String::from("es"),
-            key_test: String::new(),
-            theme: String::from("dark"),
-            shell_theme: ShellThemeSnapshot::default(),
-            tz_index: 1, // Europe/Madrid by default when Spanish is selected
-            net_profile: String::from("public_dhcp"),
-            net_mode: String::from("dhcp"),
-            static_ip: String::from("192.168.1.50"),
-            static_netmask: String::from("255.255.255.0"),
-            static_gateway: String::from("192.168.1.1"),
-            static_dns: String::from("1.1.1.1"),
-            net_status: String::from("Checking network..."),
-            display_info: String::from("1280x800@32 GOP"),
-            net_drv: String::from("none"),
-            audio_drv: String::from("none"),
-            input_drv: String::from("none"),
-            disks: Vec::new(),
-            vmd_active: false,
-            touchpad_err: 0,
-            selected_disk: 0,
-            install_mode: String::from("erase"),
-            profile: String::from("full"),
-            app_browser: true,
-            app_ai: true,
-            app_wasm: true,
-            app_tools: true,
-            ai_policy: String::from("confirm"),
-            hostname: String::from("rustic-pc"),
-            username: String::from("joe"),
-            vault_pass: String::new(),
-            focused_input: NODE_INPUT_HOST,
-            install_state: String::from("idle"),
-            install_percent: 0,
-            install_message: String::from("Listo para instalar / Ready to install"),
-            status_line: String::from("RusticOS Live Installer"),
-        }
-    }
-}
-
-impl WizardState {
-    pub fn apps_summary(&self) -> String {
-        let mut names = Vec::new();
-        if self.app_browser {
-            names.push("Browser");
-        }
-        if self.app_ai {
-            names.push("AI");
-        }
-        if self.app_wasm {
-            names.push("Wasm");
-        }
-        if self.app_tools {
-            names.push("Tools");
-        }
-        if names.is_empty() {
-            String::from("Minimal")
-        } else {
-            names.join("+")
-        }
-    }
-
-    pub fn build_install_plan(&self) -> InstallPlan {
-        let tz = TIMEZONES[self.tz_index.min(TIMEZONES.len() - 1)];
-        let disk_driver = self
-            .disks
-            .get(self.selected_disk)
-            .map(|d| d.driver.clone())
-            .unwrap_or_else(|| String::from("auto"));
-        let install_mode = if self.install_mode == "dualboot"
-            && self
-                .disks
-                .get(self.selected_disk)
-                .is_some_and(DetectedDisk::supports_dualboot)
-        {
-            String::from("dualboot")
-        } else {
-            String::from("erase")
-        };
-        let mut apps = Vec::new();
-        if self.app_browser {
-            apps.push(String::from("browser-tab"));
-        }
-        if self.app_ai {
-            apps.push(String::from("assistant"));
-            apps.push(String::from("approvals"));
-        }
-        if self.app_wasm {
-            apps.push(String::from("wasm-run"));
-        }
-        if self.app_tools {
-            apps.push(String::from("sysmon"));
-            apps.push(String::from("hwdiag"));
-            apps.push(String::from("edit"));
-        }
-        InstallPlan {
-            disk_driver,
-            install_mode,
-            lang: String::from(self.lang.code()),
-            keymap: self.keymap.clone(),
-            theme: self.theme.clone(),
-            timezone: String::from(tz.id),
-            tz_offset_min: tz.offset_min,
-            net_profile: self.net_profile.clone(),
-            net_mode: self.net_mode.clone(),
-            static_ip: self.static_ip.clone(),
-            static_netmask: self.static_netmask.clone(),
-            static_gateway: self.static_gateway.clone(),
-            static_dns: self.static_dns.clone(),
-            hostname: self.hostname.clone(),
-            username: self.username.clone(),
-            profile: self.profile.clone(),
-            apps,
-            ai_policy: self.ai_policy.clone(),
-            vault_passphrase: self.vault_pass.clone(),
-        }
-    }
-
-    fn sync_default_install_mode(&mut self) {
-        if self
-            .disks
-            .get(self.selected_disk)
-            .is_some_and(DetectedDisk::supports_dualboot)
-        {
-            self.install_mode = String::from("dualboot");
-        } else {
-            self.install_mode = String::from("erase");
-        }
-    }
-
-    fn sync_profile_label(&mut self) {
-        if self.app_browser && self.app_ai && self.app_wasm && self.app_tools {
-            self.profile = String::from("full");
-        } else if !self.app_browser && !self.app_ai && !self.app_wasm && !self.app_tools {
-            self.profile = String::from("minimal");
-        } else {
-            self.profile = String::from("custom");
-        }
-    }
-}
-
-fn rbus_req(
+pub(crate) fn rbus_req(
     service: &str,
     action: &str,
     resource: &str,
@@ -360,160 +85,6 @@ fn rbus_req(
         expected_version: None,
         idempotency_key: None,
         confirmed: false,
-    }
-}
-
-pub fn parse_hw_summary(summary: &str, state: &mut WizardState) {
-    state.disks.clear();
-    let mut gpt_lines: Vec<&str> = Vec::new();
-    for line in summary.lines().map(str::trim) {
-        if let Some(csv) = line.strip_prefix("disks=") {
-            for entry in csv.split(',').map(str::trim).filter(|s| !s.is_empty()) {
-                let mut parts = entry.split(':');
-                if let (Some(drv_raw), Some(sec_s), Some(mib_s)) =
-                    (parts.next(), parts.next(), parts.next())
-                    && let (Ok(sectors), Ok(mib)) = (sec_s.parse::<u64>(), mib_s.parse::<u64>())
-                {
-                    let drv = if drv_raw == "driver-vm-srv" {
-                        "driver-vm"
-                    } else {
-                        drv_raw
-                    };
-                    state.disks.push(DetectedDisk {
-                        driver: String::from(drv),
-                        sectors,
-                        mib,
-                        has_gpt: false,
-                        has_esp: false,
-                        part_count: 0,
-                        free_mib: mib,
-                        os_label: String::from("Blank"),
-                    });
-                }
-            }
-        } else if let Some(csv) = line.strip_prefix("disk_gpt=") {
-            gpt_lines.push(csv);
-        } else if let Some(v) = line.strip_prefix("vmd=") {
-            state.vmd_active = v == "1";
-        } else if let Some(v) = line.strip_prefix("touchpad_err=") {
-            state.touchpad_err = v.parse().unwrap_or(0);
-        } else if let Some(v) = line.strip_prefix("net_drv=") {
-            state.net_drv = String::from(v);
-        } else if let Some(v) = line.strip_prefix("audio_drv=") {
-            state.audio_drv = String::from(v);
-        } else if let Some(v) = line.strip_prefix("input_drv=") {
-            state.input_drv = String::from(v);
-        }
-    }
-    for csv in gpt_lines {
-        for entry in csv.split(',').map(str::trim).filter(|s| !s.is_empty()) {
-            let mut parts = entry.split(':');
-            if let (
-                Some(drv),
-                Some(has_gpt_s),
-                Some(has_esp_s),
-                Some(cnt_s),
-                Some(free_s),
-                Some(os_lbl),
-            ) = (
-                parts.next(),
-                parts.next(),
-                parts.next(),
-                parts.next(),
-                parts.next(),
-                parts.next(),
-            ) && let Some(disk) = state.disks.iter_mut().find(|d| {
-                d.driver
-                    == if drv == "driver-vm-srv" {
-                        "driver-vm"
-                    } else {
-                        drv
-                    }
-            }) && let (Ok(cnt), Ok(free_mib)) = (cnt_s.parse::<u32>(), free_s.parse::<u64>())
-            {
-                disk.has_gpt = has_gpt_s == "1";
-                disk.has_esp = has_esp_s == "1";
-                disk.part_count = cnt;
-                disk.free_mib = free_mib;
-                disk.os_label = String::from(os_lbl);
-            }
-        }
-    }
-    if state.selected_disk >= state.disks.len() {
-        state.selected_disk = 0;
-    }
-    state.sync_default_install_mode();
-}
-
-pub fn probe_hardware(bus: &mut impl WizardBus, state: &mut WizardState) {
-    if let Ok(resp) = bus.call(&rbus_req("sys", "hw_info", "service:sys", Vec::new()))
-        && resp.status.is_ok()
-    {
-        if let Some(summary) = resp.payload.get("hw_summary").and_then(Value::as_str) {
-            parse_hw_summary(summary, state);
-        }
-        if let Some(st) = resp.payload.get("install_state").and_then(Value::as_str) {
-            state.install_state = String::from(st);
-        }
-        if let Some(pct) = resp.payload.get("install_percent").and_then(Value::as_u64) {
-            state.install_percent = pct;
-        }
-        if let Some(msg) = resp.payload.get("install_message").and_then(Value::as_str) {
-            state.install_message = String::from(msg);
-        }
-    }
-
-    if let Ok(resp) = bus.call(&rbus_req("ui", "info", "service:ui", Vec::new()))
-        && resp.status.is_ok()
-    {
-        let w = resp
-            .payload
-            .get("width")
-            .and_then(Value::as_u64)
-            .unwrap_or(0);
-        let h = resp
-            .payload
-            .get("height")
-            .and_then(Value::as_u64)
-            .unwrap_or(0);
-        let gop = resp
-            .payload
-            .get("gop")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-        state.display_info = format!("{w}x{h}@32 {}", if gop { "UEFI GOP" } else { "Offscreen" });
-    }
-
-    refresh_net_status(bus, state);
-}
-
-fn refresh_net_status(bus: &mut impl WizardBus, state: &mut WizardState) {
-    match bus.call(&rbus_req("net", "info", "service:net", Vec::new())) {
-        Ok(resp) if resp.status.is_ok() => {
-            let ip = resp
-                .payload
-                .get("ip")
-                .and_then(Value::as_str)
-                .unwrap_or("dhcp");
-            let gw = resp
-                .payload
-                .get("gateway")
-                .and_then(Value::as_str)
-                .unwrap_or("-");
-            let dns = resp
-                .payload
-                .get("dns")
-                .and_then(Value::as_str)
-                .unwrap_or("-");
-            state.net_status = format!("Online ({}) IP={ip} GW={gw} DNS={dns}", state.net_drv);
-        }
-        _ => {
-            state.net_status = String::from(tr(
-                state.lang,
-                "Sin adaptador de red activo (instalacion offline disponible)",
-                "No active network adapter (offline install supported)",
-            ));
-        }
     }
 }
 
@@ -541,38 +112,6 @@ fn push_scene(
         return Err("set_scene_rejected");
     }
     Ok(())
-}
-
-fn sync_shell_theme(bus: &mut impl WizardBus, state: &mut WizardState) {
-    let mut snap = ShellThemeSnapshot::default();
-    let mut theme_from_shell = false;
-    if let Ok(resp) = bus.call(&query_shell_config_request())
-        && resp.status.is_ok()
-        && resp.payload.as_map().is_some()
-    {
-        snap = parse_shell_config(&resp.payload);
-        if resp.payload.get("theme").and_then(Value::as_str).is_some() {
-            theme_from_shell = true;
-        }
-        if let Some(layout) = resp.payload.get("layout").and_then(Value::as_str) {
-            snap.layout_mode = String::from(layout);
-        }
-        if let Some(topbar) = resp.payload.get("topbar").and_then(Value::as_str) {
-            snap.top_bar_mode = String::from(topbar);
-        }
-        if let Some(ctrl) = resp.payload.get("controls").and_then(Value::as_str) {
-            snap.controls_side = String::from(ctrl);
-        }
-    }
-    if !theme_from_shell
-        && let Ok(resp) = bus.call(&rbus_req("ui", "theme", "service:ui", Vec::new()))
-        && resp.status.is_ok()
-        && let Some(t) = resp.payload.get("theme").and_then(Value::as_str)
-    {
-        snap.dark = !t.eq_ignore_ascii_case("light");
-    }
-    state.theme = String::from(if snap.dark { "dark" } else { "light" });
-    state.shell_theme = snap;
 }
 
 /// Runs the interactive graphical RusticOS Installer wizard event loop.
@@ -1094,6 +633,7 @@ fn handle_event(
 mod tests {
     use super::*;
     use alloc::collections::VecDeque;
+    use rustic_installer::install::InstallPlan;
 
     struct MockWizardBus {
         events: VecDeque<(u64, &'static str, &'static str)>,

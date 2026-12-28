@@ -53,6 +53,10 @@ pub enum RBusOp {
     AuditTail = 10,
     RevokeSubject = 11,
     RegisterClient = 12,
+    RegisterService = 13,
+    UnregisterService = 14,
+    PollForward = 15,
+    CompleteForward = 16,
 }
 
 impl RBusOp {
@@ -76,6 +80,10 @@ impl RBusOp {
             10 => Some(Self::AuditTail),
             11 => Some(Self::RevokeSubject),
             12 => Some(Self::RegisterClient),
+            13 => Some(Self::RegisterService),
+            14 => Some(Self::UnregisterService),
+            15 => Some(Self::PollForward),
+            16 => Some(Self::CompleteForward),
             _ => None,
         }
     }
@@ -157,6 +165,23 @@ pub enum RBusRequestPayload {
         pid: u64,
         is_admin: bool,
     },
+    RegisterService {
+        desc_offset: u64,
+        desc_len: u64,
+    },
+    UnregisterService {
+        name_offset: u64,
+        name_len: u64,
+    },
+    PollForward {
+        out_offset: u64,
+        out_capacity: u64,
+    },
+    CompleteForward {
+        forward_id: u64,
+        resp_offset: u64,
+        resp_len: u64,
+    },
 }
 
 impl RBusRequestPayload {
@@ -175,6 +200,10 @@ impl RBusRequestPayload {
             Self::AuditTail { .. } => RBusOp::AuditTail,
             Self::RevokeSubject { .. } => RBusOp::RevokeSubject,
             Self::RegisterClient { .. } => RBusOp::RegisterClient,
+            Self::RegisterService { .. } => RBusOp::RegisterService,
+            Self::UnregisterService { .. } => RBusOp::UnregisterService,
+            Self::PollForward { .. } => RBusOp::PollForward,
+            Self::CompleteForward { .. } => RBusOp::CompleteForward,
         }
     }
 }
@@ -256,6 +285,23 @@ impl RBusRequest {
                 0,
                 0,
             ),
+            RBusRequestPayload::RegisterService {
+                desc_offset,
+                desc_len,
+            } => (0, desc_offset, desc_len, 0, 0, 0, 0),
+            RBusRequestPayload::UnregisterService {
+                name_offset,
+                name_len,
+            } => (0, name_offset, name_len, 0, 0, 0, 0),
+            RBusRequestPayload::PollForward {
+                out_offset,
+                out_capacity,
+            } => (0, out_offset, out_capacity, 0, 0, 0, 0),
+            RBusRequestPayload::CompleteForward {
+                forward_id,
+                resp_offset,
+                resp_len,
+            } => (0, forward_id, resp_offset, resp_len, 0, 0, 0),
         };
         let header = (RBUS_WIRE_VERSION as u64) | (op << 16) | ((flags as u64) << 32);
         [header, self.request_id, a0, a1, a2, a3, a4, a5]
@@ -399,6 +445,39 @@ impl RBusRequest {
                     true,
                 )
             }
+            RBusOp::RegisterService => (
+                RBusRequestPayload::RegisterService {
+                    desc_offset: words[2],
+                    desc_len: words[3],
+                },
+                2,
+                false,
+            ),
+            RBusOp::UnregisterService => (
+                RBusRequestPayload::UnregisterService {
+                    name_offset: words[2],
+                    name_len: words[3],
+                },
+                2,
+                false,
+            ),
+            RBusOp::PollForward => (
+                RBusRequestPayload::PollForward {
+                    out_offset: words[2],
+                    out_capacity: words[3],
+                },
+                2,
+                false,
+            ),
+            RBusOp::CompleteForward => (
+                RBusRequestPayload::CompleteForward {
+                    forward_id: words[2],
+                    resp_offset: words[3],
+                    resp_len: words[4],
+                },
+                3,
+                false,
+            ),
         };
 
         if !allow_flags && flags != 0 {
@@ -636,17 +715,7 @@ impl CallRequest {
     pub fn encode(&self) -> Result<Vec<u8>, RBusError> {
         let mut w = BinaryWriter::new();
         w.write_u16(RBUS_WIRE_VERSION)?;
-        w.write_str(&self.service)?;
-        w.write_str(&self.action)?;
-        w.write_str(&self.resource)?;
-        w.write_count(self.args.len())?;
-        for (key, val) in &self.args {
-            w.write_str(key)?;
-            write_value(&mut w, val, 0)?;
-        }
-        w.write_opt_u64(self.expected_version)?;
-        w.write_opt_u64(self.idempotency_key)?;
-        w.write_bool(self.confirmed)?;
+        write_call_request(&mut w, self)?;
         Ok(w.into_vec())
     }
 
@@ -657,30 +726,50 @@ impl CallRequest {
         if version != RBUS_WIRE_VERSION {
             return Err(RBusError::BadVersion);
         }
-        let service = r.read_str()?;
-        let action = r.read_str()?;
-        let resource = r.read_str()?;
-        let arg_count = r.read_count(5)?;
-        let mut args = Vec::with_capacity(arg_count.min(32));
-        for _ in 0..arg_count {
-            let key = r.read_str()?;
-            let val = read_value(&mut r, 0)?;
-            args.push((key, val));
-        }
-        let expected_version = r.read_opt_u64()?;
-        let idempotency_key = r.read_opt_u64()?;
-        let confirmed = r.read_bool()?;
+        let req = read_call_request(&mut r)?;
         r.finish()?;
-        Ok(Self {
-            service,
-            action,
-            resource,
-            args,
-            expected_version,
-            idempotency_key,
-            confirmed,
-        })
+        Ok(req)
     }
+}
+
+pub(crate) fn write_call_request(w: &mut BinaryWriter, req: &CallRequest) -> Result<(), RBusError> {
+    w.write_str(&req.service)?;
+    w.write_str(&req.action)?;
+    w.write_str(&req.resource)?;
+    w.write_count(req.args.len())?;
+    for (key, val) in &req.args {
+        w.write_str(key)?;
+        write_value(w, val, 0)?;
+    }
+    w.write_opt_u64(req.expected_version)?;
+    w.write_opt_u64(req.idempotency_key)?;
+    w.write_bool(req.confirmed)?;
+    Ok(())
+}
+
+pub(crate) fn read_call_request(r: &mut BinaryReader<'_>) -> Result<CallRequest, RBusError> {
+    let service = r.read_str()?;
+    let action = r.read_str()?;
+    let resource = r.read_str()?;
+    let arg_count = r.read_count(5)?;
+    let mut args = Vec::with_capacity(arg_count.min(32));
+    for _ in 0..arg_count {
+        let key = r.read_str()?;
+        let val = read_value(r, 0)?;
+        args.push((key, val));
+    }
+    let expected_version = r.read_opt_u64()?;
+    let idempotency_key = r.read_opt_u64()?;
+    let confirmed = r.read_bool()?;
+    Ok(CallRequest {
+        service,
+        action,
+        resource,
+        args,
+        expected_version,
+        idempotency_key,
+        confirmed,
+    })
 }
 
 /// Typed `RBus` service call response payload carried inside a shared VMO.

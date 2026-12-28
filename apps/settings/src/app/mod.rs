@@ -146,6 +146,7 @@ pub struct UserAccount {
 }
 
 mod actions;
+mod compat_model;
 mod scene;
 mod scene_appearance;
 mod scene_compat;

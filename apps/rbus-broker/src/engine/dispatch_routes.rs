@@ -1,0 +1,575 @@
+// SPDX-License-Identifier: Apache-2.0
+//! First-party `RBus` service call dispatch table, backend attachment helpers,
+//! and idle-poll audit suppression rules.
+
+use alloc::boxed::Box;
+use alloc::format;
+use alloc::string::String;
+use rustic_net::HttpMethod;
+use rustic_rbus::{
+    AuditOutcome, CallRequest, CallResponse, RBusError, ResourceScope, SubjectId, Value,
+};
+use rustic_sdk::vfs::{DiffKind, FileKind};
+
+use crate::audio_client::AudioBackend;
+use crate::llm_client::LlmBackend;
+use crate::net_client::NetBackend;
+use crate::ui_client::UiBackend;
+
+use super::{
+    BrokerEngine, BrokerFs, CallerContext, ExecFailure, ExecSuccess, IdempotencyEntry,
+    MAX_IDEMPOTENCY_ENTRIES,
+};
+
+impl<F: BrokerFs> BrokerEngine<F> {
+    /// Attaches (or replaces) the isolated Ring-3 `virtio-vsock` local LLM bridge backend.
+    pub fn attach_llm(&mut self, backend: Box<dyn LlmBackend>) {
+        self.llm = Some(backend);
+    }
+
+    /// Records an administrative `broker.attach_llm` attempt in the audit log.
+    pub fn record_llm_attach(
+        &mut self,
+        caller: CallerContext,
+        outcome: AuditOutcome,
+        detail: &str,
+        tick: u64,
+    ) -> u64 {
+        self.record_audit(
+            tick,
+            caller.subject,
+            None,
+            "broker",
+            "attach_llm",
+            "service:llm",
+            outcome,
+            detail,
+        )
+    }
+
+    /// Attaches (or replaces) the isolated Ring-3 `net-srv` backend.
+    pub fn attach_net(&mut self, backend: Box<dyn NetBackend>) {
+        self.net = Some(backend);
+    }
+
+    /// Attaches (or replaces) the isolated Ring-3 `compositor` backend.
+    pub fn attach_ui(&mut self, backend: Box<dyn UiBackend>) {
+        self.ui = Some(backend);
+    }
+
+    /// Attaches (or replaces) the isolated Ring-3 `virtio-snd-drv` backend.
+    pub fn attach_audio(&mut self, backend: Box<dyn AudioBackend>) {
+        self.audio = Some(backend);
+    }
+
+    /// Records an administrative `broker.attach_net` attempt in the audit log.
+    pub fn record_net_attach(
+        &mut self,
+        caller: CallerContext,
+        outcome: AuditOutcome,
+        detail: &str,
+        tick: u64,
+    ) -> u64 {
+        self.record_audit(
+            tick,
+            caller.subject,
+            None,
+            "broker",
+            "attach_net",
+            "service:net",
+            outcome,
+            detail,
+        )
+    }
+
+    /// Records an administrative `broker.attach_ui` attempt in the audit log.
+    pub fn record_ui_attach(
+        &mut self,
+        caller: CallerContext,
+        outcome: AuditOutcome,
+        detail: &str,
+        tick: u64,
+    ) -> u64 {
+        self.record_audit(
+            tick,
+            caller.subject,
+            None,
+            "broker",
+            "attach_ui",
+            "service:ui",
+            outcome,
+            detail,
+        )
+    }
+
+    /// Records an administrative `broker.attach_audio` attempt in the audit log.
+    pub fn record_audio_attach(
+        &mut self,
+        caller: CallerContext,
+        outcome: AuditOutcome,
+        detail: &str,
+        tick: u64,
+    ) -> u64 {
+        self.record_audit(
+            tick,
+            caller.subject,
+            None,
+            "broker",
+            "attach_audio",
+            "service:audio",
+            outcome,
+            detail,
+        )
+    }
+
+    /// Dispatches an authorized first-party static service call to its concrete handler.
+    pub(crate) fn dispatch_call_action(
+        &mut self,
+        caller: CallerContext,
+        req: &CallRequest,
+        raw_path: &str,
+        tick: u64,
+    ) -> Result<ExecSuccess, ExecFailure> {
+        match (req.service.as_str(), req.action.as_str()) {
+            ("vfs", "read") => self.exec_vfs_read(caller, raw_path, req),
+            ("vfs", "write") => self.exec_vfs_write(caller, raw_path, req, tick),
+            ("vfs", "list") => self.exec_vfs_list(caller, raw_path, req),
+            ("vfs", "stat") => self.exec_vfs_stat(caller, raw_path, req),
+            ("vfs", "mkdir") => self.exec_vfs_mkdir(caller, raw_path, req, tick),
+            ("vfs", "unlink") => self.exec_vfs_unlink(caller, raw_path, req, tick),
+            ("vfs", "rmdir") => self.exec_vfs_rmdir(caller, raw_path, req, tick),
+            ("vfs", "rename") => self.exec_vfs_rename(caller, raw_path, req, tick),
+            ("vfs", "vault_unlock") => self.exec_vfs_vault_unlock(req),
+            ("vfs", "vault_lock") => self.exec_vfs_vault_lock(),
+            ("vfs", "vault_status") => self.exec_vfs_vault_status(),
+            ("vfs", "tar_create") => self.exec_vfs_tar_create(caller, raw_path, req, tick),
+            ("vfs", "tar_extract") => self.exec_vfs_tar_extract(caller, raw_path, req, tick),
+            ("vfs", "tar_list") => self.exec_vfs_tar_list(caller, raw_path, req),
+            ("snap", "create") => self.exec_snap_create(raw_path, req),
+            ("snap", "list") => self.exec_snap_list(raw_path),
+            ("snap", "diff") => self.exec_snap_diff(raw_path, req),
+            ("snap", "rollback") => self.exec_snap_rollback(caller, raw_path, req, tick),
+            ("snap", "delete") => self.exec_snap_delete(raw_path, req),
+            ("audit", "tail") => self.exec_audit_tail(req),
+            ("audit", "grants") => self.exec_audit_grants(caller),
+            ("audit", "revoke_pid") => self.exec_audit_revoke_pid(caller, req, tick),
+            ("audit", "verify") => self.exec_audit_verify(),
+            ("pkg", "install") => self.exec_pkg_install(req, tick),
+            ("pkg", "rollback") => self.exec_pkg_rollback(caller, req, tick),
+            ("pkg", "list") => self.exec_pkg_list(),
+            ("pkg", "repo_list") => self.exec_pkg_repo_list(caller, req, tick),
+            ("pkg", "fetch") => self.exec_pkg_fetch(caller, req, tick),
+            ("pkg", "slots") => self.exec_pkg_slots(),
+            ("pkg", "upgrade") => self.exec_pkg_upgrade(req, tick),
+            ("pkg", "health_confirm") => self.exec_pkg_health_confirm(),
+            ("pkg", "slot_rollback") => self.exec_pkg_slot_rollback(),
+            ("pkg", "check_update") => self.exec_pkg_check_update(caller, req, tick),
+            ("pkg", "sys_upgrade") => self.exec_pkg_sys_upgrade(caller, req, tick),
+            ("net", "info") => self.exec_net_info(),
+            ("net", "load_trust") => self.exec_net_load_trust(req),
+            ("net", "allow_egress") => self.exec_net_allow_egress(req),
+            ("net", "clear_egress") => self.exec_net_clear_egress(),
+            ("net", "list_egress") => self.exec_net_list_egress(),
+            ("net", "set_profile") => self.exec_net_set_profile(req),
+            ("net", "set_static") => self.exec_net_set_static(req),
+            ("net", "dhcp") => self.exec_net_dhcp(),
+            ("net", "dns") => self.exec_net_dns(caller, req, tick),
+            ("net", "https_get") => self.exec_net_https(caller, HttpMethod::Get, req, tick),
+            ("net", "https_post") => self.exec_net_https(caller, HttpMethod::Post, req, tick),
+            ("net", "ntp") => self.exec_net_ntp(caller, req, tick),
+            ("net", "dns_aaaa") => self.exec_net_dns_aaaa(caller, req, tick),
+            ("net", "ws_send") => self.exec_net_ws_send(caller, req, tick),
+            ("net", "ping6") => self.exec_net_ping6(caller, req, tick),
+            ("net", "https6") => self.exec_net_https6(caller, req, tick),
+            ("net", "set_app_policy") => self.exec_net_set_app_policy(caller, req, tick),
+            ("net", "list_app_policies") => self.exec_net_list_app_policies(),
+            ("net", "set_doh") => self.exec_net_set_doh(req),
+            ("net", "stats") => self.exec_net_stats(),
+            ("net", "https_stream_start") => self.exec_net_https_stream_start(caller, req, tick),
+            ("net", "https_stream_poll") => self.exec_net_https_stream_poll(caller, req),
+            ("net", "wifi_status") => self.exec_net_wifi_status(),
+            ("net", "wifi_scan") => self.exec_net_wifi_scan(),
+            ("net", "wifi_connect") => self.exec_net_wifi_connect(req),
+            ("net", "wifi_disconnect") => self.exec_net_wifi_disconnect(),
+            ("net", "wifi_restart") => self.exec_net_wifi_restart(),
+            ("net", "set_wifi_domain") => self.exec_net_set_wifi_domain(req),
+            ("net", "bt_status") => self.exec_net_bt_status(),
+            ("net", "bt_scan") => self.exec_net_bt_scan(),
+            ("net", "bt_pair") => self.exec_net_bt_pair(req),
+            ("net", "bt_disconnect") => self.exec_net_bt_disconnect(req),
+            ("net", "set_bt_domain") => self.exec_net_set_bt_domain(req),
+            ("net", "tcp_listen" | "tcp_unlisten" | "tcp_accept" | "tcp_io" | "tcp_close") => {
+                self.exec_net_tcp_server(caller, req)
+            }
+            ("ssh", _) => self.exec_ssh_action(caller, req),
+            ("ui", "info") => self.exec_ui_info(),
+            ("ui", "windows") => self.exec_ui_windows(),
+            ("ui", "open") => self.exec_ui_open(caller, req),
+            ("ui", "activate") => self.exec_ui_activate(req),
+            ("ui", "close") => self.exec_ui_close(caller, req),
+            ("ui", "set_scene") => self.exec_ui_set_scene(caller, req),
+            ("ui", "tree") => self.exec_ui_tree(req),
+            ("ui", "action") => self.exec_ui_action(caller, req),
+            ("ui", "poll_event") => self.exec_ui_poll_event(caller, req),
+            ("ui", "capture") => self.exec_ui_capture(caller, req),
+            ("ui", "cursor") => self.exec_ui_cursor(),
+            ("ui", "resize") => self.exec_ui_resize(req),
+            ("ui", "poll_launch") => self.exec_ui_poll_launch(caller),
+            ("ui", "clipboard_set") => self.exec_ui_clipboard_set(req),
+            ("ui", "clipboard_get") => self.exec_ui_clipboard_get(),
+            ("ui", "present_surface") => self.exec_ui_present_surface(caller, req),
+            ("ui", "present_surface_rect") => self.exec_ui_present_surface_rect(caller, req),
+            ("ui", "keymap") => self.exec_ui_keymap(req),
+            ("ui", "theme") => self.exec_ui_theme(req),
+            ("ui", "notify") => self.exec_ui_notify(caller, req),
+            ("ui", "status_bar") => self.exec_ui_status_bar(req),
+            ("ui", "screenshot") => self.exec_ui_screenshot(req),
+            ("ui", "set_display_mode") => self.exec_ui_set_display_mode(req),
+            ("ui", "a11y_status") => self.exec_ui_a11y_status(),
+            ("ui", "a11y_config") => self.exec_ui_a11y_config(req),
+            ("ui", "a11y_log") => self.exec_ui_a11y_log(req),
+            ("ui", "focus_next") => self.exec_ui_focus_next(req),
+            ("ui", "monitors") => self.exec_ui_monitors(req),
+            ("ui", "set_scale") => self.exec_ui_set_scale(req),
+            ("ui", "shell_config") => self.exec_ui_shell_config(),
+            ("ui", "set_shell_config") => self.exec_ui_set_shell_config(req),
+            ("ui", "set_telemetry") => self.exec_ui_set_telemetry(req),
+            ("ui", "shell_overlay") => self.exec_ui_shell_overlay(req),
+            ("ui", "tiling") => self.exec_ui_tiling(req),
+            ("ui", "trusted_prompt_show") => self.exec_ui_trusted_prompt_show(caller, req),
+            ("ui", "trusted_prompt_poll") => self.exec_ui_trusted_prompt_poll(caller),
+            ("ui", "trusted_prompt_dismiss") => self.exec_ui_trusted_prompt_dismiss(caller, req),
+            ("keyring", "set") => self.exec_keyring_set(caller, req),
+            ("keyring", "get") => self.exec_keyring_get(caller, req),
+            ("keyring", "list") => self.exec_keyring_list(req),
+            ("keyring", "delete") => self.exec_keyring_delete(caller, req),
+            ("session", "status") => self.exec_session_status(),
+            ("session", "lock") => self.exec_session_lock(),
+            ("session", "unlock") => self.exec_session_unlock(req),
+            ("session", "login") => self.exec_session_login(req),
+            ("session", "logout") => self.exec_session_logout(),
+            ("session", "set_password") => self.exec_session_set_password(req, tick),
+            ("session", "users") => self.exec_session_users(),
+            ("session", "create_user") => self.exec_session_create_user(req, tick),
+            ("session", "delete_user") => self.exec_session_delete_user(req),
+            ("session", "verify_admin") => self.exec_session_verify_admin(req),
+            ("session", "verify_user") => self.exec_session_verify_user(req),
+            ("session", "get_profile") => self.exec_session_get_profile(),
+            ("session", "set_profile") => self.exec_session_set_profile(req),
+            ("sys", "hw_info") => self.exec_sys_hw_info(),
+            ("sys", "install_start") => self.exec_sys_install_start(req),
+            ("sys", "install_status") => self.exec_sys_install_status(),
+            ("sys", "power") => self.exec_sys_power(req),
+            ("sys", "set_hw") => self.exec_sys_set_hw(caller, req),
+            ("sys", "poll_control") => self.exec_sys_poll_control(caller),
+            ("sys", "set_progress") => self.exec_sys_set_progress(caller, req),
+            ("sys", "open_file") => self.exec_sys_open_file(caller, req),
+            ("sys", "launch_app") => self.exec_sys_launch_app(req),
+            ("sys", "set_timezone") => self.exec_sys_set_timezone(req),
+            ("sys", "eject_usb") => self.exec_sys_eject_usb(),
+            ("sys", "set_usb_status") => self.exec_sys_set_usb_status(caller, req),
+            ("sys", "telemetry") => self.exec_sys_telemetry(),
+            ("sys", "set_telemetry") => self.exec_sys_set_telemetry(caller, req),
+            ("sys", "kill_app") => self.exec_sys_kill_app(req),
+            ("sys", "restart_driver") => self.exec_sys_restart_driver(req),
+            ("sys", "power_info") => self.exec_sys_power_info(),
+            ("sys", "set_power_info") => self.exec_sys_set_power_info(caller, req),
+            ("sys", "power_mode") => self.exec_sys_power_mode(req),
+            ("sys", "power_sleep") => self.exec_sys_power_sleep(req),
+            ("sys", "tpm_info") => self.exec_sys_tpm_info(),
+            ("sys", "set_tpm_info") => self.exec_sys_set_tpm_info(caller, req),
+            ("sys", "tpm_seal_check") => self.exec_sys_tpm_seal_check(req),
+            ("sys", "dmesg") => self.exec_sys_dmesg(req),
+            ("sys", "lspci") => self.exec_sys_lspci(),
+            ("sys", "set_diag") => self.exec_sys_set_diag(caller, req),
+            ("sys", "driver_domains") => self.exec_sys_driver_domains(),
+            ("sys", "set_driver_domain_policy") => self.exec_sys_set_driver_domain_policy(req),
+            ("audio", "info") => self.exec_audio_info(),
+            ("audio", "volume") => self.exec_audio_volume(req),
+            ("audio", "mute") => self.exec_audio_mute(req),
+            ("audio", "channel_volume") => self.exec_audio_channel_volume(req),
+            ("audio", "mixer_info") => self.exec_audio_mixer_info(),
+            ("audio", "pcm_write") => self.exec_audio_pcm_write(req),
+            ("audio", "mixer_flush") => self.exec_audio_mixer_flush(),
+            ("audio", "tone") => self.exec_audio_tone(req),
+            ("audio", "play_wav") => self.exec_audio_play_wav(caller, req, tick),
+            ("audio", "mix_wav") => self.exec_audio_mix_wav(caller, req, tick),
+            ("audio", "wav_info") => self.exec_audio_wav_info(caller, req, tick),
+            ("audio", "capture_info") => self.exec_audio_capture_info(),
+            ("audio", "capture_start") => self.exec_audio_capture_start(req),
+            ("audio", "capture_read") => self.exec_audio_capture_read(req),
+            ("audio", "capture_stop") => self.exec_audio_capture_stop(),
+            ("pty", "open") => self.exec_pty_open(caller, req),
+            ("pty", "bind_slave") => self.exec_pty_bind_slave(caller, req),
+            ("pty", "spawn") => self.exec_pty_spawn(caller, req),
+            ("pty", "write") => self.exec_pty_write(caller, req),
+            ("pty", "read") => self.exec_pty_read(caller, req),
+            ("pty", "resize") => self.exec_pty_resize(caller, req),
+            ("pty", "close") => self.exec_pty_close(caller, req),
+            ("pty", "info") => self.exec_pty_info(caller, req),
+            ("js", "set_worker_available") => self.exec_js_set_worker_available(caller, req),
+            ("js", "poll_spawn") => self.exec_js_poll_spawn(caller),
+            ("js", "submit_job") => self.exec_js_submit_job(caller, req),
+            ("js", "poll_result") => self.exec_js_poll_result(caller, req),
+            ("js", "bind_worker") => self.exec_js_bind_worker(caller, req),
+            ("js", "claim_job") => self.exec_js_claim_job(caller, req),
+            ("js", "complete_job") => self.exec_js_complete_job(caller, req),
+            ("approval", "list") => self.exec_approval_list(caller, tick),
+            ("approval", "show") => self.exec_approval_show(caller, req, tick),
+            ("approval", "approve") => self.exec_approval_approve(caller, req, tick),
+            ("approval", "deny") => self.exec_approval_deny(caller, req, tick),
+            ("approval", "decide") => self.exec_approval_decide_exact(caller, req, tick),
+            ("approval", "execute") => self.exec_approval_execute(caller, req, tick),
+            ("approval", "wait") => self.exec_approval_wait(caller, req, tick),
+            ("approval", "request") => self.exec_approval_request(caller, req, tick),
+            ("index", "rebuild") => self.exec_index_rebuild(raw_path),
+            ("index", "search") => self.exec_index_search(raw_path, req),
+            ("index", "stats") => self.exec_index_stats(),
+            ("llm", "info") => self.exec_llm_info(),
+            ("llm", "complete") => self.exec_llm_complete(req),
+            ("ai", "info") => self.exec_ai_info(),
+            ("ai", "infer") => self.exec_ai_infer(req),
+            ("ai", "plan_mission") => self.exec_ai_plan_mission(req),
+            ("workflow", "add_rule") => self.exec_workflow_add_rule(caller, raw_path, req),
+            ("workflow", "del_rule") => self.exec_workflow_del_rule(caller, req),
+            ("workflow", "list") => self.exec_workflow_list(caller),
+            ("workflow", "events") => self.exec_workflow_events(caller),
+            ("workflow", "run_plan") => self.exec_workflow_run_plan(caller, raw_path, req, tick),
+            ("workflow", "define") => self.exec_workflow_define(caller, req, tick),
+            ("workflow", "defs") => self.exec_workflow_defs(caller),
+            ("workflow", "run") => self.exec_workflow_run(caller, req, tick),
+            ("workflow", "runs") => self.exec_workflow_runs(caller),
+            ("mission", "open" | "create") => self.exec_mission_open(caller, req, tick),
+            ("mission", "status") => self.exec_mission_status(caller, req),
+            ("mission", "list") => self.exec_mission_list(caller),
+            ("mission", "step") => self.exec_mission_step(caller, req, tick),
+            ("mission", "diff") => self.exec_mission_diff(caller, req),
+            ("mission", "submit") => self.exec_mission_submit(caller, req, tick),
+            ("mission", "request_changes") => self.exec_mission_request_changes(caller, req, tick),
+            ("mission", "merge") => self.exec_mission_merge(caller, req, tick),
+            ("mission", "refresh") => self.exec_mission_refresh(caller, req, tick),
+            ("mission", "undo") => self.exec_mission_undo(caller, req, tick, false),
+            ("mission", "rollback") => self.exec_mission_undo(caller, req, tick, true),
+            ("mission", "discard" | "abandon") => self.exec_mission_discard(caller, req, tick),
+            ("mission", "suspend") => self.exec_mission_suspend(caller, req, tick),
+            ("mission", "resume") => self.exec_mission_resume(caller, req, tick),
+            ("mission", "reconcile") => self.exec_mission_reconcile(caller, tick),
+            ("mission", "wait") => self.exec_mission_wait(caller, req),
+            ("agent", "session_open") => self.exec_agent_session_open(caller, req, tick),
+            ("agent", "session_info") => self.exec_agent_session_info(caller, req, tick),
+            ("agent", "session_list") => self.exec_agent_session_list(caller, tick),
+            ("agent", "session_stop") => self.exec_agent_session_stop(caller, req, tick),
+            ("agent", "session_confirm_run_stopped") => {
+                self.exec_agent_confirm_run_stopped(caller, req, tick)
+            }
+            ("agent", "policy_show") => self.exec_agent_policy_show(caller),
+            ("agent", "policy_reload") => self.exec_agent_policy_reload(caller),
+            ("agent", "grants") => self.exec_agent_grants(caller, tick),
+            ("agent", "pair_request") => self.exec_agent_pair_request(caller, req, tick),
+            ("agent", "pair_poll") => self.exec_agent_pair_poll(caller, req, tick),
+            ("agent", "pair_cancel") => self.exec_agent_pair_cancel(caller, req),
+            ("run", _) => self.exec_run_action(caller, req, tick),
+            ("apps", "wine_prefixes") => self.exec_apps_wine_prefixes(),
+            ("apps", "wine_reset_prefix") => self.exec_apps_wine_reset_prefix(req),
+            ("apps", "mac_prefixes") => self.exec_apps_mac_prefixes(),
+            ("apps", "mac_reset_prefix") => self.exec_apps_mac_reset_prefix(req),
+            ("apps", "android_profiles") => self.exec_apps_android_profiles(),
+            ("apps", "android_reset_prefix") => self.exec_apps_android_reset_prefix(req),
+            ("apps", "ios_prefixes") => self.exec_apps_ios_prefixes(),
+            ("apps", "ios_reset_prefix") => self.exec_apps_ios_reset_prefix(req),
+            ("apps", _) => self.exec_app_domain_action(caller, req),
+            _ => Err(ExecFailure::simple(RBusError::NotFound, "unknown_action")),
+        }
+    }
+
+    pub(crate) fn lookup_idempotency(
+        &self,
+        subject: SubjectId,
+        key: u64,
+        call_hash: [u8; 32],
+    ) -> Option<CallResponse> {
+        let session_id = self.active_agent_session_id(subject);
+        self.idempotency
+            .iter()
+            .rev()
+            .find(|entry| {
+                entry.subject == subject
+                    && entry.session_id == session_id
+                    && entry.key == key
+                    && entry.call_hash == call_hash
+            })
+            .map(|entry| entry.response.clone())
+    }
+
+    pub(crate) fn store_idempotency(
+        &mut self,
+        subject: SubjectId,
+        key: u64,
+        call_hash: [u8; 32],
+        response: CallResponse,
+    ) {
+        let session_id = self.active_agent_session_id(subject);
+        if let Some(existing) = self.idempotency.iter_mut().find(|entry| {
+            entry.subject == subject
+                && entry.session_id == session_id
+                && entry.key == key
+                && entry.call_hash == call_hash
+        }) {
+            existing.response = response;
+            return;
+        }
+        if self.idempotency.len() >= MAX_IDEMPOTENCY_ENTRIES {
+            self.idempotency.remove(0);
+        }
+        self.idempotency.push(IdempotencyEntry {
+            subject,
+            session_id,
+            key,
+            call_hash,
+            response,
+        });
+    }
+}
+
+pub(super) const fn file_kind_str(kind: FileKind) -> &'static str {
+    match kind {
+        FileKind::File => "file",
+        FileKind::Directory => "dir",
+        FileKind::Symlink => "symlink",
+    }
+}
+
+pub(super) const fn diff_kind_str(kind: DiffKind) -> &'static str {
+    match kind {
+        DiffKind::Added => "added",
+        DiffKind::Removed => "removed",
+        DiffKind::Modified => "modified",
+    }
+}
+
+pub(super) fn format_scope(scope: &ResourceScope) -> String {
+    match scope {
+        ResourceScope::Workspace(path) => path.clone(),
+        ResourceScope::Service(name) => format!("service:{name}"),
+        ResourceScope::Process(pid) => format!("pid:{pid}"),
+        ResourceScope::Global => String::from("*"),
+    }
+}
+
+/// Returns `true` when an approved, non-security high-frequency poll or render call
+/// should skip audit persistence to avoid flooding `RusticFS` with CoW commits.
+pub(super) fn should_skip_idle_audit(
+    consumed_approval_id: Option<u64>,
+    req: &CallRequest,
+    payload: &Value,
+) -> bool {
+    consumed_approval_id.is_none()
+        && match (req.service.as_str(), req.action.as_str()) {
+            ("approval", "wait") | ("mission", "wait") | ("agent", "pair_poll") => {
+                payload.get("resolved").and_then(Value::as_bool) != Some(true)
+            }
+            ("agent", "grants") => true,
+            ("ui", "poll_launch") => {
+                payload.get("has_launch").and_then(Value::as_bool) == Some(false)
+            }
+            ("ui", "trusted_prompt_poll") => {
+                payload.get("has_decision").and_then(Value::as_bool) != Some(true)
+            }
+            ("pty", "read") => match payload.get("data") {
+                Some(Value::Bytes(b)) => b.is_empty(),
+                _ => true,
+            },
+            ("js", "poll_spawn") => payload.get("job_id").and_then(Value::as_u64).unwrap_or(0) == 0,
+            ("js", "poll_result") => payload.get("ready").and_then(Value::as_bool) != Some(true),
+            ("run", "append_output") => true,
+            ("run", "poll_spawn") => {
+                payload.get("run_id").and_then(Value::as_u64).unwrap_or(0) == 0
+            }
+            ("run", "poll_kills") => match payload.get("kills") {
+                Some(Value::List(items)) => items.is_empty(),
+                _ => true,
+            },
+            ("run", "wait") => payload.get("done").and_then(Value::as_bool) != Some(true),
+            ("net", "https_stream_poll") => {
+                payload
+                    .get("chunk")
+                    .and_then(Value::as_str)
+                    .is_none_or(str::is_empty)
+                    && payload.get("done").and_then(Value::as_bool) != Some(true)
+            }
+            ("net", "tcp_accept") => {
+                payload.get("conn_id").and_then(Value::as_u64).unwrap_or(0) == 0
+            }
+            ("net", "tcp_io") => {
+                payload.get("rx_len").and_then(Value::as_u64).unwrap_or(0) == 0
+                    && payload
+                        .get("tx_accepted")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0)
+                        == 0
+                    && payload
+                        .get("state_code")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(3)
+                        == 0
+            }
+            ("ssh", "poll_control") => payload
+                .get("action")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .is_empty(),
+            ("sys", "poll_control") => {
+                payload.get("has_install").and_then(Value::as_bool) == Some(false)
+                    && payload
+                        .get("power_action")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .is_empty()
+                    && payload
+                        .get("power_mode")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .is_empty()
+                    && payload
+                        .get("session_event")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .is_empty()
+                    && payload
+                        .get("open_path")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .is_empty()
+                    && payload.get("eject_usb").and_then(Value::as_bool) != Some(true)
+                    && payload.get("kill_pid").and_then(Value::as_u64).unwrap_or(0) == 0
+                    && payload
+                        .get("pty_spawn_id")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0)
+                        == 0
+            }
+            ("sys", "install_status")
+            | ("sys", "telemetry")
+            | ("sys", "set_telemetry")
+            | ("sys", "power_info")
+            | ("sys", "set_power_info")
+            | ("sys", "tpm_info")
+            | ("sys", "set_tpm_info")
+            | ("sys", "set_diag")
+            | ("ssh", "set_runtime")
+            | ("ui", "set_scene")
+            | ("ui", "present_surface")
+            | ("ui", "present_surface_rect")
+            | ("ui", "poll_event")
+            | ("ui", "set_telemetry")
+            | ("ui", "windows")
+            | ("ui", "tree")
+            | ("ui", "shell_config")
+            | ("ui", "cursor")
+            | ("ui", "info")
+            | ("ui", "a11y_status")
+            | ("ui", "status_bar")
+            | ("session", "status") => true,
+            _ => false,
+        }
+}

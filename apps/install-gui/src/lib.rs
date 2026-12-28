@@ -11,6 +11,7 @@ extern crate alloc;
 
 pub mod app;
 pub mod i18n;
+mod install_state;
 pub mod scene;
 mod scene_steps;
 

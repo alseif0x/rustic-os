@@ -34,6 +34,8 @@ pub enum RBusError {
     Full = 12,
     /// Malformed, truncated, or syntactically invalid binary or JSON payload.
     ParseError = 13,
+    /// Target dynamic service or backend is unavailable, unregistered, or timed out.
+    Unavailable = 14,
 }
 
 impl RBusError {
@@ -58,6 +60,7 @@ impl RBusError {
             11 => Some(Self::Unsupported),
             12 => Some(Self::Full),
             13 => Some(Self::ParseError),
+            14 => Some(Self::Unavailable),
             _ => None,
         }
     }
@@ -78,6 +81,7 @@ impl RBusError {
             Self::Unsupported => "unsupported",
             Self::Full => "full",
             Self::ParseError => "parse_error",
+            Self::Unavailable => "unavailable",
         }
     }
 }
@@ -98,6 +102,7 @@ impl fmt::Display for RBusError {
             Self::Unsupported => "unsupported operation",
             Self::Full => "capacity limit reached",
             Self::ParseError => "malformed payload",
+            Self::Unavailable => "service unavailable",
         };
         f.write_str(msg)
     }
