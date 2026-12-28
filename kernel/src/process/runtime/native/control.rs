@@ -399,6 +399,18 @@ impl Manager {
             TPM_INFO => {
                 r = crate::arch::tpm2::tpm_info_words();
             }
+            VM_GRANT => {
+                let child = self.owned(w[1])?;
+                if child.0 == self.session.supervisor {
+                    return Err(Error::Denied);
+                }
+                if self.state(child).map_err(|_| Error::NotFound)? != State::Dormant {
+                    return Err(Error::Busy);
+                }
+                let slot = self.table.slot(child).map_err(|_| Error::NotFound)?;
+                let process = self.processes[slot].as_mut().ok_or(Error::NotFound)?;
+                process.allow_vm = true;
+            }
             _ => return Err(Error::Invalid),
         }
         Ok(r)

@@ -79,6 +79,8 @@ pub(super) struct Process {
     pub(super) program: u64,
     /// Explicit hardware-capability grant permitting PCI/MMIO/DMA syscalls (`36..=41`).
     pub(super) allow_device: bool,
+    /// Explicit least-privilege hypervisor grant permitting pure `VM_*` syscalls without PCI/DMA/MMIO access.
+    pub(super) allow_vm: bool,
     pub(super) space: UserSpace,
     /// ASLR load bias applied to `ET_DYN` PIE binaries (`0` for fixed `ET_EXEC`).
     pub(super) load_bias: u64,

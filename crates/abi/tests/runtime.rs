@@ -25,6 +25,7 @@ fn control_shapes_reject_unknown_operations_and_reserved_words() {
         (POWER_INFO, 1),
         (POWER_CONTROL, 3),
         (TPM_INFO, 1),
+        (VM_GRANT, 2),
     ] {
         let mut w = [0; 8];
         w[0] = op;
@@ -70,6 +71,7 @@ fn control_shapes_reject_unknown_operations_and_reserved_words() {
     assert_eq!(POWER_CONTROL, 20);
     assert_eq!(TPM_INFO, 21);
     assert_eq!(SPAWN_DYN_ELF_VMO, 22);
+    assert_eq!(VM_GRANT, 23);
 
     // `SPAWN_ELF_VMO` requires non-zero `vmo_handle` and `byte_len`, zero `flags`, and zero padding.
     let valid_elf_vmo = [SPAWN_ELF_VMO, 0x0200_0001, 4096, 0, 0, 0, 0, 0];
@@ -159,7 +161,7 @@ fn control_shapes_reject_unknown_operations_and_reserved_words() {
         assert_eq!(validate_control(invalid), Err(Error::Invalid));
     }
 
-    for unknown in [23, 24, u64::MAX] {
+    for unknown in [24, 25, u64::MAX] {
         assert_eq!(
             validate_control([unknown, 0, 0, 0, 0, 0, 0, 0]),
             Err(Error::Invalid)

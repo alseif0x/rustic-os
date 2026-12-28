@@ -1,8 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
-use super::super::application::{self, Error};
+use super::super::{
+    application::{self, Error},
+    syscall,
+};
 use super::{Exit, Manager, Memory, State};
 use alloc::vec::Vec;
-use rustic_abi::{application as abi, thread as thread_abi};
+use rustic_abi::{
+    application as abi, hw as hw_abi, runtime as rt_abi, thread as thread_abi, vm as vm_abi,
+};
 use sha2::{Digest, Sha256};
 
 static ELF: &[u8] = include_bytes!(concat!(
@@ -171,7 +176,12 @@ pub(super) fn verify(manager: &mut Manager, memory: &mut Memory) {
     assert_eq!(manager.vms.live_count(), 0);
     assert_eq!(manager.vmos.live_counts(), (0, 0, 0));
 
-    // Both applications and the Ring-3 VMM released all VMO, VM, thread-stack, and heap pages.
+    // Verify least-privilege `VM_GRANT = 23` capability: sets `allow_vm && !allow_device`,
+    // permits pure VM syscalls (`VM_CAPS`..`VM_DESTROY`), and strictly denies PCI passthrough
+    // (`VM_ATTACH_PCI`, `VM_MAP_PCI_BAR`, `VM_BIND_PCI_IRQ`) and hardware `PCI_FIND`.
+    verify_vm_grant_least_privilege(manager, memory, vmx_supported);
+
+    // Both applications and the Ring-3 VMMs released all VMO, VM, thread-stack, and heap pages.
     assert_eq!(memory.free_frames(), before);
     let mut serial = crate::arch::Serial::take().unwrap();
     use core::fmt::Write;
@@ -213,4 +223,150 @@ fn memory_summary(report: u64) -> Summary {
     assert!(summary.limit >= summary.peak_pages, "peak above the limit");
     assert!(summary.peak_bytes > 0, "no bytes were allocated");
     summary
+}
+
+/// Verifies the M101 least-privilege `VM_GRANT = 23` capability contract in Ring 0:
+/// - rejects foreign children (`Error::Denied`) and non-dormant children (`Error::Busy`),
+/// - grants `allow_vm == true` while preserving `allow_device == false`,
+/// - allows `VM_CAPS`..`VM_DESTROY` (both via direct gate dispatch and Ring-3 execution),
+/// - strictly denies `VM_ATTACH_PCI`, `VM_MAP_PCI_BAR`, `VM_BIND_PCI_IRQ`, and `PCI_FIND`.
+fn verify_vm_grant_least_privilege(
+    manager: &mut Manager,
+    memory: &mut Memory,
+    vmx_supported: bool,
+) {
+    let prev_supervisor = manager.session.supervisor;
+    let test_supervisor = u64::MAX - 9;
+    manager.session.supervisor = test_supervisor;
+
+    let vm_only =
+        application::launch(manager, memory, MANIFEST, "sdk-probe.elf", ELF, abi::KNOWN).unwrap();
+    manager.table.hold(vm_only).unwrap();
+    assert_eq!(manager.state(vm_only).unwrap(), State::Dormant);
+
+    // Unowned child must be denied `VM_GRANT`.
+    assert_eq!(
+        manager.operation([rt_abi::VM_GRANT, vm_only.0, 0, 0, 0, 0, 0, 0], memory),
+        Err(rt_abi::Error::Denied)
+    );
+
+    // Assign supervisor ownership; verify ungranted child is denied `VM_CAPS`.
+    let slot = manager.table.slot(vm_only).unwrap();
+    {
+        let proc_rec = manager.processes[slot].as_mut().unwrap();
+        proc_rec.parent = test_supervisor;
+        assert!(!proc_rec.allow_vm && !proc_rec.allow_device);
+        proc_rec.frame.set_arguments([0, 0, 0]);
+        let before_caps = syscall::vm::dispatch(
+            vm_abi::VM_CAPS,
+            proc_rec,
+            vm_only.0,
+            &mut manager.vmos,
+            &manager.hw,
+            &mut manager.vms,
+            memory,
+        );
+        assert_eq!(before_caps, rt_abi::Error::Denied.code());
+    }
+
+    // Grant least-privilege `VM_GRANT` while dormant -> `allow_vm == true && !allow_device`.
+    assert_eq!(
+        manager.operation([rt_abi::VM_GRANT, vm_only.0, 0, 0, 0, 0, 0, 0], memory),
+        Ok([0; 8])
+    );
+    {
+        let proc_rec = manager.processes[slot].as_mut().unwrap();
+        assert!(proc_rec.allow_vm, "VM_GRANT must set allow_vm");
+        assert!(
+            !proc_rec.allow_device,
+            "VM_GRANT must never escalate allow_device"
+        );
+
+        let expected_caps = crate::arch::vmx::caps_bitmask() | crate::arch::svm::caps_bitmask();
+        proc_rec.frame.set_arguments([0, 0, 0]);
+        assert_eq!(
+            syscall::vm::dispatch(
+                vm_abi::VM_CAPS,
+                proc_rec,
+                vm_only.0,
+                &mut manager.vmos,
+                &manager.hw,
+                &mut manager.vms,
+                memory,
+            ),
+            expected_caps
+        );
+
+        for pci_vm_call in [
+            vm_abi::VM_ATTACH_PCI,
+            vm_abi::VM_MAP_PCI_BAR,
+            vm_abi::VM_BIND_PCI_IRQ,
+        ] {
+            assert_eq!(
+                syscall::vm::dispatch(
+                    pci_vm_call,
+                    proc_rec,
+                    vm_only.0,
+                    &mut manager.vmos,
+                    &manager.hw,
+                    &mut manager.vms,
+                    memory,
+                ),
+                rt_abi::Error::Denied.code(),
+                "allow_vm-only process must be Denied on PCI passthrough call {pci_vm_call}"
+            );
+        }
+
+        // Hardware PCI claim (`PCI_FIND`) must also be strictly Denied.
+        assert_eq!(
+            syscall::hw::dispatch(
+                hw_abi::PCI_FIND,
+                proc_rec,
+                vm_only.0,
+                false,
+                &mut manager.hw,
+                &manager.mcfg,
+                memory,
+            ),
+            rt_abi::Error::Denied.code(),
+            "allow_vm-only process must be Denied on PCI_FIND"
+        );
+    }
+
+    // Start the child via `START`, confirm `VM_GRANT` rejects non-dormant children with `Busy`,
+    // and execute the Ring-3 VT-x probe under `allow_vm`-only authority.
+    assert_eq!(
+        manager.operation([rt_abi::START, vm_only.0, 0, 2, 0, 0, 0, 0], memory),
+        Ok([0; 8])
+    );
+    assert_eq!(
+        manager.operation([rt_abi::VM_GRANT, vm_only.0, 0, 0, 0, 0, 0, 0], memory),
+        Err(rt_abi::Error::Busy)
+    );
+    for _ in 0..4096 {
+        if matches!(manager.state(vm_only).unwrap(), State::Exited(_)) {
+            break;
+        }
+        assert!(manager.step(memory).unwrap().is_some());
+    }
+    assert_eq!(
+        manager.state(vm_only).unwrap(),
+        State::Exited(Exit::Code(0))
+    );
+    let report = manager.process(vm_only).unwrap().last_report;
+    if vmx_supported {
+        assert_eq!(
+            report, 0x56_CAFE,
+            "allow_vm Ring-3 VT-x guest report mismatch"
+        );
+    } else {
+        assert_eq!(
+            report, 0x5600_0000,
+            "allow_vm Ring-3 VT-x non-VMX fallback mismatch"
+        );
+    }
+    assert_eq!(manager.wait(memory, vm_only).unwrap(), Some(Exit::Code(0)));
+    assert_eq!(manager.vms.live_count(), 0);
+    assert_eq!(manager.vmos.live_counts(), (0, 0, 0));
+    manager.session.supervisor = prev_supervisor;
 }

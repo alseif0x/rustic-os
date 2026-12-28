@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Ring-3 Intel VT-x / AMD-V hypervisor capability syscalls (`52..=57`, `59`, `63`, `M71`/`M78`/`M95`).
 //!
-//! Enforces the calling process's `allow_device` capability gate, pins VMO guest RAM
-//! frames in `VmoTable`, populates 4-level EPT/NPT entries (including UC/WC PCIe MMIO BARs),
-//! forwards bound host PCI MSI/MSI-X interrupts into guest vectors, and runs persistent
-//! `VMRESUME` / `VMRUN` vCPU slices with zero frame leaks.
+//! Enforces the calling process's `allow_device` / `allow_vm` capability gates (pure VM
+//! syscalls accept `allow_device || allow_vm`, whereas PCI passthrough syscalls strictly
+//! require `allow_device`), pins VMO guest RAM frames in `VmoTable`, populates 4-level
+//! EPT/NPT entries (including UC/WC PCIe MMIO BARs), forwards bound host PCI MSI/MSI-X
+//! interrupts into guest vectors, and runs persistent `VMRESUME` / `VMRUN` vCPU slices
+//! with zero frame leaks.
 
 use super::super::record::Process;
 use crate::arch::{
@@ -29,7 +31,14 @@ pub(in super::super) fn dispatch(
     vms: &mut VmTable,
     memory: &mut Memory,
 ) -> u64 {
-    if !process.allow_device {
+    let allowed = match number {
+        abi::VM_CAPS | abi::VM_CREATE | abi::VM_MAP_EPT | abi::VM_RUN | abi::VM_DESTROY => {
+            process.allow_device || process.allow_vm
+        }
+        abi::VM_ATTACH_PCI | abi::VM_MAP_PCI_BAR | abi::VM_BIND_PCI_IRQ => process.allow_device,
+        _ => process.allow_device || process.allow_vm,
+    };
+    if !allowed {
         return Error::Denied.code();
     }
     let args = process.frame.arguments();

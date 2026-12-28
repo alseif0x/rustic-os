@@ -3,6 +3,7 @@
 //! capability enforcement, optimistic file versioning, bounded idempotency cache,
 //! and append-only audit logging persisted to `/var/audit.log`.
 
+pub(crate) mod app_domain_ops;
 mod audio_approval_ops;
 mod audio_capture_ops;
 mod bt_ops;
@@ -340,6 +341,7 @@ pub struct BrokerEngine<F: BrokerFs> {
     pub(crate) bt: bt_ops::BtDomainState,
     pub(crate) ai_stats: local_ai_ops::LocalAiStats,
     pub(crate) ssh: ssh_ops::SshState,
+    pub(crate) app_domain: app_domain_ops::AppDomainState,
     pub(crate) shell_telemetry: crate::ui_client::UiShellTelemetry,
 }
 
@@ -407,6 +409,7 @@ impl<F: BrokerFs> BrokerEngine<F> {
             bt: bt_ops::BtDomainState::new(),
             ai_stats: local_ai_ops::LocalAiStats::new(),
             ssh: ssh_ops::SshState::new(),
+            app_domain: app_domain_ops::AppDomainState::new(),
             shell_telemetry: crate::ui_client::UiShellTelemetry::default(),
         }
     }
@@ -1258,6 +1261,7 @@ impl<F: BrokerFs> BrokerEngine<F> {
             ("agent", "pair_poll") => self.exec_agent_pair_poll(caller, req, tick),
             ("agent", "pair_cancel") => self.exec_agent_pair_cancel(caller, req),
             ("run", _) => self.exec_run_action(caller, req, tick),
+            ("apps", _) => self.exec_app_domain_action(caller, req),
             _ => Err(ExecFailure::simple(RBusError::NotFound, "unknown_action")),
         }
     }

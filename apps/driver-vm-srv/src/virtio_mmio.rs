@@ -8,10 +8,18 @@ use rustic_sdk::vm::VmVcpuState;
 use crate::guest_mem::{GuestMem, SliceGuestMem};
 pub use crate::mmio_decode::MmioError;
 pub use crate::virtio_blk::{VIRTIO_BLK_GSI, VIRTIO_DEV_BLK, VIRTIO_MMIO_BLK_BASE, VirtioMmioBlk};
+pub use crate::virtio_fs::{
+    DEFAULT_FS_TAG, VIRTIO_DEV_FS, VIRTIO_FS_GSI, VIRTIO_MMIO_FS_BASE, VirtioFsBackend,
+    VirtioMmioFs,
+};
 pub use crate::virtio_input::{
     VIRTIO_DEV_INPUT, VIRTIO_INPUT_GSI, VIRTIO_MMIO_INPUT_BASE, VirtioMmioInput,
 };
 pub use crate::virtio_snd::{VIRTIO_DEV_SND, VIRTIO_MMIO_SND_BASE, VIRTIO_SND_GSI, VirtioMmioSnd};
+pub use crate::virtio_vsock::{
+    VIRTIO_DEV_VSOCK, VIRTIO_MMIO_VSOCK_BASE, VIRTIO_VSOCK_GSI, VSOCK_GUEST_CID, VSOCK_HOST_CID,
+    VSOCK_PORT_APP_CTRL, VSOCK_PORT_CLIPBOARD, VSOCK_PORT_WAYLAND, VirtioMmioVsock,
+};
 
 pub const VIRTIO_MMIO_NET_BASE: u64 = 0xD000_0000;
 pub const VIRTIO_MMIO_CONSOLE_BASE: u64 = 0xD000_1000;
@@ -107,7 +115,12 @@ impl VirtQueueState {
         mem.write_u16(idx, self.used_idx).then_some(())
     }
 
-    fn chain_bufs(&self, mem: &dyn GuestMem, head: u16, want_write: bool) -> Vec<(u64, usize)> {
+    pub(crate) fn chain_bufs(
+        &self,
+        mem: &dyn GuestMem,
+        head: u16,
+        want_write: bool,
+    ) -> Vec<(u64, usize)> {
         let (mut bufs, mut idx) = (Vec::new(), head);
         for _ in 0..self.num {
             let Some((addr, len, flags, next)) = self.read_desc(mem, idx) else {
@@ -122,6 +135,56 @@ impl VirtQueueState {
             idx = next;
         }
         bufs
+    }
+
+    pub(crate) fn write_mmio_reg(&mut self, offset: u64, val: u32) {
+        match offset {
+            0x038 => self.num = (val as u16).min(VIRTQ_MAX_SIZE),
+            0x044 => self.ready = (val & 1) != 0,
+            0x080 | 0x084 | 0x090 | 0x094 | 0x0A0 | 0x0A4 => {
+                let f = match (offset - 0x080) >> 4 {
+                    0 => &mut self.desc_gpa,
+                    1 => &mut self.driver_gpa,
+                    _ => &mut self.device_gpa,
+                };
+                let sh = ((offset & 4) * 8) as u32;
+                *f = (*f & !(0xFFFF_FFFFu64 << sh)) | (u64::from(val) << sh);
+            }
+            _ => {}
+        }
+    }
+
+    pub(crate) fn read_segs(
+        mem: &dyn GuestMem,
+        segs: &[(u64, usize)],
+        max_bytes: usize,
+    ) -> Vec<u8> {
+        let mut out = Vec::new();
+        for &(addr, len) in segs {
+            let take = len.min(max_bytes.saturating_sub(out.len()));
+            if take == 0 {
+                break;
+            }
+            let prev = out.len();
+            out.resize(prev + take, 0);
+            if !mem.read_bytes(addr, &mut out[prev..prev + take]) {
+                out.truncate(prev);
+                break;
+            }
+        }
+        out
+    }
+
+    pub(crate) fn write_segs(mem: &mut dyn GuestMem, segs: &[(u64, usize)], data: &[u8]) -> u32 {
+        let mut off = 0usize;
+        for &(addr, len) in segs {
+            let take = len.min(data.len().saturating_sub(off));
+            if take == 0 || !mem.write_bytes(addr, &data[off..off + take]) {
+                break;
+            }
+            off += take;
+        }
+        u32::try_from(off).unwrap_or(0)
     }
 
     fn consume_tx(&mut self, mem: &mut dyn GuestMem, max_bytes: usize) -> Option<Vec<u8>> {
@@ -399,7 +462,8 @@ impl VirtioMmioConsole {
 }
 
 /// Combined VirtIO-MMIO bus hosting `virtio-net` (`0xD000_0000`), `virtio-console` (`0xD000_1000`),
-/// `virtio-blk` (`0xD000_2000`), `virtio-snd` (`0xD000_3000`), and `virtio-input` (`0xD000_4000`).
+/// `virtio-blk` (`0xD000_2000`), `virtio-snd` (`0xD000_3000`), `virtio-input` (`0xD000_4000`),
+/// plus optional App-Domain `virtio-fs` (`0xD000_5000`) and `virtio-vsock` (`0xD000_6000`).
 #[derive(Clone, Debug, Default)]
 pub struct VirtioMmioBus {
     pub net: VirtioMmioNet,
@@ -407,6 +471,8 @@ pub struct VirtioMmioBus {
     pub blk: VirtioMmioBlk,
     pub snd: VirtioMmioSnd,
     pub input: VirtioMmioInput,
+    pub fs: Option<VirtioMmioFs>,
+    pub vsock: Option<VirtioMmioVsock>,
     mmio_reads: u64,
     mmio_writes: u64,
 }
@@ -414,6 +480,32 @@ pub struct VirtioMmioBus {
 impl VirtioMmioBus {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn enable_fs(&mut self, fs: VirtioMmioFs) {
+        self.fs = Some(fs);
+    }
+
+    pub fn enable_vsock(&mut self, vsock: VirtioMmioVsock) {
+        self.vsock = Some(vsock);
+    }
+
+    pub fn with_app_domain_devices(mut self, fs: VirtioMmioFs, vsock: VirtioMmioVsock) -> Self {
+        self.fs = Some(fs);
+        self.vsock = Some(vsock);
+        self
+    }
+
+    pub fn contains_gpa(&self, gpa: u64) -> bool {
+        let Some(rel) = gpa.checked_sub(VIRTIO_MMIO_NET_BASE) else {
+            return false;
+        };
+        match rel / VIRTIO_MMIO_SLOT_SIZE {
+            0..=4 => true,
+            5 => self.fs.is_some(),
+            6 => self.vsock.is_some(),
+            _ => false,
+        }
     }
 
     pub const fn net_irq_pending(&self) -> bool {
@@ -434,6 +526,18 @@ impl VirtioMmioBus {
 
     pub const fn input_irq_pending(&self) -> bool {
         self.input.interrupt_pending()
+    }
+
+    pub fn fs_irq_pending(&self) -> bool {
+        self.fs
+            .as_ref()
+            .is_some_and(VirtioMmioFs::interrupt_pending)
+    }
+
+    pub fn vsock_irq_pending(&self) -> bool {
+        self.vsock
+            .as_ref()
+            .is_some_and(VirtioMmioVsock::interrupt_pending)
     }
 
     pub fn push_rx_frame(&mut self, frame: Vec<u8>) {
@@ -473,6 +577,8 @@ impl VirtioMmioBus {
             2 => self.blk.mmio_read(off, size),
             3 => self.snd.mmio_read(off, size),
             4 => self.input.mmio_read(off, size),
+            5 => self.fs.as_ref()?.mmio_read(off, size),
+            6 => self.vsock.as_ref()?.mmio_read(off, size),
             _ => return None,
         };
         self.mmio_reads = self.mmio_reads.saturating_add(1);
@@ -490,6 +596,18 @@ impl VirtioMmioBus {
             2 => self.blk.mmio_write(off, size, val, mem),
             3 => self.snd.mmio_write(off, size, val, mem),
             4 => self.input.mmio_write(off, size, val, mem),
+            5 => {
+                let Some(fs) = self.fs.as_mut() else {
+                    return false;
+                };
+                fs.mmio_write(off, size, val, mem);
+            }
+            6 => {
+                let Some(vsock) = self.vsock.as_mut() else {
+                    return false;
+                };
+                vsock.mmio_write(off, size, val, mem);
+            }
             _ => return false,
         }
         self.mmio_writes = self.mmio_writes.saturating_add(1);

@@ -42,6 +42,10 @@ pub const E820_RESERVED: u32 = 2;
 /// Default kernel command line advertising COM1 UART and all five VirtIO-MMIO slots.
 pub const DEFAULT_CMDLINE: &str = "console=ttyS0 earlycon=uart,io,0x3f8 virtio_mmio.device=4K@0xd0000000:5 virtio_mmio.device=4K@0xd0001000:6 virtio_mmio.device=4K@0xd0002000:7 virtio_mmio.device=4K@0xd0003000:8 virtio_mmio.device=4K@0xd0004000:9 panic=-1";
 
+/// App-Domain kernel command line extending [`DEFAULT_CMDLINE`] with `virtio-fs`
+/// (`0xD000_5000`, GSI 10) and `virtio-vsock` (`0xD000_6000`, GSI 11).
+pub const APP_DOMAIN_CMDLINE: &str = "console=ttyS0 earlycon=uart,io,0x3f8 virtio_mmio.device=4K@0xd0000000:5 virtio_mmio.device=4K@0xd0001000:6 virtio_mmio.device=4K@0xd0002000:7 virtio_mmio.device=4K@0xd0003000:8 virtio_mmio.device=4K@0xd0004000:9 virtio_mmio.device=4K@0xd0005000:10 virtio_mmio.device=4K@0xd0006000:11 panic=-1";
+
 const BOOT_SECTOR_SIG: u16 = 0xAA55;
 const MIN_PROTOCOL_VERSION: u16 = 0x0206;
 const LOADFLAG_CAN_USE_HEAP: u8 = 0x80;
@@ -792,5 +796,24 @@ mod tests {
             load_linux_bzimage_chunks(&mut chunks, &bz, Some(&oversized), DEFAULT_CMDLINE),
             Err(BootError::RamTooSmall)
         );
+    }
+
+    #[test]
+    fn app_domain_cmdline_advertises_virtio_fs_and_vsock_without_altering_default() {
+        assert!(!DEFAULT_CMDLINE.contains("0xd0005000"));
+        assert!(!DEFAULT_CMDLINE.contains("0xd0006000"));
+        assert!(APP_DOMAIN_CMDLINE.contains("virtio_mmio.device=4K@0xd0005000:10"));
+        assert!(APP_DOMAIN_CMDLINE.contains("virtio_mmio.device=4K@0xd0006000:11"));
+
+        let bz = build_bzimage_virtio_microguest();
+        let mut ram = vec![0u8; MIN_GUEST_RAM_BYTES];
+        let (_vcpu, _hdr) =
+            load_linux_bzimage(&mut ram, &bz, None, APP_DOMAIN_CMDLINE).expect("app domain load");
+        let cmd_off = CMDLINE_GPA as usize;
+        assert_eq!(
+            &ram[cmd_off..cmd_off + APP_DOMAIN_CMDLINE.len()],
+            APP_DOMAIN_CMDLINE.as_bytes()
+        );
+        assert_eq!(ram[cmd_off + APP_DOMAIN_CMDLINE.len()], 0);
     }
 }

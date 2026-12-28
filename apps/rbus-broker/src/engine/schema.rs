@@ -1298,6 +1298,7 @@ pub fn default_schema_registry() -> SchemaRegistry {
     registry.register(super::ssh_ops::ssh_service_desc());
     crate::agent_schema::register_agent_schema(&mut registry);
     crate::run_schema::register_run_schema(&mut registry);
+    registry.register(super::app_domain_ops::apps_service_desc());
 
     registry
 }
