@@ -12,6 +12,9 @@ Subcommands:
     per-category raw outcomes and summary.
   - `compare`: compares a baseline manifest against a candidate manifest with
     frozen predefined threshold verdicts and evidence freshness checks.
+  - `ablation`: runs paired Wave 1 (`#362`/`#363`) deterministic mock ablations
+    comparing `reference_mcp_v1` against `rai_session_only_v1` and
+    `rai_progressive_v1` with cold & warm breakdowns and threshold verdicts.
 
 Uses Python 3 standard library modules only. Makes zero network/API calls.
 """
@@ -86,6 +89,13 @@ def build_parser() -> argparse.ArgumentParser:
         help="Optional separate output path for redacted traces JSON",
     )
     p_base.add_argument(
+        "--candidate",
+        type=str,
+        default="reference_mcp_v1",
+        choices=sorted(rb.BUILTIN_CANDIDATES.keys()),
+        help="Built-in deterministic candidate to evaluate (default: reference_mcp_v1)",
+    )
+    p_base.add_argument(
         "--json",
         action="store_true",
         help="Print full machine-readable JSON manifest to stdout",
@@ -135,6 +145,34 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Return exit code 1 unless comparison verdict is 'pass_meets_thresholds'",
     )
+
+    p_abl = sub.add_parser(
+        "ablation",
+        help="Run paired Wave 1 (#362/#363) deterministic RAI ablations against reference_mcp_v1.",
+    )
+    p_abl.add_argument(
+        "--seed",
+        type=int,
+        default=20261228,
+        help="Deterministic PRNG seed (default: 20261228)",
+    )
+    p_abl.add_argument(
+        "--trials",
+        type=int,
+        default=3,
+        help="Verified trials per workload per cache mode (default: 3)",
+    )
+    p_abl.add_argument(
+        "--output",
+        type=Path,
+        default=None,
+        help="Optional output path for machine-readable JSON ablation report",
+    )
+    p_abl.add_argument(
+        "--json",
+        action="store_true",
+        help="Print full machine-readable JSON ablation report to stdout",
+    )
     return parser
 
 
@@ -142,11 +180,19 @@ def _cmd_baseline(args: argparse.Namespace) -> int:
     if args.trials < 1:
         sys.stderr.write("rai_benchmark: --trials must be >= 1\n")
         return 2
+    candidate_name = getattr(args, "candidate", "reference_mcp_v1")
+    ablation_map = {
+        "rai_session_only_v1": "session_summary",
+        "rai_progressive_v1": "session_summary+progressive_discovery",
+    }
+    platform_id = "rusticos_rai" if candidate_name in ablation_map else "rusticos_mcp"
     footprint = rb.measure_current_mcp_schema_footprint(rb.ROOT)
     manifest = rb.run_deterministic_suite(
-        "reference_mcp_v1",
+        candidate_name,
         seed=args.seed,
         trials_per_workload=args.trials,
+        ablation_label=ablation_map.get(candidate_name),
+        platform_id=platform_id,
         root=rb.ROOT,
         mcp_footprint=footprint,
     )
@@ -254,6 +300,53 @@ def _cmd_compare(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_ablation(args: argparse.Namespace) -> int:
+    if args.trials < 1:
+        sys.stderr.write("rai_benchmark: --trials must be >= 1\n")
+        return 2
+    report = rb.run_rai_ablation_study(
+        seed=args.seed,
+        trials_per_workload=args.trials,
+        root=rb.ROOT,
+    )
+    if args.output is not None:
+        _write_json(args.output, report)
+
+    if args.json:
+        _print_json(report)
+    else:
+        wf = report["wire_footprint_summary"]
+        print(
+            f"RusticOS Wave 1 RAI Ablation Study ({report['format']}, "
+            f"accounting_source={report['accounting_source']}, seed={args.seed}, trials={args.trials})\n"
+            f"  Classic MCP tools/list: {wf['classic_mcp_tools_count']} tools, "
+            f"{wf['classic_mcp_wire_bytes']}B ({wf['classic_mcp_estimated_tokens']} est tokens)\n"
+            f"  rai/v1 session summary: {wf['rai_session_summary_wire_bytes']}B "
+            f"({wf['rai_session_summary_estimated_tokens']} est tokens, cap {wf['rai_session_summary_max_bytes']}B)\n"
+            f"  rai/v1 progressive bootstrap: {wf['rai_progressive_bootstrap_tool_count']} tools, "
+            f"{wf['rai_progressive_bootstrap_wire_bytes']}B "
+            f"({wf['rai_progressive_bootstrap_estimated_tokens']} est tokens, "
+            f"-{wf['bootstrap_wire_reduction_pct']}% wire)"
+        )
+        for pair_key, pair in report["comparisons"].items():
+            d = pair["comparison"]["deltas"]
+            print(
+                f"  - {pair_key} (ablation={pair['ablation_label']}): "
+                f"verdict={pair['verdict']} "
+                f"useful_token_reduction={d['useful_token_reduction_pct']}% "
+                f"cold={pair['cold_breakdown']['token_reduction_pct']}% "
+                f"warm={pair['warm_breakdown']['token_reduction_pct']}% "
+                f"round_trip_delta={pair['round_trip_delta_total']} "
+                f"wire_reduction={pair['serialized_wire_bytes_reduction_pct']}%"
+            )
+        print(f"  Note: {report['client_implicit_catalog_note']}")
+        if args.output is not None:
+            print(f"  wrote ablation report: {args.output}")
+
+    all_passed = all(row["verdict"] == "pass" for row in report["candidates"].values())
+    return 0 if all_passed and report["marker_containment_verified"] else 1
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
@@ -264,6 +357,8 @@ def main(argv: list[str] | None = None) -> int:
             return _cmd_test_track(args)
         if args.command == "compare":
             return _cmd_compare(args)
+        if args.command == "ablation":
+            return _cmd_ablation(args)
         parser.error(f"unknown command: {args.command}")
         return 2
     except (rb.BenchmarkError, FileNotFoundError, json.JSONDecodeError) as exc:

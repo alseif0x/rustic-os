@@ -15,8 +15,11 @@
 extern crate alloc;
 
 pub mod bridge;
+pub mod rai_ops;
 pub mod session;
 
+#[cfg(test)]
+mod rai_tests;
 #[cfg(test)]
 mod tests;
 

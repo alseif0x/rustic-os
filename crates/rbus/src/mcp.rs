@@ -78,6 +78,7 @@ pub enum McpRequest {
         client_name: Option<String>,
         client_version: Option<String>,
         requested_scope: Option<String>,
+        rai_mode: Option<String>,
     },
     ServerDiscover {
         id: McpId,
@@ -85,6 +86,7 @@ pub enum McpRequest {
         client_name: Option<String>,
         client_version: Option<String>,
         requested_scope: Option<String>,
+        rai_mode: Option<String>,
     },
     NotificationsInitialized,
     NotificationsCancelled {
@@ -207,6 +209,23 @@ fn extract_requested_scope(params: Option<&JsonValue>) -> Option<String> {
         .map(String::from)
 }
 
+fn extract_rai_mode(params: Option<&JsonValue>) -> Option<String> {
+    let raw = params
+        .and_then(|p| p.get("_meta"))
+        .and_then(|m| m.get("io.rusticos/raiMode"))
+        .and_then(JsonValue::as_str)
+        .or_else(|| {
+            params
+                .and_then(|p| p.get("raiMode"))
+                .and_then(JsonValue::as_str)
+        })?;
+    let normalized = raw.trim().to_ascii_lowercase();
+    match normalized.as_str() {
+        "progressive" | "summary" => Some(normalized),
+        _ => None,
+    }
+}
+
 /// Parses one JSON-RPC 2.0 line into a strongly typed [`McpRequest`].
 pub fn parse_mcp_line(line: &str) -> Result<McpRequest, McpParseError> {
     let root = parse_json(line).map_err(|err| McpParseError {
@@ -311,12 +330,14 @@ pub fn parse_mcp_line(line: &str) -> Result<McpRequest, McpParseError> {
             let (client_name, client_version) =
                 extract_client_info(params.and_then(|p| p.get("clientInfo")));
             let requested_scope = extract_requested_scope(params);
+            let rai_mode = extract_rai_mode(params);
             Ok(McpRequest::Initialize {
                 id,
                 protocol_version,
                 client_name,
                 client_version,
                 requested_scope,
+                rai_mode,
             })
         }
         "server/discover" => {
@@ -340,12 +361,14 @@ pub fn parse_mcp_line(line: &str) -> Result<McpRequest, McpParseError> {
             let (client_name, client_version) =
                 extract_client_info(meta_client.or(fallback_client));
             let requested_scope = extract_requested_scope(params);
+            let rai_mode = extract_rai_mode(params);
             Ok(McpRequest::ServerDiscover {
                 id,
                 protocol_version,
                 client_name,
                 client_version,
                 requested_scope,
+                rai_mode,
             })
         }
         "rustic/pair" => {
@@ -479,8 +502,22 @@ pub fn encode_initialize_result_for_version(
     server_name: &str,
     server_version: &str,
 ) -> String {
+    encode_initialize_result_with_rai(id, requested_version, server_name, server_version, None)
+}
+
+/// Encodes an MCP `initialize` JSON-RPC 2.0 success response with optional additive
+/// `_meta["io.rusticos/rai"]` session metadata for opt-in `rai/v1` clients.
+///
+/// When `rai_meta` is `None`, the emitted JSON is byte-for-byte identical to classic MCP.
+pub fn encode_initialize_result_with_rai(
+    id: &McpId,
+    requested_version: Option<&str>,
+    server_name: &str,
+    server_version: &str,
+    rai_meta: Option<JsonValue>,
+) -> String {
     let negotiated = negotiate_initialize_version(requested_version);
-    let result = JsonValue::Object(vec![
+    let mut fields = vec![
         (
             String::from("protocolVersion"),
             JsonValue::Str(String::from(negotiated)),
@@ -508,8 +545,14 @@ pub fn encode_initialize_result_for_version(
                 ),
             ]),
         ),
-    ]);
-    encode_jsonrpc_result(id, result)
+    ];
+    if let Some(val) = rai_meta {
+        fields.push((
+            String::from("_meta"),
+            JsonValue::Object(vec![(String::from("io.rusticos/rai"), val)]),
+        ));
+    }
+    encode_jsonrpc_result(id, JsonValue::Object(fields))
 }
 
 /// Encodes a modern MCP `2026-07-28` `server/discover` JSON-RPC 2.0 `DiscoverResult`.
@@ -521,10 +564,50 @@ pub fn encode_discover_result(
     ttl_ms: u64,
     cache_scope: &str,
 ) -> String {
+    encode_discover_result_with_rai(
+        id,
+        server_name,
+        server_version,
+        instructions,
+        ttl_ms,
+        cache_scope,
+        None,
+    )
+}
+
+/// Encodes a modern MCP `2026-07-28` `server/discover` `DiscoverResult` with optional additive
+/// `_meta["io.rusticos/rai"]` session metadata for opt-in `rai/v1` clients.
+///
+/// When `rai_meta` is `None`, the emitted JSON is byte-for-byte identical to classic MCP.
+pub fn encode_discover_result_with_rai(
+    id: &McpId,
+    server_name: &str,
+    server_version: &str,
+    instructions: &str,
+    ttl_ms: u64,
+    cache_scope: &str,
+    rai_meta: Option<JsonValue>,
+) -> String {
     let versions = MCP_SUPPORTED_VERSIONS
         .iter()
         .map(|v| JsonValue::Str(String::from(*v)))
         .collect();
+    let mut meta_entries = vec![(
+        String::from("io.modelcontextprotocol/serverInfo"),
+        JsonValue::Object(vec![
+            (
+                String::from("name"),
+                JsonValue::Str(String::from(server_name)),
+            ),
+            (
+                String::from("version"),
+                JsonValue::Str(String::from(server_version)),
+            ),
+        ]),
+    )];
+    if let Some(val) = rai_meta {
+        meta_entries.push((String::from("io.rusticos/rai"), val));
+    }
     let result = JsonValue::Object(vec![
         (
             String::from("resultType"),
@@ -541,22 +624,7 @@ pub fn encode_discover_result(
                 JsonValue::Object(vec![(String::from("listChanged"), JsonValue::Bool(false))]),
             )]),
         ),
-        (
-            String::from("_meta"),
-            JsonValue::Object(vec![(
-                String::from("io.modelcontextprotocol/serverInfo"),
-                JsonValue::Object(vec![
-                    (
-                        String::from("name"),
-                        JsonValue::Str(String::from(server_name)),
-                    ),
-                    (
-                        String::from("version"),
-                        JsonValue::Str(String::from(server_version)),
-                    ),
-                ]),
-            )]),
-        ),
+        (String::from("_meta"), JsonValue::Object(meta_entries)),
         (
             String::from("instructions"),
             JsonValue::Str(String::from(instructions)),

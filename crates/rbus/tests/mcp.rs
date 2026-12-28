@@ -8,8 +8,9 @@ use rustic_rbus::{
     MCP_DEFAULT_DISCOVER_CACHE_SCOPE, MCP_DEFAULT_DISCOVER_TTL_MS, MCP_DEFAULT_INSTRUCTIONS,
     MCP_PROTOCOL_VERSION, MCP_PROTOCOL_VERSION_2024_11_05, MCP_PROTOCOL_VERSION_2025_11_25,
     MCP_PROTOCOL_VERSION_2026_07_28, McpId, McpRequest, ParamDesc, ParamType, RBusError,
-    ServiceDesc, Value, encode_discover_result, encode_initialize_result,
-    encode_initialize_result_for_version, encode_jsonrpc_error, encode_ping_result,
+    ServiceDesc, Value, encode_discover_result, encode_discover_result_with_rai,
+    encode_initialize_result, encode_initialize_result_for_version,
+    encode_initialize_result_with_rai, encode_jsonrpc_error, encode_ping_result,
     encode_tool_call_cancelled_result, encode_tool_call_result, encode_tools_list_result,
     mcp_tool_call_to_rbus, negotiate_initialize_version, parse_json, parse_mcp_line,
     serialize_json,
@@ -213,6 +214,7 @@ fn mcp_full_session_flow_and_error_outcomes() {
             client_name: Some(String::from("rustic-test-client")),
             client_version: Some(String::from("1.0")),
             requested_scope: None,
+            rai_mode: None,
         })
     );
     let init_resp = encode_initialize_result(&McpId::Int(1), "rustic-rbus", "0.2.0");
@@ -270,6 +272,7 @@ fn mcp_full_session_flow_and_error_outcomes() {
             client_name: Some(String::from("claude-code")),
             client_version: Some(String::from("2.0")),
             requested_scope: None,
+            rai_mode: None,
         })
     );
     let discover_json = parse_json(&encode_discover_result(
@@ -584,5 +587,127 @@ fn mcp_invalid_requests_and_translation_errors() {
             &JsonValue::Object(vec![(String::from("expected_version"), JsonValue::Int(-1))]),
         ),
         Err(RBusError::Invalid)
+    );
+}
+
+#[test]
+fn mcp_rai_mode_negotiation_and_classic_byte_compatibility() {
+    // 1. `_meta["io.rusticos/raiMode"]` parses progressive and summary with trim + lowercase.
+    let init_prog = r#"{"jsonrpc":"2.0","id":10,"method":"initialize","params":{"protocolVersion":"2025-11-25","_meta":{"io.rusticos/raiMode":"  PROGRESSIVE "}}}"#;
+    assert_eq!(
+        parse_mcp_line(init_prog),
+        Ok(McpRequest::Initialize {
+            id: McpId::Int(10),
+            protocol_version: Some(String::from("2025-11-25")),
+            client_name: None,
+            client_version: None,
+            requested_scope: None,
+            rai_mode: Some(String::from("progressive")),
+        })
+    );
+
+    // 2. Fallback `params.raiMode` works for `server/discover`; unknown values become None.
+    let disc_summary =
+        r#"{"jsonrpc":"2.0","id":"d-2","method":"server/discover","params":{"raiMode":"Summary"}}"#;
+    assert_eq!(
+        parse_mcp_line(disc_summary),
+        Ok(McpRequest::ServerDiscover {
+            id: McpId::Str(String::from("d-2")),
+            protocol_version: None,
+            client_name: None,
+            client_version: None,
+            requested_scope: None,
+            rai_mode: Some(String::from("summary")),
+        })
+    );
+    let init_unknown = r#"{"jsonrpc":"2.0","id":11,"method":"initialize","params":{"_meta":{"io.rusticos/raiMode":"unknown"}}}"#;
+    assert_eq!(
+        parse_mcp_line(init_unknown),
+        Ok(McpRequest::Initialize {
+            id: McpId::Int(11),
+            protocol_version: None,
+            client_name: None,
+            client_version: None,
+            requested_scope: None,
+            rai_mode: None,
+        })
+    );
+
+    // 3. `None` rai_meta produces byte-identical output to classic encoders.
+    assert_eq!(
+        encode_initialize_result_for_version(
+            &McpId::Int(1),
+            Some("2025-11-25"),
+            "rusticos-mcp",
+            "0.2.0"
+        ),
+        encode_initialize_result_with_rai(
+            &McpId::Int(1),
+            Some("2025-11-25"),
+            "rusticos-mcp",
+            "0.2.0",
+            None
+        )
+    );
+    assert_eq!(
+        encode_discover_result(
+            &McpId::Str(String::from("d-1")),
+            "rusticos-mcp",
+            "0.2.0",
+            MCP_DEFAULT_INSTRUCTIONS,
+            MCP_DEFAULT_DISCOVER_TTL_MS,
+            MCP_DEFAULT_DISCOVER_CACHE_SCOPE,
+        ),
+        encode_discover_result_with_rai(
+            &McpId::Str(String::from("d-1")),
+            "rusticos-mcp",
+            "0.2.0",
+            MCP_DEFAULT_INSTRUCTIONS,
+            MCP_DEFAULT_DISCOVER_TTL_MS,
+            MCP_DEFAULT_DISCOVER_CACHE_SCOPE,
+            None,
+        )
+    );
+
+    // 4. `Some(rai_meta)` attaches `_meta["io.rusticos/rai"]` cleanly without breaking classic fields.
+    let meta = JsonValue::Object(vec![(
+        String::from("rai_version"),
+        JsonValue::Str(String::from("rai/v1")),
+    )]);
+    let init_rai = parse_json(&encode_initialize_result_with_rai(
+        &McpId::Int(12),
+        Some("2025-11-25"),
+        "rusticos-mcp",
+        "0.2.0",
+        Some(meta.clone()),
+    ))
+    .unwrap();
+    assert_eq!(
+        init_rai
+            .get("result")
+            .and_then(|r| r.get("_meta"))
+            .and_then(|m| m.get("io.rusticos/rai"))
+            .and_then(|v| v.get("rai_version"))
+            .and_then(JsonValue::as_str),
+        Some("rai/v1")
+    );
+    let disc_rai = parse_json(&encode_discover_result_with_rai(
+        &McpId::Int(13),
+        "rusticos-mcp",
+        "0.2.0",
+        MCP_DEFAULT_INSTRUCTIONS,
+        MCP_DEFAULT_DISCOVER_TTL_MS,
+        MCP_DEFAULT_DISCOVER_CACHE_SCOPE,
+        Some(meta),
+    ))
+    .unwrap();
+    let dmeta = disc_rai.get("result").and_then(|r| r.get("_meta")).unwrap();
+    assert!(dmeta.get("io.modelcontextprotocol/serverInfo").is_some());
+    assert_eq!(
+        dmeta
+            .get("io.rusticos/rai")
+            .and_then(|v| v.get("rai_version"))
+            .and_then(JsonValue::as_str),
+        Some("rai/v1")
     );
 }

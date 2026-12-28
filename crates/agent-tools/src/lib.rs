@@ -14,8 +14,14 @@ extern crate alloc;
 pub mod catalog;
 pub mod executor;
 pub mod export;
+pub mod rai_catalog;
+pub mod rai_discovery;
+pub mod rai_schema;
+pub mod rai_session;
 pub mod schema;
 
+#[cfg(test)]
+mod rai_tests;
 #[cfg(test)]
 mod tests;
 
@@ -34,4 +40,18 @@ pub use export::{
     encode_mcp_tools_list, tool_to_anthropic_json, tool_to_gemini_json, tool_to_mcp_json,
     tool_to_openai_json, tools_to_anthropic_json, tools_to_gemini_json, tools_to_mcp_json,
     tools_to_openai_json,
+};
+pub use rai_discovery::{
+    ActionAvailability, DEFAULT_DISCOVER_LIMIT, DiscoverError, DiscoverQuery, DiscoverResponse,
+    DiscoveredActionItem, EffectClass, ExecutionDomain, ExpandedActionSchema, MAX_DISCOVER_LIMIT,
+    MAX_DISCOVER_QUERY_BYTES, MAX_SCHEMA_EXPAND_IDS, RAI_ACTION_CATALOG, RaiActionDescriptor,
+    SchemaExpandRequest, SchemaExpandResponse, SchemaExpandStatus, action_discover_tool_spec,
+    action_schema_tool_spec, descriptor_revision, discover_actions,
+    encode_progressive_mcp_tools_list, expand_action_schemas, find_action_descriptor,
+    find_descriptor_in_catalog,
+};
+pub use rai_session::{
+    MAX_RAI_SESSION_SUMMARY_BYTES, RAI_PROTOCOL_VERSION, RaiActionFamilySummary,
+    RaiActiveMissionSummary, RaiClientState, RaiLimits, RaiSessionContext, RaiSessionSummary,
+    RaiWorkspaceSummary, build_rai_session_summary, tool_confirmation_required,
 };

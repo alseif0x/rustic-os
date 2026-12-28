@@ -10,20 +10,27 @@
 use alloc::{format, string::String, vec, vec::Vec};
 
 use rustic_agent_tools::{
-    MAX_WAIT_SECONDS, ToolExecError, encode_mcp_tools_list, execute_tool, filter_tools_for_grants,
-    find_tool, is_wait_resolved, is_wait_tool, query_self_grants, recommended_wait_poll_ms,
+    MAX_WAIT_SECONDS, RaiActionDescriptor, ToolExecError, encode_mcp_tools_list,
+    encode_progressive_mcp_tools_list, execute_tool, filter_tools_for_grants, find_tool,
+    is_wait_resolved, is_wait_tool, query_self_grants, recommended_wait_poll_ms,
     requested_wait_seconds,
 };
 use rustic_rbus::{
     CallRequest, CallResponse, JSONRPC_INTERNAL_ERROR, JSONRPC_INVALID_PARAMS,
     JSONRPC_INVALID_REQUEST, JsonValue, MCP_DEFAULT_DISCOVER_CACHE_SCOPE,
     MCP_DEFAULT_DISCOVER_TTL_MS, MCP_DEFAULT_INSTRUCTIONS, McpId, McpRequest, RBusError, Value,
-    encode_discover_result, encode_initialize_result_for_version, encode_jsonrpc_error,
-    encode_jsonrpc_result, encode_ping_result, encode_tool_call_cancelled_result,
-    encode_tool_call_result, negotiate_initialize_version, parse_mcp_line, value_to_json,
+    encode_discover_result, encode_discover_result_with_rai, encode_initialize_result_for_version,
+    encode_initialize_result_with_rai, encode_jsonrpc_error, encode_jsonrpc_result,
+    encode_ping_result, encode_tool_call_cancelled_result, encode_tool_call_result,
+    negotiate_initialize_version, parse_mcp_line, value_to_json,
 };
 
 use crate::bridge::{BridgeToolExecutor, RBusBridge, SERVER_NAME, SERVER_VERSION};
+use crate::rai_ops::{
+    RaiMode, RevisionCheck, build_handshake_rai_meta, enrich_tool_response, handle_rai_meta_tool,
+    is_rai_meta_tool, precheck_live_grants_for_call, query_live_snapshot, snapshot_has_live_grants,
+    verify_rai_revision_and_strip,
+};
 
 /// Kernel monotonic timer frequency (100 Hz = 10 ms per tick).
 pub const TICKS_PER_SEC: u64 = 100;
@@ -38,12 +45,16 @@ struct ActiveClient {
     protocol_version: String,
     session_id: Option<u64>,
     paired: bool,
+    rai_mode: RaiMode,
+    had_prior_grants: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct DiscoveredClient {
     name: String,
     protocol_version: String,
+    rai_mode: RaiMode,
+    had_prior_grants: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -82,6 +93,7 @@ struct PendingPairing {
     next_poll_tick: u64,
     poll_interval_ticks: u64,
     reply_mode: PairingReplyMode,
+    rai_mode: RaiMode,
 }
 
 /// Event-driven MCP adapter session enforcing a single external agent, grant-filtered
@@ -93,6 +105,7 @@ pub struct McpSession {
     pending_wait: Option<PendingWait>,
     pending_pairing: Option<PendingPairing>,
     pair_nonce: u64,
+    rai_catalog_override: Option<&'static [RaiActionDescriptor]>,
 }
 
 impl Default for McpSession {
@@ -110,7 +123,23 @@ impl McpSession {
             pending_wait: None,
             pending_pairing: None,
             pair_nonce: 1,
+            rai_catalog_override: None,
         }
+    }
+
+    /// Overrides the static RAI action descriptor catalog (used to verify stale-descriptor
+    /// and removed-handler recovery deterministically without altering `CANONICAL_TOOLS`).
+    pub fn set_rai_catalog_override(&mut self, catalog: Option<&'static [RaiActionDescriptor]>) {
+        self.rai_catalog_override = catalog;
+    }
+
+    /// Returns the negotiated [`RaiMode`] of the active (or discovered) client.
+    pub fn active_rai_mode(&self) -> RaiMode {
+        self.active_client
+            .as_ref()
+            .map(|c| c.rai_mode)
+            .or_else(|| self.discovered_client.as_ref().map(|d| d.rai_mode))
+            .unwrap_or(RaiMode::Classic)
     }
 
     /// Returns `true` when an external MCP client currently holds the single session slot.
@@ -202,12 +231,14 @@ impl McpSession {
                 protocol_version,
                 client_name,
                 requested_scope,
+                rai_mode,
                 ..
             } => self.handle_server_discover(
                 id,
                 protocol_version,
                 client_name,
                 requested_scope,
+                rai_mode,
                 rbus,
                 now_tick,
             ),
@@ -216,12 +247,14 @@ impl McpSession {
                 protocol_version,
                 client_name,
                 requested_scope,
+                rai_mode,
                 ..
             } => self.handle_initialize(
                 id,
                 protocol_version,
                 client_name,
                 requested_scope,
+                rai_mode,
                 rbus,
                 now_tick,
             ),
@@ -231,7 +264,7 @@ impl McpSession {
                 scope,
                 ttl_ms,
             } => self.handle_pair_request(id, client_name, scope, ttl_ms, rbus, now_tick),
-            McpRequest::ToolsList { id } => self.handle_tools_list(id, rbus),
+            McpRequest::ToolsList { id } => self.handle_tools_list(id, rbus, now_tick),
             McpRequest::ToolsCall {
                 id,
                 name,
@@ -326,12 +359,14 @@ impl McpSession {
         Vec::new()
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn handle_server_discover(
         &mut self,
         id: McpId,
         protocol_version: Option<String>,
         client_name: Option<String>,
         requested_scope: Option<String>,
+        rai_mode_raw: Option<String>,
         rbus: &mut impl RBusBridge,
         now_tick: u64,
     ) -> Vec<String> {
@@ -352,6 +387,7 @@ impl McpSession {
                 "only one active external agent session is permitted at a time; disconnect the existing session first",
             )];
         }
+        let rai_mode = RaiMode::from_opt(rai_mode_raw.as_deref());
         let resolved_name = client_name.unwrap_or_else(|| String::from("external-mcp"));
         if self.active_client.is_none()
             && let Some(scope) = requested_scope
@@ -367,33 +403,60 @@ impl McpSession {
                     scope,
                     None,
                     PairingReplyMode::ServerDiscover,
+                    rai_mode,
                     rbus,
                     now_tick,
                 );
             }
         }
-        if self.active_client.is_none() {
+        let mut had_prior_grants = self
+            .active_client
+            .as_ref()
+            .is_some_and(|c| c.had_prior_grants);
+        let rai_meta = build_handshake_rai_meta(rbus, now_tick, &mut had_prior_grants, rai_mode);
+        if let Some(active) = self.active_client.as_mut() {
+            active.had_prior_grants = had_prior_grants;
+            if rai_mode.is_rai() {
+                active.rai_mode = rai_mode;
+            }
+        } else {
             self.discovered_client = Some(DiscoveredClient {
                 name: resolved_name,
                 protocol_version: protocol_version.unwrap_or_else(|| String::from("2026-07-28")),
+                rai_mode,
+                had_prior_grants,
             });
         }
-        vec![encode_discover_result(
-            &id,
-            SERVER_NAME,
-            SERVER_VERSION,
-            MCP_DEFAULT_INSTRUCTIONS,
-            MCP_DEFAULT_DISCOVER_TTL_MS,
-            MCP_DEFAULT_DISCOVER_CACHE_SCOPE,
-        )]
+        if rai_meta.is_some() {
+            vec![encode_discover_result_with_rai(
+                &id,
+                SERVER_NAME,
+                SERVER_VERSION,
+                MCP_DEFAULT_INSTRUCTIONS,
+                MCP_DEFAULT_DISCOVER_TTL_MS,
+                MCP_DEFAULT_DISCOVER_CACHE_SCOPE,
+                rai_meta,
+            )]
+        } else {
+            vec![encode_discover_result(
+                &id,
+                SERVER_NAME,
+                SERVER_VERSION,
+                MCP_DEFAULT_INSTRUCTIONS,
+                MCP_DEFAULT_DISCOVER_TTL_MS,
+                MCP_DEFAULT_DISCOVER_CACHE_SCOPE,
+            )]
+        }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn handle_initialize(
         &mut self,
         id: McpId,
         protocol_version: Option<String>,
         client_name: Option<String>,
         requested_scope: Option<String>,
+        rai_mode_raw: Option<String>,
         rbus: &mut impl RBusBridge,
         now_tick: u64,
     ) -> Vec<String> {
@@ -406,8 +469,14 @@ impl McpSession {
         }
 
         let negotiated = negotiate_initialize_version(protocol_version.as_deref());
+        let discovered = self.discovered_client.take();
+        let rai_mode = match rai_mode_raw.as_deref() {
+            Some(raw) => RaiMode::from_opt(Some(raw)),
+            None => discovered.as_ref().map_or(RaiMode::Classic, |d| d.rai_mode),
+        };
+        let mut had_prior_grants = discovered.as_ref().is_some_and(|d| d.had_prior_grants);
         let resolved_name = client_name
-            .or_else(|| self.discovered_client.take().map(|d| d.name))
+            .or_else(|| discovered.map(|d| d.name))
             .unwrap_or_else(|| String::from("external-mcp"));
 
         // If the client explicitly requested a folder scope on connect AND no admin grants are
@@ -426,24 +495,38 @@ impl McpSession {
                     scope,
                     None,
                     PairingReplyMode::Initialize(String::from(negotiated)),
+                    rai_mode,
                     rbus,
                     now_tick,
                 );
             }
         }
 
+        let rai_meta = build_handshake_rai_meta(rbus, now_tick, &mut had_prior_grants, rai_mode);
         self.active_client = Some(ActiveClient {
             name: resolved_name,
             protocol_version: String::from(negotiated),
             session_id: None,
             paired: false,
+            rai_mode,
+            had_prior_grants,
         });
-        vec![encode_initialize_result_for_version(
-            &id,
-            protocol_version.as_deref(),
-            SERVER_NAME,
-            SERVER_VERSION,
-        )]
+        if rai_meta.is_some() {
+            vec![encode_initialize_result_with_rai(
+                &id,
+                protocol_version.as_deref(),
+                SERVER_NAME,
+                SERVER_VERSION,
+                rai_meta,
+            )]
+        } else {
+            vec![encode_initialize_result_for_version(
+                &id,
+                protocol_version.as_deref(),
+                SERVER_NAME,
+                SERVER_VERSION,
+            )]
+        }
     }
 
     fn handle_pair_request(
@@ -469,6 +552,7 @@ impl McpSession {
                 "only one active external agent session is permitted at a time",
             )];
         }
+        let rai_mode = self.active_rai_mode();
         let resolved_name = client_name
             .or_else(|| self.active_client.as_ref().map(|c| c.name.clone()))
             .or_else(|| self.discovered_client.as_ref().map(|d| d.name.clone()))
@@ -479,6 +563,7 @@ impl McpSession {
             scope,
             ttl_ms,
             PairingReplyMode::ExplicitPair,
+            rai_mode,
             rbus,
             now_tick,
         )
@@ -492,6 +577,7 @@ impl McpSession {
         scope: String,
         ttl_ms: Option<u64>,
         reply_mode: PairingReplyMode,
+        rai_mode: RaiMode,
         rbus: &mut impl RBusBridge,
         now_tick: u64,
     ) -> Vec<String> {
@@ -568,6 +654,7 @@ impl McpSession {
             next_poll_tick: now_tick.saturating_add(poll_interval_ticks),
             poll_interval_ticks,
             reply_mode,
+            rai_mode,
         });
 
         // Do not block the event loop: future `poll_pending` ticks check `agent.pair_poll`
@@ -641,14 +728,28 @@ impl McpSession {
                     PairingReplyMode::ServerDiscover => String::from("2026-07-28"),
                     PairingReplyMode::ExplicitPair => String::from("2025-11-25"),
                 };
+                let mut had_prior_grants = true;
+                let rai_meta =
+                    build_handshake_rai_meta(rbus, now_tick, &mut had_prior_grants, pair.rai_mode);
                 self.active_client = Some(ActiveClient {
                     name: pair.client_name.clone(),
                     protocol_version: version,
                     session_id,
                     paired: true,
+                    rai_mode: pair.rai_mode,
+                    had_prior_grants,
                 });
                 match pair.reply_mode {
                     PairingReplyMode::Initialize(init_ver) => {
+                        if rai_meta.is_some() {
+                            return Some(encode_initialize_result_with_rai(
+                                &pair.request_id,
+                                Some(&init_ver),
+                                SERVER_NAME,
+                                SERVER_VERSION,
+                                rai_meta,
+                            ));
+                        }
                         return Some(encode_initialize_result_for_version(
                             &pair.request_id,
                             Some(&init_ver),
@@ -657,6 +758,17 @@ impl McpSession {
                         ));
                     }
                     PairingReplyMode::ServerDiscover => {
+                        if rai_meta.is_some() {
+                            return Some(encode_discover_result_with_rai(
+                                &pair.request_id,
+                                SERVER_NAME,
+                                SERVER_VERSION,
+                                MCP_DEFAULT_INSTRUCTIONS,
+                                MCP_DEFAULT_DISCOVER_TTL_MS,
+                                MCP_DEFAULT_DISCOVER_CACHE_SCOPE,
+                                rai_meta,
+                            ));
+                        }
                         return Some(encode_discover_result(
                             &pair.request_id,
                             SERVER_NAME,
@@ -667,34 +779,37 @@ impl McpSession {
                         ));
                     }
                     PairingReplyMode::ExplicitPair => {
+                        let mut fields = vec![
+                            (String::from("paired"), JsonValue::Bool(true)),
+                            (
+                                String::from("status"),
+                                JsonValue::Str(String::from("approved")),
+                            ),
+                            (
+                                String::from("client_name"),
+                                JsonValue::Str(pair.client_name),
+                            ),
+                            (
+                                String::from("pairing_code"),
+                                JsonValue::Str(pair.pairing_code),
+                            ),
+                            (String::from("scope"), JsonValue::Str(pair.scope)),
+                            (
+                                String::from("session_id"),
+                                session_id.map_or(JsonValue::Null, |s| JsonValue::Int(s as i64)),
+                            ),
+                            (
+                                String::from("warning"),
+                                JsonValue::Str(String::from(MANDATORY_EXTERNAL_EGRESS_WARNING)),
+                            ),
+                            (String::from("details"), value_to_json(&resp.payload)),
+                        ];
+                        if let Some(meta) = rai_meta {
+                            fields.push((String::from("rai_session"), meta));
+                        }
                         return Some(encode_jsonrpc_result(
                             &pair.request_id,
-                            JsonValue::Object(vec![
-                                (String::from("paired"), JsonValue::Bool(true)),
-                                (
-                                    String::from("status"),
-                                    JsonValue::Str(String::from("approved")),
-                                ),
-                                (
-                                    String::from("client_name"),
-                                    JsonValue::Str(pair.client_name),
-                                ),
-                                (
-                                    String::from("pairing_code"),
-                                    JsonValue::Str(pair.pairing_code),
-                                ),
-                                (String::from("scope"), JsonValue::Str(pair.scope)),
-                                (
-                                    String::from("session_id"),
-                                    session_id
-                                        .map_or(JsonValue::Null, |s| JsonValue::Int(s as i64)),
-                                ),
-                                (
-                                    String::from("warning"),
-                                    JsonValue::Str(String::from(MANDATORY_EXTERNAL_EGRESS_WARNING)),
-                                ),
-                                (String::from("details"), value_to_json(&resp.payload)),
-                            ]),
+                            JsonValue::Object(fields),
                         ));
                     }
                 }
@@ -774,21 +889,45 @@ impl McpSession {
                 protocol_version: disc.protocol_version,
                 session_id: None,
                 paired: false,
+                rai_mode: disc.rai_mode,
+                had_prior_grants: disc.had_prior_grants,
             });
         }
     }
 
-    fn handle_tools_list(&mut self, id: McpId, rbus: &mut impl RBusBridge) -> Vec<String> {
+    fn handle_tools_list(
+        &mut self,
+        id: McpId,
+        rbus: &mut impl RBusBridge,
+        now_tick: u64,
+    ) -> Vec<String> {
         self.promote_discovered_session();
-        let mut exec = BridgeToolExecutor(rbus);
-        match query_self_grants(&mut exec) {
+        let progressive = self.active_rai_mode().is_progressive();
+        match query_live_snapshot(rbus, now_tick) {
             Ok(snap) => {
-                let allowed = filter_tools_for_grants(&snap.grants, snap.now_tick);
-                vec![encode_mcp_tools_list(&id, &allowed)]
+                if snapshot_has_live_grants(&snap)
+                    && let Some(active) = self.active_client.as_mut()
+                {
+                    active.had_prior_grants = true;
+                }
+                if progressive {
+                    vec![encode_progressive_mcp_tools_list(
+                        &id,
+                        &snap.grants,
+                        snap.now_tick,
+                    )]
+                } else {
+                    let allowed = filter_tools_for_grants(&snap.grants, snap.now_tick);
+                    vec![encode_mcp_tools_list(&id, &allowed)]
+                }
             }
             Err(RBusError::Revoked | RBusError::Denied) => {
-                let minimal = filter_tools_for_grants(&[], 0);
-                vec![encode_mcp_tools_list(&id, &minimal)]
+                if progressive {
+                    vec![encode_progressive_mcp_tools_list(&id, &[], 0)]
+                } else {
+                    let minimal = filter_tools_for_grants(&[], 0);
+                    vec![encode_mcp_tools_list(&id, &minimal)]
+                }
             }
             Err(err) => vec![encode_jsonrpc_error(
                 &id,
@@ -807,12 +946,62 @@ impl McpSession {
         now_tick: u64,
     ) -> Vec<String> {
         self.promote_discovered_session();
-        if find_tool(&name).is_none() {
+        let rai_mode = self.active_rai_mode();
+        let mut had_prior_grants = self
+            .active_client
+            .as_ref()
+            .is_some_and(|c| c.had_prior_grants);
+
+        if is_rai_meta_tool(&name) {
+            let reply = handle_rai_meta_tool(
+                &id,
+                &name,
+                &arguments,
+                rbus,
+                now_tick,
+                &mut had_prior_grants,
+                rai_mode,
+                self.rai_catalog_override,
+            );
+            if let Some(active) = self.active_client.as_mut() {
+                active.had_prior_grants = had_prior_grants;
+            }
+            return vec![reply];
+        }
+
+        let Some(spec) = find_tool(&name) else {
             return vec![encode_jsonrpc_error(
                 &id,
                 JSONRPC_INVALID_PARAMS,
                 &format!("unknown tool '{name}': only the 20 canonical RusticOS tools are exposed"),
             )];
+        };
+
+        let arguments = match verify_rai_revision_and_strip(
+            &id,
+            &name,
+            &arguments,
+            self.rai_catalog_override,
+        ) {
+            RevisionCheck::Proceed(clean) => clean,
+            RevisionCheck::Rejected(reply) => return vec![reply],
+        };
+
+        if let Some(rejected) = precheck_live_grants_for_call(
+            &id,
+            spec,
+            rbus,
+            now_tick,
+            &mut had_prior_grants,
+            rai_mode,
+        ) {
+            if let Some(active) = self.active_client.as_mut() {
+                active.had_prior_grants = had_prior_grants;
+            }
+            return vec![rejected];
+        }
+        if let Some(active) = self.active_client.as_mut() {
+            active.had_prior_grants = had_prior_grants;
         }
 
         if is_wait_tool(&name) {
@@ -834,7 +1023,7 @@ impl McpSession {
                 }
             };
             let mut exec = BridgeToolExecutor(rbus);
-            let resp = match execute_tool(&mut exec, &name, &arguments) {
+            let mut resp = match execute_tool(&mut exec, &name, &arguments) {
                 Ok(resp) => resp,
                 Err(ToolExecError::UnknownTool(msg) | ToolExecError::InvalidParams(msg)) => {
                     return vec![encode_jsonrpc_error(&id, JSONRPC_INVALID_PARAMS, &msg)];
@@ -847,6 +1036,17 @@ impl McpSession {
                     )];
                 }
             };
+            enrich_tool_response(
+                &name,
+                &mut resp,
+                rbus,
+                now_tick,
+                &mut had_prior_grants,
+                rai_mode,
+            );
+            if let Some(active) = self.active_client.as_mut() {
+                active.had_prior_grants = had_prior_grants;
+            }
 
             if is_wait_resolved(&name, &resp) || wait_s == 0 {
                 return vec![encode_tool_call_result(&id, &resp)];
@@ -869,7 +1069,20 @@ impl McpSession {
 
         let mut exec = BridgeToolExecutor(rbus);
         match execute_tool(&mut exec, &name, &arguments) {
-            Ok(resp) => vec![encode_tool_call_result(&id, &resp)],
+            Ok(mut resp) => {
+                enrich_tool_response(
+                    &name,
+                    &mut resp,
+                    rbus,
+                    now_tick,
+                    &mut had_prior_grants,
+                    rai_mode,
+                );
+                if let Some(active) = self.active_client.as_mut() {
+                    active.had_prior_grants = had_prior_grants;
+                }
+                vec![encode_tool_call_result(&id, &resp)]
+            }
             Err(ToolExecError::UnknownTool(msg) | ToolExecError::InvalidParams(msg)) => {
                 vec![encode_jsonrpc_error(&id, JSONRPC_INVALID_PARAMS, &msg)]
             }
