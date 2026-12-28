@@ -301,16 +301,18 @@ pub(super) fn shutdown_rbus_mcp_and_net(
     if let Some(NetStack {
         rng_pid,
         net_drv_pid,
-        net_drv_id: _,
+        net_drv_id,
         net_drv_label: _,
         net_srv_pid,
     }) = net
     {
         reap_with_grace(net_srv_pid, VFS_SHUTDOWN_GRACE_TICKS);
-        if Some(net_drv_pid) != shared_usb_pid {
+        if Some(net_drv_pid) != shared_usb_pid && net_drv_id != abi::DRIVER_VM_SRV {
             reap_with_grace(net_drv_pid, VFS_SHUTDOWN_GRACE_TICKS);
         }
-        reap_with_grace(rng_pid, VFS_SHUTDOWN_GRACE_TICKS);
+        if rng_pid != 0 {
+            reap_with_grace(rng_pid, VFS_SHUTDOWN_GRACE_TICKS);
+        }
     }
 }
 
@@ -428,9 +430,11 @@ pub(super) fn poll_driver_watchdog(
 
     // 2. Network stack watchdog (`virtio-net-drv` / `e1000e-drv` / `rtl8169-drv` + `net-srv`).
     let net_faulted = if let Some(ns) = net.as_ref() {
-        let nic_dead = ns.net_drv_id != abi::XHCI_DRV && try_reap(ns.net_drv_pid);
+        let nic_dead = ns.net_drv_id != abi::XHCI_DRV
+            && ns.net_drv_id != abi::DRIVER_VM_SRV
+            && try_reap(ns.net_drv_pid);
         let srv_dead = try_reap(ns.net_srv_pid);
-        let rng_dead = try_reap(ns.rng_pid);
+        let rng_dead = ns.rng_pid != 0 && try_reap(ns.rng_pid);
         if nic_dead || srv_dead || rng_dead {
             Some((ns.net_drv_pid, ns.net_drv_id, ns.net_srv_pid, ns.rng_pid))
         } else {
@@ -444,12 +448,15 @@ pub(super) fn poll_driver_watchdog(
         *net = None;
         services.net_srv_pid = 0;
         kill_and_reap(old_srv_pid);
-        if old_drv_id != abi::XHCI_DRV {
+        if old_drv_id != abi::XHCI_DRV && old_drv_id != abi::DRIVER_VM_SRV {
             kill_and_reap(old_nic_pid);
         }
-        kill_and_reap(old_rng_pid);
+        if old_rng_pid != 0 {
+            kill_and_reap(old_rng_pid);
+        }
 
-        if let Some(new_stack) = start_net_stack(me, rbus_stack, usb_storage) {
+        let mut no_driver_vm = None;
+        if let Some(new_stack) = start_net_stack(me, rbus_stack, usb_storage, &mut no_driver_vm) {
             let new_drv_pid = new_stack.net_drv_pid;
             let new_name = driver_short_name(new_stack.net_drv_id);
             desktop_session.nic_driver_label = new_stack.net_drv_label;

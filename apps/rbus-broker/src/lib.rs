@@ -18,6 +18,7 @@ pub mod archive_ops;
 pub mod audio_client;
 pub mod audit_chain;
 pub mod credential_inject;
+pub mod driver_vm_client;
 pub mod engine;
 pub mod index;
 pub mod js_ops;

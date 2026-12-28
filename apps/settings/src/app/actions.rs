@@ -855,6 +855,42 @@ pub(super) fn wifi_disconnect(bus: &mut impl SettingsBus, state: &mut SettingsSt
     }
 }
 
+pub(super) fn wifi_restart(bus: &mut impl SettingsBus, state: &mut SettingsState) {
+    match bus.call(&rbus_req("net", "wifi_restart", "service:net", Vec::new())) {
+        Ok(r) if r.status.is_ok() => {
+            let flr = r
+                .payload
+                .get("flr_performed")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let count = r
+                .payload
+                .get("restart_count")
+                .and_then(Value::as_u64)
+                .unwrap_or(state.wifi_restart_count.saturating_add(1));
+            refresh_wifi(bus, state);
+            state.wifi_restart_count = state.wifi_restart_count.max(count);
+            state.status_line = format!(
+                "Driver VM restarted (FLR: {}, restarts: {})",
+                if flr { "OK" } else { "skipped" },
+                state.wifi_restart_count
+            );
+        }
+        Ok(r) => {
+            let detail = r
+                .payload
+                .get("error")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| r.status.err().map_or("denied", |e| e.as_str()));
+            state.status_line = format!("Driver VM restart rejected: {detail}");
+        }
+        Err(_) => {
+            state.status_line = String::from("Driver VM restart IPC error");
+        }
+    }
+}
+
 pub(super) fn bt_scan(bus: &mut impl SettingsBus, state: &mut SettingsState) {
     match bus.call(&rbus_req("net", "bt_scan", "service:net", Vec::new())) {
         Ok(r) if r.status.is_ok() => {

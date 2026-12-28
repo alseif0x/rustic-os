@@ -17,8 +17,8 @@ pub(super) fn build_wifi_scene(state: &SettingsState, w: u64, h: u64) -> (Vec<Va
     let inner_x = x + 12;
     let text_w = cw.saturating_sub(24);
 
-    // Card 1 (y = 32..148): Driver Domain VM & VirtIO-MMIO Data Plane.
-    sb.card(&pal, x, 32, cw, 116, 10);
+    // Card 1 (y = 32..160): Driver Domain VM, DD-CTRL Agent & VirtIO-MMIO Data Plane.
+    sb.card(&pal, x, 32, cw, 128, 10);
     let vm_line = format!(
         "Driver VM: {} ({}) | Exits: {}",
         if state.wifi_vm_running {
@@ -44,6 +44,23 @@ pub(super) fn build_wifi_scene(state: &SettingsState, w: u64, h: u64) -> (Vec<Va
         state.wifi_vmresume,
         state.wifi_virtio_mac,
     );
+    let agent_ver = if state.wifi_dd_kernel_ver.is_empty() {
+        state.wifi_net_kind.as_str()
+    } else {
+        state.wifi_dd_kernel_ver.as_str()
+    };
+    let agent_line = format!(
+        "Agent: {} ({}) | L2 TX/RX: {}/{} | Restarts: {}",
+        if state.wifi_dd_agent_ready {
+            "READY"
+        } else {
+            "STANDBY"
+        },
+        agent_ver,
+        state.wifi_l2_tx,
+        state.wifi_l2_rx,
+        state.wifi_restart_count,
+    );
     let conn_line = if state.wifi_connected {
         format!(
             "Wi-Fi: CONNECTED to {} ({}, {} dBm)",
@@ -54,7 +71,7 @@ pub(super) fn build_wifi_scene(state: &SettingsState, w: u64, h: u64) -> (Vec<Va
     };
     sb.text_px(
         inner_x,
-        38,
+        37,
         12,
         WEIGHT_BOLD,
         FAMILY_SANS,
@@ -67,7 +84,7 @@ pub(super) fn build_wifi_scene(state: &SettingsState, w: u64, h: u64) -> (Vec<Va
     );
     sb.text_px(
         inner_x,
-        56,
+        54,
         11,
         WEIGHT_REGULAR,
         FAMILY_SANS,
@@ -76,7 +93,7 @@ pub(super) fn build_wifi_scene(state: &SettingsState, w: u64, h: u64) -> (Vec<Va
     );
     sb.text_px(
         inner_x,
-        74,
+        71,
         11,
         WEIGHT_REGULAR,
         FAMILY_SANS,
@@ -85,7 +102,20 @@ pub(super) fn build_wifi_scene(state: &SettingsState, w: u64, h: u64) -> (Vec<Va
     );
     sb.text_px(
         inner_x,
-        92,
+        88,
+        11,
+        WEIGHT_REGULAR,
+        FAMILY_SANS,
+        if state.wifi_dd_agent_ready {
+            pal.success
+        } else {
+            pal.text_secondary
+        },
+        &fit_line(&agent_line, text_w),
+    );
+    sb.text_px(
+        inner_x,
+        105,
         12,
         WEIGHT_BOLD,
         FAMILY_SANS,
@@ -103,8 +133,8 @@ pub(super) fn build_wifi_scene(state: &SettingsState, w: u64, h: u64) -> (Vec<Va
         "Scan Wi-Fi",
         ButtonStyle::Primary,
         inner_x,
-        116,
-        122,
+        128,
+        110,
         24,
         &pal,
     );
@@ -117,22 +147,37 @@ pub(super) fn build_wifi_scene(state: &SettingsState, w: u64, h: u64) -> (Vec<Va
         } else {
             ButtonStyle::Ghost
         },
-        inner_x + 130,
-        116,
-        110,
+        inner_x + 118,
+        128,
+        108,
+        24,
+        &pal,
+    );
+    sb.button(
+        NODE_BTN_WIFI_RESTART,
+        "WifiRestartVm",
+        "Restart VM (FLR)",
+        if state.wifi_vm_running {
+            ButtonStyle::Secondary
+        } else {
+            ButtonStyle::Ghost
+        },
+        inner_x + 234,
+        128,
+        152,
         24,
         &pal,
     );
 
-    // Card 2 (y = 154..308): Wi-Fi Networks & Connect.
-    sb.card(&pal, x, 154, cw, 154, 10);
+    // Card 2 (y = 166..314): Wi-Fi Networks & Connect.
+    sb.card(&pal, x, 166, cw, 148, 10);
     let ap_hdr = format!(
         "Available Wi-Fi Networks ({}) — click a row to select:",
         state.wifi_aps.len()
     );
     sb.text_px(
         inner_x,
-        160,
+        172,
         12,
         WEIGHT_BOLD,
         FAMILY_SANS,
@@ -143,7 +188,7 @@ pub(super) fn build_wifi_scene(state: &SettingsState, w: u64, h: u64) -> (Vec<Va
     if visible_aps == 0 {
         sb.text_px(
             inner_x,
-            190,
+            196,
             11,
             WEIGHT_REGULAR,
             FAMILY_SANS,
@@ -155,7 +200,7 @@ pub(super) fn build_wifi_scene(state: &SettingsState, w: u64, h: u64) -> (Vec<Va
         );
     } else {
         for (idx, ap) in state.wifi_aps.iter().take(visible_aps).enumerate() {
-            let row_y = 180 + (idx as u64) * 23;
+            let row_y = 191 + (idx as u64) * 21;
             let row_id = NODE_WIFI_ROW_BASE + idx as u64;
             let is_conn = state.wifi_connected && state.wifi_ssid == ap.ssid;
             let is_sel = state.wifi_ssid_input == ap.ssid;
@@ -171,13 +216,13 @@ pub(super) fn build_wifi_scene(state: &SettingsState, w: u64, h: u64) -> (Vec<Va
             } else {
                 pal.bg_elevated
             };
-            sb.rounded_rect(inner_x, row_y, text_w, 20, 6, row_bg);
+            sb.rounded_rect(inner_x, row_y, text_w, 19, 6, row_bg);
             if is_conn || is_sel {
                 sb.rounded_border(
                     inner_x,
                     row_y,
                     text_w,
-                    20,
+                    19,
                     6,
                     1,
                     if is_conn { pal.success } else { pal.accent },
@@ -185,7 +230,7 @@ pub(super) fn build_wifi_scene(state: &SettingsState, w: u64, h: u64) -> (Vec<Va
             }
             sb.text_px(
                 inner_x + 8,
-                center_text_y(row_y, 20, 11),
+                center_text_y(row_y, 19, 11),
                 11,
                 if is_conn || is_sel {
                     WEIGHT_BOLD
@@ -207,7 +252,7 @@ pub(super) fn build_wifi_scene(state: &SettingsState, w: u64, h: u64) -> (Vec<Va
                 &ap.ssid,
                 "",
                 is_sel,
-                (inner_x, row_y, text_w, 20),
+                (inner_x, row_y, text_w, 19),
                 &["focus", "click"],
             );
         }
@@ -236,7 +281,7 @@ pub(super) fn build_wifi_scene(state: &SettingsState, w: u64, h: u64) -> (Vec<Va
         &ssid_disp,
         state.wifi_ssid_input.is_empty(),
         state.focused_input == NODE_WIFI_SSID_INPUT,
-        (inner_x, 254, in_w, 24),
+        (inner_x, 258, in_w, 24),
     );
     draw_input(
         &mut sb,
@@ -249,7 +294,7 @@ pub(super) fn build_wifi_scene(state: &SettingsState, w: u64, h: u64) -> (Vec<Va
         &pass_disp,
         state.wifi_pass_input.is_empty(),
         state.focused_input == NODE_WIFI_PASS_INPUT,
-        (inner_x + in_w + 8, 254, in_w, 24),
+        (inner_x + in_w + 8, 258, in_w, 24),
     );
     sb.button(
         NODE_BTN_WIFI_CONNECT,
@@ -257,14 +302,14 @@ pub(super) fn build_wifi_scene(state: &SettingsState, w: u64, h: u64) -> (Vec<Va
         "Connect",
         ButtonStyle::Success,
         inner_x + 2 * in_w + 16,
-        254,
+        258,
         btn_w,
         24,
         &pal,
     );
     sb.text_px(
         inner_x,
-        286,
+        290,
         11,
         WEIGHT_REGULAR,
         FAMILY_SANS,
@@ -275,8 +320,8 @@ pub(super) fn build_wifi_scene(state: &SettingsState, w: u64, h: u64) -> (Vec<Va
         ),
     );
 
-    // Card 3 (y = 314..474): Bluetooth LE / Audio.
-    sb.card(&pal, x, 314, cw, 160, 10);
+    // Card 3 (y = 320..476): Bluetooth LE / Audio.
+    sb.card(&pal, x, 320, cw, 156, 10);
     let bt_paired_label = if !state.bt_paired_name.is_empty() {
         state.bt_paired_name.as_str()
     } else if !state.bt_paired_addr.is_empty() {
@@ -302,7 +347,7 @@ pub(super) fn build_wifi_scene(state: &SettingsState, w: u64, h: u64) -> (Vec<Va
     );
     sb.text_px(
         inner_x,
-        320,
+        326,
         12,
         WEIGHT_BOLD,
         FAMILY_SANS,
@@ -315,7 +360,7 @@ pub(super) fn build_wifi_scene(state: &SettingsState, w: u64, h: u64) -> (Vec<Va
     );
     sb.text_px(
         inner_x,
-        338,
+        344,
         11,
         WEIGHT_REGULAR,
         FAMILY_SANS,
@@ -329,7 +374,7 @@ pub(super) fn build_wifi_scene(state: &SettingsState, w: u64, h: u64) -> (Vec<Va
         "BT Scan",
         ButtonStyle::Secondary,
         inner_x,
-        360,
+        366,
         92,
         24,
         &pal,
@@ -344,7 +389,7 @@ pub(super) fn build_wifi_scene(state: &SettingsState, w: u64, h: u64) -> (Vec<Va
             ButtonStyle::Secondary
         },
         inner_x + 100,
-        360,
+        366,
         92,
         24,
         &pal,
@@ -359,7 +404,7 @@ pub(super) fn build_wifi_scene(state: &SettingsState, w: u64, h: u64) -> (Vec<Va
             ButtonStyle::Ghost
         },
         inner_x + 200,
-        360,
+        366,
         134,
         24,
         &pal,
@@ -369,7 +414,7 @@ pub(super) fn build_wifi_scene(state: &SettingsState, w: u64, h: u64) -> (Vec<Va
     if visible_bt == 0 {
         sb.text_px(
             inner_x,
-            402,
+            404,
             11,
             WEIGHT_REGULAR,
             FAMILY_SANS,
@@ -381,7 +426,7 @@ pub(super) fn build_wifi_scene(state: &SettingsState, w: u64, h: u64) -> (Vec<Va
         );
     } else {
         for (idx, dev) in state.bt_devices.iter().take(visible_bt).enumerate() {
-            let row_y = 392 + (idx as u64) * 24;
+            let row_y = 396 + (idx as u64) * 24;
             let row_id = NODE_BT_ROW_BASE + idx as u64;
             let is_paired = dev.paired
                 || (!state.bt_paired_addr.is_empty() && state.bt_paired_addr == dev.addr);

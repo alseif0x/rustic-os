@@ -233,6 +233,11 @@ impl WifiDataPlaneBridge {
         bus.flush_rx_to_guest(mem)
     }
 
+    /// Returns the byte length of the oldest queued guest-to-host L2 frame without popping it.
+    pub fn peek_host_l2_len(&self) -> Option<usize> {
+        self.guest_to_host_l2.front().map(Vec::len)
+    }
+
     /// Pops the oldest guest-originated L2 Ethernet II frame awaiting host processing.
     pub fn pop_host_l2(&mut self) -> Option<Vec<u8>> {
         self.guest_to_host_l2.pop_front()

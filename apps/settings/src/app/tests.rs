@@ -22,6 +22,9 @@ struct MockSettingsBus {
     ssh_fp: String,
     wifi_connected: bool,
     wifi_ssid: String,
+    wifi_restart_count: u64,
+    wifi_flr_ok: bool,
+    wifi_restart_calls: u64,
     bt_enabled: bool,
     bt_backend: String,
     bt_controller_addr: String,
@@ -66,6 +69,9 @@ impl Default for MockSettingsBus {
             ssh_fp: String::from("SHA256:rusticSshTest"),
             wifi_connected: false,
             wifi_ssid: String::new(),
+            wifi_restart_count: 0,
+            wifi_flr_ok: true,
+            wifi_restart_calls: 0,
             bt_enabled: true,
             bt_backend: String::from("hci-virtio-bt"),
             bt_controller_addr: String::from("02:52:55:53:42:54"),
@@ -546,7 +552,30 @@ impl SettingsBus for MockSettingsBus {
                     String::from("virtio_mac"),
                     Value::Str(String::from("52:54:00:79:01:02")),
                 ),
+                (String::from("dd_agent_ready"), Value::Bool(true)),
+                (
+                    String::from("dd_kernel_ver"),
+                    Value::Str(String::from("6.12.24-rusticos")),
+                ),
+                (String::from("l2_bridged_tx"), Value::U64(120)),
+                (String::from("l2_bridged_rx"), Value::U64(340)),
+                (
+                    String::from("restart_count"),
+                    Value::U64(self.wifi_restart_count),
+                ),
+                (String::from("net_kind"), Value::Str(String::from("wifi"))),
             ]),
+            ("net", "wifi_restart") => {
+                self.wifi_restart_calls += 1;
+                self.wifi_restart_count += 1;
+                Value::Map(vec![
+                    (
+                        String::from("restart_count"),
+                        Value::U64(self.wifi_restart_count),
+                    ),
+                    (String::from("flr_performed"), Value::Bool(self.wifi_flr_ok)),
+                ])
+            }
             ("net", "wifi_scan") => Value::Map(vec![
                 (String::from("vm_running"), Value::Bool(true)),
                 (String::from("count"), Value::U64(1)),
@@ -1271,4 +1300,60 @@ fn settings_appearance_studio_updates_shell_config_and_renders_cleanly() {
             }
         }
     }
+}
+
+#[test]
+fn settings_wifi_m97_telemetry_and_flr_restart_button() {
+    let mut bus = MockSettingsBus::default();
+    let mut state = SettingsState {
+        active_tab: SettingsTab::Wifi,
+        ..SettingsState::default()
+    };
+    refresh_wifi(&mut bus, &mut state);
+    assert!(state.wifi_dd_agent_ready);
+    assert_eq!(state.wifi_dd_kernel_ver, "6.12.24-rusticos");
+    assert_eq!(state.wifi_l2_tx, 120);
+    assert_eq!(state.wifi_l2_rx, 340);
+    assert_eq!(state.wifi_restart_count, 0);
+    assert_eq!(state.wifi_net_kind, "wifi");
+
+    let cfg = SettingsConfig::default();
+    let (nodes, cmds) = build_scene(&state, cfg.w, cfg.h);
+    let restart_btn = nodes
+        .iter()
+        .find(|n| n.get("id").and_then(Value::as_u64) == Some(NODE_BTN_WIFI_RESTART))
+        .expect("NODE_BTN_WIFI_RESTART node");
+    assert_eq!(
+        restart_btn.get("text").and_then(Value::as_str),
+        Some("Restart VM (FLR)")
+    );
+    assert!(
+        cmds.iter().any(|c| {
+            c.get("text").and_then(Value::as_str).is_some_and(|t| {
+                t.contains("Agent: READY (6.12.24-rusticos) | L2 TX/RX: 120/340 | Restarts: 0")
+            })
+        }),
+        "expected M97 Agent/L2/Restarts telemetry line in Wi-Fi Card 1"
+    );
+
+    // Direct action updates restart count and status line.
+    wifi_restart(&mut bus, &mut state);
+    assert_eq!(bus.wifi_restart_calls, 1);
+    assert_eq!(state.wifi_restart_count, 1);
+    assert!(state.status_line.contains("FLR: OK"));
+    assert!(state.status_line.contains("restarts: 1"));
+
+    // Interactive event loop handles NODE_BTN_WIFI_RESTART click end-to-end.
+    let mut click_bus = MockSettingsBus {
+        events: vec![
+            (NODE_TAB_WIFI, "click", ""),
+            (NODE_BTN_WIFI_RESTART, "click", ""),
+            (NODE_BTN_CLOSE, "click", ""),
+        ],
+        ..MockSettingsBus::default()
+    };
+    execute(&mut click_bus, &cfg).unwrap();
+    assert_eq!(click_bus.wifi_restart_calls, 1);
+    assert_eq!(click_bus.wifi_restart_count, 1);
+    assert!(click_bus.closed);
 }

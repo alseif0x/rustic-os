@@ -520,6 +520,7 @@ pub(super) fn poll_sys_control(
         } else if restart_drv == "net"
             && let Some(ns) = net.as_ref()
             && ns.net_drv_id != abi::XHCI_DRV
+            && ns.net_drv_id != abi::DRIVER_VM_SRV
         {
             let _ = runtime::control([abi::KILL, ns.net_drv_pid, 0, 0, 0, 0, 0, 0]);
         }

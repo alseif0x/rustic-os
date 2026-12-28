@@ -328,41 +328,30 @@ pub fn apply_caps(report: &mut DriverDomainReport, caps: u64) {
 }
 
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
-mod guest_hw {
+pub(crate) mod guest_hw {
     use super::*;
     use crate::{
         guest_mem::ChunkedGuestMem,
-        linux_boot::{
-            DEFAULT_CMDLINE, StreamSection, build_bzimage_virtio_microguest,
-            load_linux_bzimage_chunks, load_linux_bzimage_stream, parse_bzimage_header_sized,
-        },
+        linux_boot::{DEFAULT_CMDLINE, build_bzimage_virtio_microguest, load_linux_bzimage_chunks},
         pci_bus::{VirtualPciBar, VirtualPciBus, VirtualPciDevice},
         protocol::{
-            DRV_VM_OP_EXIT, DRV_VM_OP_READY, PCI_CLASS_NETWORK, PCI_SUBCLASS_OTHER_NET,
-            build_embedded_driver_guest_code, identify_wifi_pci,
+            PCI_CLASS_NETWORK, PCI_SUBCLASS_ETHERNET, PCI_SUBCLASS_OTHER_NET,
+            build_embedded_driver_guest_code, identify_exotic_ethernet_pci, identify_wifi_pci,
+            is_native_ethernet_pci,
         },
     };
-    use alloc::{format, vec};
+    use alloc::format;
     use rustic_sdk::{
-        Error,
-        abi::{hw as hw_abi, ipc, runtime as abi},
-        hw::{IrqHandle, PciDevice, PciDeviceInfo},
-        ipc::{Endpoint, Message},
-        runtime as sdk_runtime, time,
-        vfs::{OpenFlags, SeekFrom, VfsClient},
+        abi::hw as hw_abi,
+        hw::{Error as HwError, IrqHandle, PciDevice, PciDeviceInfo},
         vm::{CAP_UNRESTRICTED_GUEST, EPT_RWX, Vm, write_identity_long_mode_tables},
         vmo::{MAX_PAGES, Vmo, VmoMapping},
     };
 
-    const PERSISTENT_SLICE_MAX_STEPS: u32 = 4_096;
-    const PERSISTENT_SLICE_MAX_EXT_INTR: u32 = 512;
-    const DEFAULT_IDLE_SLEEP_NS: u64 = 50_000_000;
-    const MIN_IDLE_SLEEP_NS: u64 = 1_000_000;
-    const MAX_IDLE_SLEEP_NS: u64 = 50_000_000;
-    const TICK_NS: u64 = 10_000_000;
     const MAX_PASSTHROUGH_BAR_BYTES: u64 = 64 * 1024 * 1024;
+    const EXOTIC_ETH_SCAN_LIMIT: u64 = 8;
 
-    struct HardwareVcpu<'a>(&'a Vm);
+    pub(crate) struct HardwareVcpu<'a>(pub(crate) &'a Vm);
 
     impl VcpuRunner for HardwareVcpu<'_> {
         fn run_slice(&mut self, state: &mut VmVcpuState) -> Option<u32> {
@@ -370,13 +359,13 @@ mod guest_hw {
         }
     }
 
-    struct HardwareIrqForwarder<'a> {
+    pub(crate) struct HardwareIrqForwarder<'a> {
         vm: &'a Vm,
         bindings: Vec<(u8, IrqHandle, Option<u8>)>,
     }
 
     impl<'a> HardwareIrqForwarder<'a> {
-        fn new(vm: &'a Vm, slot_irqs: Vec<(u8, IrqHandle)>) -> Self {
+        pub(crate) fn new(vm: &'a Vm, slot_irqs: Vec<(u8, IrqHandle)>) -> Self {
             let bindings = slot_irqs
                 .into_iter()
                 .map(|(slot, irq)| (slot, irq, None))
@@ -384,7 +373,7 @@ mod guest_hw {
             Self { vm, bindings }
         }
 
-        fn append_wait_tokens(&self, tokens: &mut Vec<u64>) {
+        pub(crate) fn append_wait_tokens(&self, tokens: &mut Vec<u64>) {
             for (_, irq, bound_vec) in &self.bindings {
                 if bound_vec.is_some() {
                     tokens.push(irq.handle());
@@ -392,7 +381,7 @@ mod guest_hw {
             }
         }
 
-        fn poll_hardware_wakeup(&self) -> bool {
+        pub(crate) fn poll_hardware_wakeup(&self) -> bool {
             let mut fired = false;
             for (_, irq, bound_vec) in &self.bindings {
                 if bound_vec.is_some() && irq.ack().unwrap_or(0) > 0 {
@@ -425,15 +414,16 @@ mod guest_hw {
         }
     }
 
-    struct ProbedHardware {
-        caps: u64,
-        wifi_pci: Option<PciDevice>,
-        wifi_pci_info: Option<PciDeviceInfo>,
-        wifi_linux_drv: &'static str,
-        report: DriverDomainReport,
+    pub(crate) struct ProbedHardware {
+        pub(crate) caps: u64,
+        pub(crate) net_pci: Option<PciDevice>,
+        pub(crate) net_pci_info: Option<PciDeviceInfo>,
+        pub(crate) net_subclass: u8,
+        pub(crate) net_linux_drv: &'static str,
+        pub(crate) report: DriverDomainReport,
     }
 
-    fn probe_hardware(driver_domain_pkg: bool) -> ProbedHardware {
+    pub(crate) fn probe_hardware(driver_domain_pkg: bool) -> ProbedHardware {
         let mut report = DriverDomainReport {
             driver_domain_pkg,
             backend: String::from("standby"),
@@ -442,40 +432,106 @@ mod guest_hw {
             virtio_mac: String::from("none"),
             bt_backend: String::from("hci-standby"),
             bt_controller_addr: String::from("00:00:00:00:00:00"),
+            net_kind: String::from("none"),
             ..DriverDomainReport::default()
         };
 
         let caps = Vm::caps().unwrap_or(0);
         apply_caps(&mut report, caps);
 
-        let mut wifi_pci: Option<PciDevice> = None;
-        let mut wifi_pci_info: Option<PciDeviceInfo> = None;
-        let mut wifi_linux_drv = "bzimage-virtio-mmio";
+        let mut net_pci: Option<PciDevice> = None;
+        let mut net_pci_info: Option<PciDeviceInfo> = None;
+        let mut net_subclass = PCI_SUBCLASS_OTHER_NET;
+        let mut net_linux_drv = "bzimage-virtio-mmio";
+
+        // 1. Prefer PCIe Wireless Network Controller (`0x02 / 0x80`).
         let wifi_class_subclass =
             (u16::from(PCI_CLASS_NETWORK) << 8) | u16::from(PCI_SUBCLASS_OTHER_NET);
-        if let Ok(dev) = PciDevice::find(hw_abi::PCI_MATCH_CLASS, wifi_class_subclass, 0)
-            && let Ok(info) = dev.info()
-        {
-            let (label, drv) = identify_wifi_pci(info.vendor_id, info.device_id);
-            report.pci_device = format!(
-                "{label} ({:04x}:{:04x} @{:02x}:{:02x}.{})",
-                info.vendor_id, info.device_id, info.bus, info.device, info.function
-            );
-            wifi_linux_drv = drv;
-            wifi_pci_info = Some(info);
-            wifi_pci = Some(dev);
+        if let Ok(dev) = PciDevice::find(hw_abi::PCI_MATCH_CLASS, wifi_class_subclass, 0) {
+            if let Ok(info) = dev.info() {
+                let (label, drv) = identify_wifi_pci(info.vendor_id, info.device_id);
+                report.pci_device = format!(
+                    "{label} ({:04x}:{:04x} @{:02x}:{:02x}.{})",
+                    info.vendor_id, info.device_id, info.bus, info.device, info.function
+                );
+                report.net_kind = String::from("wifi");
+                net_subclass = PCI_SUBCLASS_OTHER_NET;
+                net_linux_drv = drv;
+                net_pci_info = Some(info);
+                net_pci = Some(dev);
+            } else {
+                let _ = dev.release();
+            }
+        }
+
+        // 2. Fallback: scan Ethernet (`0x02 / 0x00`, index `0..8`) skipping NICs handled
+        //    natively by Ring-3 drivers (`virtio-net-drv`, `e1000e-drv`, `rtl8169-drv`).
+        if net_pci.is_none() {
+            let eth_class_subclass =
+                (u16::from(PCI_CLASS_NETWORK) << 8) | u16::from(PCI_SUBCLASS_ETHERNET);
+            for idx in 0..EXOTIC_ETH_SCAN_LIMIT {
+                let dev = match PciDevice::find(hw_abi::PCI_MATCH_CLASS, eth_class_subclass, idx) {
+                    Ok(d) => d,
+                    Err(HwError::NotFound | HwError::Denied) => break,
+                    Err(_) => continue,
+                };
+                let Ok(info) = dev.info() else {
+                    let _ = dev.release();
+                    continue;
+                };
+                if is_native_ethernet_pci(info.vendor_id, info.device_id) {
+                    let _ = dev.release();
+                    continue;
+                }
+                let (label, drv) = identify_exotic_ethernet_pci(info.vendor_id, info.device_id);
+                report.pci_device = format!(
+                    "{label} ({:04x}:{:04x} @{:02x}:{:02x}.{})",
+                    info.vendor_id, info.device_id, info.bus, info.device, info.function
+                );
+                report.net_kind = String::from("exotic-eth");
+                net_subclass = PCI_SUBCLASS_ETHERNET;
+                net_linux_drv = drv;
+                net_pci_info = Some(info);
+                net_pci = Some(dev);
+                break;
+            }
+        }
+
+        if net_pci.is_none() && report.vtx_supported && report.ept_supported {
+            report.net_kind = String::from("virtual");
         }
 
         ProbedHardware {
             caps,
-            wifi_pci,
-            wifi_pci_info,
-            wifi_linux_drv,
+            net_pci,
+            net_pci_info,
+            net_subclass,
+            net_linux_drv,
             report,
         }
     }
 
-    fn alloc_guest_ram_chunks(total_bytes: usize) -> Option<Vec<(Vmo, VmoMapping)>> {
+    /// Re-claims an exact PCIe function by `(vendor_id, device_id, BDF)` after `release()`.
+    pub(crate) fn reclaim_pci_by_bdf(target: PciDeviceInfo) -> Option<PciDevice> {
+        for idx in 0..EXOTIC_ETH_SCAN_LIMIT {
+            let dev = match PciDevice::find(target.vendor_id, target.device_id, idx) {
+                Ok(d) => d,
+                Err(HwError::NotFound | HwError::Denied) => break,
+                Err(_) => continue,
+            };
+            if let Ok(info) = dev.info()
+                && info.bus == target.bus
+                && info.device == target.device
+                && info.function == target.function
+            {
+                return Some(dev);
+            }
+            let _ = dev.release();
+        }
+        None
+    }
+
+    pub(crate) fn alloc_guest_ram_chunks(total_bytes: usize) -> Option<Vec<(Vmo, VmoMapping)>> {
         let total_pages = (total_bytes as u64).div_ceil(4096);
         if total_pages == 0 {
             return None;
@@ -500,23 +556,24 @@ mod guest_hw {
         Some(chunks)
     }
 
-    fn release_guest_ram_chunks(chunks: Vec<(Vmo, VmoMapping)>) {
+    pub(crate) fn release_guest_ram_chunks(chunks: Vec<(Vmo, VmoMapping)>) {
         for (vmo, mapping) in chunks {
             let _ = mapping.unmap();
             let _ = vmo.close();
         }
     }
 
-    fn attach_passthrough_wifi(
+    pub(crate) fn attach_passthrough_net(
         vm: &Vm,
         vtd_enabled: bool,
-        wifi_pci: Option<&PciDevice>,
-        wifi_pci_info: Option<PciDeviceInfo>,
+        net_pci: Option<&PciDevice>,
+        net_pci_info: Option<PciDeviceInfo>,
+        net_subclass: u8,
     ) -> (bool, VirtualPciBus, Vec<(u8, IrqHandle)>) {
         let mut pci_bus = VirtualPciBus::new();
         let mut slot_irqs = Vec::new();
         let mut passthrough_bound = false;
-        if let Some(dev) = wifi_pci
+        if let Some(dev) = net_pci
             && vtd_enabled
             && vm.attach_pci(dev.handle()).is_ok()
         {
@@ -525,10 +582,10 @@ mod guest_hw {
             if let Ok(irq) = dev.bind_irq(0) {
                 slot_irqs.push((2u8, irq));
             }
-            if let Some(info) = wifi_pci_info {
+            if let Some(info) = net_pci_info {
                 let mut vdev = VirtualPciDevice::new(2, info.vendor_id, info.device_id)
                     .with_subsys(info.vendor_id, info.device_id)
-                    .with_class(PCI_CLASS_NETWORK, PCI_SUBCLASS_OTHER_NET, 0, 0)
+                    .with_class(PCI_CLASS_NETWORK, net_subclass, 0, 0)
                     .with_irq(WIFI_PASSTHROUGH_IRQ_LINE, 1);
                 let mut next_bar_gpa = u64::from(WIFI_PASSTHROUGH_BAR0_GPA);
                 let mut idx = 0usize;
@@ -573,17 +630,17 @@ mod guest_hw {
         (passthrough_bound, pci_bus, slot_irqs)
     }
 
-    struct PreparedBzImageVm {
-        vm: Vm,
-        ram_chunks: Vec<(Vmo, VmoMapping)>,
-        vcpu: VmVcpuState,
-        bus: VirtioMmioBus,
-        devices: PlatformDevices,
-        passthrough_bound: bool,
-        slot_irqs: Vec<(u8, IrqHandle)>,
+    pub(crate) struct PreparedBzImageVm {
+        pub(crate) vm: Vm,
+        pub(crate) ram_chunks: Vec<(Vmo, VmoMapping)>,
+        pub(crate) vcpu: VmVcpuState,
+        pub(crate) bus: VirtioMmioBus,
+        pub(crate) devices: PlatformDevices,
+        pub(crate) passthrough_bound: bool,
+        pub(crate) slot_irqs: Vec<(u8, IrqHandle)>,
     }
 
-    fn prepare_bzimage_vm(
+    pub(crate) fn prepare_bzimage_vm(
         hw: &mut ProbedHardware,
         bz_bytes: &[u8],
         initrd_opt: Option<&[u8]>,
@@ -636,11 +693,12 @@ mod guest_hw {
             gpa = gpa.saturating_add(mapping.len() as u64);
         }
 
-        let (passthrough_bound, pci_bus, slot_irqs) = attach_passthrough_wifi(
+        let (passthrough_bound, pci_bus, slot_irqs) = attach_passthrough_net(
             &vm,
             hw.report.vtd_enabled,
-            hw.wifi_pci.as_ref(),
-            hw.wifi_pci_info,
+            hw.net_pci.as_ref(),
+            hw.net_pci_info,
+            hw.net_subclass,
         );
         let mut bus = VirtioMmioBus::new();
         bus.set_auto_loopback_reply(auto_loopback);
@@ -657,7 +715,12 @@ mod guest_hw {
         })
     }
 
-    fn format_backend(ok: bool, passthrough: bool, is_external: bool, drv: &str) -> String {
+    pub(crate) fn format_backend(
+        ok: bool,
+        passthrough: bool,
+        is_external: bool,
+        drv: &str,
+    ) -> String {
         if !ok {
             return String::from("vtx-exit-error");
         }
@@ -703,7 +766,7 @@ mod guest_hw {
             let Some(mut prep) =
                 prepare_bzimage_vm(&mut hw, bz_bytes, initrd_opt, is_external, auto_loopback)
             else {
-                drop(hw.wifi_pci);
+                drop(hw.net_pci);
                 return hw.report;
             };
 
@@ -744,11 +807,11 @@ mod guest_hw {
                 }
             };
             hw.report.backend =
-                format_backend(ok, prep.passthrough_bound, is_external, hw.wifi_linux_drv);
+                format_backend(ok, prep.passthrough_bound, is_external, hw.net_linux_drv);
 
             let _ = prep.vm.destroy();
             release_guest_ram_chunks(prep.ram_chunks);
-            drop(hw.wifi_pci);
+            drop(hw.net_pci);
             return hw.report;
         }
 
@@ -789,12 +852,8 @@ mod guest_hw {
         }
         let mut vcpu = VmVcpuState::new_long_mode(0x4000, 0x6FF0, cr3);
         let mut runner = HardwareVcpu(&vm);
-        let ok = drive_driver_domain_guest(
-            &mut runner,
-            &mut vcpu,
-            &mut hw.report,
-            hw.wifi_pci.is_some(),
-        );
+        let ok =
+            drive_driver_domain_guest(&mut runner, &mut vcpu, &mut hw.report, hw.net_pci.is_some());
         hw.report.vmresume_count = u64::from(vcpu.vmresume_count);
         hw.report.backend = if ok {
             String::from("vtx-driver-vm")
@@ -804,411 +863,18 @@ mod guest_hw {
         let _ = vm.destroy();
         let _ = mapping.unmap();
         let _ = vmo.close();
-        drop(hw.wifi_pci);
+        drop(hw.net_pci);
         hw.report
-    }
-
-    fn send_ready_signal(ctrl_ep: &Endpoint) -> bool {
-        let payload = abi::encode([DRV_VM_OP_READY, 0, 0, 0, 0, 0, 0, 0]);
-        let Ok(msg) = Message::new(1, &payload) else {
-            return false;
-        };
-        ctrl_ep.send(&msg).is_ok()
-    }
-
-    fn poll_ctrl_exit(ctrl_ep: &Endpoint) -> bool {
-        loop {
-            match ctrl_ep.receive() {
-                Ok(msg) => {
-                    if let Ok(words) = abi::decode(msg.payload())
-                        && words[0] == DRV_VM_OP_EXIT
-                    {
-                        return true;
-                    }
-                }
-                Err(Error::Ipc(ipc::Error::WouldBlock)) => return false,
-                Err(_) => return true,
-            }
-        }
-    }
-
-    fn stream_vfs_file_to_guest(
-        vfs: &mut VfsClient,
-        path: &str,
-        file_offset: u64,
-        mem: &mut dyn GuestMem,
-        mut dst_gpa: u64,
-        mut remaining: usize,
-        scratch: &mut [u8],
-    ) -> bool {
-        let Ok(fd) = vfs.open(path, OpenFlags::READ) else {
-            return false;
-        };
-        if file_offset != 0 && vfs.seek(fd, SeekFrom::Start(file_offset)).is_err() {
-            let _ = vfs.close(fd);
-            return false;
-        }
-        let mut ok = true;
-        while remaining > 0 {
-            let want = remaining.min(scratch.len());
-            match vfs.read(fd, &mut scratch[..want]) {
-                Ok(0) => {
-                    ok = false;
-                    break;
-                }
-                Ok(n) => {
-                    if !mem.write_bytes(dst_gpa, &scratch[..n]) {
-                        ok = false;
-                        break;
-                    }
-                    dst_gpa = dst_gpa.saturating_add(n as u64);
-                    remaining -= n;
-                }
-                Err(_) => {
-                    ok = false;
-                    break;
-                }
-            }
-        }
-        let _ = vfs.close(fd);
-        ok
-    }
-
-    fn prepare_bzimage_vm_from_vfs(
-        hw: &mut ProbedHardware,
-        vfs: &mut VfsClient,
-        bz_path: &str,
-        bz_len: usize,
-        initrd_path: Option<&str>,
-        initrd_len: usize,
-    ) -> Option<PreparedBzImageVm> {
-        let mut header = [0u8; 1024];
-        {
-            let Ok(fd) = vfs.open(bz_path, OpenFlags::READ) else {
-                hw.report.backend = String::from("bzimage-open-failed");
-                return None;
-            };
-            let mut got = 0usize;
-            while got < header.len() {
-                match vfs.read(fd, &mut header[got..]) {
-                    Ok(0) | Err(_) => break,
-                    Ok(n) => got += n,
-                }
-            }
-            let _ = vfs.close(fd);
-            if got < header.len() {
-                hw.report.backend = String::from("bzimage-invalid");
-                return None;
-            }
-        }
-        let Ok(hdr) = parse_bzimage_header_sized(&header, bz_len) else {
-            hw.report.backend = String::from("bzimage-invalid");
-            return None;
-        };
-
-        let Ok(vm) = Vm::create() else {
-            hw.report.backend = String::from("vm-create-failed");
-            return None;
-        };
-        let candidates = guest_ram_candidates(true, bz_len, initrd_len);
-        let Some(mut ram_chunks) = candidates.into_iter().find_map(alloc_guest_ram_chunks) else {
-            let _ = vm.destroy();
-            hw.report.backend = String::from("vm-vmo-oom");
-            return None;
-        };
-
-        let load_res = {
-            let mut slices = Vec::with_capacity(ram_chunks.len());
-            for (_, mapping) in &mut ram_chunks {
-                let Some(slice) = mapping.as_mut_slice() else {
-                    drop(slices);
-                    release_guest_ram_chunks(ram_chunks);
-                    let _ = vm.destroy();
-                    return None;
-                };
-                slices.push(slice);
-            }
-            let mut mem = ChunkedGuestMem::new(&mut slices);
-            let mut scratch = vec![0u8; 64 * 1024];
-            load_linux_bzimage_stream(
-                &mut mem,
-                &header,
-                bz_len,
-                initrd_len,
-                DEFAULT_CMDLINE,
-                |section, dst, gpa, len| match section {
-                    StreamSection::KernelPayload => stream_vfs_file_to_guest(
-                        vfs,
-                        bz_path,
-                        hdr.payload_offset as u64,
-                        dst,
-                        gpa,
-                        len,
-                        &mut scratch,
-                    ),
-                    StreamSection::Initrd => match initrd_path {
-                        Some(p) if len > 0 => {
-                            stream_vfs_file_to_guest(vfs, p, 0, dst, gpa, len, &mut scratch)
-                        }
-                        _ => true,
-                    },
-                },
-            )
-        };
-        let Ok((vcpu, _hdr)) = load_res else {
-            release_guest_ram_chunks(ram_chunks);
-            let _ = vm.destroy();
-            hw.report.backend = String::from("bzimage-invalid");
-            return None;
-        };
-
-        let mut gpa = 0u64;
-        for (vmo, mapping) in &ram_chunks {
-            if vm.map_ept(gpa, vmo, EPT_RWX).is_err() {
-                release_guest_ram_chunks(ram_chunks);
-                let _ = vm.destroy();
-                return None;
-            }
-            gpa = gpa.saturating_add(mapping.len() as u64);
-        }
-
-        let (passthrough_bound, pci_bus, slot_irqs) = attach_passthrough_wifi(
-            &vm,
-            hw.report.vtd_enabled,
-            hw.wifi_pci.as_ref(),
-            hw.wifi_pci_info,
-        );
-        let mut bus = VirtioMmioBus::new();
-        bus.set_auto_loopback_reply(false);
-        let devices = PlatformDevices::with_pci_bus(pci_bus);
-
-        Some(PreparedBzImageVm {
-            vm,
-            ram_chunks,
-            vcpu,
-            bus,
-            devices,
-            passthrough_bound,
-            slot_irqs,
-        })
-    }
-
-    /// VFS image descriptors streamed directly into guest VMO RAM without heap buffering.
-    pub struct VfsGuestImages<'a> {
-        pub bz_path: &'a str,
-        pub bz_len: usize,
-        pub initrd_path: Option<&'a str>,
-        pub initrd_len: usize,
-    }
-
-    /// Streams `/var/pkg/bzImage` (and optional `/var/pkg/initramfs.cpio.gz`) directly from
-    /// VFS into guest VMO RAM (64 KiB heap scratch instead of buffering 28+ MiB on the heap)
-    /// and executes the persistent event-driven Driver Domain VM lifecycle.
-    pub fn run_persistent_driver_domain_from_vfs(
-        vfs: &mut VfsClient,
-        images: VfsGuestImages<'_>,
-        driver_domain_pkg: bool,
-        ctrl_ep: Endpoint,
-        mut on_report: impl FnMut(&DriverDomainReport),
-    ) {
-        let mut hw = probe_hardware(driver_domain_pkg);
-        hw.report.guest_kind = String::from("linux-bzimage");
-        if !hw.report.vtx_supported
-            || !hw.report.ept_supported
-            || (hw.caps & CAP_UNRESTRICTED_GUEST) == 0
-        {
-            hw.report.backend = String::from("standby-no-vtx");
-            hw.report.guest_log = String::from("VT-x/SVM unrestricted guest unavailable");
-            on_report(&hw.report);
-            let _ = ctrl_ep.close();
-            return;
-        }
-
-        let Some(prep) = prepare_bzimage_vm_from_vfs(
-            &mut hw,
-            vfs,
-            images.bz_path,
-            images.bz_len,
-            images.initrd_path,
-            images.initrd_len,
-        ) else {
-            on_report(&hw.report);
-            let _ = ctrl_ep.close();
-            drop(hw.wifi_pci);
-            return;
-        };
-        drive_prepared_persistent_vm(hw, prep, ctrl_ep, on_report);
-    }
-
-    /// Boots an external Linux `bzImage` Driver Domain in persistent event-driven mode:
-    /// publishes RBus telemetry, signals [`DRV_VM_OP_READY`] to `supervisor`, and runs
-    /// non-busy timer/IRQ/VirtIO event slices across all allocated VMO chunks until
-    /// `supervisor` delivers [`DRV_VM_OP_EXIT`].
-    pub fn run_persistent_driver_domain(
-        external_bzimage: (&[u8], Option<&[u8]>),
-        driver_domain_pkg: bool,
-        ctrl_ep: Endpoint,
-        mut on_report: impl FnMut(&DriverDomainReport),
-    ) {
-        let mut hw = probe_hardware(driver_domain_pkg);
-        hw.report.guest_kind = String::from("linux-bzimage");
-        if !hw.report.vtx_supported
-            || !hw.report.ept_supported
-            || (hw.caps & CAP_UNRESTRICTED_GUEST) == 0
-        {
-            hw.report.backend = String::from("standby-no-vtx");
-            hw.report.guest_log = String::from("VT-x/SVM unrestricted guest unavailable");
-            on_report(&hw.report);
-            let _ = ctrl_ep.close();
-            return;
-        }
-
-        let (bz_bytes, initrd_opt) = external_bzimage;
-        let Some(prep) = prepare_bzimage_vm(&mut hw, bz_bytes, initrd_opt, true, false) else {
-            on_report(&hw.report);
-            let _ = ctrl_ep.close();
-            drop(hw.wifi_pci);
-            return;
-        };
-        drive_prepared_persistent_vm(hw, prep, ctrl_ep, on_report);
-    }
-
-    fn drive_prepared_persistent_vm(
-        hw: ProbedHardware,
-        mut prep: PreparedBzImageVm,
-        ctrl_ep: Endpoint,
-        mut on_report: impl FnMut(&DriverDomainReport),
-    ) {
-        let mut rt = DriverDomainRuntime::new(prep.vcpu, prep.bus, prep.devices, hw.report);
-        let mut forwarder = HardwareIrqForwarder::new(&prep.vm, prep.slot_irqs);
-        {
-            let mut slices = Vec::with_capacity(prep.ram_chunks.len());
-            let mut valid = true;
-            for (_, mapping) in &mut prep.ram_chunks {
-                if let Some(slice) = mapping.as_mut_slice() {
-                    slices.push(slice);
-                } else {
-                    valid = false;
-                    break;
-                }
-            }
-            if valid {
-                let mut mem = ChunkedGuestMem::new(&mut slices);
-                let mut runner = HardwareVcpu(&prep.vm);
-
-                let boot_res = rt.run_slice_budget(
-                    &mut runner,
-                    &mut mem,
-                    &mut forwarder,
-                    EXTERNAL_BZIMAGE_MAX_STEPS,
-                    EXTERNAL_BZIMAGE_MAX_EXT_INTR,
-                );
-                let boot_ok = !matches!(boot_res, RunSliceResult::Stopped);
-                rt.sync_report_snapshot();
-                rt.report.vm_running = boot_ok;
-                rt.report.backend =
-                    format_backend(boot_ok, prep.passthrough_bound, true, hw.wifi_linux_drv);
-                on_report(&rt.report);
-
-                if boot_ok && send_ready_signal(&ctrl_ep) {
-                    const REPORT_REFRESH_NS: u64 = 250_000_000;
-                    let mut last_ns = time::monotonic_ns();
-                    let mut last_report_ns = last_ns;
-                    let mut last_serial_total = rt.devices.serial_total_bytes;
-                    let mut last_net = rt.report.networks_encoded.clone();
-                    let mut last_bt = rt.report.bt_devices_encoded.clone();
-                    let mut last_dd_ready = rt.report.dd_agent_ready;
-                    let mut wait_tokens = Vec::with_capacity(4);
-
-                    loop {
-                        if poll_ctrl_exit(&ctrl_ep) {
-                            let _ = rt.request_graceful_shutdown(
-                                &mut runner,
-                                &mut mem,
-                                &mut forwarder,
-                                64,
-                            );
-                            break;
-                        }
-                        let now_ns = time::monotonic_ns();
-                        let delta_ns = now_ns.saturating_sub(last_ns);
-                        last_ns = now_ns;
-                        rt.tick_timers(delta_ns, now_ns);
-                        rt.pump_dataplane(&mut mem);
-
-                        let has_lapic_irq = rt.inject_pending_lapic_irq();
-                        let has_hw_irq = forwarder.poll_hardware_wakeup();
-                        if has_hw_irq {
-                            rt.halted = false;
-                        }
-                        if rt.halted && !has_lapic_irq && !has_hw_irq {
-                            let sleep_ns = rt
-                                .devices
-                                .lapic
-                                .next_deadline_ns()
-                                .unwrap_or(DEFAULT_IDLE_SLEEP_NS)
-                                .clamp(MIN_IDLE_SLEEP_NS, MAX_IDLE_SLEEP_NS);
-                            let wait_ticks = sleep_ns.div_ceil(TICK_NS).clamp(1, 5);
-                            wait_tokens.clear();
-                            wait_tokens.push(ctrl_ep.token());
-                            forwarder.append_wait_tokens(&mut wait_tokens);
-                            if matches!(
-                                sdk_runtime::wait_set(&wait_tokens, wait_ticks),
-                                Err(abi::Error::Closed)
-                            ) {
-                                break;
-                            }
-                            continue;
-                        }
-
-                        match rt.run_slice_budget(
-                            &mut runner,
-                            &mut mem,
-                            &mut forwarder,
-                            PERSISTENT_SLICE_MAX_STEPS,
-                            PERSISTENT_SLICE_MAX_EXT_INTR,
-                        ) {
-                            RunSliceResult::Stopped => {
-                                rt.sync_report_snapshot();
-                                rt.report.vm_running = false;
-                                rt.report.backend = String::from("vtx-exit-error");
-                                on_report(&rt.report);
-                                break;
-                            }
-                            RunSliceResult::Halted { .. } | RunSliceResult::BudgetExhausted => {}
-                        }
-
-                        let net_bt_changed = rt.report.networks_encoded != last_net
-                            || rt.report.bt_devices_encoded != last_bt
-                            || rt.report.dd_agent_ready != last_dd_ready;
-                        let serial_changed = rt.devices.serial_total_bytes != last_serial_total
-                            && now_ns.saturating_sub(last_report_ns) >= REPORT_REFRESH_NS;
-                        if net_bt_changed || serial_changed {
-                            rt.sync_report_snapshot();
-                            on_report(&rt.report);
-                            last_report_ns = now_ns;
-                            last_serial_total = rt.devices.serial_total_bytes;
-                            last_net = rt.report.networks_encoded.clone();
-                            last_bt = rt.report.bt_devices_encoded.clone();
-                            last_dd_ready = rt.report.dd_agent_ready;
-                        }
-                    }
-                }
-            }
-        }
-
-        let _ = prep.vm.destroy();
-        release_guest_ram_chunks(prep.ram_chunks);
-        let _ = ctrl_ep.close();
-        drop(hw.wifi_pci);
     }
 }
 
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
-pub use guest_hw::{
-    VfsGuestImages, probe_and_boot_driver_domain, run_persistent_driver_domain,
+pub use crate::persistent::{
+    DriverVmEndpoints, VfsGuestImages, run_persistent_driver_domain,
     run_persistent_driver_domain_from_vfs,
 };
+#[cfg(all(target_arch = "x86_64", target_os = "none"))]
+pub use guest_hw::probe_and_boot_driver_domain;
 
 #[cfg(test)]
 mod tests {

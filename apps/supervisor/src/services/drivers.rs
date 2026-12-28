@@ -516,43 +516,57 @@ pub(super) fn close_unused_usb_net(usb_storage: &mut Option<UsbStorageHandle>) {
     }
 }
 
-pub(super) fn start_net_stack(
-    me: u64,
-    rbus: &mut RBusStack,
-    usb_storage: &mut Option<UsbStorageHandle>,
-) -> Option<NetStack> {
-    // 1. Probe modern VirtIO 1.0 entropy driver (`virtio-rng-drv`, 0x1af4:0x1044).
-    let Some(rng_spawned) =
-        runtime::control([abi::SPAWN, abi::VIRTIO_RNG_DRV, 0, 0, 0, 0, 0, 0]).ok()
+fn probe_optional_rng(me: u64) -> (u64, Option<u64>) {
+    let Ok(rng_spawned) = runtime::control([abi::SPAWN, abi::VIRTIO_RNG_DRV, 0, 0, 0, 0, 0, 0])
     else {
-        close_unused_usb_net(usb_storage);
-        return None;
+        return (0, None);
     };
     let rng_pid = rng_spawned[0];
     let Ok(rng_pair) = runtime::control([abi::CONNECT, me, rng_pid, 0, 0, 0, 0, 0]) else {
         kill_and_reap(rng_pid);
-        close_unused_usb_net(usb_storage);
-        return None;
+        return (0, None);
     };
     let (sup_rng_ep, rng_ep) = (rng_pair[0], rng_pair[1]);
     if runtime::control([abi::START, rng_pid, rng_ep, 0, 0, 0, 0, 0]).is_err() {
         let _ = Endpoint::from_bootstrap(sup_rng_ep).close();
         kill_and_reap(rng_pid);
-        close_unused_usb_net(usb_storage);
-        return None;
+        return (0, None);
     }
     let rng_probe = Endpoint::from_bootstrap(sup_rng_ep);
     if !probe_driver_info(&rng_probe, rng_pid) {
         let _ = rng_probe.close();
         reap_with_grace(rng_pid, SHUTDOWN_GRACE_TICKS);
-        close_unused_usb_net(usb_storage);
-        return None;
+        return (0, None);
     }
+    (rng_pid, Some(sup_rng_ep))
+}
 
-    // 2. Probe Ethernet NIC driver (`virtio-net-drv`, `e1000e-drv` incl. I219/I225/I226,
-    //    `rtl8169-drv` incl. RTL8139/RTL8125/RTL8126, or USB-Ethernet via `xhci-drv`).
-    let nic_found = if let Some((pid, ep, id, chip_code)) = spawn_and_probe_net_driver(me) {
+fn cleanup_optional_rng(rng_pid: u64, sup_rng_ep: Option<u64>) {
+    if let Some(ep_h) = sup_rng_ep {
+        let ep = Endpoint::from_bootstrap(ep_h);
+        send_driver_exit(&ep, RNG_OP_EXIT);
+        let _ = ep.close();
+    }
+    if rng_pid != 0 {
+        reap_with_grace(rng_pid, SHUTDOWN_GRACE_TICKS);
+    }
+}
+
+pub(super) fn start_net_stack(
+    me: u64,
+    rbus: &mut RBusStack,
+    usb_storage: &mut Option<UsbStorageHandle>,
+    driver_vm: &mut Option<driver_vm::DriverVmHandle>,
+) -> Option<NetStack> {
+    // 1. Probe optional VirtIO 1.0 entropy driver (`virtio-rng-drv`, 0x1af4:0x1044).
+    //    On bare-metal laptops without `virtio-rng`, `net-srv` uses CPU `RDSEED`/`RDRAND`.
+    let (rng_pid, sup_rng_ep) = probe_optional_rng(me);
+
+    // 2. Probe Ethernet NIC driver (`virtio-net-drv`, `e1000e-drv`, `rtl8169-drv`,
+    //    USB-Ethernet via `xhci-drv`, or Driver Domain VM L2 bridge via `driver-vm-srv`).
+    let mut nic_found = if let Some((pid, ep, id, chip_code)) = spawn_and_probe_net_driver(me) {
         close_unused_usb_net(usb_storage);
+        driver_vm::close_unused_driver_vm_net(driver_vm);
         let label = match (id, chip_code) {
             (abi::VIRTIO_NET_DRV, _) => "virtio-net",
             (abi::E1000E_DRV, 1) => "intel-i219",
@@ -564,11 +578,16 @@ pub(super) fn start_net_stack(
             _ => "pci-eth",
         };
         Some((pid, ep, id, label))
-    } else if let Some(usb) = usb_storage.as_mut()
+    } else {
+        None
+    };
+    if nic_found.is_none()
+        && let Some(usb) = usb_storage.as_mut()
         && let Some(sup_usb_net_ep) = usb.net_ep.take()
     {
         let probe = Endpoint::from_bootstrap(sup_usb_net_ep);
         if let Some(words) = probe_driver_info_words(&probe, usb.pid) {
+            driver_vm::close_unused_driver_vm_net(driver_vm);
             let label = match words[3] {
                 1 => "usb-cdc-ecm",
                 2 => "usb-rndis",
@@ -577,36 +596,34 @@ pub(super) fn start_net_stack(
                 5 => "usb-ax88179",
                 _ => "usb-eth",
             };
-            Some((usb.pid, sup_usb_net_ep, abi::XHCI_DRV, label))
+            nic_found = Some((usb.pid, sup_usb_net_ep, abi::XHCI_DRV, label));
         } else {
             send_driver_exit(&probe, NET_OP_EXIT);
             let _ = probe.close();
-            None
         }
-    } else {
-        None
-    };
+    }
+    if nic_found.is_none() {
+        nic_found = driver_vm::take_driver_vm_net(driver_vm);
+    }
 
     let Some((net_drv_pid, sup_net_ep, net_drv_id, net_drv_label)) = nic_found else {
-        send_driver_exit(&rng_probe, RNG_OP_EXIT);
-        let _ = rng_probe.close();
-        reap_with_grace(rng_pid, SHUTDOWN_GRACE_TICKS);
+        cleanup_optional_rng(rng_pid, sup_rng_ep);
         return None;
     };
     let net_probe = Endpoint::from_bootstrap(sup_net_ep);
     let net_is_shared_usb = net_drv_id == abi::XHCI_DRV;
+    let net_is_shared_driver_vm = net_drv_id == abi::DRIVER_VM_SRV;
+    let net_is_shared = net_is_shared_usb || net_is_shared_driver_vm;
 
-    // 3. Spawn isolated `net-srv` (no device capability), move both private driver endpoints
+    // 3. Spawn isolated `net-srv` (no device capability), move private driver endpoints
     //    exclusively to `net-srv`, and connect `(rbus-broker, net-srv)`.
     let Ok(net_srv_spawned) = runtime::control([abi::SPAWN, abi::NET_SRV, 0, 0, 0, 0, 0, 0]) else {
         send_driver_exit(&net_probe, NET_OP_EXIT);
         let _ = net_probe.close();
-        send_driver_exit(&rng_probe, RNG_OP_EXIT);
-        let _ = rng_probe.close();
-        if !net_is_shared_usb {
+        if !net_is_shared {
             reap_with_grace(net_drv_pid, SHUTDOWN_GRACE_TICKS);
         }
-        reap_with_grace(rng_pid, SHUTDOWN_GRACE_TICKS);
+        cleanup_optional_rng(rng_pid, sup_rng_ep);
         return None;
     };
     let net_srv_pid = net_srv_spawned[0];
@@ -623,45 +640,45 @@ pub(super) fn start_net_stack(
     ]) else {
         send_driver_exit(&net_probe, NET_OP_EXIT);
         let _ = net_probe.close();
-        send_driver_exit(&rng_probe, RNG_OP_EXIT);
-        let _ = rng_probe.close();
         kill_and_reap(net_srv_pid);
-        if !net_is_shared_usb {
+        if !net_is_shared {
             reap_with_grace(net_drv_pid, SHUTDOWN_GRACE_TICKS);
         }
-        reap_with_grace(rng_pid, SHUTDOWN_GRACE_TICKS);
+        cleanup_optional_rng(rng_pid, sup_rng_ep);
         return None;
     };
     let net_srv_net_ep = moved_net[0];
 
-    let Ok(moved_rng) = runtime::control([
-        abi::MOVE_ENDPOINT,
-        me,
-        sup_rng_ep,
-        net_srv_pid,
-        u64::from(ipc::READ | ipc::WRITE),
-        0,
-        0,
-        0,
-    ]) else {
-        send_driver_exit(&rng_probe, RNG_OP_EXIT);
-        let _ = rng_probe.close();
-        kill_and_reap(net_srv_pid);
-        if !net_is_shared_usb {
-            reap_with_grace(net_drv_pid, SHUTDOWN_GRACE_TICKS);
-        }
-        reap_with_grace(rng_pid, SHUTDOWN_GRACE_TICKS);
-        return None;
+    let net_srv_rng_ep = if let Some(rng_ep_h) = sup_rng_ep {
+        let Ok(moved_rng) = runtime::control([
+            abi::MOVE_ENDPOINT,
+            me,
+            rng_ep_h,
+            net_srv_pid,
+            u64::from(ipc::READ | ipc::WRITE),
+            0,
+            0,
+            0,
+        ]) else {
+            kill_and_reap(net_srv_pid);
+            if !net_is_shared {
+                reap_with_grace(net_drv_pid, SHUTDOWN_GRACE_TICKS);
+            }
+            cleanup_optional_rng(rng_pid, Some(rng_ep_h));
+            return None;
+        };
+        moved_rng[0]
+    } else {
+        0
     };
-    let net_srv_rng_ep = moved_rng[0];
 
     let Ok(rbus_pair) = runtime::control([abi::CONNECT, rbus.rbus_pid, net_srv_pid, 0, 0, 0, 0, 0])
     else {
         kill_and_reap(net_srv_pid);
-        if !net_is_shared_usb {
+        if !net_is_shared {
             reap_with_grace(net_drv_pid, SHUTDOWN_GRACE_TICKS);
         }
-        reap_with_grace(rng_pid, SHUTDOWN_GRACE_TICKS);
+        cleanup_optional_rng(rng_pid, None);
         return None;
     };
     let (rbus_net_ep, net_srv_client_ep) = (rbus_pair[0], rbus_pair[1]);
@@ -689,8 +706,10 @@ pub(super) fn start_net_stack(
             0,
         ]);
         kill_and_reap(net_srv_pid);
-        reap_with_grace(net_drv_pid, SHUTDOWN_GRACE_TICKS);
-        reap_with_grace(rng_pid, SHUTDOWN_GRACE_TICKS);
+        if !net_is_shared {
+            reap_with_grace(net_drv_pid, SHUTDOWN_GRACE_TICKS);
+        }
+        cleanup_optional_rng(rng_pid, None);
         return None;
     }
 
@@ -723,8 +742,10 @@ pub(super) fn start_net_stack(
             0,
         ]);
         kill_and_reap(net_srv_pid);
-        reap_with_grace(net_drv_pid, SHUTDOWN_GRACE_TICKS);
-        reap_with_grace(rng_pid, SHUTDOWN_GRACE_TICKS);
+        if !net_is_shared {
+            reap_with_grace(net_drv_pid, SHUTDOWN_GRACE_TICKS);
+        }
+        cleanup_optional_rng(rng_pid, None);
         return None;
     }
 

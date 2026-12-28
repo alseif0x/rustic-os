@@ -156,6 +156,7 @@ fn default_schema_exposes_all_first_party_services_and_actions() {
             "wifi_scan",
             "wifi_connect",
             "wifi_disconnect",
+            "wifi_restart",
             "set_wifi_domain",
             "bt_status",
             "bt_scan",

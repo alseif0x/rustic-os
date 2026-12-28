@@ -13,9 +13,106 @@ pub const HC_BT_STATUS: u64 = 0xD003;
 pub const DRV_VM_OP_READY: u64 = 1;
 pub const DRV_VM_OP_EXIT: u64 = 2;
 
-/// PCI class/subclass for Wireless Network Controller (`0x02 / 0x80`).
+/// Packs up to three 16-bit bootstrap IPC endpoint tokens (`ctrl_ep`, `net_ep`, `rpc_ep`)
+/// into the single `u64` third `START` argument passed to `driver-vm-srv`.
+///
+/// 100% backwards-compatible when `net_ep == 0 && rpc_ep == 0` (`packed == ctrl_ep`).
+pub const fn pack_driver_vm_endpoints(ctrl_ep: u64, net_ep: u64, rpc_ep: u64) -> u64 {
+    (ctrl_ep & 0xFFFF) | ((net_ep & 0xFFFF) << 16) | ((rpc_ep & 0xFFFF) << 32)
+}
+
+/// Unpacks `(ctrl_ep, net_ep, rpc_ep)` from the packed third `START` argument.
+pub const fn unpack_driver_vm_endpoints(packed: u64) -> (u64, u64, u64) {
+    (
+        packed & 0xFFFF,
+        (packed >> 16) & 0xFFFF,
+        (packed >> 32) & 0xFFFF,
+    )
+}
+
+/// PCI class/subclasses for Ethernet (`0x02 / 0x00`) and Wireless (`0x02 / 0x80`) controllers.
 pub const PCI_CLASS_NETWORK: u8 = 0x02;
+pub const PCI_SUBCLASS_ETHERNET: u8 = 0x00;
 pub const PCI_SUBCLASS_OTHER_NET: u8 = 0x80;
+
+/// Returns `true` for PCIe Ethernet NICs already handled natively by RusticOS Ring-3 drivers
+/// (`virtio-net-drv`, `e1000e-drv`, and `rtl8169-drv`) so `driver-vm-srv` skips them during
+/// exotic Ethernet fallback probing.
+pub const fn is_native_ethernet_pci(vendor_id: u16, device_id: u16) -> bool {
+    match (vendor_id, device_id) {
+        // VirtIO transitional / modern 1.0 net (`virtio-net-drv`)
+        (0x1AF4, 0x1000 | 0x1041) => true,
+        // Intel `e1000e-drv` (82574L, 82540EM, I217/I218/I219 PCH GbE, I225/I226 2.5GbE)
+        (
+            0x8086,
+            0x10D3
+            | 0x100E
+            | 0x10EA
+            | 0x1502
+            | 0x1503
+            | 0x153A
+            | 0x153B
+            | 0x1559
+            | 0x155A
+            | 0x15A0..=0x15A3
+            | 0x156F
+            | 0x1570
+            | 0x15B7..=0x15B9
+            | 0x15BB..=0x15BE
+            | 0x15D6..=0x15D8
+            | 0x15E3
+            | 0x0D4C..=0x0D55
+            | 0x15F9..=0x15FD
+            | 0x1A1C..=0x1A1F
+            | 0x550A..=0x550F
+            | 0x15F2
+            | 0x15F3
+            | 0x15F7
+            | 0x15F8
+            | 0x3100
+            | 0x125B
+            | 0x125C
+            | 0x125D
+            | 0x5502
+            | 0x5503,
+        ) => true,
+        // Realtek `rtl8169-drv` (RTL8125/8126 2.5G/5G, RTL8168/8169/8161/8162/8136 GbE, RTL8139)
+        (
+            0x10EC,
+            0x8125 | 0x3000 | 0x8126 | 0x8168 | 0x8169 | 0x8161 | 0x8162 | 0x8136 | 0x8139,
+        ) => true,
+        _ => false,
+    }
+}
+
+/// Identifies non-native ("exotic") PCIe Ethernet controllers delegated to the Linux
+/// Driver-Domain VM when no PCIe Wi-Fi adapter is claimed.
+pub const fn identify_exotic_ethernet_pci(
+    vendor_id: u16,
+    device_id: u16,
+) -> (&'static str, &'static str) {
+    match (vendor_id, device_id) {
+        (0x1D6A, _) => ("Aquantia/Marvell 10GbE", "atlantic"),
+        (0x11AB, 0x4320..=0x4381) => ("Marvell Yukon PCIe GbE", "sky2"),
+        (0x11AB, _) => ("Marvell PCIe Ethernet", "atlantic"),
+        (0x14E4, 0x16D0..=0x16DF | 0x1750..=0x1752 | 0x1800..=0x180F) => {
+            ("Broadcom NetXtreme-E", "bnxt_en")
+        }
+        (0x14E4, _) => ("Broadcom NetXtreme GbE", "tg3"),
+        (0x15B3, _) => ("Mellanox ConnectX Ethernet", "mlx5_core"),
+        (0x1969, _) => ("Qualcomm/Killer Ethernet", "alx"),
+        (0x8086, 0x10FB | 0x1528 | 0x1563 | 0x15C8 | 0x15D1) => {
+            ("Intel 10GbE X520/X540/X550", "ixgbe")
+        }
+        (0x8086, 0x1572 | 0x1583 | 0x158B | 0x37D2) => ("Intel 40GbE X710/XL710", "i40e"),
+        (0x8086, 0x1592 | 0x1593 | 0x159B | 0x1890..=0x189A) => ("Intel E810 100GbE", "ice"),
+        (0x8086, _) => ("Intel High-Speed PCIe Ethernet", "ixgbe"),
+        (0x1924, _) => ("Solarflare/AMD PCIe Ethernet", "sfc"),
+        (0x1425, _) => ("Chelsio Terminator Ethernet", "cxgb4"),
+        (0x1077, _) => ("QLogic FastLinQ Ethernet", "qede"),
+        _ => ("Generic Exotic PCIe Ethernet", "netdev"),
+    }
+}
 
 /// Known modern Wi-Fi / Bluetooth PCIe chipsets supported by the Linux Driver-Domain kernel.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -79,6 +176,8 @@ pub struct DriverDomainReport {
     pub l2_bridged_rx: u64,
     pub dd_agent_ready: bool,
     pub dd_kernel_ver: String,
+    pub restart_count: u64,
+    pub net_kind: String,
 }
 
 /// Encodes one AP row in the line-delimited wire format parsed by `rbus-broker`.
@@ -239,5 +338,67 @@ mod tests {
             normalize_bt_lines_for_rbus("AA:BB:CC:DD:EE:FF\tHeadset\t-52"),
             "AA:BB:CC:DD:EE:FF|Headset|-52|Peripheral"
         );
+    }
+
+    #[test]
+    fn packs_and_unpacks_driver_vm_endpoints_with_legacy_compatibility() {
+        assert_eq!(pack_driver_vm_endpoints(7, 0, 0), 7);
+        assert_eq!(unpack_driver_vm_endpoints(7), (7, 0, 0));
+
+        let packed = pack_driver_vm_endpoints(0x1234, 0x5678, 0x9ABC);
+        assert_eq!(unpack_driver_vm_endpoints(packed), (0x1234, 0x5678, 0x9ABC));
+
+        // Upper bits beyond 16-bit slots are masked cleanly.
+        let masked = pack_driver_vm_endpoints(0x1_0001, 0x2_0002, 0x3_0003);
+        assert_eq!(unpack_driver_vm_endpoints(masked), (1, 2, 3));
+    }
+
+    #[test]
+    fn classifies_native_vs_exotic_pcie_ethernet_nics() {
+        assert_eq!(PCI_SUBCLASS_ETHERNET, 0x00);
+
+        // Native RusticOS Ring-3 drivers must be skipped during exotic fallback.
+        for (vid, did) in [
+            (0x1AF4, 0x1000),
+            (0x1AF4, 0x1041),
+            (0x8086, 0x10D3),
+            (0x8086, 0x100E),
+            (0x8086, 0x15B8),
+            (0x8086, 0x15F3),
+            (0x8086, 0x125C),
+            (0x10EC, 0x8125),
+            (0x10EC, 0x3000),
+            (0x10EC, 0x8126),
+            (0x10EC, 0x8168),
+            (0x10EC, 0x8169),
+            (0x10EC, 0x8161),
+            (0x10EC, 0x8162),
+            (0x10EC, 0x8136),
+            (0x10EC, 0x8139),
+        ] {
+            assert!(
+                is_native_ethernet_pci(vid, did),
+                "expected native ethernet for {vid:04x}:{did:04x}"
+            );
+        }
+
+        // Exotic 10G/25G/Broadcom/Mellanox/Aquantia/Killer NICs are delegated to Driver Domain.
+        for (vid, did, expected_drv) in [
+            (0x1D6A, 0x07B1, "atlantic"),
+            (0x11AB, 0x4364, "sky2"),
+            (0x14E4, 0x165F, "tg3"),
+            (0x14E4, 0x16D7, "bnxt_en"),
+            (0x15B3, 0x1017, "mlx5_core"),
+            (0x1969, 0xE091, "alx"),
+            (0x8086, 0x10FB, "ixgbe"),
+            (0x8086, 0x1572, "i40e"),
+            (0x8086, 0x1592, "ice"),
+        ] {
+            assert!(
+                !is_native_ethernet_pci(vid, did),
+                "expected exotic ethernet for {vid:04x}:{did:04x}"
+            );
+            assert_eq!(identify_exotic_ethernet_pci(vid, did).1, expected_drv);
+        }
     }
 }

@@ -235,7 +235,7 @@ impl RuntimeControl<'_> {
             rbus_pid: (self.services.rbus_pid != 0).then_some(self.services.rbus_pid),
             vsock_pid: (self.services.vsock_pid != 0).then_some(self.services.vsock_pid),
             mcp_pid: (self.services.mcp_pid != 0).then_some(self.services.mcp_pid),
-            rng_pid: self.net_pids.map(|p| p.0),
+            rng_pid: self.net_pids.map(|p| p.0).filter(|&p| p != 0),
             net_drv_pid: self.net_pids.map(|p| p.1),
             net_srv_pid: self.net_pids.map(|p| p.2),
             compositor_pid: (self.services.compositor_pid != 0)
@@ -793,9 +793,12 @@ pub fn run() -> u64 {
     if usb_storage.is_none() && vfs.is_some() && rbus.is_some() {
         usb_storage = start_usb_storage_driver(me);
     }
+    let mut driver_vm = rbus
+        .as_mut()
+        .and_then(|broker| driver_vm::start_driver_vm(me, vfs.as_mut(), broker));
     let mut net = rbus
         .as_mut()
-        .and_then(|broker| start_net_stack(me, broker, &mut usb_storage));
+        .and_then(|broker| start_net_stack(me, broker, &mut usb_storage, &mut driver_vm));
     let audio_started = rbus
         .as_mut()
         .and_then(|broker| start_audio_driver(me, broker, &mut usb_storage));
@@ -804,10 +807,6 @@ pub fn run() -> u64 {
     let llm_drv_pid = rbus
         .as_mut()
         .and_then(|broker| start_llm_bridge(me, broker));
-
-    let driver_vm = rbus
-        .as_mut()
-        .and_then(|broker| driver_vm::start_driver_vm(me, vfs.as_mut(), broker));
 
     if let Some(vfs_stack) = vfs.as_ref()
         && let Some(rbus_stack) = rbus.as_mut()
@@ -830,7 +829,6 @@ pub fn run() -> u64 {
     }
 
     let Ok(spawned) = runtime::control([abi::SPAWN, abi::SHELL, 0, 0, 0, 0, 0, 0]) else {
-        driver_vm::stop_driver_vm(driver_vm, rbus.as_mut());
         let shared_usb_pid = usb_storage.as_ref().map(|u| u.pid);
         shutdown_rbus_mcp_and_net(
             rbus,
@@ -843,13 +841,13 @@ pub fn run() -> u64 {
             audio_drv_pid.filter(|&p| Some(p) != shared_usb_pid),
             llm_drv_pid,
         );
+        driver_vm::stop_driver_vm(driver_vm, None);
         shutdown_vfs_stack(vfs, usb_storage);
         return 2;
     };
     let shell_pid = spawned[0];
     let Ok(pair) = runtime::control([abi::CONNECT, me, shell_pid, 0, 0, 0, 0, 0]) else {
         kill_and_reap(shell_pid);
-        driver_vm::stop_driver_vm(driver_vm, rbus.as_mut());
         let shared_usb_pid = usb_storage.as_ref().map(|u| u.pid);
         shutdown_rbus_mcp_and_net(
             rbus,
@@ -862,6 +860,7 @@ pub fn run() -> u64 {
             audio_drv_pid.filter(|&p| Some(p) != shared_usb_pid),
             llm_drv_pid,
         );
+        driver_vm::stop_driver_vm(driver_vm, None);
         shutdown_vfs_stack(vfs, usb_storage);
         return 3;
     };
@@ -903,7 +902,6 @@ pub fn run() -> u64 {
         let _ = runtime::control([abi::CONSOLE_GRANT, 0, 0, 0, 0, 0, 0, 0]);
         let _ = channel.close();
         kill_and_reap(shell_pid);
-        driver_vm::stop_driver_vm(driver_vm, rbus.as_mut());
         let shared_usb_pid = usb_storage.as_ref().map(|u| u.pid);
         shutdown_rbus_mcp_and_net(
             rbus,
@@ -916,6 +914,7 @@ pub fn run() -> u64 {
             audio_drv_pid.filter(|&p| Some(p) != shared_usb_pid),
             llm_drv_pid,
         );
+        driver_vm::stop_driver_vm(driver_vm, None);
         shutdown_vfs_stack(vfs, usb_storage);
         return 4;
     }
@@ -1275,7 +1274,7 @@ pub(super) fn shutdown(
     me: u64,
     shell_pid: u64,
     channel: Endpoint,
-    mut rbus: Option<RBusStack>,
+    rbus: Option<RBusStack>,
     mcp: Option<McpStack>,
     net: Option<NetStack>,
     compositor_pid: Option<u64>,
@@ -1322,7 +1321,6 @@ pub(super) fn shutdown(
         kill_and_reap(job.pid);
     }
 
-    driver_vm::stop_driver_vm(driver_vm, rbus.as_mut());
     let shared_usb_pid = usb_storage.as_ref().map(|u| u.pid);
     shutdown_rbus_mcp_and_net(
         rbus,
@@ -1335,6 +1333,7 @@ pub(super) fn shutdown(
         audio_drv_pid.filter(|&p| Some(p) != shared_usb_pid),
         llm_drv_pid,
     );
+    driver_vm::stop_driver_vm(driver_vm, None);
     shutdown_vfs_stack(vfs, usb_storage);
     reap_remaining(me);
     let control_op = match action {

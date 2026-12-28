@@ -93,7 +93,7 @@ pub(super) fn dispatch(
             ));
         }
         30..=35 | 46..=47 => return thread::dispatch(number, process, memory),
-        36..=43 | 48..=51 | 61..=62 => {
+        36..=43 | 48..=51 | 61..=62 | 64 => {
             return Action::Return(hw::dispatch(
                 number,
                 process,

@@ -81,6 +81,7 @@ use self::call_requirements::CallAuthorization;
 use crate::app_firewall::AppFirewall;
 use crate::audio_client::{AudioBackend, AudioCallError};
 use crate::audit_chain::AuditChain;
+use crate::driver_vm_client::DriverVmBackend;
 use crate::index::WorkspaceIndex;
 use crate::js_ops::JsJobQueue;
 use crate::llm_client::LlmBackend;
@@ -306,6 +307,7 @@ pub struct BrokerEngine<F: BrokerFs> {
     pub(super) audio: Option<Box<dyn AudioBackend>>,
     pub(super) mixer: AudioMixer,
     pub(crate) llm: Option<Box<dyn LlmBackend>>,
+    pub(crate) driver_vm: Option<Box<dyn DriverVmBackend>>,
     pub(crate) index: WorkspaceIndex,
     pub(crate) workflows: WorkflowManager,
     pub(crate) session_locked: bool,
@@ -371,6 +373,7 @@ impl<F: BrokerFs> BrokerEngine<F> {
             audio: None,
             mixer: AudioMixer::new(),
             llm: None,
+            driver_vm: None,
             index: WorkspaceIndex::new(),
             workflows: WorkflowManager::new(),
             session_locked: false,
@@ -1075,6 +1078,7 @@ impl<F: BrokerFs> BrokerEngine<F> {
             ("net", "wifi_scan") => self.exec_net_wifi_scan(),
             ("net", "wifi_connect") => self.exec_net_wifi_connect(req),
             ("net", "wifi_disconnect") => self.exec_net_wifi_disconnect(),
+            ("net", "wifi_restart") => self.exec_net_wifi_restart(),
             ("net", "set_wifi_domain") => self.exec_net_set_wifi_domain(req),
             ("net", "bt_status") => self.exec_net_bt_status(),
             ("net", "bt_scan") => self.exec_net_bt_scan(),

@@ -80,6 +80,7 @@ pub const NODE_BTN_WIFI_DISCONNECT: u64 = 72;
 pub const NODE_WIFI_SSID_INPUT: u64 = 73;
 pub const NODE_WIFI_PASS_INPUT: u64 = 74;
 pub const NODE_BTN_WIFI_CONNECT: u64 = 75;
+pub const NODE_BTN_WIFI_RESTART: u64 = 76;
 pub const NODE_WIFI_ROW_BASE: u64 = 80;
 pub const MAX_VISIBLE_WIFI_APS: usize = 3;
 pub const NODE_BTN_BT_SCAN: u64 = 90;
@@ -156,7 +157,7 @@ use actions::{
     set_display_mode, set_keymap, set_net_profile, set_shell_accent, set_shell_controls,
     set_shell_layout, set_shell_topbar, set_shell_wallpaper, set_theme, set_timezone, set_volume,
     sync_ntp_clock, toggle_ssh, unlock_vault, update_password, wifi_connect, wifi_disconnect,
-    wifi_scan,
+    wifi_restart, wifi_scan,
 };
 pub use scene::build_scene;
 
@@ -285,6 +286,12 @@ pub struct SettingsState {
     pub wifi_rx_frames: u64,
     pub wifi_vmresume: u64,
     pub wifi_virtio_mac: String,
+    pub wifi_dd_agent_ready: bool,
+    pub wifi_dd_kernel_ver: String,
+    pub wifi_l2_tx: u64,
+    pub wifi_l2_rx: u64,
+    pub wifi_restart_count: u64,
+    pub wifi_net_kind: String,
     pub bt_enabled: bool,
     pub bt_backend: String,
     pub bt_controller_addr: String,
@@ -376,6 +383,12 @@ impl Default for SettingsState {
             wifi_rx_frames: 0,
             wifi_vmresume: 0,
             wifi_virtio_mac: String::from("none"),
+            wifi_dd_agent_ready: false,
+            wifi_dd_kernel_ver: String::new(),
+            wifi_l2_tx: 0,
+            wifi_l2_rx: 0,
+            wifi_restart_count: 0,
+            wifi_net_kind: String::from("none"),
             bt_enabled: false,
             bt_backend: String::from("hci-standby"),
             bt_controller_addr: String::from("00:00:00:00:00:00"),
@@ -590,6 +603,39 @@ pub fn refresh_wifi(bus: &mut impl SettingsBus, state: &mut SettingsState) {
         state.wifi_virtio_mac = resp
             .payload
             .get("virtio_mac")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+            .unwrap_or_else(|| String::from("none"));
+        state.wifi_dd_agent_ready = resp
+            .payload
+            .get("dd_agent_ready")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        state.wifi_dd_kernel_ver = resp
+            .payload
+            .get("dd_kernel_ver")
+            .and_then(Value::as_str)
+            .map(String::from)
+            .unwrap_or_default();
+        state.wifi_l2_tx = resp
+            .payload
+            .get("l2_bridged_tx")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        state.wifi_l2_rx = resp
+            .payload
+            .get("l2_bridged_rx")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        state.wifi_restart_count = resp
+            .payload
+            .get("restart_count")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        state.wifi_net_kind = resp
+            .payload
+            .get("net_kind")
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty())
             .map(String::from)
@@ -1144,6 +1190,7 @@ pub fn execute(bus: &mut impl SettingsBus, cfg: &SettingsConfig) -> Result<(), &
                 }
                 (NODE_BTN_WIFI_SCAN, "click") => wifi_scan(bus, &mut state),
                 (NODE_BTN_WIFI_DISCONNECT, "click") => wifi_disconnect(bus, &mut state),
+                (NODE_BTN_WIFI_RESTART, "click") => wifi_restart(bus, &mut state),
                 (NODE_WIFI_SSID_INPUT, "focus" | "click") => {
                     state.focused_input = NODE_WIFI_SSID_INPUT;
                 }
