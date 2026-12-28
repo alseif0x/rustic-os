@@ -79,6 +79,7 @@ impl<F: BrokerFs> BrokerEngine<F> {
             self.sys.pending_open = None;
         }
         self.net_stream_owners.retain(|_, owner| *owner != subject);
+        let _ = self.unregister_dynamic_owner(subject, tick);
     }
 
     /// Revokes one grant and closes the tickets it had asked for: whatever is granted next

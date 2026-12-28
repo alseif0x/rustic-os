@@ -5,9 +5,10 @@
 //! The IPC + shared-VMO [`RBusClient`] exists on the guest target (`x86_64-unknown-none`).
 
 pub use rustic_rbus::{
-    ActionDesc, ActionMask, AuditEntry, AuditOutcome, AutonomyMode, CallRequest, CallResponse,
-    ConfirmationPolicy, GrantId, GrantIssuePayload, GrantRecord, GrantSummary, ParamDesc,
-    ParamType, RBusError, ResourceScope, ServiceDesc, SubjectId, Value, normalize_workspace_path,
+    ActionDesc, ActionMask, AuditEntry, AuditMeta, AuditOutcome, AutonomyMode, CallRequest,
+    CallResponse, ConfirmationPolicy, ForwardedCall, GrantId, GrantIssuePayload, GrantRecord,
+    GrantSummary, ParamDesc, ParamType, RBusError, ResourceScope, ServiceDesc, SubjectId, Value,
+    normalize_workspace_path,
 };
 
 /// Default kernel boot generation used for [`SubjectId`] registration and grants.
@@ -319,6 +320,74 @@ mod guest {
             Ok(())
         }
 
+        /// Dynamically registers a Ring-3 `RBus` service descriptor owned by this client.
+        ///
+        /// Requires administrator privilege or an active `ActionMask::ADMIN` grant on
+        /// `ResourceScope::Service(desc.name)`.
+        pub fn register_service(&mut self, desc: &ServiceDesc) -> Result<(), RBusError> {
+            let encoded = desc.encode()?;
+            let (desc_offset, desc_len) =
+                write_vmo_bytes(self.vmo_slice_mut()?, IN_OFF, CALL_IN_CAP, &encoded)?;
+            self.rpc(RBusRequestPayload::RegisterService {
+                desc_offset,
+                desc_len,
+            })?;
+            Ok(())
+        }
+
+        /// Unregisters a previously registered dynamic Ring-3 service (owner or admin only).
+        pub fn unregister_service(&mut self, name: &str) -> Result<(), RBusError> {
+            let (name_offset, name_len) = write_service_name(self.vmo_slice_mut()?, name)?;
+            self.rpc(RBusRequestPayload::UnregisterService {
+                name_offset,
+                name_len,
+            })?;
+            Ok(())
+        }
+
+        /// Non-blocking poll for the next broker-authorized [`ForwardedCall`] targeting
+        /// any dynamic service owned by this client (`Ok(None)` when the queue is empty).
+        pub fn poll_forward(&mut self) -> Result<Option<ForwardedCall>, RBusError> {
+            let reply = self.rpc(RBusRequestPayload::PollForward {
+                out_offset: FULL_OUT_OFF as u64,
+                out_capacity: FULL_OUT_CAP as u64,
+            })?;
+            if reply.value1 == 0 {
+                return Ok(None);
+            }
+            let raw = read_vmo_slice(
+                self.vmo_slice()?,
+                FULL_OUT_OFF,
+                FULL_OUT_CAP,
+                reply.bytes_written,
+            )?;
+            let call = ForwardedCall::decode(raw)?;
+            if call.forward_id != reply.value0 {
+                return Err(RBusError::Io);
+            }
+            Ok(Some(call))
+        }
+
+        /// Delivers an encoded [`CallResponse`] for a previously polled `forward_id`.
+        pub fn complete_forward(
+            &mut self,
+            forward_id: u64,
+            resp: &CallResponse,
+        ) -> Result<(), RBusError> {
+            if forward_id == 0 {
+                return Err(RBusError::Invalid);
+            }
+            let encoded = resp.encode()?;
+            let (resp_offset, resp_len) =
+                write_vmo_bytes(self.vmo_slice_mut()?, IN_OFF, TRANSFER_VMO_BYTES, &encoded)?;
+            self.rpc(RBusRequestPayload::CompleteForward {
+                forward_id,
+                resp_offset,
+                resp_len,
+            })?;
+            Ok(())
+        }
+
         fn vmo_slice(&self) -> Result<&[u8], RBusError> {
             self.mapping
                 .as_ref()
@@ -525,5 +594,52 @@ mod tests {
             decoded.arg("body").and_then(Value::as_str),
             Some(large_body.as_str())
         );
+    }
+
+    #[test]
+    fn dynamic_service_vmo_helpers_round_trip_service_desc_and_forwarded_call() {
+        let mut buf = vec![0u8; TRANSFER_VMO_BYTES];
+        let desc = ServiceDesc {
+            name: String::from("telemetry_ext"),
+            version: String::from("1.0.0"),
+            description: String::from("Dynamic telemetry provider"),
+            actions: vec![ActionDesc {
+                name: String::from("ping"),
+                description: String::from("Health check"),
+                required_action: ActionMask::READ,
+                params: vec![],
+            }],
+        };
+        let encoded_desc = desc.encode().unwrap();
+        let (off, len) = write_vmo_bytes(&mut buf, IN_OFF, CALL_IN_CAP, &encoded_desc).unwrap();
+        assert_eq!(off, 0);
+        let decoded_desc =
+            ServiceDesc::decode(read_vmo_slice(&buf, IN_OFF, CALL_IN_CAP, len).unwrap()).unwrap();
+        assert_eq!(decoded_desc, desc);
+
+        let fwd = ForwardedCall {
+            forward_id: 9,
+            correlation_id: 100,
+            caller_subject: SubjectId::new(DEFAULT_BOOT_GEN, 42),
+            caller_is_admin: false,
+            tick: 555,
+            request: CallRequest {
+                service: String::from("telemetry_ext"),
+                action: String::from("ping"),
+                resource: String::from("service:telemetry_ext"),
+                args: vec![],
+                expected_version: None,
+                idempotency_key: None,
+                confirmed: false,
+            },
+        };
+        let encoded_fwd = fwd.encode().unwrap();
+        let (_, fwd_len) =
+            write_vmo_bytes(&mut buf, FULL_OUT_OFF, FULL_OUT_CAP, &encoded_fwd).unwrap();
+        let decoded_fwd = ForwardedCall::decode(
+            read_vmo_slice(&buf, FULL_OUT_OFF, FULL_OUT_CAP, fwd_len).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(decoded_fwd, fwd);
     }
 }

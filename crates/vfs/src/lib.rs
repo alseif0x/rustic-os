@@ -17,6 +17,7 @@ pub mod tmpfs;
 pub mod vault;
 pub mod wire;
 pub mod wire_branch;
+mod wire_codec;
 
 pub use backend::{Fat32Backend, RusticBlockToFat4k, RusticFsBackend, VfsBackend};
 pub use cap::{CapabilityRoot, VfsRights};

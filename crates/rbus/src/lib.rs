@@ -11,6 +11,7 @@ mod codec;
 
 pub mod audit;
 pub mod authority;
+pub mod dynamic;
 pub mod error;
 pub mod json;
 pub mod mcp;
@@ -18,13 +19,15 @@ pub mod schema;
 pub mod wire;
 
 pub use audit::{
-    AuditEntry, AuditLog, AuditOutcome, DEFAULT_AUDIT_CAPACITY, decode_entries, encode_entries,
+    AUDIT_WIRE_VERSION, AUDIT_WIRE_VERSION_V1, AuditEntry, AuditLog, AuditMeta, AuditOutcome,
+    DEFAULT_AUDIT_CAPACITY, decode_entries, encode_entries, encode_entries_v1,
     format_entries_jsonl,
 };
 pub use authority::{
     ActionMask, AuthorityTable, AutonomyMode, ConfirmationPolicy, GrantId, GrantRecord,
     ResourceScope, SubjectId, is_valid_service_name, normalize_workspace_path,
 };
+pub use dynamic::{FORWARDED_CALL_WIRE_VERSION, ForwardedCall};
 pub use error::RBusError;
 pub use json::{
     JsonValue, MAX_JSON_DEPTH, MAX_JSON_ITEMS, MAX_JSON_STRING_BYTES, parse_json, serialize_json,

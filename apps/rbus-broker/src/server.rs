@@ -4,14 +4,28 @@
 use core::ops::Range;
 
 use rustic_rbus::{
-    CallRequest, GrantId, GrantIssuePayload, RBusError, RBusReply, RBusRequest, RBusRequestPayload,
-    SubjectId,
+    CallRequest, CallResponse, GrantId, GrantIssuePayload, RBusError, RBusReply, RBusRequest,
+    RBusRequestPayload, ServiceDesc, SubjectId,
 };
 
+use crate::dynamic_services::{CallDispatch, DeferredReplyTarget};
 use crate::engine::{BrokerEngine, BrokerFs, CallerContext, MAX_AUDIT_TAIL_LIMIT};
 
 /// Maximum simultaneous IPC clients served by `rbus-broker` (aligned with kernel `WAIT_SET`).
 pub const MAX_CLIENTS: usize = rustic_sdk::abi::runtime::MAX_WAIT_HANDLES;
+
+/// Outcome of dispatching a single client `RBusRequest` frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DispatchReply {
+    /// Reply frame ready for immediate delivery to the calling client.
+    Ready(RBusReply),
+    /// Authorized dynamic-service call queued; reply will be delivered asynchronously
+    /// when the provider completes, unregisters, disconnects, or times out.
+    Deferred {
+        forward_id: u64,
+        correlation_id: u64,
+    },
+}
 
 fn vmo_range(vmo_len: usize, offset: u64, len: u64) -> Result<Range<usize>, RBusError> {
     let start = usize::try_from(offset).map_err(|_| RBusError::Invalid)?;
@@ -58,7 +72,27 @@ pub fn dispatch_request<F: BrokerFs>(
     vmo_buf: Option<&mut [u8]>,
 ) -> RBusReply {
     let req_id = request.request_id;
-    match request.payload {
+    match dispatch_request_step(engine, caller, request, now_tick, vmo_buf, None) {
+        DispatchReply::Ready(reply) => reply,
+        DispatchReply::Deferred {
+            forward_id,
+            correlation_id,
+        } => RBusReply::ok(req_id, 0, forward_id, correlation_id, 0),
+    }
+}
+
+/// Dispatches a single per-client `RBusRequest` while preserving asynchronous
+/// [`DispatchReply::Deferred`] routing for dynamic Ring-3 service calls.
+pub fn dispatch_request_step<F: BrokerFs>(
+    engine: &mut BrokerEngine<F>,
+    caller: CallerContext,
+    request: RBusRequest,
+    now_tick: u64,
+    vmo_buf: Option<&mut [u8]>,
+    deferred_target: Option<DeferredReplyTarget>,
+) -> DispatchReply {
+    let req_id = request.request_id;
+    let reply = match request.payload {
         RBusRequestPayload::AttachVmo { .. } => RBusReply::err(req_id, RBusError::Invalid, 0),
         RBusRequestPayload::RegisterClient { .. } => RBusReply::err(req_id, RBusError::Denied, 0),
         RBusRequestPayload::State { .. } | RBusRequestPayload::Events { .. } => {
@@ -86,8 +120,10 @@ pub fn dispatch_request<F: BrokerFs>(
                 .and_then(|raw| core::str::from_utf8(raw).map_err(|_| RBusError::ParseError))
             {
                 Ok(name) if !name.is_empty() => alloc::string::String::from(name),
-                Ok(_) => return RBusReply::err(req_id, RBusError::Invalid, 0),
-                Err(err) => return RBusReply::err(req_id, err, 0),
+                Ok(_) => {
+                    return DispatchReply::Ready(RBusReply::err(req_id, RBusError::Invalid, 0));
+                }
+                Err(err) => return DispatchReply::Ready(RBusReply::err(req_id, err, 0)),
             };
             match engine.handle_describe(&service) {
                 Ok(encoded) => match write_vmo_out(vmo_buf, out_offset, out_capacity, &encoded) {
@@ -108,17 +144,30 @@ pub fn dispatch_request<F: BrokerFs>(
                 .and_then(CallRequest::decode)
             {
                 Ok(req) => req,
-                Err(err) => return RBusReply::err(req_id, err, 0),
+                Err(err) => return DispatchReply::Ready(RBusReply::err(req_id, err, 0)),
             };
-            let call_resp = engine.handle_call(caller, &call_req, now_tick);
-            let audit_seq = call_resp.audit_seq;
-            let encoded = match call_resp.encode() {
-                Ok(bytes) => bytes,
-                Err(err) => return RBusReply::err(req_id, err, audit_seq),
-            };
-            match write_vmo_out(vmo_buf, out_offset, out_capacity, &encoded) {
-                Ok(written) => RBusReply::ok(req_id, written, 0, 0, audit_seq),
-                Err(err) => RBusReply::err(req_id, err, audit_seq),
+            if let Some(buf) = vmo_buf.as_deref()
+                && let Err(err) = vmo_range(buf.len(), out_offset, out_capacity)
+            {
+                return DispatchReply::Ready(RBusReply::err(req_id, err, 0));
+            }
+            match engine.handle_call_or_forward(caller, &call_req, now_tick, deferred_target) {
+                CallDispatch::Immediate(call_resp) => encode_call_response_to_vmo(
+                    req_id,
+                    &call_resp,
+                    vmo_buf,
+                    out_offset,
+                    out_capacity,
+                ),
+                CallDispatch::Deferred {
+                    forward_id,
+                    correlation_id,
+                } => {
+                    return DispatchReply::Deferred {
+                        forward_id,
+                        correlation_id,
+                    };
+                }
             }
         }
         RBusRequestPayload::GrantIssue {
@@ -130,7 +179,7 @@ pub fn dispatch_request<F: BrokerFs>(
                 .and_then(GrantIssuePayload::decode)
             {
                 Ok(p) => p,
-                Err(err) => return RBusReply::err(req_id, err, 0),
+                Err(err) => return DispatchReply::Ready(RBusReply::err(req_id, err, 0)),
             };
             match engine.handle_grant_issue(caller, payload, now_tick) {
                 Ok((id, audit_seq)) => RBusReply::ok(req_id, 0, id.raw(), 0, audit_seq),
@@ -181,6 +230,94 @@ pub fn dispatch_request<F: BrokerFs>(
                 Err(err) => RBusReply::err(req_id, err, 0),
             }
         }
+        RBusRequestPayload::RegisterService {
+            desc_offset,
+            desc_len,
+        } => {
+            let desc = match read_vmo_bytes(vmo_buf.as_deref(), desc_offset, desc_len)
+                .and_then(ServiceDesc::decode)
+            {
+                Ok(d) => d,
+                Err(err) => return DispatchReply::Ready(RBusReply::err(req_id, err, 0)),
+            };
+            match engine.handle_register_service(caller, desc, now_tick) {
+                Ok(audit_seq) => RBusReply::ok(req_id, 0, 0, 0, audit_seq),
+                Err((err, audit_seq)) => RBusReply::err(req_id, err, audit_seq),
+            }
+        }
+        RBusRequestPayload::UnregisterService {
+            name_offset,
+            name_len,
+        } => {
+            let service = match read_vmo_bytes(vmo_buf.as_deref(), name_offset, name_len)
+                .and_then(|raw| core::str::from_utf8(raw).map_err(|_| RBusError::ParseError))
+            {
+                Ok(name) => alloc::string::String::from(name),
+                Err(err) => return DispatchReply::Ready(RBusReply::err(req_id, err, 0)),
+            };
+            match engine.handle_unregister_service(caller, &service, now_tick) {
+                Ok((cancelled, audit_seq)) => RBusReply::ok(req_id, 0, cancelled, 0, audit_seq),
+                Err((err, audit_seq)) => RBusReply::err(req_id, err, audit_seq),
+            }
+        }
+        RBusRequestPayload::PollForward {
+            out_offset,
+            out_capacity,
+        } => {
+            let Some(buf) = vmo_buf else {
+                return DispatchReply::Ready(RBusReply::err(req_id, RBusError::Invalid, 0));
+            };
+            let cap_range = match vmo_range(buf.len(), out_offset, out_capacity) {
+                Ok(r) => r,
+                Err(err) => return DispatchReply::Ready(RBusReply::err(req_id, err, 0)),
+            };
+            match engine.handle_poll_forward(caller, now_tick, cap_range.len() as u64) {
+                Ok(None) => RBusReply::ok(req_id, 0, 0, 0, 0),
+                Ok(Some((forward_id, encoded))) => {
+                    match write_vmo_out(Some(buf), out_offset, out_capacity, &encoded) {
+                        Ok(written) => RBusReply::ok(req_id, written, forward_id, 1, 0),
+                        Err(err) => RBusReply::err(req_id, err, 0),
+                    }
+                }
+                Err(err) => RBusReply::err(req_id, err, 0),
+            }
+        }
+        RBusRequestPayload::CompleteForward {
+            forward_id,
+            resp_offset,
+            resp_len,
+        } => {
+            let call_resp = match read_vmo_bytes(vmo_buf.as_deref(), resp_offset, resp_len)
+                .and_then(CallResponse::decode)
+            {
+                Ok(r) => r,
+                Err(err) => return DispatchReply::Ready(RBusReply::err(req_id, err, 0)),
+            };
+            match engine.handle_complete_forward(caller, forward_id, call_resp, resp_len, now_tick)
+            {
+                Ok(audit_seq) => RBusReply::ok(req_id, 0, forward_id, 0, audit_seq),
+                Err(err) => RBusReply::err(req_id, err, 0),
+            }
+        }
+    };
+    DispatchReply::Ready(reply)
+}
+
+fn encode_call_response_to_vmo(
+    req_id: u64,
+    call_resp: &CallResponse,
+    vmo_buf: Option<&mut [u8]>,
+    out_offset: u64,
+    out_capacity: u64,
+) -> RBusReply {
+    let audit_seq = call_resp.audit_seq;
+    let encoded = match call_resp.encode() {
+        Ok(bytes) => bytes,
+        Err(err) => return RBusReply::err(req_id, err, audit_seq),
+    };
+    match write_vmo_out(vmo_buf, out_offset, out_capacity, &encoded) {
+        Ok(written) => RBusReply::ok(req_id, written, 0, 0, audit_seq),
+        Err(err) => RBusReply::err(req_id, err, audit_seq),
     }
 }
 
@@ -501,8 +638,8 @@ mod guest {
                 };
 
                 let now_tick = sdk_runtime::clock();
-                let reply = if !sender_ok {
-                    RBusReply::err(0, RBusError::Denied, 0)
+                let outcome = if !sender_ok {
+                    DispatchReply::Ready(RBusReply::err(0, RBusError::Denied, 0))
                 } else {
                     let caller = CallerContext {
                         subject: SubjectId::new(clients[idx].boot_gen, sender_pid),
@@ -517,14 +654,18 @@ mod guest {
                             RBusRequestPayload::AttachVmo {
                                 vmo_handle,
                                 vmo_bytes,
-                            } => clients[idx].attach_vmo(request.request_id, vmo_handle, vmo_bytes),
+                            } => DispatchReply::Ready(clients[idx].attach_vmo(
+                                request.request_id,
+                                vmo_handle,
+                                vmo_bytes,
+                            )),
                             RBusRequestPayload::RegisterClient {
                                 endpoint_token,
                                 boot_gen,
                                 pid,
                                 is_admin,
                             } => {
-                                if !caller.is_admin {
+                                let reply = if !caller.is_admin {
                                     let seq = engine.record_client_registration(
                                         caller, pid, is_admin, false, now_tick,
                                     );
@@ -552,7 +693,8 @@ mod guest {
                                         caller, pid, is_admin, true, now_tick,
                                     );
                                     RBusReply::ok(request.request_id, 0, pid, 0, seq)
-                                }
+                                };
+                                DispatchReply::Ready(reply)
                             }
                             RBusRequestPayload::Call {
                                 req_offset,
@@ -561,6 +703,13 @@ mod guest {
                                 out_capacity,
                                 tick: _,
                             } => {
+                                let target = DeferredReplyTarget {
+                                    client_endpoint_token: clients[idx].endpoint.token(),
+                                    ipc_correlation: correlation,
+                                    request_id: request.request_id,
+                                    out_offset,
+                                    out_capacity,
+                                };
                                 let vmo_slice =
                                     clients[idx].vmo.as_mut().and_then(AttachedVmo::slice_mut);
                                 handle_guest_call(
@@ -573,19 +722,29 @@ mod guest {
                                     out_capacity,
                                     now_tick,
                                     vmo_slice,
+                                    target,
                                 )
                             }
                             _ => {
                                 let vmo_slice =
                                     clients[idx].vmo.as_mut().and_then(AttachedVmo::slice_mut);
-                                dispatch_request(&mut engine, caller, request, now_tick, vmo_slice)
+                                dispatch_request_step(
+                                    &mut engine,
+                                    caller,
+                                    request,
+                                    now_tick,
+                                    vmo_slice,
+                                    None,
+                                )
                             }
                         },
-                        Err(err) => RBusReply::err(0, err, 0),
+                        Err(err) => DispatchReply::Ready(RBusReply::err(0, err, 0)),
                     }
                 };
 
-                if clients[idx].send_reply(correlation, reply).is_err() {
+                if let DispatchReply::Ready(reply) = outcome
+                    && clients[idx].send_reply(correlation, reply).is_err()
+                {
                     if clients[idx].is_primary {
                         primary_closed = true;
                         break;
@@ -594,6 +753,12 @@ mod guest {
                     continue;
                 }
                 idx += 1;
+            }
+
+            if engine.sweep_expired_forwards(sdk_runtime::clock()) > 0
+                || deliver_completed_forwards(&mut engine, &mut clients, &mut primary_closed)
+            {
+                made_progress = true;
             }
 
             if primary_closed {
@@ -637,12 +802,58 @@ mod guest {
         idx: usize,
     ) {
         let removed = clients.swap_remove(idx);
+        let endpoint_token = removed.endpoint.token();
         let subject = SubjectId::new(removed.boot_gen, removed.expected_pid);
         removed.close();
+        engine
+            .dynamic_services_mut()
+            .clear_caller_endpoint(endpoint_token);
         let remaining = clients
             .iter()
             .map(|slot| SubjectId::new(slot.boot_gen, slot.expected_pid));
         engine.connection_closed(subject, remaining);
+    }
+
+    /// Delivers all completed/cancelled/timed-out dynamic service responses to waiting callers.
+    fn deliver_completed_forwards<F: BrokerFs>(
+        engine: &mut BrokerEngine<F>,
+        clients: &mut Vec<ClientSlot>,
+        primary_closed: &mut bool,
+    ) -> bool {
+        let completed = engine.take_completed_forwards();
+        if completed.is_empty() {
+            return false;
+        }
+        for item in completed {
+            let Some(target) = item.target else {
+                continue;
+            };
+            let Some(pos) = clients
+                .iter()
+                .position(|slot| slot.endpoint.token() == target.client_endpoint_token)
+            else {
+                continue;
+            };
+            let vmo_slice = clients[pos].vmo.as_mut().and_then(AttachedVmo::slice_mut);
+            let reply = encode_call_response_to_vmo(
+                target.request_id,
+                &item.response,
+                vmo_slice,
+                target.out_offset,
+                target.out_capacity,
+            );
+            if clients[pos]
+                .send_reply(target.ipc_correlation, reply)
+                .is_err()
+            {
+                if clients[pos].is_primary {
+                    *primary_closed = true;
+                    break;
+                }
+                drop_client(engine, clients, pos);
+            }
+        }
+        true
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -656,355 +867,125 @@ mod guest {
         out_capacity: u64,
         tick: u64,
         vmo_buf: Option<&mut [u8]>,
-    ) -> RBusReply {
+        target: DeferredReplyTarget,
+    ) -> DispatchReply {
         let call_req = match read_vmo_bytes(vmo_buf.as_deref(), req_offset, req_len)
             .and_then(CallRequest::decode)
         {
             Ok(req) => req,
-            Err(err) => return RBusReply::err(req_id, err, 0),
+            Err(err) => return DispatchReply::Ready(RBusReply::err(req_id, err, 0)),
         };
-
-        let call_resp = if call_req.service == "broker" && call_req.action == "attach_net" {
-            handle_attach_net(engine, caller, &call_req, tick)
-        } else if call_req.service == "broker" && call_req.action == "attach_ui" {
-            handle_attach_ui(engine, caller, &call_req, tick)
-        } else if call_req.service == "broker" && call_req.action == "attach_audio" {
-            handle_attach_audio(engine, caller, &call_req, tick)
-        } else if call_req.service == "broker" && call_req.action == "attach_llm" {
-            handle_attach_llm(engine, caller, &call_req, tick)
-        } else if call_req.service == "broker" && call_req.action == "attach_driver_vm" {
-            handle_attach_driver_vm(engine, caller, &call_req, tick)
-        } else {
-            engine.handle_call(caller, &call_req, tick)
-        };
-
-        let audit_seq = call_resp.audit_seq;
-        let encoded = match call_resp.encode() {
-            Ok(bytes) => bytes,
-            Err(err) => return RBusReply::err(req_id, err, audit_seq),
-        };
-        match write_vmo_out(vmo_buf, out_offset, out_capacity, &encoded) {
-            Ok(written) => RBusReply::ok(req_id, written, 0, 0, audit_seq),
-            Err(err) => RBusReply::err(req_id, err, audit_seq),
-        }
-    }
-
-    fn handle_attach_net<F: BrokerFs>(
-        engine: &mut BrokerEngine<F>,
-        caller: CallerContext,
-        req: &CallRequest,
-        tick: u64,
-    ) -> CallResponse {
-        if !caller.is_admin {
-            let audit_seq =
-                engine.record_net_attach(caller, AuditOutcome::Denied, "admin_required", tick);
-            return CallResponse {
-                status: Err(RBusError::Denied),
-                new_version: None,
-                payload: Value::Map(vec![(
-                    String::from("error"),
-                    Value::Str(String::from("admin_required")),
-                )]),
-                audit_seq,
-            };
+        if let Some(buf) = vmo_buf.as_deref()
+            && let Err(err) = vmo_range(buf.len(), out_offset, out_capacity)
+        {
+            return DispatchReply::Ready(RBusReply::err(req_id, err, 0));
         }
 
-        let Some(endpoint_token) = req.arg("endpoint").and_then(Value::as_u64) else {
-            let audit_seq =
-                engine.record_net_attach(caller, AuditOutcome::Error, "missing_endpoint", tick);
-            return CallResponse {
-                status: Err(RBusError::Invalid),
-                new_version: None,
-                payload: Value::Map(vec![(
-                    String::from("error"),
-                    Value::Str(String::from("missing_endpoint")),
-                )]),
-                audit_seq,
-            };
-        };
-        let expected_pid = req.arg("pid").and_then(Value::as_u64).unwrap_or(0);
-
-        match NetSrvClient::connect(endpoint_token, expected_pid) {
-            Ok(client) => {
-                engine.attach_net(Box::new(client));
-                let audit_seq =
-                    engine.record_net_attach(caller, AuditOutcome::Allowed, "attached", tick);
-                CallResponse {
-                    status: Ok(()),
-                    new_version: None,
-                    payload: Value::Map(vec![(String::from("attached"), Value::Bool(true))]),
-                    audit_seq,
-                }
-            }
-            Err(err) => {
-                let audit_seq = engine.record_net_attach(
-                    caller,
-                    AuditOutcome::from_error(err.rbus_error),
-                    err.detail,
-                    tick,
-                );
-                CallResponse {
-                    status: Err(err.rbus_error),
-                    new_version: None,
-                    payload: Value::Map(vec![(
-                        String::from("error"),
-                        Value::Str(String::from(err.detail)),
-                    )]),
-                    audit_seq,
-                }
-            }
-        }
-    }
-
-    fn handle_attach_ui<F: BrokerFs>(
-        engine: &mut BrokerEngine<F>,
-        caller: CallerContext,
-        req: &CallRequest,
-        tick: u64,
-    ) -> CallResponse {
-        if !caller.is_admin {
-            let audit_seq =
-                engine.record_ui_attach(caller, AuditOutcome::Denied, "admin_required", tick);
-            return CallResponse {
-                status: Err(RBusError::Denied),
-                new_version: None,
-                payload: Value::Map(vec![(
-                    String::from("error"),
-                    Value::Str(String::from("admin_required")),
-                )]),
-                audit_seq,
-            };
-        }
-
-        let Some(endpoint_token) = req.arg("endpoint").and_then(Value::as_u64) else {
-            let audit_seq =
-                engine.record_ui_attach(caller, AuditOutcome::Error, "missing_endpoint", tick);
-            return CallResponse {
-                status: Err(RBusError::Invalid),
-                new_version: None,
-                payload: Value::Map(vec![(
-                    String::from("error"),
-                    Value::Str(String::from("missing_endpoint")),
-                )]),
-                audit_seq,
-            };
-        };
-        let expected_pid = req.arg("pid").and_then(Value::as_u64).unwrap_or(0);
-
-        match CompositorClient::connect(endpoint_token, expected_pid) {
-            Ok(client) => {
-                engine.attach_ui(Box::new(client));
-                let audit_seq =
-                    engine.record_ui_attach(caller, AuditOutcome::Allowed, "attached", tick);
-                CallResponse {
-                    status: Ok(()),
-                    new_version: None,
-                    payload: Value::Map(vec![(String::from("attached"), Value::Bool(true))]),
-                    audit_seq,
-                }
-            }
-            Err(err) => {
-                let audit_seq = engine.record_ui_attach(
-                    caller,
-                    AuditOutcome::from_error(err.rbus_error),
-                    err.detail,
-                    tick,
-                );
-                CallResponse {
-                    status: Err(err.rbus_error),
-                    new_version: None,
-                    payload: Value::Map(vec![(
-                        String::from("error"),
-                        Value::Str(String::from(err.detail)),
-                    )]),
-                    audit_seq,
-                }
-            }
-        }
-    }
-
-    fn handle_attach_audio<F: BrokerFs>(
-        engine: &mut BrokerEngine<F>,
-        caller: CallerContext,
-        req: &CallRequest,
-        tick: u64,
-    ) -> CallResponse {
-        if !caller.is_admin {
-            let audit_seq =
-                engine.record_audio_attach(caller, AuditOutcome::Denied, "admin_required", tick);
-            return CallResponse {
-                status: Err(RBusError::Denied),
-                new_version: None,
-                payload: Value::Map(vec![(
-                    String::from("error"),
-                    Value::Str(String::from("admin_required")),
-                )]),
-                audit_seq,
-            };
-        }
-
-        let Some(endpoint_token) = req.arg("endpoint").and_then(Value::as_u64) else {
-            let audit_seq =
-                engine.record_audio_attach(caller, AuditOutcome::Error, "missing_endpoint", tick);
-            return CallResponse {
-                status: Err(RBusError::Invalid),
-                new_version: None,
-                payload: Value::Map(vec![(
-                    String::from("error"),
-                    Value::Str(String::from("missing_endpoint")),
-                )]),
-                audit_seq,
-            };
-        };
-        let expected_pid = req.arg("pid").and_then(Value::as_u64).unwrap_or(0);
-
-        match AudioDriverClient::connect(endpoint_token, expected_pid) {
-            Ok(client) => {
-                engine.attach_audio(Box::new(client));
-                let audit_seq =
-                    engine.record_audio_attach(caller, AuditOutcome::Allowed, "attached", tick);
-                CallResponse {
-                    status: Ok(()),
-                    new_version: None,
-                    payload: Value::Map(vec![(String::from("attached"), Value::Bool(true))]),
-                    audit_seq,
-                }
-            }
-            Err(err) => {
-                let audit_seq = engine.record_audio_attach(
-                    caller,
-                    AuditOutcome::from_error(err.rbus_error),
-                    err.detail,
-                    tick,
-                );
-                CallResponse {
-                    status: Err(err.rbus_error),
-                    new_version: None,
-                    payload: Value::Map(vec![(
-                        String::from("error"),
-                        Value::Str(String::from(err.detail)),
-                    )]),
-                    audit_seq,
-                }
-            }
-        }
-    }
-
-    fn handle_attach_llm<F: BrokerFs>(
-        engine: &mut BrokerEngine<F>,
-        caller: CallerContext,
-        req: &CallRequest,
-        tick: u64,
-    ) -> CallResponse {
-        if !caller.is_admin {
-            let audit_seq =
-                engine.record_llm_attach(caller, AuditOutcome::Denied, "admin_required", tick);
-            return CallResponse {
-                status: Err(RBusError::Denied),
-                new_version: None,
-                payload: Value::Map(vec![(
-                    String::from("error"),
-                    Value::Str(String::from("admin_required")),
-                )]),
-                audit_seq,
-            };
-        }
-
-        let Some(endpoint_token) = req.arg("endpoint").and_then(Value::as_u64) else {
-            let audit_seq =
-                engine.record_llm_attach(caller, AuditOutcome::Error, "missing_endpoint", tick);
-            return CallResponse {
-                status: Err(RBusError::Invalid),
-                new_version: None,
-                payload: Value::Map(vec![(
-                    String::from("error"),
-                    Value::Str(String::from("missing_endpoint")),
-                )]),
-                audit_seq,
-            };
-        };
-        let expected_pid = req.arg("pid").and_then(Value::as_u64).unwrap_or(0);
-
-        match VsockLlmClient::connect(endpoint_token, expected_pid) {
-            Ok(client) => {
-                engine.attach_llm(Box::new(client));
-                let audit_seq =
-                    engine.record_llm_attach(caller, AuditOutcome::Allowed, "attached", tick);
-                CallResponse {
-                    status: Ok(()),
-                    new_version: None,
-                    payload: Value::Map(vec![(String::from("attached"), Value::Bool(true))]),
-                    audit_seq,
-                }
-            }
-            Err(err) => {
-                let audit_seq = engine.record_llm_attach(
-                    caller,
-                    AuditOutcome::from_error(err.rbus_error),
-                    err.detail,
-                    tick,
-                );
-                CallResponse {
-                    status: Err(err.rbus_error),
-                    new_version: None,
-                    payload: Value::Map(vec![(
-                        String::from("error"),
-                        Value::Str(String::from(err.detail)),
-                    )]),
-                    audit_seq,
-                }
-            }
-        }
-    }
-
-    fn handle_attach_driver_vm<F: BrokerFs>(
-        engine: &mut BrokerEngine<F>,
-        caller: CallerContext,
-        req: &CallRequest,
-        tick: u64,
-    ) -> CallResponse {
-        if !caller.is_admin {
-            let audit_seq = engine.record_driver_vm_attach(
+        let dispatch = if call_req.service == "broker" && call_req.action == "attach_net" {
+            CallDispatch::Immediate(handle_attach_backend(
+                engine,
                 caller,
-                AuditOutcome::Denied,
-                "admin_required",
+                &call_req,
                 tick,
-            );
-            return CallResponse {
-                status: Err(RBusError::Denied),
-                new_version: None,
-                payload: Value::Map(vec![(
-                    String::from("error"),
-                    Value::Str(String::from("admin_required")),
-                )]),
-                audit_seq,
-            };
-        }
+                |ep, pid| NetSrvClient::connect(ep, pid).map_err(|e| (e.rbus_error, e.detail)),
+                |eng, client| eng.attach_net(Box::new(client)),
+                BrokerEngine::record_net_attach,
+            ))
+        } else if call_req.service == "broker" && call_req.action == "attach_ui" {
+            CallDispatch::Immediate(handle_attach_backend(
+                engine,
+                caller,
+                &call_req,
+                tick,
+                |ep, pid| CompositorClient::connect(ep, pid).map_err(|e| (e.rbus_error, e.detail)),
+                |eng, client| eng.attach_ui(Box::new(client)),
+                BrokerEngine::record_ui_attach,
+            ))
+        } else if call_req.service == "broker" && call_req.action == "attach_audio" {
+            CallDispatch::Immediate(handle_attach_backend(
+                engine,
+                caller,
+                &call_req,
+                tick,
+                |ep, pid| AudioDriverClient::connect(ep, pid).map_err(|e| (e.rbus_error, e.detail)),
+                |eng, client| eng.attach_audio(Box::new(client)),
+                BrokerEngine::record_audio_attach,
+            ))
+        } else if call_req.service == "broker" && call_req.action == "attach_llm" {
+            CallDispatch::Immediate(handle_attach_backend(
+                engine,
+                caller,
+                &call_req,
+                tick,
+                |ep, pid| VsockLlmClient::connect(ep, pid).map_err(|e| (e.rbus_error, e.detail)),
+                |eng, client| eng.attach_llm(Box::new(client)),
+                BrokerEngine::record_llm_attach,
+            ))
+        } else if call_req.service == "broker" && call_req.action == "attach_driver_vm" {
+            CallDispatch::Immediate(handle_attach_backend(
+                engine,
+                caller,
+                &call_req,
+                tick,
+                |ep, pid| DriverVmClient::connect(ep, pid).map_err(|e| (e.rbus_error, e.detail)),
+                |eng, client| eng.attach_driver_vm(Box::new(client)),
+                BrokerEngine::record_driver_vm_attach,
+            ))
+        } else {
+            engine.handle_call_or_forward(caller, &call_req, tick, Some(target))
+        };
 
+        match dispatch {
+            CallDispatch::Immediate(call_resp) => DispatchReply::Ready(
+                encode_call_response_to_vmo(req_id, &call_resp, vmo_buf, out_offset, out_capacity),
+            ),
+            CallDispatch::Deferred {
+                forward_id,
+                correlation_id,
+            } => DispatchReply::Deferred {
+                forward_id,
+                correlation_id,
+            },
+        }
+    }
+
+    fn handle_attach_backend<F: BrokerFs, B>(
+        engine: &mut BrokerEngine<F>,
+        caller: CallerContext,
+        req: &CallRequest,
+        tick: u64,
+        connect: impl FnOnce(u64, u64) -> Result<B, (RBusError, &'static str)>,
+        attach: impl FnOnce(&mut BrokerEngine<F>, B),
+        record: impl Fn(&mut BrokerEngine<F>, CallerContext, AuditOutcome, &str, u64) -> u64,
+    ) -> CallResponse {
+        let err_resp = |status: RBusError, detail: &str, audit_seq: u64| CallResponse {
+            status: Err(status),
+            new_version: None,
+            payload: Value::Map(vec![(
+                String::from("error"),
+                Value::Str(String::from(detail)),
+            )]),
+            audit_seq,
+        };
+        if !caller.is_admin {
+            let audit_seq = record(engine, caller, AuditOutcome::Denied, "admin_required", tick);
+            return err_resp(RBusError::Denied, "admin_required", audit_seq);
+        }
         let Some(endpoint_token) = req.arg("endpoint").and_then(Value::as_u64) else {
-            let audit_seq = engine.record_driver_vm_attach(
+            let audit_seq = record(
+                engine,
                 caller,
                 AuditOutcome::Error,
                 "missing_endpoint",
                 tick,
             );
-            return CallResponse {
-                status: Err(RBusError::Invalid),
-                new_version: None,
-                payload: Value::Map(vec![(
-                    String::from("error"),
-                    Value::Str(String::from("missing_endpoint")),
-                )]),
-                audit_seq,
-            };
+            return err_resp(RBusError::Invalid, "missing_endpoint", audit_seq);
         };
         let expected_pid = req.arg("pid").and_then(Value::as_u64).unwrap_or(0);
-
-        match DriverVmClient::connect(endpoint_token, expected_pid) {
+        match connect(endpoint_token, expected_pid) {
             Ok(client) => {
-                engine.attach_driver_vm(Box::new(client));
-                let audit_seq =
-                    engine.record_driver_vm_attach(caller, AuditOutcome::Allowed, "attached", tick);
+                attach(engine, client);
+                let audit_seq = record(engine, caller, AuditOutcome::Allowed, "attached", tick);
                 CallResponse {
                     status: Ok(()),
                     new_version: None,
@@ -1012,22 +993,15 @@ mod guest {
                     audit_seq,
                 }
             }
-            Err(err) => {
-                let audit_seq = engine.record_driver_vm_attach(
+            Err((rbus_error, detail)) => {
+                let audit_seq = record(
+                    engine,
                     caller,
-                    AuditOutcome::from_error(err.rbus_error),
-                    err.detail,
+                    AuditOutcome::from_error(rbus_error),
+                    detail,
                     tick,
                 );
-                CallResponse {
-                    status: Err(err.rbus_error),
-                    new_version: None,
-                    payload: Value::Map(vec![(
-                        String::from("error"),
-                        Value::Str(String::from(err.detail)),
-                    )]),
-                    audit_seq,
-                }
+                err_resp(rbus_error, detail, audit_seq)
             }
         }
     }

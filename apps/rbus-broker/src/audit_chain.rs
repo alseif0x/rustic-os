@@ -831,6 +831,7 @@ pub fn format_chained_line(entry: &AuditEntry, prev_hash: &str, entry_hash: &str
     write_json_string(&mut out, entry.outcome.as_str());
     out.push_str(",\"detail\":");
     write_json_string(&mut out, &entry.detail);
+    append_v2_chain_fields(&mut out, entry);
     out.push_str(",\"entry_hash\":");
     write_json_string(&mut out, entry_hash);
     out.push('}');
@@ -860,8 +861,35 @@ fn format_canonical_fields(entry: &AuditEntry) -> String {
     write_json_string(&mut out, entry.outcome.as_str());
     out.push_str(",\"detail\":");
     write_json_string(&mut out, &entry.detail);
+    append_v2_chain_fields(&mut out, entry);
     out.push('}');
     out
+}
+
+fn append_v2_chain_fields(out: &mut String, entry: &AuditEntry) {
+    if entry.correlation_id != 0 {
+        let _ = write!(out, ",\"correlation_id\":{}", entry.correlation_id);
+    }
+    if let Some(origin) = entry.delegated_origin {
+        let _ = write!(
+            out,
+            ",\"delegated_origin\":{{\"boot_gen\":{},\"pid\":{}}}",
+            origin.boot_gen, origin.pid
+        );
+    }
+    if !entry.resource_class.is_empty() {
+        out.push_str(",\"resource_class\":");
+        write_json_string(out, &entry.resource_class);
+    }
+    if entry.byte_count != 0 {
+        let _ = write!(out, ",\"byte_count\":{}", entry.byte_count);
+    }
+    if entry.space_id != 0 {
+        let _ = write!(out, ",\"space_id\":{}", entry.space_id);
+    }
+    if entry.dropped_since_last != 0 {
+        let _ = write!(out, ",\"dropped_since_last\":{}", entry.dropped_since_last);
+    }
 }
 
 fn hex_lower(bytes: &[u8; 32]) -> String {
@@ -932,6 +960,19 @@ impl<'a> LineCursor<'a> {
         }
         self.pos = end;
         Ok(())
+    }
+
+    fn try_consume_lit(&mut self, lit: &str) -> bool {
+        let want = lit.as_bytes();
+        let Some(end) = self.pos.checked_add(want.len()) else {
+            return false;
+        };
+        if self.bytes.get(self.pos..end) == Some(want) {
+            self.pos = end;
+            true
+        } else {
+            false
+        }
     }
 
     fn read_u64(&mut self) -> Result<u64, &'static str> {
@@ -1045,6 +1086,41 @@ fn parse_chained_line_raw(
     let outcome = parse_outcome_str(&outcome_raw).ok_or_else(|| fail("invalid_outcome"))?;
     cur.expect_lit(",\"detail\":").map_err(fail)?;
     let detail = cur.read_json_string().map_err(fail)?;
+    let correlation_id = if cur.try_consume_lit(",\"correlation_id\":") {
+        cur.read_u64().map_err(fail)?
+    } else {
+        0
+    };
+    let delegated_origin = if cur.try_consume_lit(",\"delegated_origin\":{\"boot_gen\":") {
+        let origin_bg = cur.read_u64().map_err(fail)?;
+        cur.expect_lit(",\"pid\":").map_err(fail)?;
+        let origin_pid = cur.read_u64().map_err(fail)?;
+        cur.expect_lit("}").map_err(fail)?;
+        Some(SubjectId::new(origin_bg, origin_pid))
+    } else {
+        None
+    };
+    let resource_class = if cur.try_consume_lit(",\"resource_class\":") {
+        cur.read_json_string().map_err(fail)?
+    } else {
+        String::new()
+    };
+    let byte_count = if cur.try_consume_lit(",\"byte_count\":") {
+        cur.read_u64().map_err(fail)?
+    } else {
+        0
+    };
+    let space_id = if cur.try_consume_lit(",\"space_id\":") {
+        let raw = cur.read_u64().map_err(fail)?;
+        u32::try_from(raw).map_err(|_| fail("malformed_number"))?
+    } else {
+        0
+    };
+    let dropped_since_last = if cur.try_consume_lit(",\"dropped_since_last\":") {
+        cur.read_u64().map_err(fail)?
+    } else {
+        0
+    };
     cur.expect_lit(",\"entry_hash\":").map_err(fail)?;
     let entry_hash = cur.read_json_string().map_err(fail)?;
     cur.expect_lit("}").map_err(fail)?;
@@ -1061,6 +1137,12 @@ fn parse_chained_line_raw(
             resource,
             outcome,
             detail,
+            correlation_id,
+            delegated_origin,
+            resource_class,
+            byte_count,
+            space_id,
+            dropped_since_last,
         },
         prev_hash,
         entry_hash,
@@ -1088,4 +1170,106 @@ pub fn parse_and_verify_line(
         return Err((Some(seq), "entry_hash_mismatch"));
     }
     Ok(record)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::engine::mock_fs::MockFs;
+    use rustic_rbus::AuditMeta;
+
+    #[test]
+    fn audit_chain_verifies_mixed_v1_and_v2_lines_and_detects_v2_tampering() {
+        let mut fs = MockFs::new();
+        let mut chain = AuditChain::new();
+
+        // Record 1: legacy v1 line (all v2 fields default -> omitted from JSON and hash preimage).
+        let e1 = AuditEntry::new(
+            1,
+            10,
+            SubjectId::new(1, 5),
+            Some(GrantId(1)),
+            "vfs",
+            "read",
+            "/work/a.txt",
+            AuditOutcome::Allowed,
+            "ok",
+        );
+        chain.append_entry(&mut fs, &e1);
+        let log_v1 = core::str::from_utf8(fs.files.get(AUDIT_CHAIN_PATH).unwrap()).unwrap();
+        assert!(!log_v1.contains("correlation_id"));
+        assert!(!log_v1.contains("resource_class"));
+
+        // Record 2: full v2 line with all 6 additive observability fields populated.
+        let e2 = AuditEntry::with_meta(
+            2,
+            11,
+            SubjectId::new(1, 9),
+            Some(GrantId(2)),
+            "kv",
+            "get",
+            "service:kv",
+            AuditOutcome::Allowed,
+            "forwarded_ok",
+            AuditMeta {
+                correlation_id: 42,
+                delegated_origin: Some(SubjectId::new(1, 3)),
+                resource_class: String::from("dynamic_forward"),
+                byte_count: 512,
+                space_id: 7,
+                dropped_since_last: 2,
+            },
+        );
+        chain.append_entry(&mut fs, &e2);
+
+        // Record 3: another legacy v1 line following v2.
+        let e3 = AuditEntry::new(
+            3,
+            12,
+            SubjectId::new(1, 5),
+            None,
+            "audit",
+            "verify",
+            "audit",
+            AuditOutcome::Allowed,
+            "ok",
+        );
+        chain.append_entry(&mut fs, &e3);
+
+        // Full chain verifies cleanly, and survives reload from disk!
+        let rep = chain.verify(&mut fs);
+        assert!(rep.ok, "expected valid mixed chain: {rep:?}");
+        assert_eq!(rep.entries_checked, 3);
+        assert_eq!(rep.tip_seq, 3);
+
+        let (reloaded, resume_seq) = AuditChain::load_from_fs(&mut fs);
+        assert_eq!(resume_seq, 3);
+        assert!(reloaded.verify(&mut fs).ok);
+
+        // Tamper a v2 field (`correlation_id:42` -> `correlation_id:43`): SHA-256 MUST fail!
+        let mut tampered_fs = fs.clone();
+        let raw = tampered_fs.files.get_mut(AUDIT_CHAIN_PATH).unwrap();
+        let text = String::from_utf8(raw.clone()).unwrap();
+        let modified = text.replacen("\"correlation_id\":42", "\"correlation_id\":43", 1);
+        *raw = modified.into_bytes();
+        let bad = reloaded.verify(&mut tampered_fs);
+        assert!(!bad.ok);
+        assert_eq!(bad.tampered_seq, Some(2));
+        assert_eq!(bad.error.as_deref(), Some("entry_hash_mismatch"));
+
+        // Injecting non-canonical default v2 field (`"correlation_id":0`) MUST fail!
+        let mut non_canon_fs = fs;
+        let raw = non_canon_fs.files.get_mut(AUDIT_CHAIN_PATH).unwrap();
+        let text = String::from_utf8(raw.clone()).unwrap();
+        let injected = text.replacen(
+            "\"detail\":\"ok\",\"entry_hash\"",
+            "\"detail\":\"ok\",\"correlation_id\":0,\"entry_hash\"",
+            1,
+        );
+        *raw = injected.into_bytes();
+        let bad_canon = reloaded.verify(&mut non_canon_fs);
+        assert!(!bad_canon.ok);
+        assert_eq!(bad_canon.tampered_seq, Some(1));
+        assert_eq!(bad_canon.error.as_deref(), Some("non_canonical_line"));
+    }
 }

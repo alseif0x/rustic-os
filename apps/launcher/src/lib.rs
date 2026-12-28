@@ -9,6 +9,7 @@
 extern crate alloc;
 
 pub mod app;
+mod query;
 pub mod scene;
 
 use alloc::string::String;

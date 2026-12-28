@@ -1,0 +1,437 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Pointer motion, hover state transitions, window drag/resize, canvas selection,
+//! and cross-window file drag-and-drop for [`Desktop`].
+
+#![forbid(unsafe_code)]
+
+use alloc::format;
+use alloc::string::String;
+use alloc::vec::Vec;
+
+use crate::icons::CursorShape;
+
+use super::shell_bar::{
+    DOCK_EDGE_REVEAL_PX, dock_hover_dirty_rect, dock_nominal_top_y, has_active_fullscreen,
+    hit_dock_tile_index, is_window_maximized,
+};
+use super::shell_theme::{ShellLayoutMode, dp};
+use super::snap_tiling::{compute_edge_resize_bounds, edge_snap_at};
+use super::*;
+
+impl Desktop {
+    pub(super) fn handle_left_button_up(&mut self, outcomes: &mut Vec<DesktopOutcome>) {
+        self.pointer.left_down = false;
+        let (px, py) = (self.pointer.x, self.pointer.y);
+        if self.handle_mission_control_up(px, py, outcomes) {
+            return;
+        }
+        let preview = self.snap_preview.take();
+        let top_bar_zone = self.m92.top_snap_bar_hover.take();
+        let top_bar_was_active = self.m92.top_snap_bar_active;
+        self.m92.top_snap_bar_active = false;
+        match self.drag.take() {
+            Some(DragMode::VolumeSlider { .. }) => {}
+            Some(DragMode::Move {
+                id, origin_bounds, ..
+            }) => {
+                if let Some(ext_zone) = top_bar_zone {
+                    self.mark_full_dirty();
+                    if let Some(win) = self.windows.iter_mut().find(|w| w.id == id)
+                        && win.restore_bounds.is_none()
+                    {
+                        win.restore_bounds = Some(origin_bounds);
+                    }
+                    if let Ok(new_bounds) = self.snap_window_extended(id, ext_zone, true) {
+                        let client = WindowChrome::client_rect(new_bounds);
+                        outcomes.push(DesktopOutcome::WindowResized {
+                            id,
+                            w: new_bounds.w,
+                            h: new_bounds.h,
+                        });
+                        outcomes.push(DesktopOutcome::Action(ActionEvent {
+                            window_id: id,
+                            node_id: 0,
+                            action: String::from("resize"),
+                            arg: format!("{}x{}", client.w, client.h),
+                        }));
+                    }
+                } else if let Some(snap) = preview {
+                    self.mark_full_dirty();
+                    if let Some(win) = self.windows.iter_mut().find(|w| w.id == id)
+                        && win.restore_bounds.is_none()
+                    {
+                        win.restore_bounds = Some(origin_bounds);
+                    }
+                    if let Ok(new_bounds) = self.snap_window(id, snap) {
+                        let client = WindowChrome::client_rect(new_bounds);
+                        outcomes.push(DesktopOutcome::WindowResized {
+                            id,
+                            w: new_bounds.w,
+                            h: new_bounds.h,
+                        });
+                        outcomes.push(DesktopOutcome::Action(ActionEvent {
+                            window_id: id,
+                            node_id: 0,
+                            action: String::from("resize"),
+                            arg: format!("{}x{}", client.w, client.h),
+                        }));
+                    }
+                } else if top_bar_was_active {
+                    self.mark_full_dirty();
+                }
+            }
+            Some(DragMode::Resize { id, .. }) => {
+                if let Some(win) = self.window(id) {
+                    let client = win.client_rect();
+                    outcomes.push(DesktopOutcome::Action(ActionEvent {
+                        window_id: id,
+                        node_id: 0,
+                        action: String::from("resize"),
+                        arg: format!("{}x{}", client.w, client.h),
+                    }));
+                }
+                let partners = core::mem::take(&mut self.paired_resize_partners);
+                for pid in partners {
+                    if let Some(win) = self.window(pid) {
+                        let client = win.client_rect();
+                        outcomes.push(DesktopOutcome::Action(ActionEvent {
+                            window_id: pid,
+                            node_id: 0,
+                            action: String::from("resize"),
+                            arg: format!("{}x{}", client.w, client.h),
+                        }));
+                    }
+                }
+                self.update_hover_states(self.pointer.x, self.pointer.y);
+            }
+            Some(DragMode::FileDrop {
+                source_win,
+                path,
+                active: true,
+                ..
+            }) => {
+                self.mark_full_dirty();
+                let (px, py) = (self.pointer.x, self.pointer.y);
+                let target_id = self
+                    .windows
+                    .iter()
+                    .rev()
+                    .find(|w| {
+                        w.visible
+                            && w.workspace == self.active_workspace
+                            && w.id != source_win
+                            && w.bounds.contains_point(px, py)
+                    })
+                    .map(|w| w.id);
+                if let Some(tid) = target_id {
+                    if self.activate_window(tid).is_ok() {
+                        outcomes.push(DesktopOutcome::WindowActivated(tid));
+                    }
+                    outcomes.push(DesktopOutcome::Action(ActionEvent {
+                        window_id: tid,
+                        node_id: 0,
+                        action: String::from("drop_file"),
+                        arg: path,
+                    }));
+                }
+            }
+            _ => {
+                if preview.is_some() {
+                    self.mark_full_dirty();
+                }
+            }
+        }
+    }
+
+    pub(super) fn update_hover_states(&mut self, px: i32, py: i32) {
+        let scale = u32::from(self.scale_pct);
+
+        // 1. Intelligent Dodge bottom-edge reveal for FloatingDock.
+        if self.shell_config.layout_mode == ShellLayoutMode::FloatingDock
+            && !has_active_fullscreen(self)
+        {
+            let edge_y = self.height().saturating_sub(DOCK_EDGE_REVEAL_PX as u32) as i32;
+            let keep_y = dock_nominal_top_y(self).saturating_sub(dp(8, scale) as i32);
+            if py >= edge_y {
+                if !self.dock_edge_reveal {
+                    self.dock_edge_reveal = true;
+                    self.mark_shell_bars_dirty();
+                }
+            } else if self.dock_edge_reveal && py < keep_y {
+                self.dock_edge_reveal = false;
+                self.mark_shell_bars_dirty();
+            }
+        } else if self.dock_edge_reveal {
+            self.dock_edge_reveal = false;
+            self.mark_shell_bars_dirty();
+        }
+
+        // 2. Dock/Taskbar tile hover transition (repaints only on transition).
+        let next_dock_hover = hit_dock_tile_index(self, px, py);
+        if next_dock_hover != self.hovered_dock_idx {
+            self.hovered_dock_idx = next_dock_hover;
+            if let Some(r) = dock_hover_dirty_rect(self) {
+                self.mark_clamped_dirty(r);
+            } else {
+                let h = dp(116, u32::from(self.scale_pct)).min(self.surface.height());
+                let y = self.surface.height().saturating_sub(h) as i32;
+                self.mark_clamped_dirty(Rect::new(0, y, self.surface.width(), h));
+            }
+        }
+
+        let over_shell_bar = self
+            .top_bar_rect()
+            .is_some_and(|r| r.contains_point(px, py))
+            || self.dock_rect().is_some_and(|r| r.contains_point(px, py));
+
+        // 3. Forge Capsules hover + dynamic 8-edge/4-corner resize CursorShape.
+        let top_win = if over_shell_bar {
+            None
+        } else {
+            self.windows
+                .iter()
+                .rev()
+                .find(|w| {
+                    w.visible
+                        && w.workspace == self.active_workspace
+                        && w.bounds.contains_point(px, py)
+                })
+                .map(|w| (w.id, w.bounds, w.flags, is_window_maximized(self, w)))
+        };
+
+        let next_chrome_btn = top_win.and_then(|(wid, bounds, flags, _)| {
+            let decorated =
+                (flags & (WIN_FLAG_FRAMELESS | WIN_FLAG_FULLSCREEN | WIN_FLAG_OVERLAY)) == 0;
+            decorated
+                .then(|| {
+                    WindowChrome::v5_hit_button(
+                        bounds,
+                        px,
+                        py,
+                        self.shell_config.controls_side,
+                        scale,
+                    )
+                })
+                .flatten()
+                .map(|b| (wid, b))
+        });
+
+        if next_chrome_btn != self.hovered_chrome_btn {
+            let old = self.hovered_chrome_btn;
+            self.hovered_chrome_btn = next_chrome_btn;
+            for wid in [old.map(|(id, _)| id), next_chrome_btn.map(|(id, _)| id)]
+                .into_iter()
+                .flatten()
+            {
+                if let Some(bounds) = self.window(wid).map(|w| w.bounds) {
+                    let bar = WindowChrome::v5_title_bar_rect(bounds, scale);
+                    self.mark_clamped_dirty(bar);
+                }
+            }
+        }
+
+        let next_cursor = if next_chrome_btn.is_some() || over_shell_bar {
+            CursorShape::Arrow
+        } else if let Some((_, bounds, flags, is_max)) = top_win {
+            let decorated =
+                (flags & (WIN_FLAG_FRAMELESS | WIN_FLAG_FULLSCREEN | WIN_FLAG_OVERLAY)) == 0;
+            if decorated && !is_max {
+                WindowChrome::v5_hit_resize_edge(bounds, px, py, scale)
+                    .map_or(CursorShape::Arrow, ResizeEdge::cursor_shape)
+            } else {
+                CursorShape::Arrow
+            }
+        } else {
+            CursorShape::Arrow
+        };
+        self.set_cursor_shape(next_cursor);
+    }
+
+    pub(super) fn update_pointer_pos(
+        &mut self,
+        px: i32,
+        py: i32,
+        outcomes: &mut Vec<DesktopOutcome>,
+    ) {
+        let moved = !self.pointer.visible || self.pointer.x != px || self.pointer.y != py;
+        self.pointer.x = px;
+        self.pointer.y = py;
+        self.pointer.visible = true;
+        if moved {
+            self.cursor_only_dirty = true;
+        }
+        if let Some(menu) = self.context_menu {
+            self.mark_clamped_dirty(menu.rect);
+        }
+        if let Some(popup_rect) = self.active_tray_popup_rect() {
+            self.mark_clamped_dirty(popup_rect);
+        }
+        if self.a11y.magnifier_pct > 100 {
+            self.mark_magnifier_dirty();
+        }
+        if self.handle_m92_pointer_move(px, py) {
+            return;
+        }
+
+        match self.drag.clone() {
+            Some(DragMode::VolumeSlider { is_drawer }) => {
+                let slider = if is_drawer {
+                    self.quick_drawer_item_rect("vol_slider")
+                } else {
+                    self.control_center_item_rect("vol_slider")
+                };
+                if let Some(sr) = slider {
+                    self.apply_volume_slider_x(sr, px, outcomes);
+                }
+            }
+            Some(DragMode::Move {
+                id,
+                off_x,
+                off_y,
+                origin_bounds,
+                start_px,
+                start_py,
+                started_maximized,
+            }) => {
+                if started_maximized {
+                    if py.saturating_sub(start_py) <= 12 {
+                        return;
+                    }
+                    let scale = u32::from(self.scale_pct);
+                    let work = self.work_area();
+                    let saved = self
+                        .windows
+                        .iter_mut()
+                        .find(|w| w.id == id)
+                        .and_then(|w| w.restore_bounds.take())
+                        .unwrap_or_else(|| {
+                            Rect::new(
+                                work.x + 60,
+                                work.y + 40,
+                                ((work.w * 2) / 3).max(MIN_WINDOW_WIDTH),
+                                ((work.h * 2) / 3).max(MIN_WINDOW_HEIGHT),
+                            )
+                        });
+                    let rel_x =
+                        (start_px - origin_bounds.x).clamp(0, origin_bounds.w as i32) as i64;
+                    let new_off_x = ((rel_x * saved.w as i64) / origin_bounds.w.max(1) as i64)
+                        .clamp(12, saved.w.saturating_sub(12).max(12) as i64)
+                        as i32;
+                    let title_h = dp(WindowChrome::V5_TITLE_BAR_HEIGHT, scale) as i32;
+                    let new_off_y = (start_py - origin_bounds.y).clamp(4, (title_h - 4).max(4));
+                    let max_x = self.width().saturating_sub(saved.w) as i32;
+                    let max_y = work.bottom().saturating_sub(40).max(work.y);
+                    let new_x = px.saturating_sub(new_off_x).clamp(0, max_x.max(0));
+                    let new_y = py.saturating_sub(new_off_y).clamp(work.y, max_y);
+                    let restored = Rect::new(new_x, new_y, saved.w, saved.h);
+                    if let Ok(actual) = self.resize_window_bounds(id, restored) {
+                        self.drag = Some(DragMode::Move {
+                            id,
+                            off_x: new_off_x,
+                            off_y: new_off_y,
+                            origin_bounds: actual,
+                            start_px,
+                            start_py,
+                            started_maximized: false,
+                        });
+                        self.mark_full_dirty();
+                        outcomes.push(DesktopOutcome::WindowResized {
+                            id,
+                            w: actual.w,
+                            h: actual.h,
+                        });
+                        outcomes.push(DesktopOutcome::WindowMoved {
+                            id,
+                            x: actual.x,
+                            y: actual.y,
+                        });
+                    }
+                    return;
+                }
+                let target_x = px.saturating_sub(off_x);
+                let target_y = py.saturating_sub(off_y);
+                if self.move_window(id, target_x, target_y).is_ok()
+                    && let Some(win) = self.window(id)
+                {
+                    outcomes.push(DesktopOutcome::WindowMoved {
+                        id,
+                        x: win.bounds.x,
+                        y: win.bounds.y,
+                    });
+                }
+                self.update_top_snap_bar_drag(px, py);
+                let next_preview = edge_snap_at(px, py, self.work_area());
+                if next_preview != self.snap_preview {
+                    self.snap_preview = next_preview;
+                    self.mark_full_dirty();
+                }
+            }
+            Some(DragMode::Resize {
+                id,
+                edge,
+                start_px,
+                start_py,
+                start_bounds,
+            }) => {
+                let Some(old_bounds) = self.window(id).map(|w| w.bounds) else {
+                    return;
+                };
+                let dx = px.saturating_sub(start_px);
+                let dy = py.saturating_sub(start_py);
+                let work = self.work_area();
+                let new_bounds =
+                    compute_edge_resize_bounds(start_bounds, edge, dx, dy, self.width(), work);
+                self.apply_paired_edge_resize(id, edge, old_bounds, new_bounds, outcomes);
+            }
+            Some(DragMode::CanvasSelect {
+                id,
+                node_id,
+                last_cx,
+                last_cy,
+            }) => {
+                let scale = u32::from(self.scale_pct);
+                if let Some(win) = self.window(id) {
+                    let client = chrome::v5_client_rect(win.bounds, win.flags, scale);
+                    let cx = px.saturating_sub(client.x).clamp(0, client.w as i32);
+                    let cy = py.saturating_sub(client.y).clamp(0, client.h as i32);
+                    if (cx - last_cx).abs() >= 4 || (cy - last_cy).abs() >= 6 {
+                        self.drag = Some(DragMode::CanvasSelect {
+                            id,
+                            node_id,
+                            last_cx: cx,
+                            last_cy: cy,
+                        });
+                        outcomes.push(DesktopOutcome::Action(ActionEvent {
+                            window_id: id,
+                            node_id,
+                            action: String::from("drag"),
+                            arg: format!("{cx},{cy}"),
+                        }));
+                    }
+                }
+            }
+            Some(DragMode::FileDrop {
+                source_win,
+                path,
+                start_px,
+                start_py,
+                active,
+            }) => {
+                let now_active = active || (px - start_px).abs() >= 8 || (py - start_py).abs() >= 8;
+                if now_active {
+                    self.drag = Some(DragMode::FileDrop {
+                        source_win,
+                        path,
+                        start_px,
+                        start_py,
+                        active: true,
+                    });
+                    self.mark_full_dirty();
+                }
+            }
+            None => {
+                self.update_hover_states(px, py);
+            }
+        }
+    }
+}
