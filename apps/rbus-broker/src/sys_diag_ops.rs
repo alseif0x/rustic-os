@@ -176,7 +176,8 @@ pub(crate) fn register_sys_diag_actions(actions: &mut Vec<ActionDesc>) {
 }
 
 impl<F: BrokerFs> BrokerEngine<F> {
-    pub(crate) fn exec_sys_hw_info(&self) -> Result<ExecSuccess, ExecFailure> {
+    pub(crate) fn exec_sys_hw_info(&mut self) -> Result<ExecSuccess, ExecFailure> {
+        let [edition_profile, edition_ai_local] = self.edition_summary_fields();
         let payload = Value::Map(vec![
             (
                 String::from("hw_summary"),
@@ -194,6 +195,8 @@ impl<F: BrokerFs> BrokerEngine<F> {
                 String::from("install_message"),
                 Value::Str(self.sys.install_message.clone()),
             ),
+            edition_profile,
+            edition_ai_local,
         ]);
         Ok((None, payload, String::from("service:sys")))
     }

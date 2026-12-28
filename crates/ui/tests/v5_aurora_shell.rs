@@ -162,7 +162,13 @@ fn floating_dock_intelligent_dodge_edge_reveal_and_full_taskbar_switch() {
     let sysmon_tile = desktop
         .taskbar_pill_rect(w_sysmon)
         .expect("unpinned sysmon tile");
-    assert!(sysmon_tile.x > desktop.dock_launcher_rect(7).unwrap().right());
+    assert!(
+        sysmon_tile.x
+            > desktop
+                .dock_launcher_rect(DOCK_PINNED_APPS.len() - 1)
+                .unwrap()
+                .right()
+    );
 
     // Hovering a dock tile tracks hovered_dock_index and renders frosted tooltip cleanly.
     let term_tile = desktop.dock_launcher_rect(0).expect("terminal tile");

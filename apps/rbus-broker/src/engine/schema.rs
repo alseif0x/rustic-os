@@ -348,6 +348,12 @@ pub fn default_schema_registry() -> SchemaRegistry {
                     false,
                     "Trusted Ed25519 public key file (defaults to /etc/pkg/trusted.pub)",
                 ),
+                param(
+                    "allow_ai",
+                    ParamType::Bool,
+                    false,
+                    "Explicit admin opt-in to install AI components on Clean Edition profiles (default false)",
+                ),
             ],
         },
         ActionDesc {
@@ -1336,6 +1342,7 @@ pub fn default_schema_registry() -> SchemaRegistry {
     register_pty_schema(&mut registry);
     register_js_schema(&mut registry);
     register_mission_schema(&mut registry);
+    #[cfg(feature = "ai-local")]
     registry.register(super::local_ai_ops::ai_service_desc());
     registry.register(super::ssh_ops::ssh_service_desc());
     crate::agent_schema::register_agent_schema(&mut registry);

@@ -2,9 +2,11 @@
 //! Opaque trusted executable catalog. Manifests request features, never mint authority.
 use super::super::{application, manager::Manager};
 use crate::arch::memory::Memory;
+#[cfg(feature = "mcp-adapter")]
+use rustic_abi::runtime::MCP_ADAPTER;
 use rustic_abi::runtime::{
-    AHCI_DRV, COMPOSITOR, DRIVER_VM_SRV, E1000E_DRV, Error, HDA_DRV, I2C_HID_DRV, MCP_ADAPTER,
-    NET_SRV, NVME_DRV, PS2_DRV, RAMDISK_DRV, RBUS_BROKER, RTL8169_DRV, SHELL, SUPERVISOR, VFS_SRV,
+    AHCI_DRV, COMPOSITOR, DRIVER_VM_SRV, E1000E_DRV, Error, HDA_DRV, I2C_HID_DRV, NET_SRV,
+    NVME_DRV, PS2_DRV, RAMDISK_DRV, RBUS_BROKER, RTL8169_DRV, SHELL, SUPERVISOR, VFS_SRV,
     VIRTIO_BLK_DRV, VIRTIO_GPU_DRV, VIRTIO_INPUT_DRV, VIRTIO_NET_DRV, VIRTIO_RNG_DRV,
     VIRTIO_SND_DRV, VIRTIO_VSOCK_DRV, XHCI_DRV,
 };
@@ -57,6 +59,7 @@ pub(in super::super) fn launch(
             "rbus-broker.elf",
             image!("rbus-broker", ".elf"),
         ),
+        #[cfg(feature = "mcp-adapter")]
         MCP_ADAPTER => (
             image!("mcp-adapter", ".manifest"),
             "mcp-adapter.elf",
@@ -150,9 +153,11 @@ pub(in super::super) fn launch(
         _ => return Err(Error::Invalid),
     };
     let available = match program {
-        VFS_SRV | RBUS_BROKER | MCP_ADAPTER | NET_SRV => {
+        VFS_SRV | RBUS_BROKER | NET_SRV => {
             rustic_abi::application::IPC | rustic_abi::application::DIAGNOSTIC
         }
+        #[cfg(feature = "mcp-adapter")]
+        MCP_ADAPTER => rustic_abi::application::IPC | rustic_abi::application::DIAGNOSTIC,
         RAMDISK_DRV => {
             rustic_abi::application::IPC
                 | rustic_abi::application::DIAGNOSTIC

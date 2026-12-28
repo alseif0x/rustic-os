@@ -5,7 +5,9 @@
 
 mod android_app_domain;
 mod app_domain;
+#[cfg(feature = "assistant")]
 mod assistant_launch;
+#[cfg(feature = "assistant")]
 mod assistant_policy;
 mod child_binding;
 mod desktop;

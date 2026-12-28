@@ -19,6 +19,7 @@ pub(super) use super::driver_probe::{
     start_gpu_driver, start_input_drivers, start_usb_storage_driver, teardown_gpu_probe,
     teardown_input_probe,
 };
+#[cfg(feature = "mcp-adapter")]
 use super::launchers::bind_app_firewall_role;
 use super::*;
 
@@ -233,107 +234,116 @@ pub(super) fn start_rbus_broker(me: u64, vfs: &mut VfsStack) -> Option<RBusStack
 }
 
 pub(super) fn start_mcp_stack(me: u64, rbus: &mut RBusStack) -> Option<McpStack> {
-    let vsock_pid =
-        runtime::control([abi::SPAWN, abi::VIRTIO_VSOCK_DRV, 0, 0, 0, 0, 0, 0]).ok()?[0];
-    let Ok(vsock_pair) = runtime::control([abi::CONNECT, me, vsock_pid, 0, 0, 0, 0, 0]) else {
-        kill_and_reap(vsock_pid);
-        return None;
-    };
-    let (sup_vsock_ep, vsock_ep) = (vsock_pair[0], vsock_pair[1]);
-
-    // Start `virtio-vsock-drv` with `client_pid = 0` so supervisor can probe `OP_INFO`
-    // and then move the sole private endpoint exclusively to `mcp-adapter`.
-    if runtime::control([abi::START, vsock_pid, vsock_ep, 0, 0, 0, 0, 0]).is_err() {
-        let _ = Endpoint::from_bootstrap(sup_vsock_ep).close();
-        kill_and_reap(vsock_pid);
-        return None;
+    #[cfg(not(feature = "mcp-adapter"))]
+    {
+        let _ = (me, rbus);
+        None
     }
+    #[cfg(feature = "mcp-adapter")]
+    {
+        let vsock_pid =
+            runtime::control([abi::SPAWN, abi::VIRTIO_VSOCK_DRV, 0, 0, 0, 0, 0, 0]).ok()?[0];
+        let Ok(vsock_pair) = runtime::control([abi::CONNECT, me, vsock_pid, 0, 0, 0, 0, 0]) else {
+            kill_and_reap(vsock_pid);
+            return None;
+        };
+        let (sup_vsock_ep, vsock_ep) = (vsock_pair[0], vsock_pair[1]);
 
-    let probe_ep = Endpoint::from_bootstrap(sup_vsock_ep);
-    if !probe_driver_info(&probe_ep, vsock_pid) {
-        let _ = probe_ep.close();
-        reap_with_grace(vsock_pid, SHUTDOWN_GRACE_TICKS);
-        return None;
-    }
+        // Start `virtio-vsock-drv` with `client_pid = 0` so supervisor can probe `OP_INFO`
+        // and then move the sole private endpoint exclusively to `mcp-adapter`.
+        if runtime::control([abi::START, vsock_pid, vsock_ep, 0, 0, 0, 0, 0]).is_err() {
+            let _ = Endpoint::from_bootstrap(sup_vsock_ep).close();
+            kill_and_reap(vsock_pid);
+            return None;
+        }
 
-    let Ok(mcp_spawned) = runtime::control([abi::SPAWN, abi::MCP_ADAPTER, 0, 0, 0, 0, 0, 0]) else {
-        send_driver_exit(&probe_ep, VSOCK_OP_EXIT);
-        let _ = probe_ep.close();
-        reap_with_grace(vsock_pid, SHUTDOWN_GRACE_TICKS);
-        return None;
-    };
-    let mcp_pid = mcp_spawned[0];
+        let probe_ep = Endpoint::from_bootstrap(sup_vsock_ep);
+        if !probe_driver_info(&probe_ep, vsock_pid) {
+            let _ = probe_ep.close();
+            reap_with_grace(vsock_pid, SHUTDOWN_GRACE_TICKS);
+            return None;
+        }
 
-    // Move the private `virtio-vsock-drv` endpoint exclusively to `mcp-adapter` without
-    // `ipc::TRANSFER` right; supervisor no longer owns `sup_vsock_ep` after transfer succeeds.
-    let Ok(moved) = runtime::control([
-        abi::MOVE_ENDPOINT,
-        me,
-        sup_vsock_ep,
-        mcp_pid,
-        u64::from(ipc::READ | ipc::WRITE),
-        0,
-        0,
-        0,
-    ]) else {
-        send_driver_exit(&probe_ep, VSOCK_OP_EXIT);
-        let _ = probe_ep.close();
-        kill_and_reap(mcp_pid);
-        reap_with_grace(vsock_pid, SHUTDOWN_GRACE_TICKS);
-        return None;
-    };
-    let mcp_vsock_ep = moved[0];
+        let Ok(mcp_spawned) = runtime::control([abi::SPAWN, abi::MCP_ADAPTER, 0, 0, 0, 0, 0, 0])
+        else {
+            send_driver_exit(&probe_ep, VSOCK_OP_EXIT);
+            let _ = probe_ep.close();
+            reap_with_grace(vsock_pid, SHUTDOWN_GRACE_TICKS);
+            return None;
+        };
+        let mcp_pid = mcp_spawned[0];
 
-    let Ok(rbus_pair) = runtime::control([abi::CONNECT, rbus.rbus_pid, mcp_pid, 0, 0, 0, 0, 0])
-    else {
-        kill_and_reap(mcp_pid);
-        reap_with_grace(vsock_pid, SHUTDOWN_GRACE_TICKS);
-        return None;
-    };
-    let (rbus_mcp_ep, mcp_rbus_ep) = (rbus_pair[0], rbus_pair[1]);
+        // Move the private `virtio-vsock-drv` endpoint exclusively to `mcp-adapter` without
+        // `ipc::TRANSFER` right; supervisor no longer owns `sup_vsock_ep` after transfer succeeds.
+        let Ok(moved) = runtime::control([
+            abi::MOVE_ENDPOINT,
+            me,
+            sup_vsock_ep,
+            mcp_pid,
+            u64::from(ipc::READ | ipc::WRITE),
+            0,
+            0,
+            0,
+        ]) else {
+            send_driver_exit(&probe_ep, VSOCK_OP_EXIT);
+            let _ = probe_ep.close();
+            kill_and_reap(mcp_pid);
+            reap_with_grace(vsock_pid, SHUTDOWN_GRACE_TICKS);
+            return None;
+        };
+        let mcp_vsock_ep = moved[0];
 
-    // Strictly unprivileged registration (`is_admin = false`): `mcp-adapter` gets zero
-    // ambient authority and must hold explicit `ADR-0002` grants issued by the human shell.
-    if rbus
-        .client
-        .register_client(rbus_mcp_ep, mcp_pid, false)
+        let Ok(rbus_pair) = runtime::control([abi::CONNECT, rbus.rbus_pid, mcp_pid, 0, 0, 0, 0, 0])
+        else {
+            kill_and_reap(mcp_pid);
+            reap_with_grace(vsock_pid, SHUTDOWN_GRACE_TICKS);
+            return None;
+        };
+        let (rbus_mcp_ep, mcp_rbus_ep) = (rbus_pair[0], rbus_pair[1]);
+
+        // Strictly unprivileged registration (`is_admin = false`): `mcp-adapter` gets zero
+        // ambient authority and must hold explicit `ADR-0002` grants issued by the human shell.
+        if rbus
+            .client
+            .register_client(rbus_mcp_ep, mcp_pid, false)
+            .is_err()
+        {
+            let _ = runtime::control([
+                abi::CLOSE_ENDPOINT,
+                rbus.rbus_pid,
+                rbus_mcp_ep,
+                0,
+                0,
+                0,
+                0,
+                0,
+            ]);
+            kill_and_reap(mcp_pid);
+            reap_with_grace(vsock_pid, SHUTDOWN_GRACE_TICKS);
+            return None;
+        }
+
+        if runtime::control([
+            abi::START,
+            mcp_pid,
+            mcp_vsock_ep,
+            vsock_pid,
+            mcp_rbus_ep,
+            0,
+            0,
+            0,
+        ])
         .is_err()
-    {
-        let _ = runtime::control([
-            abi::CLOSE_ENDPOINT,
-            rbus.rbus_pid,
-            rbus_mcp_ep,
-            0,
-            0,
-            0,
-            0,
-            0,
-        ]);
-        kill_and_reap(mcp_pid);
-        reap_with_grace(vsock_pid, SHUTDOWN_GRACE_TICKS);
-        return None;
+        {
+            kill_and_reap(mcp_pid);
+            reap_with_grace(vsock_pid, SHUTDOWN_GRACE_TICKS);
+            return None;
+        }
+
+        bind_app_firewall_role(rbus, mcp_pid, "mcp");
+
+        Some(McpStack { vsock_pid, mcp_pid })
     }
-
-    if runtime::control([
-        abi::START,
-        mcp_pid,
-        mcp_vsock_ep,
-        vsock_pid,
-        mcp_rbus_ep,
-        0,
-        0,
-        0,
-    ])
-    .is_err()
-    {
-        kill_and_reap(mcp_pid);
-        reap_with_grace(vsock_pid, SHUTDOWN_GRACE_TICKS);
-        return None;
-    }
-
-    bind_app_firewall_role(rbus, mcp_pid, "mcp");
-
-    Some(McpStack { vsock_pid, mcp_pid })
 }
 
 pub(super) fn start_net_stack(

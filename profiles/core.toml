@@ -1,0 +1,84 @@
+# SPDX-License-Identifier: Apache-2.0
+# RusticOS Core — 0% AI minimal deterministic base profile (M113 / #317).
+
+[metadata]
+schema = 1
+format = "rustic-image-profile-v1"
+id = "core"
+name = "RusticOS Core"
+description = "Minimal 0% AI deterministic microkernel + shell + storage/network/input services with zero GUI, inference, MCP, or assistant components."
+arch = "x86_64"
+base_mode = "shell"
+license_allowlist = [
+    "Apache-2.0",
+    "MIT",
+    "MIT OR Apache-2.0",
+    "Apache-2.0 OR MIT",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Zlib",
+    "Unicode-3.0",
+]
+
+[features]
+ui = false
+ai_local = false
+llm_bridge = false
+mcp = false
+assistant = false
+guest_agent = false
+dev_tools = false
+
+[policy]
+allow_ai_reinstall_on_upgrade = false
+require_offline_capable = true
+allow_telemetry = false
+
+[components]
+native_apps = [
+    "sdk-probe",
+    "supervisor",
+    "shell",
+    "virtio-blk-drv",
+    "virtio-vsock-drv",
+    "virtio-rng-drv",
+    "virtio-net-drv",
+    "vfs-srv",
+    "rbus-broker",
+    "net-srv",
+    "nvme-drv",
+    "virtio-input-drv",
+    "ahci-drv",
+    "e1000e-drv",
+    "xhci-drv",
+    "rtl8169-drv",
+    "ramdisk-drv",
+    "ps2-drv",
+    "i2c-hid-drv",
+    "driver-vm-srv",
+]
+standalone_apps = [
+    "disk-probe",
+    "edit",
+    "installer",
+    "sshd",
+]
+
+[prohibitions]
+forbidden_crates = [
+    "rustic-ai-local",
+]
+forbidden_binaries = [
+    "mcp-adapter.elf",
+    "assistant.elf",
+    "guest-agent.elf",
+]
+forbidden_services = [
+    "ai",
+    "llm",
+]
+
+[hardware]
+min_ram_mib = 256
+firmware = "uefi-x86_64"

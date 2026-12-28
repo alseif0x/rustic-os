@@ -362,9 +362,14 @@ fn quick_access_drawer_animation_reduced_motion_tabs_dnd_and_mini_perf_hud() {
     let appr_r = desktop.quick_drawer_item_rect("approvals").unwrap();
     let guard_out = click_center(&mut desktop, appr_r);
     assert!(guard_out.contains(&DesktopOutcome::LaunchRequested(String::from("guard"))));
-    let cop_r = desktop.quick_drawer_item_rect("copilot").unwrap();
-    let ai_out = click_center(&mut desktop, cop_r);
-    assert!(ai_out.contains(&DesktopOutcome::LaunchRequested(String::from("ai"))));
+    #[cfg(feature = "ai-ui")]
+    {
+        let cop_r = desktop.quick_drawer_item_rect("copilot").unwrap();
+        let ai_out = click_center(&mut desktop, cop_r);
+        assert!(ai_out.contains(&DesktopOutcome::LaunchRequested(String::from("ai"))));
+    }
+    #[cfg(not(feature = "ai-ui"))]
+    assert_eq!(desktop.quick_drawer_item_rect("copilot"), None);
 
     // Tab 3 (Focus): DND suppresses floating toasts while recording to inbox.
     let focus_tab = desktop

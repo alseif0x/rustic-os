@@ -11,6 +11,7 @@ import tempfile
 
 import application
 import environment
+import image_profiles
 from .scenarios import MODES
 
 ROOT = environment.ROOT
@@ -34,15 +35,22 @@ def memory_supported(mode, memory):
     )
 
 
-def source_id(*, memory=DEFAULT_MEMORY_MIB):
+def source_id(*, memory=DEFAULT_MEMORY_MIB, profile=None):
     digest = hashlib.sha256()
     digest.update(f"memory-mib={memory}\0".encode())
+    profile_obj = None
+    if profile is not None:
+        profile_obj = image_profiles.load_profile(profile, root=ROOT)
+        recipe_hash = image_profiles.profile_recipe_sha256(profile_obj)
+        digest.update(f"profile={profile_obj.id}\0recipe={recipe_hash}\0".encode())
     paths = sorted((ROOT / "kernel").rglob("*.rs"))
     paths += sorted((ROOT / "kernel").rglob("*.S"))
     paths += sorted((ROOT / "crates").rglob("*.rs"))
     paths += sorted((ROOT / "crates").rglob("Cargo.toml"))
     paths += sorted(path for path in (ROOT / "apps").rglob("*") if path.is_file())
     paths += [ROOT / "tools/application.py"]
+    if profile_obj is not None:
+        paths += [ROOT / "tools/image_profiles.py"]
     paths += [
         ROOT / name
         for name in (
@@ -61,41 +69,168 @@ def source_id(*, memory=DEFAULT_MEMORY_MIB):
     return digest.hexdigest()[:16]
 
 
-def build(mode, memory=DEFAULT_MEMORY_MIB):
+def _prepare_kernel_embed_dir(profile_obj, native_dir, staging_dir):
+    """Prepare a temporary RUSTIC_APPLICATION_DIRECTORY with 0-byte disabled slots
+    ONLY for non-forbidden kernel catalog entries omitted by a headless/minimal profile.
+    Forbidden binaries (e.g. `mcp-adapter.elf`) are NEVER stubbed so compilation fails closed.
+    """
+    staging = Path(staging_dir)
+    for entry in native_dir.iterdir():
+        if entry.is_file():
+            shutil.copyfile(entry, staging / entry.name)
+    included = set(profile_obj.native_apps)
+    forbidden = set(profile_obj.forbidden_binaries)
+    disabled_slots = []
+    for app_name, manifest_name in application.NATIVE_APPS:
+        if app_name in included:
+            continue
+        elf_name = f"{app_name}.elf"
+        if elf_name in forbidden:
+            continue
+        (staging / elf_name).write_bytes(b"")
+        (staging / manifest_name).write_bytes(b"")
+        disabled_slots.append(app_name)
+    return disabled_slots
+
+
+def build(mode, memory=DEFAULT_MEMORY_MIB, profile=None):
     if mode not in IMAGE_MODES:
         raise ValueError("unsupported fixture")
     if not memory_supported(mode, memory):
         raise ValueError(
             f"{mode} does not accept the {memory} MiB profile"
         )
+    profile_obj = image_profiles.load_profile(profile, root=ROOT) if profile is not None else None
     environment.verify()
     environment.fetch_bootloader()
-    build_id = source_id(memory=memory)
+    build_id = source_id(memory=memory, profile=profile_obj)
     env = os.environ.copy()
     env["RUSTIC_BUILD_ID"] = build_id
-    env["RUSTIC_APPLICATION_DIRECTORY"] = str(application.build(ROOT, env))
-    subprocess.run(
-        [
-            "cargo",
-            "build",
-            "-p",
-            "rustic-kernel",
-            "--bin",
-            "rustic-os",
-            "--features",
-            "boot-image",
-            "--target",
-            "x86_64-unknown-none",
-            "--release",
-            "--locked",
-        ],
-        cwd=ROOT,
-        env=env,
-        check=True,
+    native_dir = Path(application.build(ROOT, env, profile=profile_obj))
+
+    if profile_obj is None:
+        env["RUSTIC_APPLICATION_DIRECTORY"] = str(native_dir)
+        subprocess.run(
+            [
+                "cargo",
+                "build",
+                "-p",
+                "rustic-kernel",
+                "--bin",
+                "rustic-os",
+                "--features",
+                "boot-image",
+                "--target",
+                "x86_64-unknown-none",
+                "--release",
+                "--locked",
+            ],
+            cwd=ROOT,
+            env=env,
+            check=True,
+        )
+        kernel = ROOT / "target/x86_64-unknown-none/release/rustic-os"
+        provenance = {
+            "source_commit": subprocess.check_output(
+                ["git", "rev-parse", "HEAD"], cwd=ROOT, text=True
+            ).strip(),
+            "source_status": subprocess.check_output(
+                ["git", "status", "--porcelain"], cwd=ROOT, text=True
+            ),
+            "application_elf_sha256": environment.digest(native_dir / "sdk-probe.elf"),
+            "application_manifest_sha256": environment.digest(native_dir / "app.manifest"),
+            "native_applications": {
+                name: {
+                    suffix: environment.digest(native_dir / (name + suffix))
+                    for suffix in (".elf", ".manifest")
+                }
+                for name in (
+                    "supervisor",
+                    "shell",
+                    "virtio-blk-drv",
+                    "virtio-vsock-drv",
+                    "virtio-rng-drv",
+                    "virtio-net-drv",
+                    "vfs-srv",
+                    "rbus-broker",
+                    "mcp-adapter",
+                    "net-srv",
+                    "nvme-drv",
+                    "compositor",
+                    "virtio-input-drv",
+                    "ps2-drv",
+                    "ahci-drv",
+                    "e1000e-drv",
+                    "xhci-drv",
+                    "virtio-gpu-drv",
+                )
+            },
+            "rustc": subprocess.check_output(["rustc", "--version", "--verbose"], text=True),
+            "memory_mib": memory,
+        }
+        return package(kernel, mode, build_id, provenance)
+
+    no_default, kernel_features = image_profiles.cargo_build_args_for(profile_obj, "rustic-kernel")
+    kernel_feature_flags = image_profiles.cargo_feature_cli_flags(no_default, kernel_features)
+    included_native = set(profile_obj.native_apps)
+    forbidden_bins = set(profile_obj.forbidden_binaries)
+    needs_disabled_slots = any(
+        app_name not in included_native and f"{app_name}.elf" not in forbidden_bins
+        for app_name, _ in application.NATIVE_APPS
     )
+    disabled_slots = []
+    if needs_disabled_slots:
+        with tempfile.TemporaryDirectory(prefix=f"rustic-kembed-{profile_obj.id}-") as tmp_dir:
+            disabled_slots = _prepare_kernel_embed_dir(profile_obj, native_dir, tmp_dir)
+            env["RUSTIC_APPLICATION_DIRECTORY"] = str(tmp_dir)
+            subprocess.run(
+                [
+                    "cargo",
+                    "build",
+                    "-p",
+                    "rustic-kernel",
+                    "--bin",
+                    "rustic-os",
+                    *kernel_feature_flags,
+                    "--target",
+                    "x86_64-unknown-none",
+                    "--release",
+                    "--locked",
+                ],
+                cwd=ROOT,
+                env=env,
+                check=True,
+            )
+    else:
+        env["RUSTIC_APPLICATION_DIRECTORY"] = str(native_dir)
+        subprocess.run(
+            [
+                "cargo",
+                "build",
+                "-p",
+                "rustic-kernel",
+                "--bin",
+                "rustic-os",
+                *kernel_feature_flags,
+                "--target",
+                "x86_64-unknown-none",
+                "--release",
+                "--locked",
+            ],
+            cwd=ROOT,
+            env=env,
+            check=True,
+        )
+
     kernel = ROOT / "target/x86_64-unknown-none/release/rustic-os"
-    native_dir = Path(env["RUSTIC_APPLICATION_DIRECTORY"])
+    absence_report = image_profiles.verify_kernel_and_native_absence(
+        profile_obj, native_dir=native_dir, kernel_elf=kernel, strict=True
+    )
+    native_manifest_map = dict(application.NATIVE_APPS)
     provenance = {
+        "profile": profile_obj.id,
+        "profile_recipe_sha256": image_profiles.profile_recipe_sha256(profile_obj),
+        "ai_absence_verified": absence_report["verified"],
         "source_commit": subprocess.check_output(
             ["git", "rev-parse", "HEAD"], cwd=ROOT, text=True
         ).strip(),
@@ -106,49 +241,39 @@ def build(mode, memory=DEFAULT_MEMORY_MIB):
         "application_manifest_sha256": environment.digest(native_dir / "app.manifest"),
         "native_applications": {
             name: {
-                suffix: environment.digest(native_dir / (name + suffix))
-                for suffix in (".elf", ".manifest")
+                ".elf": environment.digest(native_dir / f"{name}.elf"),
+                ".manifest": environment.digest(native_dir / native_manifest_map[name]),
             }
-            for name in (
-                "supervisor",
-                "shell",
-                "virtio-blk-drv",
-                "virtio-vsock-drv",
-                "virtio-rng-drv",
-                "virtio-net-drv",
-                "vfs-srv",
-                "rbus-broker",
-                "mcp-adapter",
-                "net-srv",
-                "nvme-drv",
-                "compositor",
-                "virtio-input-drv",
-                "ps2-drv",
-                "ahci-drv",
-                "e1000e-drv",
-                "xhci-drv",
-                "virtio-gpu-drv",
-            )
+            for name in profile_obj.native_apps
+            if name != "sdk-probe"
         },
+        **({"disabled_catalog_slots": disabled_slots} if disabled_slots else {}),
         "rustc": subprocess.check_output(["rustc", "--version", "--verbose"], text=True),
         "memory_mib": memory,
     }
-    return package(kernel, mode, build_id, provenance)
+    return package(kernel, mode, build_id, provenance, profile=profile_obj)
 
 
-def image_directory(mode, memory=DEFAULT_MEMORY_MIB):
+def image_directory(mode, memory=DEFAULT_MEMORY_MIB, profile=None):
     """One directory per fixture and RAM profile: a non-reference profile never
     overwrites the reference `artifacts/boot/<mode>/` image and metadata."""
     name = mode if memory == DEFAULT_MEMORY_MIB else f"{mode}-{memory}"
-    return OUTPUT / name
+    if profile is None:
+        return OUTPUT / name
+    profile_id = (
+        profile.id
+        if isinstance(profile, image_profiles.ImageProfile)
+        else image_profiles.load_profile(profile, root=ROOT).id
+    )
+    return OUTPUT / "profiles" / profile_id / name
 
 
-def package(kernel, mode, build_id, provenance):
+def package(kernel, mode, build_id, provenance, profile=None):
     """Package a prebuilt ELF using trusted reference files, without compiling."""
     if mode not in IMAGE_MODES:
         raise ValueError("unsupported fixture")
     memory = provenance.get("memory_mib", DEFAULT_MEMORY_MIB)
-    directory = image_directory(mode, memory)
+    directory = image_directory(mode, memory, profile=profile)
     directory.mkdir(parents=True, exist_ok=True)
     header = kernel.read_bytes()[:64]
     if header[:6] != b"\x7fELF\x02\x01" or header[16:20] != b"\x02\x00\x3e\x00":

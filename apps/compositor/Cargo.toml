@@ -12,11 +12,13 @@ publish.workspace = true
 workspace = true
 
 [features]
+default = ["ai-ui"]
 native = []
+ai-ui = ["rustic-ui/ai-ui"]
 
 [dependencies]
 rustic-sdk = { path = "../../crates/sdk" }
-rustic-ui = { path = "../../crates/ui" }
+rustic-ui = { path = "../../crates/ui", default-features = false, features = ["bundled-fonts"] }
 
 [[bin]]
 name = "compositor"

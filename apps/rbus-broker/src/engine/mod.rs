@@ -17,6 +17,7 @@ mod clients;
 pub(crate) mod diag_ops;
 mod dispatch_routes;
 pub(crate) mod driver_domain_ops;
+#[cfg(feature = "ai-local")]
 mod local_ai_ops;
 mod net_ops;
 mod net_policy;
@@ -96,6 +97,7 @@ use crate::driver_vm_client::DriverVmBackend;
 use crate::dynamic_services::{CallDispatch, DeferredReplyTarget, DynamicServiceRegistry};
 use crate::index::WorkspaceIndex;
 use crate::js_ops::JsJobQueue;
+#[cfg(feature = "llm-bridge")]
 use crate::llm_client::LlmBackend;
 use crate::mission::{MissionRegistry, ReconcileTrigger};
 use crate::mixer::AudioMixer;
@@ -319,6 +321,7 @@ pub struct BrokerEngine<F: BrokerFs> {
     pub(crate) ui: Option<Box<dyn UiBackend>>,
     pub(super) audio: Option<Box<dyn AudioBackend>>,
     pub(super) mixer: AudioMixer,
+    #[cfg(feature = "llm-bridge")]
     pub(crate) llm: Option<Box<dyn LlmBackend>>,
     pub(crate) driver_vm: Option<Box<dyn DriverVmBackend>>,
     pub(crate) index: WorkspaceIndex,
@@ -350,6 +353,7 @@ pub struct BrokerEngine<F: BrokerFs> {
     pub(crate) net_stream_owners: BTreeMap<u64, SubjectId>,
     pub(crate) wifi: wifi_ops::WifiDomainState,
     pub(crate) bt: bt_ops::BtDomainState,
+    #[cfg(feature = "ai-local")]
     pub(crate) ai_stats: local_ai_ops::LocalAiStats,
     pub(crate) ssh: ssh_ops::SshState,
     pub(crate) app_domain: app_domain_ops::AppDomainState,
@@ -388,6 +392,7 @@ impl<F: BrokerFs> BrokerEngine<F> {
             ui: None,
             audio: None,
             mixer: AudioMixer::new(),
+            #[cfg(feature = "llm-bridge")]
             llm: None,
             driver_vm: None,
             index: WorkspaceIndex::new(),
@@ -419,6 +424,7 @@ impl<F: BrokerFs> BrokerEngine<F> {
             net_stream_owners: BTreeMap::new(),
             wifi: wifi_ops::WifiDomainState::new(),
             bt: bt_ops::BtDomainState::new(),
+            #[cfg(feature = "ai-local")]
             ai_stats: local_ai_ops::LocalAiStats::new(),
             ssh: ssh_ops::SshState::new(),
             app_domain: app_domain_ops::AppDomainState::new(),

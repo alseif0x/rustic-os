@@ -1,0 +1,80 @@
+# SPDX-License-Identifier: Apache-2.0
+# Bootstrap #346 Example — Headless Server (0% AI, minimal SSH + network + storage appliance).
+
+[metadata]
+schema = 1
+format = "rustic-image-profile-v1"
+id = "server"
+name = "RusticOS Headless Server"
+description = "Custom Bootstrap #346 example: headless 0% AI server appliance with sshd, net-srv, storage drivers, installer, edit, and disk-probe."
+arch = "x86_64"
+base_mode = "shell"
+license_allowlist = [
+    "Apache-2.0",
+    "MIT",
+    "MIT OR Apache-2.0",
+    "Apache-2.0 OR MIT",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Zlib",
+    "Unicode-3.0",
+]
+
+[features]
+ui = false
+ai_local = false
+llm_bridge = false
+mcp = false
+assistant = false
+guest_agent = false
+dev_tools = false
+
+[policy]
+allow_ai_reinstall_on_upgrade = false
+require_offline_capable = true
+allow_telemetry = false
+
+[components]
+native_apps = [
+    "sdk-probe",
+    "supervisor",
+    "shell",
+    "virtio-blk-drv",
+    "virtio-vsock-drv",
+    "virtio-rng-drv",
+    "virtio-net-drv",
+    "vfs-srv",
+    "rbus-broker",
+    "net-srv",
+    "nvme-drv",
+    "ahci-drv",
+    "e1000e-drv",
+    "rtl8169-drv",
+    "ramdisk-drv",
+    "driver-vm-srv",
+]
+standalone_apps = [
+    "sshd",
+    "installer",
+    "edit",
+    "disk-probe",
+]
+
+[prohibitions]
+forbidden_crates = [
+    "rustic-ai-local",
+]
+forbidden_binaries = [
+    "mcp-adapter.elf",
+    "assistant.elf",
+    "guest-agent.elf",
+]
+forbidden_services = [
+    "ai",
+    "llm",
+]
+
+[hardware]
+min_ram_mib = 256
+firmware = "uefi-x86_64"

@@ -221,6 +221,7 @@ pub(crate) fn register_sys_schema(registry: &mut SchemaRegistry) {
     crate::tpm_ops::register_tpm_actions(&mut actions);
     crate::engine::diag_ops::register_diag_actions(&mut actions);
     crate::engine::driver_domain_ops::register_driver_domain_actions(&mut actions);
+    crate::edition::register_edition_actions(&mut actions);
     registry.register(ServiceDesc {
         name: String::from("sys"),
         version: String::from("0.1.0"),

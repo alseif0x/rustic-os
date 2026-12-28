@@ -327,6 +327,7 @@ mod guest {
     use crate::audio_client::AudioDriverClient;
     use crate::driver_vm_client::DriverVmClient;
     use crate::engine::BOOT_GEN;
+    #[cfg(feature = "llm-bridge")]
     use crate::llm_client::VsockLlmClient;
     use crate::net_client::NetSrvClient;
     use crate::ui_client::CompositorClient;
@@ -911,16 +912,6 @@ mod guest {
                 |eng, client| eng.attach_audio(Box::new(client)),
                 BrokerEngine::record_audio_attach,
             ))
-        } else if call_req.service == "broker" && call_req.action == "attach_llm" {
-            CallDispatch::Immediate(handle_attach_backend(
-                engine,
-                caller,
-                &call_req,
-                tick,
-                |ep, pid| VsockLlmClient::connect(ep, pid).map_err(|e| (e.rbus_error, e.detail)),
-                |eng, client| eng.attach_llm(Box::new(client)),
-                BrokerEngine::record_llm_attach,
-            ))
         } else if call_req.service == "broker" && call_req.action == "attach_driver_vm" {
             CallDispatch::Immediate(handle_attach_backend(
                 engine,
@@ -932,7 +923,26 @@ mod guest {
                 BrokerEngine::record_driver_vm_attach,
             ))
         } else {
-            engine.handle_call_or_forward(caller, &call_req, tick, Some(target))
+            #[cfg(feature = "llm-bridge")]
+            if call_req.service == "broker" && call_req.action == "attach_llm" {
+                CallDispatch::Immediate(handle_attach_backend(
+                    engine,
+                    caller,
+                    &call_req,
+                    tick,
+                    |ep, pid| {
+                        VsockLlmClient::connect(ep, pid).map_err(|e| (e.rbus_error, e.detail))
+                    },
+                    |eng, client| eng.attach_llm(Box::new(client)),
+                    BrokerEngine::record_llm_attach,
+                ))
+            } else {
+                engine.handle_call_or_forward(caller, &call_req, tick, Some(target))
+            }
+            #[cfg(not(feature = "llm-bridge"))]
+            {
+                engine.handle_call_or_forward(caller, &call_req, tick, Some(target))
+            }
         };
 
         match dispatch {
@@ -1055,18 +1065,37 @@ mod tests {
             100,
             Some(&mut vmo),
         );
+        let expected_services = vec![
+            "vfs",
+            "snap",
+            "audit",
+            "pkg",
+            "net",
+            "ui",
+            "approval",
+            "audio",
+            "index",
+            #[cfg(feature = "llm-bridge")]
+            "llm",
+            "workflow",
+            "keyring",
+            "session",
+            "sys",
+            "pty",
+            "js",
+            "mission",
+            #[cfg(feature = "ai-local")]
+            "ai",
+            "ssh",
+            "agent",
+            "run",
+            "apps",
+        ];
         assert_eq!(list_reply.status, Ok(()));
-        assert_eq!(list_reply.value0, 22);
+        assert_eq!(list_reply.value0, expected_services.len() as u64);
         let services =
             decode_service_list(&vmo[..list_reply.bytes_written as usize]).expect("decode list");
-        assert_eq!(
-            services,
-            vec![
-                "vfs", "snap", "audit", "pkg", "net", "ui", "approval", "audio", "index", "llm",
-                "workflow", "keyring", "session", "sys", "pty", "js", "mission", "ai", "ssh",
-                "agent", "run", "apps"
-            ]
-        );
+        assert_eq!(services, expected_services);
 
         // Describe "vfs".
         vmo[..3].copy_from_slice(b"vfs");

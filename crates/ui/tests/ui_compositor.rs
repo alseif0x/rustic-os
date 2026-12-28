@@ -1018,9 +1018,12 @@ fn interactive_window_resize_grip_and_taskbar_launcher_buttons() {
     assert_eq!(huge.right(), 1280);
     assert_eq!(huge.bottom(), desktop.work_area().bottom());
 
-    // Shrink w1 clear of the Floating Dock so Intelligent Dodge reveals the 8 pinned Dock tiles.
+    // Shrink w1 clear of the Floating Dock so Intelligent Dodge reveals the pinned Dock tiles.
     let _ = desktop.resize_window(w1, 240, 160).expect("restore size");
-    assert_eq!(DOCK_PINNED_APPS.len(), 8);
+    assert_eq!(
+        DOCK_PINNED_APPS.len(),
+        if cfg!(feature = "ai-ui") { 8 } else { 7 }
+    );
     for (idx, app) in DOCK_PINNED_APPS.iter().enumerate() {
         let tile = desktop.dock_launcher_rect(idx).expect("pinned dock tile");
         assert_eq!(desktop.dock_launcher_rect_by_id(app.id), Some(tile));
@@ -1046,7 +1049,8 @@ fn interactive_window_resize_grip_and_taskbar_launcher_buttons() {
     // Unpinned running window tiles sit cleanly to the right of pinned tiles and activate windows.
     let pill1 = desktop.taskbar_pill_rect(w1).expect("w1 dock tile");
     let pill2 = desktop.taskbar_pill_rect(w2).expect("w2 dock tile");
-    let last_pinned = desktop.dock_launcher_rect(7).expect("last pinned");
+    let last_idx = DOCK_PINNED_APPS.len() - 1;
+    let last_pinned = desktop.dock_launcher_rect(last_idx).expect("last pinned");
     assert!(pill1.x > last_pinned.right());
     assert!(pill2.x > pill1.right());
     assert_eq!(desktop.active_window_id(), Some(w1));

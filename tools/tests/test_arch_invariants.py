@@ -17,7 +17,14 @@ Enforces concrete, non-flaky structural invariants across the repository:
 from pathlib import Path
 import re
 import subprocess
+import sys
 import unittest
+
+TOOLS_DIR = Path(__file__).resolve().parents[1]
+if str(TOOLS_DIR) not in sys.path:
+    sys.path.insert(0, str(TOOLS_DIR))
+
+import image_profiles  # noqa: E402
 
 try:
     import tomllib
@@ -351,6 +358,77 @@ class ArchInvariantsTests(unittest.TestCase):
             [],
             "Committed compiled/proprietary blobs detected:\n  " + "\n  ".join(violations),
         )
+
+    def test_clean_edition_profiles_and_absence_contract(self):
+        profiles = image_profiles.list_profiles(REPO_ROOT, include_examples=True)
+        by_id = {p.id: p for p in profiles}
+
+        expected_official = {"core", "desktop", "intelligence", "developer"}
+        expected_examples = {"server", "music-studio"}
+        self.assertTrue(
+            expected_official.issubset(by_id.keys()),
+            f"missing official profiles: {sorted(expected_official - set(by_id))}",
+        )
+        self.assertTrue(
+            expected_examples.issubset(by_id.keys()),
+            f"missing Bootstrap #346 example profiles: {sorted(expected_examples - set(by_id))}",
+        )
+
+        # Clean Edition 0% AI profiles must forbid local inference, MCP, Copilot, and guest-agent.
+        for clean_id in ("core", "desktop", "server", "music-studio"):
+            prof = by_id[clean_id]
+            self.assertTrue(prof.is_clean_edition, f"{clean_id} must be a 0% AI clean edition")
+            self.assertFalse(prof.features["ai_local"], clean_id)
+            self.assertFalse(prof.features["llm_bridge"], clean_id)
+            self.assertFalse(prof.features["mcp"], clean_id)
+            self.assertFalse(prof.features["assistant"], clean_id)
+            self.assertFalse(prof.features["guest_agent"], clean_id)
+            self.assertFalse(prof.policy["allow_ai_reinstall_on_upgrade"], clean_id)
+            self.assertFalse(prof.policy["allow_telemetry"], clean_id)
+            self.assertIn("rustic-ai-local", prof.forbidden_crates, clean_id)
+            for forbidden_bin in ("mcp-adapter.elf", "assistant.elf", "guest-agent.elf"):
+                self.assertIn(forbidden_bin, prof.forbidden_binaries, clean_id)
+            for forbidden_svc in ("ai", "llm"):
+                self.assertIn(forbidden_svc, prof.forbidden_services, clean_id)
+            self.assertNotIn("mcp-adapter", prof.native_apps, clean_id)
+            self.assertNotIn("assistant", prof.standalone_apps, clean_id)
+            self.assertNotIn("guest-agent", prof.standalone_apps, clean_id)
+
+        # Developer keeps dev tools + MCP while keeping inference & Copilot OFF by default.
+        dev = by_id["developer"]
+        self.assertTrue(dev.features["dev_tools"])
+        self.assertTrue(dev.features["mcp"])
+        self.assertFalse(dev.features["ai_local"])
+        self.assertFalse(dev.features["llm_bridge"])
+        self.assertFalse(dev.features["assistant"])
+        self.assertFalse(dev.features["guest_agent"])
+        self.assertFalse(dev.policy["allow_ai_reinstall_on_upgrade"])
+        self.assertFalse(dev.policy["allow_telemetry"])
+        self.assertIn("rustic-ai-local", dev.forbidden_crates)
+        self.assertIn("assistant.elf", dev.forbidden_binaries)
+        self.assertIn("guest-agent.elf", dev.forbidden_binaries)
+        self.assertIn("ai", dev.forbidden_services)
+        self.assertIn("llm", dev.forbidden_services)
+
+        # Intelligence opts into AI features cleanly while keeping telemetry off.
+        intel = by_id["intelligence"]
+        self.assertTrue(intel.features["ai_local"])
+        self.assertTrue(intel.features["llm_bridge"])
+        self.assertTrue(intel.features["mcp"])
+        self.assertTrue(intel.features["assistant"])
+        self.assertTrue(intel.features["guest_agent"])
+        self.assertFalse(intel.policy["allow_telemetry"])
+        self.assertIn("mcp-adapter", intel.native_apps)
+        self.assertIn("assistant", intel.standalone_apps)
+        self.assertIn("guest-agent", intel.standalone_apps)
+
+        # Every profile must produce a valid 64-hex recipe hash and parseable edition.conf.
+        for prof in profiles:
+            recipe = image_profiles.profile_recipe_sha256(prof)
+            self.assertEqual(len(recipe), 64)
+            edition = image_profiles.parse_edition_conf(image_profiles.render_edition_conf(prof))
+            self.assertEqual(edition["profile"], prof.id)
+            self.assertEqual(edition["recipe_sha256"], recipe)
 
 
 if __name__ == "__main__":

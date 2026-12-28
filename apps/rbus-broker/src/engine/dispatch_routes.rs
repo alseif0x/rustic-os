@@ -12,6 +12,7 @@ use rustic_rbus::{
 use rustic_sdk::vfs::{DiffKind, FileKind};
 
 use crate::audio_client::AudioBackend;
+#[cfg(feature = "llm-bridge")]
 use crate::llm_client::LlmBackend;
 use crate::net_client::NetBackend;
 use crate::ui_client::UiBackend;
@@ -23,11 +24,13 @@ use super::{
 
 impl<F: BrokerFs> BrokerEngine<F> {
     /// Attaches (or replaces) the isolated Ring-3 `virtio-vsock` local LLM bridge backend.
+    #[cfg(feature = "llm-bridge")]
     pub fn attach_llm(&mut self, backend: Box<dyn LlmBackend>) {
         self.llm = Some(backend);
     }
 
     /// Records an administrative `broker.attach_llm` attempt in the audit log.
+    #[cfg(feature = "llm-bridge")]
     pub fn record_llm_attach(
         &mut self,
         caller: CallerContext,
@@ -257,6 +260,7 @@ impl<F: BrokerFs> BrokerEngine<F> {
             ("session", "get_profile") => self.exec_session_get_profile(),
             ("session", "set_profile") => self.exec_session_set_profile(req),
             ("sys", "hw_info") => self.exec_sys_hw_info(),
+            ("sys", "edition") => self.exec_sys_edition(),
             ("sys", "install_start") => self.exec_sys_install_start(req),
             ("sys", "install_status") => self.exec_sys_install_status(),
             ("sys", "power") => self.exec_sys_power(req),
@@ -325,10 +329,15 @@ impl<F: BrokerFs> BrokerEngine<F> {
             ("index", "rebuild") => self.exec_index_rebuild(raw_path),
             ("index", "search") => self.exec_index_search(raw_path, req),
             ("index", "stats") => self.exec_index_stats(),
+            #[cfg(feature = "llm-bridge")]
             ("llm", "info") => self.exec_llm_info(),
+            #[cfg(feature = "llm-bridge")]
             ("llm", "complete") => self.exec_llm_complete(req),
+            #[cfg(feature = "ai-local")]
             ("ai", "info") => self.exec_ai_info(),
+            #[cfg(feature = "ai-local")]
             ("ai", "infer") => self.exec_ai_infer(req),
+            #[cfg(feature = "ai-local")]
             ("ai", "plan_mission") => self.exec_ai_plan_mission(req),
             ("workflow", "add_rule") => self.exec_workflow_add_rule(caller, raw_path, req),
             ("workflow", "del_rule") => self.exec_workflow_del_rule(caller, req),
