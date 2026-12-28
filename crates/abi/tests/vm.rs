@@ -2,7 +2,7 @@
 use rustic_abi::vm::*;
 
 #[test]
-fn vm_syscall_numbers_occupy_52_to_57_and_59_without_colliding() {
+fn vm_syscall_numbers_occupy_52_to_57_59_and_63_without_colliding() {
     let vm_nums = [
         VM_CAPS,
         VM_CREATE,
@@ -11,13 +11,48 @@ fn vm_syscall_numbers_occupy_52_to_57_and_59_without_colliding() {
         VM_DESTROY,
         VM_ATTACH_PCI,
         VM_MAP_PCI_BAR,
+        VM_BIND_PCI_IRQ,
     ];
-    assert_eq!(vm_nums, [52, 53, 54, 55, 56, 57, 59]);
+    assert_eq!(vm_nums, [52, 53, 54, 55, 56, 57, 59, 63]);
     for num in vm_nums {
         assert!(num > rustic_abi::hw::PORT_OUT8);
         assert_ne!(num, rustic_abi::memory::PROTECT);
+        assert_ne!(num, rustic_abi::process::SET_SYSCALL_TRAP);
+        assert_ne!(num, rustic_abi::hw::KLOG_READ);
+        assert_ne!(num, rustic_abi::hw::PCI_LIST);
     }
     assert_eq!(VERSION, 2);
+}
+
+#[test]
+fn guest_irq_vector_validation_and_forwarding_constants() {
+    assert_eq!(CAP_PCI_IRQ_FORWARD, 1 << 9);
+    assert_eq!(MAX_VM_BOUND_IRQS, 8);
+    let prior_caps = CAP_VMX
+        | CAP_EPT
+        | CAP_UNRESTRICTED_GUEST
+        | CAP_VPID
+        | CAP_IOMMU
+        | CAP_SVM
+        | CAP_NPT
+        | CAP_IRQ_INJECT
+        | CAP_VMRESUME;
+    assert_eq!(CAP_PCI_IRQ_FORWARD & prior_caps, 0);
+
+    // 0 means unbind.
+    assert_eq!(validate_guest_irq_vector(0), Some(0));
+    // 1..=31 are reserved x86 CPU exception vectors and must be rejected.
+    for exc in 1u64..=31 {
+        assert_eq!(validate_guest_irq_vector(exc), None);
+    }
+    // 32..=255 are valid external x86 interrupt vectors.
+    for vec in 32u64..=255 {
+        assert_eq!(validate_guest_irq_vector(vec), Some(vec as u8));
+    }
+    // Out-of-range values (> 255) must be rejected.
+    for bad in [256u64, 257, 0x1_0020, 0xFFFF, u64::MAX] {
+        assert_eq!(validate_guest_irq_vector(bad), None);
+    }
 }
 
 #[test]

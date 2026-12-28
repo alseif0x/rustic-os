@@ -17,13 +17,14 @@ use core::{
     sync::atomic::{AtomicBool, AtomicU64, Ordering},
 };
 use rustic_abi::vm::{
-    EPT_RWX, EXIT_ENTRY_FAILED, EXIT_EXTERNAL_INTERRUPT, EXIT_HLT, EXIT_INTERRUPT_WINDOW, EXIT_IO,
+    CAP_IRQ_INJECT, CAP_PCI_IRQ_FORWARD, EPT_RWX, EXIT_ENTRY_FAILED, EXIT_EXTERNAL_INTERRUPT,
+    EXIT_HLT, EXIT_INTERRUPT_WINDOW, EXIT_IO, EXIT_MSR_READ, EXIT_MSR_WRITE, EXIT_PREEMPTION_TIMER,
     EXIT_VMCALL, VCPU_FLAG_IRQ_WINDOW, VCPU_FLAG_RESUMED, VCPU_FLAG_SYNC_SREGS,
     VCPU_FLAG_UNRESTRICTED_GUEST, VmVcpuState,
 };
 use rustic_kernel::{
     memory::PAGE_SIZE,
-    vm::{adjust_vmx_cr, adjust_vmx_ctrl, decode_io_qualification, encode_eptp},
+    vm::{GuestSyscallMsrs, adjust_vmx_cr, adjust_vmx_ctrl, decode_io_qualification, encode_eptp},
 };
 
 use super::{Serial, interrupts::Mask, iommu, memory::Memory, msr, percpu, smp};
@@ -38,7 +39,10 @@ const MAX_ACTIVE_VMCS_PER_CPU: usize = 8;
 
 const CR0_PE: u64 = 1 << 0;
 const CR0_NE: u64 = 1 << 5;
+const CR0_NW: u64 = 1 << 29;
+const CR0_CD: u64 = 1 << 30;
 const CR0_PG: u64 = 1 << 31;
+const CR0_HOST_OWNED_MASK: u64 = CR0_NE | CR0_NW | CR0_CD;
 const CR4_PAE: u64 = 1 << 5;
 const CR4_VMXE: u64 = 1 << 13;
 const EFER_LME: u64 = 1 << 8;
@@ -68,12 +72,17 @@ pub(crate) struct VmxRunState {
     pub cpu: Option<usize>,
     pub ept_dirty: bool,
     pub vmresume_count: u32,
+    pub guest_msrs: GuestSyscallMsrs,
 }
 
 /// Returns the ABI capability bitmask (`CAP_VMX | CAP_EPT | ...`) for this CPU.
 pub(crate) fn caps_bitmask() -> u64 {
     let caps = probe_caps();
-    caps.to_abi_bitmask(iommu::status().enabled)
+    let mut bits = caps.to_abi_bitmask(iommu::status().enabled);
+    if (bits & CAP_IRQ_INJECT) != 0 {
+        bits |= CAP_PCI_IRQ_FORWARD;
+    }
+    bits
 }
 
 /// Returns `true` when hardware Intel VT-x + 4-level EPT are available on this CPU.
@@ -260,6 +269,13 @@ unsafe fn ensure_vmxon(hhdm: u64, cpu_id: usize, caps: &VmxCaps) -> Result<(u64,
     }
 }
 
+const IA32_TSC_AUX: u32 = 0xC000_0103;
+
+const fn is_canonical_addr(addr: u64) -> bool {
+    let sign = (addr as i64) >> 47;
+    sign == 0 || sign == -1
+}
+
 struct SavedHostSyscallMsrs {
     star: u64,
     lstar: u64,
@@ -282,6 +298,31 @@ impl SavedHostSyscallMsrs {
         }
     }
 
+    unsafe fn load_guest(guest: &GuestSyscallMsrs) {
+        // SAFETY: Guest canonical addresses are pre-validated before entering `guest`;
+        // Ring-0 IF=0 holds exclusive CPU ownership until `restore()`.
+        unsafe {
+            msr::write(msr::IA32_STAR, guest.star);
+            if is_canonical_addr(guest.lstar) {
+                msr::write(msr::IA32_LSTAR, guest.lstar);
+            }
+            if is_canonical_addr(guest.cstar) {
+                msr::write(IA32_CSTAR, guest.cstar);
+            }
+            msr::write(msr::IA32_FMASK, guest.fmask);
+            if is_canonical_addr(guest.kernel_gs_base) {
+                msr::write(msr::IA32_KERNEL_GS_BASE, guest.kernel_gs_base);
+            }
+        }
+    }
+
+    unsafe fn capture_guest(guest: &mut GuestSyscallMsrs) {
+        // SAFETY: Captures any guest `SWAPGS` updates to `IA32_KERNEL_GS_BASE` before host restore.
+        unsafe {
+            guest.kernel_gs_base = msr::read(msr::IA32_KERNEL_GS_BASE);
+        }
+    }
+
     unsafe fn restore(&self) {
         // SAFETY: Restores the exact canonical host MSR values captured prior to VM-Entry.
         unsafe {
@@ -292,6 +333,73 @@ impl SavedHostSyscallMsrs {
             msr::write(msr::IA32_KERNEL_GS_BASE, self.kernel_gs_base);
         }
     }
+}
+
+/// Services architectural CPU-context MSR reads/writes (`FS_BASE`, `GS_BASE`, `KERNEL_GS_BASE`,
+/// `STAR`/`LSTAR`/`CSTAR`/`FMASK`, `TSC_AUX`, `SYSENTER_*`) directly against the active VMCS
+/// and `ctx.guest_msrs` so Linux per-CPU `%gs` and `SYSCALL` setup execute accurately.
+unsafe fn try_service_guest_context_msr(
+    ctx: &mut VmxRunState,
+    state: &mut VmVcpuState,
+    is_write: bool,
+) -> bool {
+    let msr_id = state.rcx as u32;
+    let val = (state.rdx << 32) | (state.rax & 0xFFFF_FFFF);
+    // SAFETY: Caller has the active VMCS loaded at Ring 0 with IF=0.
+    unsafe {
+        if is_write {
+            match msr_id {
+                msr::IA32_FS_BASE if is_canonical_addr(val) => {
+                    let _ = vmwrite(GUEST_FS_BASE, val);
+                }
+                msr::IA32_GS_BASE if is_canonical_addr(val) => {
+                    let _ = vmwrite(GUEST_GS_BASE, val);
+                }
+                msr::IA32_KERNEL_GS_BASE if is_canonical_addr(val) => {
+                    ctx.guest_msrs.kernel_gs_base = val;
+                }
+                msr::IA32_STAR => ctx.guest_msrs.star = val,
+                msr::IA32_LSTAR if is_canonical_addr(val) => ctx.guest_msrs.lstar = val,
+                IA32_CSTAR if is_canonical_addr(val) => ctx.guest_msrs.cstar = val,
+                msr::IA32_FMASK => ctx.guest_msrs.fmask = val,
+                IA32_TSC_AUX => ctx.guest_msrs.tsc_aux = val,
+                msr::IA32_SYSENTER_CS => {
+                    let _ = vmwrite(GUEST_SYSENTER_CS, val & 0xFFFF);
+                }
+                msr::IA32_SYSENTER_ESP if is_canonical_addr(val) => {
+                    let _ = vmwrite(GUEST_SYSENTER_ESP, val);
+                }
+                msr::IA32_SYSENTER_EIP if is_canonical_addr(val) => {
+                    let _ = vmwrite(GUEST_SYSENTER_EIP, val);
+                }
+                _ => return false,
+            }
+        } else {
+            let out = match msr_id {
+                msr::IA32_FS_BASE => vmread(GUEST_FS_BASE),
+                msr::IA32_GS_BASE => vmread(GUEST_GS_BASE),
+                msr::IA32_KERNEL_GS_BASE => ctx.guest_msrs.kernel_gs_base,
+                msr::IA32_STAR => ctx.guest_msrs.star,
+                msr::IA32_LSTAR => ctx.guest_msrs.lstar,
+                IA32_CSTAR => ctx.guest_msrs.cstar,
+                msr::IA32_FMASK => ctx.guest_msrs.fmask,
+                IA32_TSC_AUX => ctx.guest_msrs.tsc_aux,
+                msr::IA32_SYSENTER_CS => vmread(GUEST_SYSENTER_CS),
+                msr::IA32_SYSENTER_ESP => vmread(GUEST_SYSENTER_ESP),
+                msr::IA32_SYSENTER_EIP => vmread(GUEST_SYSENTER_EIP),
+                _ => return false,
+            };
+            state.rax = out & 0xFFFF_FFFF;
+            state.rdx = out >> 32;
+        }
+    }
+    let ilen = if state.exit_instr_len != 0 {
+        u64::from(state.exit_instr_len)
+    } else {
+        2
+    };
+    state.rip = state.rip.wrapping_add(ilen);
+    true
 }
 
 /// Executes one hardware VT-x vCPU slice using persistent `VMRESUME` state in `ctx`,
@@ -439,9 +547,11 @@ pub(crate) fn run_vcpu_state(hhdm: u64, ctx: &mut VmxRunState, state: &mut VmVcp
             r15: state.r15,
         };
 
+        SavedHostSyscallMsrs::load_guest(&ctx.guest_msrs);
         let entered = enter_guest(&mut gprs, resume);
 
-        // Always restore exact kernel GDTR/IDTR limits and SYSCALL/percpu MSRs after VM-Exit.
+        // Always capture guest SWAPGS updates and restore exact kernel GDTR/IDTR/SYSCALL MSRs.
+        SavedHostSyscallMsrs::capture_guest(&mut ctx.guest_msrs);
         lgdt(&saved_gdtr);
         lidt(&saved_idtr);
         saved_msrs.restore();
@@ -516,6 +626,12 @@ pub(crate) fn run_vcpu_state(hhdm: u64, ctx: &mut VmxRunState, state: &mut VmVcp
             state.io_is_in = 0;
             state.io_data = 0;
         }
+        if (basic_reason == EXIT_MSR_READ || basic_reason == EXIT_MSR_WRITE)
+            && try_service_guest_context_msr(ctx, state, basic_reason == EXIT_MSR_WRITE)
+        {
+            state.exit_reason = EXIT_PREEMPTION_TIMER;
+            return EXIT_PREEMPTION_TIMER;
+        }
         basic_reason
     }
 }
@@ -526,9 +642,10 @@ unsafe fn read_back_guest_vmcs(state: &mut VmVcpuState) {
         state.rip = vmread(GUEST_RIP);
         state.rsp = vmread(GUEST_RSP);
         state.rflags = vmread(GUEST_RFLAGS);
-        state.cr0 = vmread(GUEST_CR0);
+        state.cr0 = (vmread(GUEST_CR0) & !CR0_HOST_OWNED_MASK)
+            | (vmread(CR0_READ_SHADOW) & CR0_HOST_OWNED_MASK);
         state.cr3 = vmread(GUEST_CR3);
-        state.cr4 = vmread(GUEST_CR4);
+        state.cr4 = (vmread(GUEST_CR4) & !CR4_VMXE) | (vmread(CR4_READ_SHADOW) & CR4_VMXE);
         state.efer = vmread(GUEST_IA32_EFER);
 
         state.gdtr_base = vmread(GUEST_GDTR_BASE);
@@ -751,8 +868,10 @@ unsafe fn write_guest_core_and_mode_controls(
         let guest_rflags = (state.rflags | 0x2) & RFLAGS_RESERVED_MASK;
 
         let _ = vmwrite(GUEST_CR0, guest_cr0);
+        let _ = vmwrite(CR0_READ_SHADOW, state.cr0);
         let _ = vmwrite(GUEST_CR3, state.cr3);
         let _ = vmwrite(GUEST_CR4, guest_cr4);
+        let _ = vmwrite(CR4_READ_SHADOW, state.cr4 & !CR4_VMXE);
         let _ = vmwrite(GUEST_IA32_EFER, guest_efer);
         let _ = vmwrite(GUEST_RIP, state.rip);
         let _ = vmwrite(GUEST_RSP, state.rsp);
@@ -800,10 +919,10 @@ unsafe fn configure_vmcs_full(
         let _ = vmwrite(VM_ENTRY_INSTRUCTION_LEN, 0);
         let _ = vmwrite(EXCEPTION_BITMAP, 0);
         let _ = vmwrite(EPT_POINTER, eptp);
-        let _ = vmwrite(CR0_GUEST_HOST_MASK, 0);
-        let _ = vmwrite(CR4_GUEST_HOST_MASK, 0);
-        let _ = vmwrite(CR0_READ_SHADOW, 0);
-        let _ = vmwrite(CR4_READ_SHADOW, 0);
+        let _ = vmwrite(CR0_GUEST_HOST_MASK, CR0_HOST_OWNED_MASK);
+        let _ = vmwrite(CR4_GUEST_HOST_MASK, CR4_VMXE);
+        let _ = vmwrite(CR0_READ_SHADOW, state.cr0);
+        let _ = vmwrite(CR4_READ_SHADOW, state.cr4 & !CR4_VMXE);
 
         // Host-State Area (static selectors + live per-CPU bases/CRs)
         let _ = vmwrite(HOST_CS_SELECTOR, 0x08);
@@ -868,9 +987,10 @@ unsafe fn update_vmcs_dynamic(
         let mode_changed = write_guest_core_and_mode_controls(
             caps, state, use_ug, cr0_fixed0, cr0_fixed1, cr4_fixed0, cr4_fixed1,
         );
-        let sync_sregs = (state.flags & VCPU_FLAG_SYNC_SREGS) != 0 || mode_changed;
+        let explicit_sregs = (state.flags & VCPU_FLAG_SYNC_SREGS) != 0;
+        let sync_sregs = explicit_sregs || mode_changed;
         if sync_sregs {
-            write_guest_segments(state, use_ug, true);
+            write_guest_segments(state, use_ug, explicit_sregs);
         } else {
             // Propagate explicit host updates to GDTR/IDTR even without VCPU_FLAG_SYNC_SREGS.
             if state.gdtr_base != vmread(GUEST_GDTR_BASE)
@@ -1028,6 +1148,7 @@ pub(crate) fn verify(memory: &mut Memory) {
         cpu: None,
         ept_dirty: true,
         vmresume_count: 0,
+        guest_msrs: GuestSyscallMsrs::default(),
     };
     let mut vcpu = VmVcpuState::new_long_mode(0x4000, 0x5FF0, 0x1000);
     vcpu.gdtr_base = 0x0000;
@@ -1107,6 +1228,7 @@ pub(crate) fn verify(memory: &mut Memory) {
             cpu: None,
             ept_dirty: true,
             vmresume_count: 0,
+            guest_msrs: GuestSyscallMsrs::default(),
         };
         let mut rm_vcpu = VmVcpuState::new_real_mode(0x0000, 0x7C00, 0x5FF0);
         let r_rm_io = run_until_guest_exit(&mut rm_ctx, &mut rm_vcpu);

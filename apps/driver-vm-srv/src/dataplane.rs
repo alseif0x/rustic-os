@@ -4,7 +4,7 @@
 
 use alloc::{collections::VecDeque, string::String, vec::Vec};
 
-use crate::virtio_mmio::VirtioMmioBus;
+use crate::{guest_mem::GuestMem, virtio_mmio::VirtioMmioBus};
 
 /// IEEE 802 Local Experimental EtherType 1 carrying RusticOS Driver-Domain control frames.
 pub const ETHERTYPE_RDRV_CTRL: u16 = 0x88B5;
@@ -226,11 +226,11 @@ impl WifiDataPlaneBridge {
     }
 
     /// Pushes all queued host-to-guest frames onto `bus` and flushes them into guest RAM.
-    pub fn flush_to_bus(&mut self, bus: &mut VirtioMmioBus, ram: &mut [u8]) -> u64 {
+    pub fn flush_to_bus(&mut self, bus: &mut VirtioMmioBus, mem: &mut dyn GuestMem) -> u64 {
         while let Some(frame) = self.host_to_guest.pop_front() {
             bus.push_rx_frame(frame);
         }
-        bus.flush_rx_to_guest(ram)
+        bus.flush_rx_to_guest(mem)
     }
 
     /// Pops the oldest guest-originated L2 Ethernet II frame awaiting host processing.
@@ -257,35 +257,38 @@ impl WifiDataPlaneBridge {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::virtio_mmio::{DEFAULT_VIRTIO_MAC, VIRTIO_MMIO_NET_BASE, VIRTIO_NET_HDR_LEN};
+    use crate::{
+        guest_mem::SliceGuestMem,
+        virtio_mmio::{DEFAULT_VIRTIO_MAC, VIRTIO_MMIO_NET_BASE, VIRTIO_NET_HDR_LEN},
+    };
     use alloc::vec;
 
     const HOST_MAC: [u8; 6] = [0x02, 0x52, 0x55, 0x53, 0x00, 0x01];
 
-    fn setup_q(bus: &mut VirtioMmioBus, ram: &mut [u8], q: u32, d: u32) {
+    fn setup_q(bus: &mut VirtioMmioBus, mem: &mut dyn GuestMem, q: u32, d: u32) {
         for (o, v) in [(0x30, q), (0x38, 8), (0x80, d), (0x90, d + 0x1000)] {
-            assert!(bus.mmio_write(VIRTIO_MMIO_NET_BASE + o, 4, v, ram));
+            assert!(bus.mmio_write(VIRTIO_MMIO_NET_BASE + o, 4, v, mem));
         }
-        assert!(bus.mmio_write(VIRTIO_MMIO_NET_BASE + 0xA0, 4, d + 0x2000, ram));
-        assert!(bus.mmio_write(VIRTIO_MMIO_NET_BASE + 0x44, 4, 1, ram));
+        assert!(bus.mmio_write(VIRTIO_MMIO_NET_BASE + 0xA0, 4, d + 0x2000, mem));
+        assert!(bus.mmio_write(VIRTIO_MMIO_NET_BASE + 0x44, 4, 1, mem));
     }
 
-    fn write_desc(ram: &mut [u8], gpa: usize, addr: u32, len: u32, flags: u16) {
-        ram[gpa..gpa + 8].copy_from_slice(&u64::from(addr).to_le_bytes());
-        ram[gpa + 8..gpa + 12].copy_from_slice(&len.to_le_bytes());
-        ram[gpa + 12..gpa + 16].copy_from_slice(&u32::from(flags).to_le_bytes());
+    fn write_desc(mem: &mut dyn GuestMem, gpa: u64, addr: u32, len: u32, flags: u16) {
+        assert!(mem.write_u64(gpa, u64::from(addr)));
+        assert!(mem.write_u32(gpa + 8, len));
+        assert!(mem.write_u32(gpa + 12, u32::from(flags)));
     }
 
-    fn guest_tx(bus: &mut VirtioMmioBus, ram: &mut [u8], idx: u16, eth: &[u8]) {
-        let buf = 0x1_0000 + usize::from(idx) * 256;
-        ram[buf..buf + VIRTIO_NET_HDR_LEN].fill(0);
-        ram[buf + VIRTIO_NET_HDR_LEN..buf + VIRTIO_NET_HDR_LEN + eth.len()].copy_from_slice(eth);
+    fn guest_tx(bus: &mut VirtioMmioBus, mem: &mut dyn GuestMem, idx: u16, eth: &[u8]) {
+        let buf = 0x1_0000u64 + u64::from(idx) * 256;
+        assert!(mem.fill_zero(buf, VIRTIO_NET_HDR_LEN));
+        assert!(mem.write_bytes(buf + VIRTIO_NET_HDR_LEN as u64, eth));
         let len = (VIRTIO_NET_HDR_LEN + eth.len()) as u32;
-        write_desc(ram, 0x4000 + usize::from(idx) * 16, buf as u32, len, 0);
-        let ring = 0x5004 + usize::from(idx) * 2;
-        ram[ring..ring + 2].copy_from_slice(&idx.to_le_bytes());
-        ram[0x5002..0x5004].copy_from_slice(&(idx + 1).to_le_bytes());
-        assert!(bus.mmio_write(VIRTIO_MMIO_NET_BASE + 0x50, 4, 1, ram));
+        write_desc(mem, 0x4000 + u64::from(idx) * 16, buf as u32, len, 0);
+        let ring = 0x5004 + u64::from(idx) * 2;
+        assert!(mem.write_u16(ring, idx));
+        assert!(mem.write_u16(0x5002, idx + 1));
+        assert!(bus.mmio_write(VIRTIO_MMIO_NET_BASE + 0x50, 4, 1, mem));
     }
 
     #[test]
@@ -369,10 +372,11 @@ mod tests {
     #[test]
     fn bidirectional_l2_and_ctrl_demux_over_virtio_mmio_bus() {
         let mut ram = vec![0u8; 0x3_0000];
+        let mut mem = SliceGuestMem::new(&mut ram);
         let mut bus = VirtioMmioBus::new();
         bus.set_auto_loopback_reply(false);
-        setup_q(&mut bus, &mut ram, 0, 0x8000);
-        setup_q(&mut bus, &mut ram, 1, 0x4000);
+        setup_q(&mut bus, &mut mem, 0, 0x8000);
+        setup_q(&mut bus, &mut mem, 1, 0x4000);
 
         let mut arp = vec![0u8; 42];
         arp[0..6].fill(0xFF);
@@ -393,7 +397,7 @@ mod tests {
             .into_iter()
             .enumerate()
         {
-            guest_tx(&mut bus, &mut ram, i as u16, f);
+            guest_tx(&mut bus, &mut mem, i as u16, f);
         }
 
         let mut bridge = WifiDataPlaneBridge::new();
@@ -408,14 +412,14 @@ mod tests {
         );
         assert_eq!((bridge.pop_ctrl(), bridge.pop_ctrl()), (Some(bt_msg), None));
 
-        write_desc(&mut ram, 0x8000, 0x1_8000, 256, 2);
-        write_desc(&mut ram, 0x8010, 0x1_8100, 256, 2);
-        ram[0x9004..0x9008].copy_from_slice(&[0, 0, 1, 0]);
-        ram[0x9002..0x9004].copy_from_slice(&2u16.to_le_bytes());
+        write_desc(&mut mem, 0x8000, 0x1_8000, 256, 2);
+        write_desc(&mut mem, 0x8010, 0x1_8100, 256, 2);
+        assert!(mem.write_bytes(0x9004, &[0, 0, 1, 0]));
+        assert!(mem.write_u16(0x9002, 2));
 
         bridge.enqueue_host_l2(ipv4.clone());
         bridge.enqueue_ctrl(DEFAULT_VIRTIO_MAC, HOST_MAC, &DriverControlMsg::WifiScanReq);
-        assert_eq!(bridge.flush_to_bus(&mut bus, &mut ram), 2);
+        assert_eq!(bridge.flush_to_bus(&mut bus, &mut mem), 2);
         assert_eq!(
             bridge.stats(),
             DataPlaneStats {

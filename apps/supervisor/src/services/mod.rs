@@ -805,9 +805,9 @@ pub fn run() -> u64 {
         .as_mut()
         .and_then(|broker| start_llm_bridge(me, broker));
 
-    if let Some(rbus_stack) = rbus.as_mut() {
-        driver_vm::run_driver_vm_probe(vfs.as_mut(), rbus_stack);
-    }
+    let driver_vm = rbus
+        .as_mut()
+        .and_then(|broker| driver_vm::start_driver_vm(me, vfs.as_mut(), broker));
 
     if let Some(vfs_stack) = vfs.as_ref()
         && let Some(rbus_stack) = rbus.as_mut()
@@ -830,6 +830,7 @@ pub fn run() -> u64 {
     }
 
     let Ok(spawned) = runtime::control([abi::SPAWN, abi::SHELL, 0, 0, 0, 0, 0, 0]) else {
+        driver_vm::stop_driver_vm(driver_vm, rbus.as_mut());
         let shared_usb_pid = usb_storage.as_ref().map(|u| u.pid);
         shutdown_rbus_mcp_and_net(
             rbus,
@@ -848,6 +849,7 @@ pub fn run() -> u64 {
     let shell_pid = spawned[0];
     let Ok(pair) = runtime::control([abi::CONNECT, me, shell_pid, 0, 0, 0, 0, 0]) else {
         kill_and_reap(shell_pid);
+        driver_vm::stop_driver_vm(driver_vm, rbus.as_mut());
         let shared_usb_pid = usb_storage.as_ref().map(|u| u.pid);
         shutdown_rbus_mcp_and_net(
             rbus,
@@ -901,6 +903,7 @@ pub fn run() -> u64 {
         let _ = runtime::control([abi::CONSOLE_GRANT, 0, 0, 0, 0, 0, 0, 0]);
         let _ = channel.close();
         kill_and_reap(shell_pid);
+        driver_vm::stop_driver_vm(driver_vm, rbus.as_mut());
         let shared_usb_pid = usb_storage.as_ref().map(|u| u.pid);
         shutdown_rbus_mcp_and_net(
             rbus,
@@ -1009,6 +1012,7 @@ pub fn run() -> u64 {
         usb_storage,
         audio_drv_pid,
         llm_drv_pid,
+        driver_vm,
         vfs,
         jobs,
         pending_rbus,
@@ -1271,7 +1275,7 @@ pub(super) fn shutdown(
     me: u64,
     shell_pid: u64,
     channel: Endpoint,
-    rbus: Option<RBusStack>,
+    mut rbus: Option<RBusStack>,
     mcp: Option<McpStack>,
     net: Option<NetStack>,
     compositor_pid: Option<u64>,
@@ -1280,6 +1284,7 @@ pub(super) fn shutdown(
     usb_storage: Option<UsbStorageHandle>,
     audio_drv_pid: Option<u64>,
     llm_drv_pid: Option<u64>,
+    driver_vm: Option<driver_vm::DriverVmHandle>,
     vfs: Option<VfsStack>,
     mut jobs: Vec<TrackedJob>,
     mut pending_rbus: Vec<PendingRBusChild>,
@@ -1317,6 +1322,7 @@ pub(super) fn shutdown(
         kill_and_reap(job.pid);
     }
 
+    driver_vm::stop_driver_vm(driver_vm, rbus.as_mut());
     let shared_usb_pid = usb_storage.as_ref().map(|u| u.pid);
     shutdown_rbus_mcp_and_net(
         rbus,

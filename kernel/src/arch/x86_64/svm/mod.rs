@@ -13,8 +13,8 @@ use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicU64, Ordering, compiler_fence};
 
 use rustic_abi::vm::{
-    CAP_IOMMU, CAP_IRQ_INJECT, CAP_NPT, CAP_SVM, CAP_UNRESTRICTED_GUEST, EXIT_ENTRY_FAILED,
-    VmVcpuState,
+    CAP_IOMMU, CAP_IRQ_INJECT, CAP_NPT, CAP_PCI_IRQ_FORWARD, CAP_SVM, CAP_UNRESTRICTED_GUEST,
+    EXIT_ENTRY_FAILED, VmVcpuState,
 };
 use rustic_kernel::{
     memory::PAGE_SIZE,
@@ -161,7 +161,7 @@ pub(crate) fn caps_bitmask() -> u64 {
     if caps.svm && !caps.locked_off {
         bits |= CAP_SVM;
         if caps.npt {
-            bits |= CAP_NPT | CAP_IRQ_INJECT | CAP_UNRESTRICTED_GUEST;
+            bits |= CAP_NPT | CAP_IRQ_INJECT | CAP_UNRESTRICTED_GUEST | CAP_PCI_IRQ_FORWARD;
         }
     }
     if iommu::status().enabled {

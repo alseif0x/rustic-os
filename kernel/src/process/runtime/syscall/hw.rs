@@ -19,7 +19,11 @@ use crate::arch::{
 use alloc::{vec, vec::Vec};
 use rustic_abi::hw as abi;
 use rustic_abi::runtime::Error;
-use rustic_kernel::{acpi::McfgEntry, hw::HwTable, klog::KLOG_CAPACITY};
+use rustic_kernel::{
+    acpi::McfgEntry,
+    hw::{HwTable, IrqMode},
+    klog::KLOG_CAPACITY,
+};
 
 const PCI_CMD_MEMORY_SPACE: u16 = 0x0002;
 const PCI_CMD_BUS_MASTER: u16 = 0x0004;
@@ -216,9 +220,13 @@ fn device_release(
     }
     let (bdf, irq_teardowns, mmio_ranges) =
         hw.release_device(owner, handle).map_err(Error::from)?;
-    for (irq_bdf, cap_off, vector_slot) in irq_teardowns {
-        pcie::disable_msix(memory, mcfg, irq_bdf, cap_off);
-        irq_dispatch::reset_msix_slot(vector_slot);
+    for td in irq_teardowns {
+        if td.is_msi {
+            pcie::disable_msi(memory, mcfg, td.bdf, td.cap_offset);
+        } else {
+            pcie::disable_msix(memory, mcfg, td.bdf, td.cap_offset);
+        }
+        irq_dispatch::reset_msix_slot(td.vector_slot);
     }
     pcie::set_command_bits(memory, mcfg, bdf, 0, PCI_CMD_BUS_MASTER);
     iommu::unbind_owner_device(memory, owner, bdf.bus, bdf.device, bdf.function);
@@ -294,17 +302,33 @@ fn irq_bind(
         .map_err(Error::from)?;
     irq_dispatch::reset_msix_slot(plan.vector_slot);
     let dest_apic = apic::lapic_id();
-    if pcie::program_msix_entry(
-        memory,
-        mcfg,
-        plan.bdf,
-        plan.msix_cap_offset,
-        plan.entry_phys,
-        dest_apic,
-        plan.vector,
-    )
-    .is_err()
-    {
+    let programmed = match plan.mode {
+        IrqMode::Msix {
+            cap_offset,
+            entry_phys,
+        } => pcie::program_msix_entry(
+            memory,
+            mcfg,
+            plan.bdf,
+            cap_offset,
+            entry_phys,
+            dest_apic,
+            plan.vector,
+        ),
+        IrqMode::Msi {
+            cap_offset,
+            is_64bit,
+        } => pcie::program_msi(
+            memory,
+            mcfg,
+            plan.bdf,
+            cap_offset,
+            is_64bit,
+            dest_apic,
+            plan.vector,
+        ),
+    };
+    if programmed.is_err() {
         hw.rollback_irq_bind(owner, plan.irq_handle);
         return Err(Error::Address);
     }

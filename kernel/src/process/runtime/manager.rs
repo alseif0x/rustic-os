@@ -350,9 +350,13 @@ impl Manager {
         // first so devices cease DMA before frames are released, unmap MMIO BAR PTEs
         // without releasing physical device addresses, and free contiguous DMA frames.
         let (claimed_bdfs, irq_teardowns, mmio_ranges, dma_buffers) = self.hw.close_owner(pid.0);
-        for (irq_bdf, cap_off, vector_slot) in irq_teardowns {
-            pcie::disable_msix(memory, &self.mcfg, irq_bdf, cap_off);
-            irq_dispatch::reset_msix_slot(vector_slot);
+        for td in irq_teardowns {
+            if td.is_msi {
+                pcie::disable_msi(memory, &self.mcfg, td.bdf, td.cap_offset);
+            } else {
+                pcie::disable_msix(memory, &self.mcfg, td.bdf, td.cap_offset);
+            }
+            irq_dispatch::reset_msix_slot(td.vector_slot);
         }
         for bdf in &claimed_bdfs {
             pcie::set_command_bits(memory, &self.mcfg, *bdf, 0, 0x0004);

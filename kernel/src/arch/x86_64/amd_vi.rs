@@ -985,6 +985,52 @@ pub(crate) fn assign_device_to_vm_domain(
     })
 }
 
+pub(crate) fn sync_vm_domain(
+    memory: &mut Memory,
+    vm_domain_id: u64,
+    ept_root_phys: u64,
+) -> Result<(), ()> {
+    if !is_enabled()
+        || vm_domain_id <= u64::from(HOST_DOMAIN_ID)
+        || !ept_root_phys.is_multiple_of(PAGE_SIZE)
+    {
+        return Ok(());
+    }
+    let hw_dom =
+        u16::try_from(vm_domain_id.checked_add(VM_DOMAIN_OFFSET).ok_or(())?).map_err(|_| ())?;
+    let hhdm = memory.hhdm();
+    with_amd_vi_lock(|s| {
+        let Some(idx) = s.vm_domains.iter().position(|d| {
+            d.in_use && d.hw_domain_id == hw_dom && d.source_root_phys == ept_root_phys
+        }) else {
+            return Ok(());
+        };
+        let new_root = memory.alloc_zeroed_frame().map_err(|_| ())?;
+        if mirror_guest_pt_to_io_pt(memory, hhdm, ept_root_phys, new_root, 4).is_err() {
+            let _ = free_io_pt_children(memory, hhdm, new_root, 4);
+            memory.free_frame(new_root);
+            return Err(());
+        }
+        let old_root = s.vm_domains[idx].io_pt_root_phys;
+        s.vm_domains[idx].io_pt_root_phys = new_root;
+        let tag = TAG_VM_BASE + (idx as u8);
+        let mut flushed = false;
+        for devid in 0..MAX_TRACKED_DEVIDS {
+            if s.devid_tag[devid] == tag {
+                s.write_dte_targets(hhdm, devid, new_root, hw_dom);
+                s.flush_dte_and_domains(hhdm, devid as u16, hw_dom, None);
+                flushed = true;
+            }
+        }
+        if !flushed {
+            s.flush_domain_pages(hhdm, hw_dom);
+        }
+        let _ = free_io_pt_children(memory, hhdm, old_root, 4);
+        memory.free_frame(old_root);
+        Ok(())
+    })
+}
+
 pub(crate) fn detach_device_to_host_domain(memory: &mut Memory, bus: u8, device: u8, function: u8) {
     if !is_enabled() {
         return;
