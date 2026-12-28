@@ -947,6 +947,7 @@ impl<F: BrokerFs> BrokerEngine<F> {
                         | ("ssh", "set_runtime")
                         | ("ui", "set_scene")
                         | ("ui", "present_surface")
+                        | ("ui", "present_surface_rect")
                         | ("ui", "poll_event")
                         | ("ui", "set_telemetry")
                         | ("ui", "windows")
@@ -1111,6 +1112,7 @@ impl<F: BrokerFs> BrokerEngine<F> {
             ("ui", "clipboard_set") => self.exec_ui_clipboard_set(req),
             ("ui", "clipboard_get") => self.exec_ui_clipboard_get(),
             ("ui", "present_surface") => self.exec_ui_present_surface(caller, req),
+            ("ui", "present_surface_rect") => self.exec_ui_present_surface_rect(caller, req),
             ("ui", "keymap") => self.exec_ui_keymap(req),
             ("ui", "theme") => self.exec_ui_theme(req),
             ("ui", "notify") => self.exec_ui_notify(caller, req),

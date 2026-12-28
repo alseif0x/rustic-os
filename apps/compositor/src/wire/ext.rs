@@ -30,6 +30,15 @@ pub const UI_OP_GET_SHELL_CONFIG: u64 = 33;
 /// M92 live shell telemetry and overlay/tiling control opcodes (lockstep with `rbus-broker/src/ui_client/ext.rs`).
 pub const UI_OP_SET_TELEMETRY: u64 = 34;
 pub const UI_OP_SHELL_CONTROL: u64 = 35;
+/// M102 full-resolution 1:1 dirty-tile surface presentation opcode (lockstep with `rbus-broker/src/ui_client/ext.rs`).
+pub const UI_OP_PRESENT_SURFACE_RECT: u64 = 39;
+
+/// Flag bits packed into word 3 of `UI_OP_PRESENT_SURFACE_RECT` (opcode 39).
+pub const PRESENT_RECT_FLAG_IS_ADMIN: u64 = 1 << 0;
+pub const PRESENT_RECT_FLAG_RESET: u64 = 1 << 1;
+pub const PRESENT_RECT_FLAG_COMMIT: u64 = 1 << 2;
+pub const PRESENT_RECT_FLAGS_MASK: u64 =
+    PRESENT_RECT_FLAG_IS_ADMIN | PRESENT_RECT_FLAG_RESET | PRESENT_RECT_FLAG_COMMIT;
 
 /// Sub-opcodes in word 1 of `UI_OP_SHELL_CONTROL` (opcode 35).
 pub const SHELL_CTRL_QUERY: u64 = 0;
@@ -205,6 +214,68 @@ pub struct PresentZcArgs {
     pub height: u32,
     pub stride_pixels: u32,
     pub scale: u32,
+}
+
+/// Decoded arguments for `UI_OP_PRESENT_SURFACE_RECT` (opcode 39, `M102`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PresentRectArgs {
+    pub window_id: WindowId,
+    pub caller_pid: u64,
+    pub is_admin: bool,
+    pub reset: bool,
+    pub commit: bool,
+    pub in_offset: u64,
+    pub in_len: u64,
+    pub dst_x: u32,
+    pub dst_y: u32,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// Packs `(is_admin, reset, commit)` into word 3 of `UI_OP_PRESENT_SURFACE_RECT`.
+pub const fn pack_present_rect_flags(is_admin: bool, reset: bool, commit: bool) -> u64 {
+    (is_admin as u64) | ((reset as u64) << 1) | ((commit as u64) << 2)
+}
+
+/// Encodes [`PresentRectArgs`] into the 8-word control frame for `UI_OP_PRESENT_SURFACE_RECT`.
+pub const fn encode_present_rect_words(p: PresentRectArgs) -> [u64; 8] {
+    [
+        UI_OP_PRESENT_SURFACE_RECT,
+        p.window_id as u64,
+        p.caller_pid,
+        pack_present_rect_flags(p.is_admin, p.reset, p.commit),
+        p.in_offset,
+        p.in_len,
+        pack_u32_pair(p.dst_x, p.dst_y),
+        pack_u32_pair(p.width, p.height),
+    ]
+}
+
+/// Decodes and validates an 8-word `UI_OP_PRESENT_SURFACE_RECT` control frame.
+pub fn decode_present_rect_words(w: [u64; 8]) -> Result<PresentRectArgs, WireError> {
+    if w[5] == 0 || (w[3] & !PRESENT_RECT_FLAGS_MASK) != 0 {
+        return Err(WireError::Invalid);
+    }
+    let (dst_x, dst_y) = unpack_u32_pair(w[6]);
+    let (width, height) = unpack_u32_pair(w[7]);
+    Ok(PresentRectArgs {
+        window_id: decode_window_id(w[1])?,
+        caller_pid: w[2],
+        is_admin: (w[3] & PRESENT_RECT_FLAG_IS_ADMIN) != 0,
+        reset: (w[3] & PRESENT_RECT_FLAG_RESET) != 0,
+        commit: (w[3] & PRESENT_RECT_FLAG_COMMIT) != 0,
+        in_offset: w[4],
+        in_len: w[5],
+        dst_x,
+        dst_y,
+        width,
+        height,
+    })
+}
+
+/// Builds an `OK` reply for `UI_OP_PRESENT_SURFACE_RECT`.
+pub const fn reply_present_rect(pixel_count: u64, blits: u64) -> Reply {
+    ok_words(pixel_count, blits, 0, 0, 0, 0)
 }
 
 /// Decoded M84/M91/M92 extended compositor IPC requests (opcodes `25..=35`).
@@ -455,4 +526,274 @@ pub fn encode_monitors(monitors: &[MonitorDesc]) -> Result<(Vec<u8>, usize), u64
         write_trunc(&mut out, &m.name, MAX_MONITOR_NAME_BYTES)?;
     }
     Ok((out, monitors.len()))
+}
+
+#[cfg(test)]
+mod tests {
+    use alloc::vec;
+    use rustic_ui::{Color, PixelFormat, Rect};
+
+    use super::*;
+    use crate::service::{BlitSink, CompositorService};
+    use crate::wire::{
+        Request, UI_STATUS_BOUNDS, UI_STATUS_INVALID, UI_STATUS_NO_VMO, UI_STATUS_NOT_FOUND,
+        UI_STATUS_OUT_OF_BOUNDS, UI_STATUS_UNAUTHORIZED,
+    };
+
+    struct CountingGopSink {
+        w: u32,
+        h: u32,
+    }
+
+    impl BlitSink for CountingGopSink {
+        fn is_gop(&self) -> bool {
+            true
+        }
+        fn bpp(&self) -> u8 {
+            32
+        }
+        fn pitch(&self) -> u32 {
+            self.w * 4
+        }
+        fn fb_width(&self) -> u32 {
+            self.w
+        }
+        fn fb_height(&self) -> u32 {
+            self.h
+        }
+        fn pixel_format(&self) -> PixelFormat {
+            PixelFormat::BGRX32
+        }
+        fn write_row_u32(&mut self, _byte_offset: usize, _pixels: &[u32]) {}
+        fn write_row_bytes(&mut self, _byte_offset: usize, _bytes: &[u8]) {}
+    }
+
+    #[test]
+    fn present_surface_rect_wire_roundtrip_and_invalid_flag_rejection() {
+        let args = PresentRectArgs {
+            window_id: 3,
+            caller_pid: 42,
+            is_admin: true,
+            reset: true,
+            commit: true,
+            in_offset: 16,
+            in_len: 256,
+            dst_x: 12,
+            dst_y: 24,
+            width: 8,
+            height: 8,
+        };
+        let req = Request::PresentSurfaceRect(args);
+        assert_eq!(Request::decode(&req.encode()), Ok(req));
+
+        // Reject reserved flag bits, zero in_len, and zero window_id.
+        let mut bad_flags = encode_present_rect_words(args);
+        bad_flags[3] |= 1 << 3;
+        assert_eq!(
+            decode_present_rect_words(bad_flags),
+            Err(WireError::Invalid)
+        );
+
+        let mut zero_len = encode_present_rect_words(args);
+        zero_len[5] = 0;
+        assert_eq!(decode_present_rect_words(zero_len), Err(WireError::Invalid));
+
+        let mut zero_wid = encode_present_rect_words(args);
+        zero_wid[1] = 0;
+        assert_eq!(decode_present_rect_words(zero_wid), Err(WireError::Invalid));
+    }
+
+    #[test]
+    fn present_surface_rect_accumulates_tiles_commits_enforces_auth_and_bounds() {
+        let mut svc = CompositorService::new(640, 480, CountingGopSink { w: 640, h: 480 });
+        let mut vmo = vec![0u8; 65_536];
+        vmo[..7].copy_from_slice(b"Firefox");
+        let open = svc.dispatch(
+            Request::OpenWindow {
+                owner_pid: 17,
+                title_offset: 0,
+                title_len: 7,
+                bounds: Rect::new(20, 40, 220, 180),
+                flags: 0,
+            },
+            Some(&mut vmo),
+        );
+        assert_eq!(open.status, UI_STATUS_OK);
+        let wid = open.w1 as u32;
+        let client = svc.desktop().window(wid).unwrap().client_rect();
+        let blits_before = svc.blits();
+
+        // Tile 1 (red) with reset=true, commit=false -> must NOT render_and_blit yet!
+        let red = 0xFFE0_2030u32;
+        for i in 0..64 {
+            vmo[i * 4..(i + 1) * 4].copy_from_slice(&red.to_le_bytes());
+        }
+        let r1 = svc.dispatch(
+            Request::PresentSurfaceRect(PresentRectArgs {
+                window_id: wid,
+                caller_pid: 17,
+                is_admin: false,
+                reset: true,
+                commit: false,
+                in_offset: 0,
+                in_len: 256,
+                dst_x: 0,
+                dst_y: 0,
+                width: 8,
+                height: 8,
+            }),
+            Some(&mut vmo),
+        );
+        assert_eq!((r1.status, r1.w1, r1.w2), (UI_STATUS_OK, 64, blits_before));
+        assert_eq!(svc.blits(), blits_before);
+
+        // Unauthorized non-owner non-admin rejected cleanly.
+        let unauth = svc.dispatch(
+            Request::PresentSurfaceRect(PresentRectArgs {
+                window_id: wid,
+                caller_pid: 99,
+                is_admin: false,
+                reset: false,
+                commit: true,
+                in_offset: 0,
+                in_len: 256,
+                dst_x: 16,
+                dst_y: 16,
+                width: 8,
+                height: 8,
+            }),
+            Some(&mut vmo),
+        );
+        assert_eq!(unauth.status, UI_STATUS_UNAUTHORIZED);
+        assert_eq!(svc.blits(), blits_before);
+
+        // Tile 2 (blue) from admin with reset=false, commit=true -> blits increments once
+        // and BOTH tile 1 and tile 2 survive pixel-for-pixel!
+        let blue = 0xFF10_60F0u32;
+        for i in 0..64 {
+            vmo[i * 4..(i + 1) * 4].copy_from_slice(&blue.to_le_bytes());
+        }
+        let r2 = svc.dispatch(
+            Request::PresentSurfaceRect(PresentRectArgs {
+                window_id: wid,
+                caller_pid: 99,
+                is_admin: true,
+                reset: false,
+                commit: true,
+                in_offset: 0,
+                in_len: 256,
+                dst_x: 20,
+                dst_y: 16,
+                width: 8,
+                height: 8,
+            }),
+            Some(&mut vmo),
+        );
+        assert_eq!(
+            (r2.status, r2.w1, r2.w2),
+            (UI_STATUS_OK, 64, blits_before + 1)
+        );
+        let surf = svc
+            .desktop()
+            .window(wid)
+            .unwrap()
+            .client_surface
+            .as_ref()
+            .unwrap();
+        assert_eq!(surf.get_pixel(0, 0), Some(Color::from_argb_u32(red)));
+        assert_eq!(surf.get_pixel(7, 7), Some(Color::from_argb_u32(red)));
+        assert_eq!(surf.get_pixel(20, 16), Some(Color::from_argb_u32(blue)));
+        assert_eq!(surf.get_pixel(27, 23), Some(Color::from_argb_u32(blue)));
+
+        // Bounds & error rejections: out-of-bounds rect, truncated VMO slice, zero dim, no VMO, bad window.
+        let oob = svc.dispatch(
+            Request::PresentSurfaceRect(PresentRectArgs {
+                window_id: wid,
+                caller_pid: 17,
+                is_admin: false,
+                reset: false,
+                commit: false,
+                in_offset: 0,
+                in_len: 256,
+                dst_x: client.w,
+                dst_y: 0,
+                width: 8,
+                height: 8,
+            }),
+            Some(&mut vmo),
+        );
+        assert_eq!(oob.status, UI_STATUS_OUT_OF_BOUNDS);
+
+        let short = svc.dispatch(
+            Request::PresentSurfaceRect(PresentRectArgs {
+                window_id: wid,
+                caller_pid: 17,
+                is_admin: false,
+                reset: false,
+                commit: false,
+                in_offset: 0,
+                in_len: 128,
+                dst_x: 0,
+                dst_y: 0,
+                width: 8,
+                height: 8,
+            }),
+            Some(&mut vmo),
+        );
+        assert_eq!(short.status, UI_STATUS_BOUNDS);
+
+        let zero_dim = svc.dispatch(
+            Request::PresentSurfaceRect(PresentRectArgs {
+                window_id: wid,
+                caller_pid: 17,
+                is_admin: false,
+                reset: false,
+                commit: false,
+                in_offset: 0,
+                in_len: 256,
+                dst_x: 0,
+                dst_y: 0,
+                width: 0,
+                height: 8,
+            }),
+            Some(&mut vmo),
+        );
+        assert_eq!(zero_dim.status, UI_STATUS_INVALID);
+
+        let no_vmo = svc.dispatch(
+            Request::PresentSurfaceRect(PresentRectArgs {
+                window_id: wid,
+                caller_pid: 17,
+                is_admin: false,
+                reset: false,
+                commit: false,
+                in_offset: 0,
+                in_len: 256,
+                dst_x: 0,
+                dst_y: 0,
+                width: 8,
+                height: 8,
+            }),
+            None,
+        );
+        assert_eq!(no_vmo.status, UI_STATUS_NO_VMO);
+
+        let missing = svc.dispatch(
+            Request::PresentSurfaceRect(PresentRectArgs {
+                window_id: 999,
+                caller_pid: 17,
+                is_admin: true,
+                reset: false,
+                commit: false,
+                in_offset: 0,
+                in_len: 256,
+                dst_x: 0,
+                dst_y: 0,
+                width: 8,
+                height: 8,
+            }),
+            Some(&mut vmo),
+        );
+        assert_eq!(missing.status, UI_STATUS_NOT_FOUND);
+    }
 }

@@ -227,6 +227,7 @@ pub enum Request {
         width: u32,
         height: u32,
     },
+    PresentSurfaceRect(PresentRectArgs),
     Ext(ExtRequest),
     Exit,
 }
@@ -431,6 +432,7 @@ impl Request {
                 0,
                 0,
             ],
+            Self::PresentSurfaceRect(args) => encode_present_rect_words(args),
             Self::Ext(ext) => ext.encode_words(),
             Self::Exit => [UI_OP_EXIT, 0, 0, 0, 0, 0, 0, 0],
         };
@@ -637,6 +639,10 @@ impl Request {
                     height: u32::try_from(words[2]).map_err(|_| WireError::Invalid)?,
                 },
                 3,
+            ),
+            UI_OP_PRESENT_SURFACE_RECT => (
+                Self::PresentSurfaceRect(decode_present_rect_words(words)?),
+                8,
             ),
             UI_OP_EXIT => (Self::Exit, 1),
             _ => {

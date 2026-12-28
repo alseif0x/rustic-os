@@ -407,6 +407,96 @@ impl<F: BrokerFs> BrokerEngine<F> {
         Ok((None, payload, format!("ui:window:{window_id}")))
     }
 
+    pub(super) fn exec_ui_present_surface_rect(
+        &mut self,
+        caller: CallerContext,
+        req: &CallRequest,
+    ) -> Result<ExecSuccess, ExecFailure> {
+        const MAX_RECT_TILE_BYTES: usize = 65_536;
+        let window_id = require_window_id_arg(req)?;
+        let dst_x = require_u32_arg(req, "dst_x")?;
+        let dst_y = require_u32_arg(req, "dst_y")?;
+        let width = require_u32_arg(req, "width")?;
+        let height = require_u32_arg(req, "height")?;
+        if width == 0 || height == 0 {
+            return Err(ExecFailure::with_detail(
+                RBusError::Invalid,
+                "invalid_rect_dimensions",
+            ));
+        }
+        let reset = match req.arg("reset") {
+            None | Some(Value::Null) => false,
+            Some(Value::Bool(b)) => *b,
+            Some(_) => {
+                return Err(ExecFailure::with_detail(
+                    RBusError::Invalid,
+                    "invalid_reset",
+                ));
+            }
+        };
+        let commit = match req.arg("commit") {
+            None | Some(Value::Null) => true,
+            Some(Value::Bool(b)) => *b,
+            Some(_) => {
+                return Err(ExecFailure::with_detail(
+                    RBusError::Invalid,
+                    "invalid_commit",
+                ));
+            }
+        };
+        let argb = match req.arg("argb") {
+            Some(Value::Bytes(bytes)) if !bytes.is_empty() => bytes.as_slice(),
+            _ => {
+                return Err(ExecFailure::with_detail(RBusError::Invalid, "missing_argb"));
+            }
+        };
+        let expected_bytes = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|px| px.checked_mul(4))
+            .ok_or_else(|| ExecFailure::with_detail(RBusError::TooLarge, "rect_overflow"))?;
+        if expected_bytes > MAX_RECT_TILE_BYTES || argb.len() > MAX_RECT_TILE_BYTES {
+            return Err(ExecFailure::with_detail(
+                RBusError::TooLarge,
+                "tile_too_large",
+            ));
+        }
+        if argb.len() != expected_bytes {
+            return Err(ExecFailure::with_detail(
+                RBusError::Invalid,
+                "argb_length_mismatch",
+            ));
+        }
+        let ui = self
+            .ui
+            .as_deref_mut()
+            .ok_or_else(|| ExecFailure::with_detail(RBusError::Unsupported, "ui_unavailable"))?;
+        let blits = ui
+            .present_surface_rect(
+                window_id,
+                caller.subject.pid,
+                caller.is_admin,
+                dst_x,
+                dst_y,
+                width,
+                height,
+                reset,
+                commit,
+                argb,
+            )
+            .map_err(ExecFailure::from_ui)?;
+        let payload = Value::Map(vec![
+            (String::from("ok"), Value::Bool(true)),
+            (String::from("dst_x"), Value::U64(u64::from(dst_x))),
+            (String::from("dst_y"), Value::U64(u64::from(dst_y))),
+            (String::from("width"), Value::U64(u64::from(width))),
+            (String::from("height"), Value::U64(u64::from(height))),
+            (String::from("reset"), Value::Bool(reset)),
+            (String::from("committed"), Value::Bool(commit)),
+            (String::from("blits"), Value::U64(blits)),
+        ]);
+        Ok((None, payload, format!("ui:window:{window_id}")))
+    }
+
     pub(super) fn exec_ui_tree(&mut self, req: &CallRequest) -> Result<ExecSuccess, ExecFailure> {
         let window_id = require_window_id_arg(req)?;
         let ui = self
@@ -1146,5 +1236,251 @@ mod v5_parse_tests {
             })
         ));
         assert!(parse_ui_cmd(&rect("shadow", &[("elevation", Value::U64(9))])).is_err());
+    }
+
+    #[test]
+    fn present_surface_rect_rbus_accumulates_commits_checks_auth_and_bounds() {
+        use crate::engine::{BOOT_GEN, mock_fs::MockFs};
+        use crate::ui_client::{
+            CursorInfo, UiBackend, UiCallError, UiCapture, UiEvent, UiInfo, UiInputOrigin,
+            UiSceneResult, UiWindowSummary,
+        };
+        use alloc::boxed::Box;
+        use rustic_rbus::{
+            ActionMask, AutonomyMode, ConfirmationPolicy, GrantIssuePayload, ResourceScope,
+            SubjectId,
+        };
+
+        struct TileUiMock {
+            owner_pid: u64,
+            w: u32,
+            h: u32,
+            pixels: Vec<u32>,
+            blits: u64,
+        }
+
+        impl TileUiMock {
+            fn new(owner_pid: u64, w: u32, h: u32) -> Self {
+                Self {
+                    owner_pid,
+                    w,
+                    h,
+                    pixels: vec![0; (w * h) as usize],
+                    blits: 1,
+                }
+            }
+        }
+
+        type R<T> = Result<T, UiCallError>;
+
+        impl UiBackend for TileUiMock {
+            fn info(&mut self) -> R<UiInfo> {
+                Err(UiCallError::new(RBusError::Unsupported, "unused"))
+            }
+            fn list_windows(&mut self) -> R<Vec<UiWindowSummary>> {
+                Ok(Vec::new())
+            }
+            fn open_window(&mut self, _: u64, _: &str, _: i32, _: i32, _: u32, _: u32) -> R<u32> {
+                Ok(1)
+            }
+            fn activate_window(&mut self, _: u32) -> R<()> {
+                Ok(())
+            }
+            fn close_window(&mut self, _: u32, _: u64, _: bool) -> R<()> {
+                Ok(())
+            }
+            fn set_scene(
+                &mut self,
+                _: u32,
+                _: u64,
+                _: bool,
+                _: &[UiNode],
+                _: &[UiSceneCmd],
+            ) -> R<UiSceneResult> {
+                Ok(UiSceneResult {
+                    replaced_chars: 0,
+                    blits: self.blits,
+                })
+            }
+            fn get_tree(&mut self, _: u32) -> R<Vec<UiNode>> {
+                Ok(Vec::new())
+            }
+            fn dispatch_action(&mut self, _: u32, _: u32, _: &str, _: &str) -> R<u64> {
+                Ok(0)
+            }
+            fn poll_event(&mut self, _: u32, _: u64, _: bool) -> R<UiEvent> {
+                Ok(UiEvent {
+                    has_event: false,
+                    node_id: 0,
+                    action: String::new(),
+                    arg: String::new(),
+                    origin: UiInputOrigin::Hardware,
+                    synthetic_admin: false,
+                })
+            }
+            fn capture(
+                &mut self,
+                _: u32,
+                _: i32,
+                _: i32,
+                _: u32,
+                _: u32,
+                _: i32,
+                _: i32,
+                _: u32,
+                _: u32,
+            ) -> R<UiCapture> {
+                Err(UiCallError::new(RBusError::Unsupported, "unused"))
+            }
+            fn cursor(&mut self) -> R<CursorInfo> {
+                Err(UiCallError::new(RBusError::Unsupported, "unused"))
+            }
+            fn resize_window(&mut self, _: u32, w: u32, h: u32) -> R<(u32, u32)> {
+                Ok((w, h))
+            }
+            fn poll_launch(&mut self) -> R<Option<String>> {
+                Ok(None)
+            }
+            fn clipboard_set(&mut self, _: &str) -> R<u64> {
+                Ok(0)
+            }
+            fn clipboard_get(&mut self) -> R<String> {
+                Ok(String::new())
+            }
+            fn present_surface(
+                &mut self,
+                _: u32,
+                _: u64,
+                _: bool,
+                _: u32,
+                _: u32,
+                _: u32,
+                _: u32,
+                _: &[u8],
+            ) -> R<u64> {
+                Ok(self.blits)
+            }
+            fn keymap(&mut self, _: Option<&str>) -> R<String> {
+                Ok(String::from("us"))
+            }
+            fn present_surface_rect(
+                &mut self,
+                wid: u32,
+                pid: u64,
+                adm: bool,
+                dx: u32,
+                dy: u32,
+                w: u32,
+                h: u32,
+                reset: bool,
+                commit: bool,
+                argb: &[u8],
+            ) -> R<u64> {
+                if wid != 1 {
+                    return Err(UiCallError::new(RBusError::NotFound, "not_found"));
+                }
+                if !adm && pid != self.owner_pid {
+                    return Err(UiCallError::new(RBusError::Denied, "unauthorized"));
+                }
+                if dx.saturating_add(w) > self.w || dy.saturating_add(h) > self.h {
+                    return Err(UiCallError::new(RBusError::Denied, "out_of_bounds"));
+                }
+                if reset {
+                    self.pixels.fill(0);
+                }
+                for row in 0..(h as usize) {
+                    for col in 0..(w as usize) {
+                        let off = (row * (w as usize) + col) * 4;
+                        let px = u32::from_le_bytes(argb[off..off + 4].try_into().unwrap());
+                        self.pixels
+                            [(dy as usize + row) * (self.w as usize) + (dx as usize + col)] = px;
+                    }
+                }
+                if commit {
+                    self.blits += 1;
+                }
+                Ok(self.blits)
+            }
+        }
+
+        let ctx = |pid, is_admin| CallerContext {
+            subject: SubjectId::new(BOOT_GEN, pid),
+            is_admin,
+        };
+        let (admin, owner, other) = (ctx(1, true), ctx(50, false), ctx(51, false));
+        let mut engine = BrokerEngine::new(MockFs::new());
+        engine.attach_ui(Box::new(TileUiMock::new(owner.subject.pid, 64, 64)));
+        for subject in [owner.subject, other.subject] {
+            engine
+                .handle_grant_issue(
+                    admin,
+                    GrantIssuePayload {
+                        subject,
+                        scope: ResourceScope::Service(String::from("ui")),
+                        actions: ActionMask::WRITE,
+                        autonomy: AutonomyMode::Delegated,
+                        confirmation: ConfirmationPolicy::None,
+                        expires_tick: Some(10_000),
+                        snapshot_name: None,
+                    },
+                    1,
+                )
+                .unwrap();
+        }
+
+        let req = |x: u64, y: u64, w: u64, h: u64, rst: bool, cmt: bool, b: Vec<u8>| CallRequest {
+            service: String::from("ui"),
+            action: String::from("present_surface_rect"),
+            resource: String::from("service:ui"),
+            args: vec![
+                (String::from("window_id"), Value::U64(1)),
+                (String::from("dst_x"), Value::U64(x)),
+                (String::from("dst_y"), Value::U64(y)),
+                (String::from("width"), Value::U64(w)),
+                (String::from("height"), Value::U64(h)),
+                (String::from("reset"), Value::Bool(rst)),
+                (String::from("commit"), Value::Bool(cmt)),
+                (String::from("argb"), Value::Bytes(b)),
+            ],
+            expected_version: None,
+            idempotency_key: None,
+            confirmed: false,
+        };
+
+        let r1 = engine.handle_call(owner, &req(0, 0, 4, 4, true, false, vec![0xAA; 64]), 2);
+        assert_eq!(r1.status, Ok(()));
+        assert_eq!(r1.payload.get("blits"), Some(&Value::U64(1)));
+        assert_eq!(r1.payload.get("committed"), Some(&Value::Bool(false)));
+
+        let denied = engine.handle_call(other, &req(8, 8, 4, 4, false, true, vec![0xBB; 64]), 3);
+        assert_eq!(denied.status, Err(RBusError::Denied));
+
+        let r2 = engine.handle_call(owner, &req(8, 8, 4, 4, false, true, vec![0xBB; 64]), 4);
+        assert_eq!(r2.status, Ok(()));
+        assert_eq!(r2.payload.get("blits"), Some(&Value::U64(2)));
+        assert_eq!(r2.payload.get("committed"), Some(&Value::Bool(true)));
+
+        let r_adm = engine.handle_call(admin, &req(16, 16, 2, 2, false, true, vec![0xCC; 16]), 5);
+        assert_eq!(r_adm.status, Ok(()));
+        assert_eq!(r_adm.payload.get("blits"), Some(&Value::U64(3)));
+
+        assert_eq!(
+            engine
+                .handle_call(owner, &req(0, 0, 4, 4, false, true, vec![0xAA; 60]), 6)
+                .status,
+            Err(RBusError::Invalid)
+        );
+        assert_eq!(
+            engine
+                .handle_call(owner, &req(0, 0, 0, 4, false, true, vec![0xAA; 4]), 7)
+                .status,
+            Err(RBusError::Invalid)
+        );
+        assert_eq!(
+            engine
+                .handle_call(owner, &req(60, 0, 8, 4, false, true, vec![0xAA; 128]), 8)
+                .status,
+            Err(RBusError::Denied)
+        );
     }
 }

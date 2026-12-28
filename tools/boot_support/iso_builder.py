@@ -432,6 +432,7 @@ def _locate_standalone_bins():
         "bin/linux-run.elf": shell_runner.locate_standalone_elf("linux-compat", ROOT),
         "bin/demo3d.elf": shell_runner.locate_standalone_elf("demo3d", ROOT),
         "bin/sshd.elf": shell_runner.locate_standalone_elf("sshd", ROOT),
+        "bin/app-vm-srv.elf": shell_runner.locate_standalone_elf("app-vm-srv", ROOT),
         "lib/ld-rustic.so": shell_runner.locate_standalone_elf("ld-rustic", ROOT),
     }
 

@@ -201,6 +201,7 @@ fn default_schema_exposes_all_first_party_services_and_actions() {
             "clipboard_set",
             "clipboard_get",
             "present_surface",
+            "present_surface_rect",
             "keymap",
             "theme",
             "set_display_mode",
