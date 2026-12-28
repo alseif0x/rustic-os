@@ -22,6 +22,7 @@ const ECAM_BUS_PAGES: u64 = 256;
 const CONFIG_ADDRESS_PORT: u16 = 0x0cf8;
 const CONFIG_DATA_PORT: u16 = 0x0cfc;
 const PCI_CMD_MEMORY_SPACE: u16 = 1 << 1;
+const PCI_CMD_INTX_DISABLE: u16 = 1 << 10;
 const PMCSR_STATE_MASK: u16 = 0b11;
 /// Write-1-to-clear: must be written as zero to leave a pending wake event alone.
 const PMCSR_PME_STATUS: u16 = 1 << 15;
@@ -346,6 +347,115 @@ pub(crate) fn set_command_bits(
     set_config_u16_bits(memory, mcfg, bdf, 0x04, set_bits, clear_bits);
 }
 
+fn ecam_func_phys(mcfg: &[McfgEntry], bdf: Bdf) -> Option<u64> {
+    mcfg.iter()
+        .find(|entry| {
+            entry.segment_group == 0 && (entry.start_bus..=entry.end_bus).contains(&bdf.bus)
+        })
+        .and_then(|entry| {
+            let bus_phys = ecam_bus_address(entry.base_address, bdf.bus)?;
+            let func_off = ecam_offset(bdf.device, bdf.function, 0)?;
+            bus_phys.checked_add(func_off)
+        })
+        .filter(|phys| phys.is_multiple_of(PAGE_SIZE))
+}
+
+fn read_config_u16(memory: &mut Memory, mcfg: &[McfgEntry], bdf: Bdf, offset: u16) -> u16 {
+    if bdf.device >= 32 || bdf.function >= 8 || !offset.is_multiple_of(2) || offset >= 4096 {
+        return u16::MAX;
+    }
+    if let Some(func_phys) = ecam_func_phys(mcfg, bdf) {
+        let mut value = u16::MAX;
+        if memory
+            .with_mmio_page(func_phys, |func_va| {
+                let _mask = Mask::acquire();
+                let ptr = (func_va + u64::from(offset)) as *const u16;
+                // SAFETY: `func_va` is a 4 KiB uncached ECAM mapping of this function and
+                // `offset` is 2-byte aligned within `[0, 4096)`. Volatile load creates no refs.
+                value = unsafe { ptr.read_volatile() };
+            })
+            .is_ok()
+        {
+            return value;
+        }
+    }
+    if offset >= 256 {
+        return u16::MAX;
+    }
+    BusAccess::Legacy { bus: bdf.bus }.read_u16(bdf.device, bdf.function, offset)
+}
+
+fn read_config_u32(memory: &mut Memory, mcfg: &[McfgEntry], bdf: Bdf, offset: u16) -> u32 {
+    if bdf.device >= 32 || bdf.function >= 8 || !offset.is_multiple_of(4) || offset >= 4096 {
+        return u32::MAX;
+    }
+    if let Some(func_phys) = ecam_func_phys(mcfg, bdf) {
+        let mut value = u32::MAX;
+        if memory
+            .with_mmio_page(func_phys, |func_va| {
+                let _mask = Mask::acquire();
+                let ptr = (func_va + u64::from(offset)) as *const u32;
+                // SAFETY: `func_va` is a 4 KiB uncached ECAM mapping of this function and
+                // `offset` is 4-byte aligned within `[0, 4096)`. Volatile load creates no refs.
+                value = unsafe { ptr.read_volatile() };
+            })
+            .is_ok()
+        {
+            return value;
+        }
+    }
+    if offset >= 256 {
+        return u32::MAX;
+    }
+    BusAccess::Legacy { bus: bdf.bus }.read_u32(bdf.device, bdf.function, offset)
+}
+
+fn write_config_u16(memory: &mut Memory, mcfg: &[McfgEntry], bdf: Bdf, offset: u16, value: u16) {
+    if bdf.device >= 32 || bdf.function >= 8 || !offset.is_multiple_of(2) || offset >= 4096 {
+        return;
+    }
+    if let Some(func_phys) = ecam_func_phys(mcfg, bdf)
+        && memory
+            .with_mmio_page(func_phys, |func_va| {
+                let _mask = Mask::acquire();
+                let ptr = (func_va + u64::from(offset)) as *mut u16;
+                // SAFETY: `func_va` is a 4 KiB uncached writable ECAM mapping of this function
+                // and `offset` is 2-byte aligned within `[0, 4096)`. Volatile store under IF=0.
+                unsafe { ptr.write_volatile(value) };
+            })
+            .is_ok()
+    {
+        return;
+    }
+    if offset >= 256 {
+        return;
+    }
+    BusAccess::Legacy { bus: bdf.bus }.write_u16(bdf.device, bdf.function, offset, value);
+}
+
+fn write_config_u32(memory: &mut Memory, mcfg: &[McfgEntry], bdf: Bdf, offset: u16, value: u32) {
+    if bdf.device >= 32 || bdf.function >= 8 || !offset.is_multiple_of(4) || offset >= 4096 {
+        return;
+    }
+    if let Some(func_phys) = ecam_func_phys(mcfg, bdf)
+        && memory
+            .with_mmio_page(func_phys, |func_va| {
+                let _mask = Mask::acquire();
+                let ptr = (func_va + u64::from(offset)) as *mut u32;
+                // SAFETY: `func_va` is a 4 KiB uncached writable ECAM mapping of this function
+                // and `offset` is 4-byte aligned within `[0, 4096)`. Volatile store under IF=0.
+                unsafe { ptr.write_volatile(value) };
+            })
+            .is_ok()
+    {
+        return;
+    }
+    if offset >= 256 {
+        return;
+    }
+    BusAccess::Legacy { bus: bdf.bus }.write_u32(bdf.device, bdf.function, offset, value);
+}
+
 /// Performs an atomic 16-bit read-modify-write on aligned PCIe config `offset`:
 /// `val = (val | set_bits) & !clear_bits`, reclaiming transient ECAM mappings so
 /// net frame usage is zero.
@@ -360,19 +470,7 @@ pub(crate) fn set_config_u16_bits(
     if bdf.device >= 32 || bdf.function >= 8 || !offset.is_multiple_of(2) || offset >= 4096 {
         return;
     }
-    let ecam_func_phys = mcfg
-        .iter()
-        .find(|entry| {
-            entry.segment_group == 0 && (entry.start_bus..=entry.end_bus).contains(&bdf.bus)
-        })
-        .and_then(|entry| {
-            let bus_phys = ecam_bus_address(entry.base_address, bdf.bus)?;
-            let func_off = ecam_offset(bdf.device, bdf.function, 0)?;
-            bus_phys.checked_add(func_off)
-        })
-        .filter(|phys| phys.is_multiple_of(PAGE_SIZE));
-
-    if let Some(func_phys) = ecam_func_phys
+    if let Some(func_phys) = ecam_func_phys(mcfg, bdf)
         && memory
             .with_mmio_page(func_phys, |func_va| {
                 let _mask = Mask::acquire();
@@ -402,6 +500,9 @@ pub(crate) fn set_config_u16_bits(
     access.write_u16(bdf.device, bdf.function, offset, updated);
 }
 
+const MSI_CTRL_ENABLE: u16 = 1 << 0;
+const MSI_CTRL_MME_MASK: u16 = 0b111 << 4;
+const MSI_CTRL_PVM: u16 = 1 << 8;
 const MSIX_CTRL_ENABLE: u16 = 1 << 15;
 const MSIX_CTRL_FUNCTION_MASK: u16 = 1 << 14;
 const X86_LAPIC_MSI_ADDR_BASE: u32 = 0xfee0_0000;
@@ -473,6 +574,84 @@ pub(crate) fn disable_msix(memory: &mut Memory, mcfg: &[McfgEntry], bdf: Bdf, ms
         u16::from(msix_cap_offset) + 2,
         0,
         MSIX_CTRL_ENABLE,
+    );
+}
+
+/// Programs a PCIe function's MSI capability (`CAP_ID_MSI = 0x05`) to target `dest_apic_id`
+/// with IDT `vector`, allocates a single vector (`MME = 0`), disables legacy `INTx#`, and
+/// enables MSI in PCIe configuration space (with zero net frame delta).
+pub(crate) fn program_msi(
+    memory: &mut Memory,
+    mcfg: &[McfgEntry],
+    bdf: Bdf,
+    cap_offset: u8,
+    is_64bit: bool,
+    dest_apic_id: u32,
+    vector: u8,
+) -> Result<(), ()> {
+    let min_len = if is_64bit { 14u16 } else { 10u16 };
+    let base = u16::from(cap_offset);
+    if bdf.device >= 32
+        || bdf.function >= 8
+        || cap_offset < 0x40
+        || !cap_offset.is_multiple_of(4)
+        || base + min_len > 256
+    {
+        return Err(());
+    }
+    let msg_addr_lo = X86_LAPIC_MSI_ADDR_BASE | ((dest_apic_id & 0xff) << 12);
+    let msg_data = u16::from(vector);
+
+    // Mask MSI while updating address/data so the function cannot fire with torn state.
+    set_config_u16_bits(memory, mcfg, bdf, base + 2, 0, MSI_CTRL_ENABLE);
+    // Keep legacy INTx# disabled via Command bit 10 while using MSI.
+    set_command_bits(memory, mcfg, bdf, PCI_CMD_INTX_DISABLE, 0);
+
+    write_config_u32(memory, mcfg, bdf, base + 4, msg_addr_lo);
+    if is_64bit {
+        write_config_u32(memory, mcfg, bdf, base + 8, 0);
+        write_config_u16(memory, mcfg, bdf, base + 12, msg_data);
+    } else {
+        write_config_u16(memory, mcfg, bdf, base + 8, msg_data);
+    }
+
+    // If Per-Vector Masking (PVM, bit 8) is implemented, unmask vector 0 cleanly.
+    let ctrl = read_config_u16(memory, mcfg, bdf, base + 2);
+    if ctrl != u16::MAX && (ctrl & MSI_CTRL_PVM) != 0 {
+        let mask_off = if is_64bit { base + 16 } else { base + 12 };
+        if mask_off + 4 <= 256 {
+            let cur_mask = read_config_u32(memory, mcfg, bdf, mask_off);
+            write_config_u32(memory, mcfg, bdf, mask_off, cur_mask & !1);
+        }
+    }
+
+    // Enable MSI (bit 0) and clear Multiple Message Enable bits [6:4] (1 vector).
+    set_config_u16_bits(
+        memory,
+        mcfg,
+        bdf,
+        base + 2,
+        MSI_CTRL_ENABLE,
+        MSI_CTRL_MME_MASK,
+    );
+    Ok(())
+}
+
+/// Disables PCI MSI interrupt delivery on `bdf` in PCIe configuration space.
+pub(crate) fn disable_msi(memory: &mut Memory, mcfg: &[McfgEntry], bdf: Bdf, msi_cap_offset: u8) {
+    if msi_cap_offset < 0x40
+        || !msi_cap_offset.is_multiple_of(4)
+        || u16::from(msi_cap_offset) + 4 > 256
+    {
+        return;
+    }
+    set_config_u16_bits(
+        memory,
+        mcfg,
+        bdf,
+        u16::from(msi_cap_offset) + 2,
+        0,
+        MSI_CTRL_ENABLE,
     );
 }
 

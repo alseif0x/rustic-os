@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Ring-3 Intel VT-x / AMD-V hypervisor capability contract (`M71`/`M78`).
 //!
-//! Call numbers occupy `52..=57` and `59`, strictly disjoint from process (`0..=3`),
+//! Call numbers occupy `52..=57`, `59`, and `63`, strictly disjoint from process (`0..=3`, `60`),
 //! IPC (`4..=8`), block (`9..=14`), runtime (`15..=20`), heap (`21..=23`, `58`),
-//! VMO (`24..=29`), thread (`30..=35`, `46..=47`), hw (`36..=43`, `48..=51`),
+//! VMO (`24..=29`), thread (`30..=35`, `46..=47`), hw (`36..=43`, `48..=51`, `61..=62`),
 //! and time (`44..=45`). Errors reuse [`crate::runtime::Error`].
 //!
 //! | RAX | Name | RDI | RSI | RDX | Result |
@@ -15,6 +15,7 @@
 //! | 56 | [`VM_DESTROY`] | `vm_handle` | 0 | 0 | 0 |
 //! | 57 | [`VM_ATTACH_PCI`] | `vm_handle` | `pci_dev_handle` | 0 | 0 |
 //! | 59 | [`VM_MAP_PCI_BAR`] | `vm_handle` | `gpa_4k \| bar_index` | `pci_dev_handle` | mapped_bytes |
+//! | 63 | [`VM_BIND_PCI_IRQ`] | `vm_handle` | `irq_handle` | `guest_vector` (`0` = unbind, `32..=255` = bind) | 0 |
 
 pub use crate::runtime::Error;
 
@@ -28,11 +29,14 @@ pub const VM_RUN: u64 = 55;
 pub const VM_DESTROY: u64 = 56;
 pub const VM_ATTACH_PCI: u64 = 57;
 pub const VM_MAP_PCI_BAR: u64 = 59;
+pub const VM_BIND_PCI_IRQ: u64 = 63;
 
 /// Handle domain tag assigned to Ring-3 VM capability handles.
 pub const VM_HANDLE_DOMAIN: u8 = 5;
 /// Maximum concurrent hardware VMs supported across the kernel.
 pub const MAX_VMS: usize = 4;
+/// Maximum host PCI MSI/MSI-X IRQ handles concurrently forwarded into one VM.
+pub const MAX_VM_BOUND_IRQS: usize = 8;
 /// Maximum guest physical address permitted in 4-level 48-bit EPT (256 GiB cap).
 pub const MAX_GUEST_PHYS_ADDR: u64 = 0x0000_0040_0000_0000;
 
@@ -46,6 +50,7 @@ pub const CAP_SVM: u64 = 1 << 5;
 pub const CAP_NPT: u64 = 1 << 6;
 pub const CAP_IRQ_INJECT: u64 = 1 << 7;
 pub const CAP_VMRESUME: u64 = 1 << 8;
+pub const CAP_PCI_IRQ_FORWARD: u64 = 1 << 9;
 
 /// vCPU state control/status flags packed into `VmVcpuState::flags`.
 pub const VCPU_FLAG_UNRESTRICTED_GUEST: u16 = 1 << 0;
@@ -117,6 +122,19 @@ pub const fn unpack_pci_bar_gpa(word: u64) -> Option<(u64, u8)> {
         return None;
     }
     Some((gpa, low as u8))
+}
+
+/// Validates a [`VM_BIND_PCI_IRQ`] guest interrupt vector argument (`RDX`).
+///
+/// Returns `Some(0)` to unbind an existing IRQ forwarding rule, `Some(32..=255)` for a
+/// valid external x86 interrupt vector, or `None` for reserved CPU exception vectors
+/// (`1..=31`) and out-of-range values (`> 255`).
+pub const fn validate_guest_irq_vector(raw: u64) -> Option<u8> {
+    if raw == 0 || (raw >= 32 && raw <= 255) {
+        Some(raw as u8)
+    } else {
+        None
+    }
 }
 
 /// Fixed-layout little-endian vCPU register & VM-Exit wire state exchanged on [`VM_RUN`].

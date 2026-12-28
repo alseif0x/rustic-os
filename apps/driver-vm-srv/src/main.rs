@@ -6,8 +6,12 @@
 extern crate alloc;
 
 use alloc::{string::String, vec};
-use rustic_driver_vm_srv::vmm::probe_and_boot_driver_domain;
+use rustic_driver_vm_srv::{
+    protocol::DriverDomainReport,
+    vmm::{VfsGuestImages, probe_and_boot_driver_domain, run_persistent_driver_domain_from_vfs},
+};
 use rustic_sdk::{
+    ipc::Endpoint,
     process,
     rbus::{CallRequest, RBusClient, Value},
     vfs::VfsClient,
@@ -20,41 +24,70 @@ rustic_sdk::entry!(run);
 /// Bootstrap arguments provided by `supervisor`:
 /// - `rbus_ep`: scoped RBus endpoint granted `service:net` (`READ | WRITE | ADMIN`)
 /// - `vfs_ep`: optional read-only VFS endpoint scoped strictly to `/var/pkg`
-/// - `_reserved`: 0
-fn run(rbus_ep: u64, vfs_ep: u64, _reserved: u64) -> u64 {
+/// - `ctrl_ep`: optional supervisor control channel for persistent Linux Driver-Domain mode
+fn run(rbus_ep: u64, vfs_ep: u64, ctrl_ep: u64) -> u64 {
     if rbus_ep == 0 {
         return 1;
     }
 
     let mut driver_domain_pkg = false;
-    let mut external_bz: Option<alloc::vec::Vec<u8>> = None;
-    let mut external_initrd: Option<alloc::vec::Vec<u8>> = None;
-    if vfs_ep != 0
-        && let Ok(mut vfs) = VfsClient::connect(vfs_ep)
-    {
+    let mut vfs_client = if vfs_ep != 0 {
+        VfsClient::connect(vfs_ep).ok()
+    } else {
+        None
+    };
+    let mut bz_len = 0usize;
+    let mut initrd_len = 0usize;
+    if let Some(vfs) = vfs_client.as_mut() {
         driver_domain_pkg = vfs.stat("/var/pkg/driver-domain.rpkg").is_ok();
-        if let Ok(bz) = vfs.read_to_vec("/var/pkg/bzImage")
-            && !bz.is_empty()
+        if let Ok(st) = vfs.stat("/var/pkg/bzImage")
+            && st.size > 0
         {
-            external_bz = Some(bz);
-            if let Ok(initrd) = vfs.read_to_vec("/var/pkg/initramfs.cpio.gz")
-                && !initrd.is_empty()
+            bz_len = usize::try_from(st.size).unwrap_or(0);
+            if let Ok(ist) = vfs.stat("/var/pkg/initramfs.cpio.gz")
+                && ist.size > 0
             {
-                external_initrd = Some(initrd);
+                initrd_len = usize::try_from(ist.size).unwrap_or(0);
             }
         }
     }
 
-    let report = probe_and_boot_driver_domain(
-        external_bz
-            .as_deref()
-            .map(|bz| (bz, external_initrd.as_deref())),
-        driver_domain_pkg,
-    );
-
     let Ok(mut rbus) = RBusClient::connect(rbus_ep) else {
+        if ctrl_ep != 0 {
+            let _ = Endpoint::from_bootstrap(ctrl_ep).close();
+        }
         return 2;
     };
+
+    if bz_len > 0
+        && ctrl_ep != 0
+        && let Some(vfs) = vfs_client.as_mut()
+    {
+        run_persistent_driver_domain_from_vfs(
+            vfs,
+            VfsGuestImages {
+                bz_path: "/var/pkg/bzImage",
+                bz_len,
+                initrd_path: (initrd_len > 0).then_some("/var/pkg/initramfs.cpio.gz"),
+                initrd_len,
+            },
+            driver_domain_pkg,
+            Endpoint::from_bootstrap(ctrl_ep),
+            |report| publish_reports(&mut rbus, report),
+        );
+        return 0;
+    }
+
+    let report = probe_and_boot_driver_domain(None, driver_domain_pkg);
+    publish_reports(&mut rbus, &report);
+
+    if ctrl_ep != 0 {
+        let _ = Endpoint::from_bootstrap(ctrl_ep).close();
+    }
+    0
+}
+
+fn publish_reports(rbus: &mut RBusClient, report: &DriverDomainReport) {
     let req = CallRequest {
         service: String::from("net"),
         action: String::from("set_wifi_domain"),
@@ -76,14 +109,23 @@ fn run(rbus_ep: u64, vfs_ep: u64, _reserved: u64) -> u64 {
             ),
             (String::from("bt_enabled"), Value::Bool(report.bt_enabled)),
             (String::from("guest_exits"), Value::U64(report.guest_exits)),
-            (String::from("backend"), Value::Str(report.backend)),
-            (String::from("pci_device"), Value::Str(report.pci_device)),
-            (String::from("guest_log"), Value::Str(report.guest_log)),
+            (String::from("backend"), Value::Str(report.backend.clone())),
+            (
+                String::from("pci_device"),
+                Value::Str(report.pci_device.clone()),
+            ),
+            (
+                String::from("guest_log"),
+                Value::Str(tail_utf8(&report.guest_log, 256)),
+            ),
             (
                 String::from("networks"),
-                Value::Str(report.networks_encoded),
+                Value::Str(report.networks_encoded.clone()),
             ),
-            (String::from("guest_kind"), Value::Str(report.guest_kind)),
+            (
+                String::from("guest_kind"),
+                Value::Str(report.guest_kind.clone()),
+            ),
             (
                 String::from("virtio_mmio_exits"),
                 Value::U64(report.virtio_mmio_exits),
@@ -94,7 +136,10 @@ fn run(rbus_ep: u64, vfs_ep: u64, _reserved: u64) -> u64 {
                 String::from("vmresume_count"),
                 Value::U64(report.vmresume_count),
             ),
-            (String::from("virtio_mac"), Value::Str(report.virtio_mac)),
+            (
+                String::from("virtio_mac"),
+                Value::Str(report.virtio_mac.clone()),
+            ),
         ],
         expected_version: None,
         idempotency_key: None,
@@ -108,16 +153,19 @@ fn run(rbus_ep: u64, vfs_ep: u64, _reserved: u64) -> u64 {
         resource: String::from("service:net"),
         args: vec![
             (String::from("enabled"), Value::Bool(report.bt_enabled)),
-            (String::from("backend"), Value::Str(report.bt_backend)),
+            (
+                String::from("backend"),
+                Value::Str(report.bt_backend.clone()),
+            ),
             (
                 String::from("controller_addr"),
-                Value::Str(report.bt_controller_addr),
+                Value::Str(report.bt_controller_addr.clone()),
             ),
             (String::from("hci_cmds"), Value::U64(report.bt_hci_cmds)),
             (String::from("hci_events"), Value::U64(report.bt_hci_events)),
             (
                 String::from("devices"),
-                Value::Str(report.bt_devices_encoded),
+                Value::Str(report.bt_devices_encoded.clone()),
             ),
         ],
         expected_version: None,
@@ -125,7 +173,17 @@ fn run(rbus_ep: u64, vfs_ep: u64, _reserved: u64) -> u64 {
         confirmed: false,
     };
     let _ = rbus.call(&bt_req);
-    0
+}
+
+fn tail_utf8(s: &str, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return String::from(s);
+    }
+    let mut start = s.len() - max_bytes;
+    while !s.is_char_boundary(start) {
+        start += 1;
+    }
+    String::from(&s[start..])
 }
 
 #[panic_handler]

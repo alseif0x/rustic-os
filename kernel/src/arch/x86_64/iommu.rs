@@ -1176,6 +1176,27 @@ pub(crate) fn assign_device_to_vm_domain(
     })
 }
 
+/// Invalidates Intel VT-d IOTLBs after updating a VM's shared EPT tables.
+pub(crate) fn flush_vm_iotlb() {
+    if !IOMMU_ENABLED.load(Ordering::Acquire) {
+        return;
+    }
+    with_iommu_lock(|state| state.flush_all_iotlb());
+}
+
+/// Synchronizes active IOMMU translations for a VM domain after `VM_MAP_EPT`.
+pub(crate) fn sync_vm_domain(
+    memory: &mut Memory,
+    vm_domain_id: u64,
+    ept_root_phys: u64,
+) -> Result<(), ()> {
+    if super::amd_vi::is_enabled() {
+        return super::amd_vi::sync_vm_domain(memory, vm_domain_id, ept_root_phys);
+    }
+    flush_vm_iotlb();
+    Ok(())
+}
+
 /// Detaches a passthrough PCIe `(bus, device, function)` back to the host default-deny
 /// VT-d domain (`DOMAIN_ID = 1`), reclaiming the per-bus Context Table frame when unused.
 pub(crate) fn detach_device_to_host_domain(memory: &mut Memory, bus: u8, device: u8, function: u8) {

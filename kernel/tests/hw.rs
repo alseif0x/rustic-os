@@ -490,7 +490,7 @@ fn framebuffer_registration_exclusive_mapping_and_teardown_prevent_leaks() {
 
 #[test]
 fn msix_irq_bind_ack_rollback_release_and_owner_teardown() {
-    use rustic_kernel::hw::VECTOR_MSIX_BASE;
+    use rustic_kernel::hw::{IrqMode, VECTOR_MSIX_BASE};
     use rustic_kernel::pci::MsixCap;
 
     let mut dev = nvme_device(9, 0x1b36, 0x0010, 0xfe02_0000);
@@ -522,7 +522,13 @@ fn msix_irq_bind_ack_rollback_release_and_owner_teardown() {
 
     let plan0 = table.prepare_irq_bind(10, h_nvme, 0).unwrap();
     assert!(HwTable::is_irq_handle(plan0.irq_handle));
-    assert_eq!(plan0.entry_phys, 0xfe02_2000);
+    assert_eq!(
+        plan0.mode,
+        IrqMode::Msix {
+            cap_offset: 0x50,
+            entry_phys: 0xfe02_2000
+        }
+    );
     assert_eq!(plan0.vector, VECTOR_MSIX_BASE);
     assert_eq!(plan0.vector_slot, 0);
     assert_eq!(table.live_counts(), (3, 0, 0));
@@ -532,7 +538,13 @@ fn msix_irq_bind_ack_rollback_release_and_owner_teardown() {
 
     // Rollback frees both the domain-4 handle and the IDT vector slot.
     let plan1 = table.prepare_irq_bind(10, h_nvme, 1).unwrap();
-    assert_eq!(plan1.entry_phys, 0xfe02_2010);
+    assert_eq!(
+        plan1.mode,
+        IrqMode::Msix {
+            cap_offset: 0x50,
+            entry_phys: 0xfe02_2010
+        }
+    );
     assert_eq!(plan1.vector_slot, 1);
     table.rollback_irq_bind(10, plan1.irq_handle);
     assert_eq!(
@@ -555,10 +567,11 @@ fn msix_irq_bind_ack_rollback_release_and_owner_teardown() {
     // close_owner tears down all IRQ bindings cleanly so live_counts returns to zero.
     let (bdfs, mut irqs, _, _) = table.close_owner(10);
     assert_eq!(bdfs.len(), 2);
-    irqs.sort_by_key(|t| t.2);
+    irqs.sort_by_key(|t| t.vector_slot);
     assert_eq!(irqs.len(), 2);
-    assert_eq!(irqs[0].1, 0x50);
-    assert_eq!(irqs[0].2, 0);
-    assert_eq!(irqs[1].2, 1);
+    assert_eq!(irqs[0].cap_offset, 0x50);
+    assert!(!irqs[0].is_msi);
+    assert_eq!(irqs[0].vector_slot, 0);
+    assert_eq!(irqs[1].vector_slot, 1);
     assert_eq!(table.live_counts(), (0, 0, 0));
 }

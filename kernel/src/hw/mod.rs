@@ -132,25 +132,38 @@ struct IrqBinding {
     owner: u64,
     dev_index: usize,
     entry_index: u16,
-    msix_cap_offset: u8,
+    cap_offset: u8,
+    is_msi: bool,
     vector_slot: u8,
     acked_count: u64,
 }
 
-/// Hardware parameters returned by [`HwTable::prepare_irq_bind`] for the arch layer
-/// to program the device's MSI-X table entry and enable MSI-X in PCIe config space.
+/// Interrupt delivery mode selected by [`HwTable::prepare_irq_bind`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct MsixBindPlan {
+pub enum IrqMode {
+    Msix { cap_offset: u8, entry_phys: u64 },
+    Msi { cap_offset: u8, is_64bit: bool },
+}
+
+/// Hardware parameters returned by [`HwTable::prepare_irq_bind`] for the arch layer
+/// to program either the device's MSI-X table entry or its PCI MSI capability.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct IrqBindPlan {
     pub irq_handle: u64,
     pub bdf: Bdf,
-    pub msix_cap_offset: u8,
-    pub entry_phys: u64,
+    pub mode: IrqMode,
     pub vector: u8,
     pub vector_slot: u8,
 }
 
-/// MSI-X teardown record: `(bdf, msix_cap_offset, vector_slot)`.
-pub type IrqTeardown = (Bdf, u8, u8);
+/// Hardware teardown descriptor for a revoked PCIe MSI-X or MSI IRQ binding.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct IrqTeardown {
+    pub bdf: Bdf,
+    pub cap_offset: u8,
+    pub is_msi: bool,
+    pub vector_slot: u8,
+}
 
 /// Pure owner of enumerated PCIe devices, exclusive Ring-3 device claims,
 /// user MMIO BAR windows, user DMA buffer windows, MSI-X IRQ bindings,
@@ -445,46 +458,82 @@ impl HwTable {
         Ok(self.devices[dev_index].bdf)
     }
 
-    /// Allocates a free IDT MSI-X vector slot (`0..MAX_MSIX_VECTORS`) and domain-4
-    /// `irq_handle` for `(dev_handle, entry_index)`, validating the device's MSI-X
-    /// capability and table BAR bounds.
+    /// Allocates a free IDT vector slot (`0..MAX_MSIX_VECTORS`) and domain-4
+    /// `irq_handle` for `(dev_handle, entry_index)`, preferring MSI-X when present and
+    /// falling back to PCI MSI (`entry_index == 0`) on devices without MSI-X.
     pub fn prepare_irq_bind(
         &mut self,
         owner: u64,
         dev_handle: u64,
         entry_index: u16,
-    ) -> Result<MsixBindPlan, HwError> {
+    ) -> Result<IrqBindPlan, HwError> {
         let dev_index = self.handles.resolve(owner, dev_handle, RIGHT_DEVICE)?;
         let dev = &self.devices[dev_index];
-        let msix = dev.msix.ok_or(HwError::NotFound)?;
-        if entry_index >= msix.table_size {
-            return Err(HwError::Invalid);
-        }
-        if self
-            .irqs
-            .iter()
-            .flatten()
-            .any(|binding| binding.dev_index == dev_index && binding.entry_index == entry_index)
-        {
-            return Err(HwError::Busy);
-        }
-        if usize::from(msix.table_bar) >= MAX_BARS {
-            return Err(HwError::Invalid);
-        }
-        let bar = dev.bars[usize::from(msix.table_bar)].ok_or(HwError::NotFound)?;
-        if bar.kind == BarKind::Io || bar.address == 0 || bar.size == 0 {
-            return Err(HwError::Invalid);
-        }
-        let entry_rel = u64::from(msix.table_offset)
-            .checked_add(u64::from(entry_index).saturating_mul(MSIX_ENTRY_BYTES))
-            .ok_or(HwError::Address)?;
-        let entry_end = entry_rel
-            .checked_add(MSIX_ENTRY_BYTES)
-            .ok_or(HwError::Address)?;
-        if entry_end > bar.size {
-            return Err(HwError::Address);
-        }
-        let entry_phys = bar.address.checked_add(entry_rel).ok_or(HwError::Address)?;
+        let (mode, cap_offset, is_msi) =
+            if let Some(msix) = dev.msix {
+                if entry_index >= msix.table_size {
+                    return Err(HwError::Invalid);
+                }
+                if self.irqs.iter().flatten().any(|binding| {
+                    binding.dev_index == dev_index && binding.entry_index == entry_index
+                }) {
+                    return Err(HwError::Busy);
+                }
+                if usize::from(msix.table_bar) >= MAX_BARS {
+                    return Err(HwError::Invalid);
+                }
+                let bar = dev.bars[usize::from(msix.table_bar)].ok_or(HwError::NotFound)?;
+                if bar.kind == BarKind::Io || bar.address == 0 || bar.size == 0 {
+                    return Err(HwError::Invalid);
+                }
+                let entry_rel = u64::from(msix.table_offset)
+                    .checked_add(u64::from(entry_index).saturating_mul(MSIX_ENTRY_BYTES))
+                    .ok_or(HwError::Address)?;
+                let entry_end = entry_rel
+                    .checked_add(MSIX_ENTRY_BYTES)
+                    .ok_or(HwError::Address)?;
+                if entry_end > bar.size {
+                    return Err(HwError::Address);
+                }
+                let entry_phys = bar.address.checked_add(entry_rel).ok_or(HwError::Address)?;
+                (
+                    IrqMode::Msix {
+                        cap_offset: msix.cap_offset,
+                        entry_phys,
+                    },
+                    msix.cap_offset,
+                    false,
+                )
+            } else if let Some(msi) = dev.msi {
+                if entry_index != 0 {
+                    return Err(HwError::Invalid);
+                }
+                let min_len = if msi.is_64bit { 14u16 } else { 10u16 };
+                if msi.cap_offset < 0x40
+                    || !msi.cap_offset.is_multiple_of(4)
+                    || u16::from(msi.cap_offset) + min_len > 256
+                {
+                    return Err(HwError::Invalid);
+                }
+                if self
+                    .irqs
+                    .iter()
+                    .flatten()
+                    .any(|binding| binding.dev_index == dev_index && binding.entry_index == 0)
+                {
+                    return Err(HwError::Busy);
+                }
+                (
+                    IrqMode::Msi {
+                        cap_offset: msi.cap_offset,
+                        is_64bit: msi.is_64bit,
+                    },
+                    msi.cap_offset,
+                    true,
+                )
+            } else {
+                return Err(HwError::NotFound);
+            };
 
         let vector_slot = self
             .vector_used
@@ -506,16 +555,16 @@ impl HwTable {
             owner,
             dev_index,
             entry_index,
-            msix_cap_offset: msix.cap_offset,
+            cap_offset,
+            is_msi,
             vector_slot: vector_slot as u8,
             acked_count: 0,
         });
 
-        Ok(MsixBindPlan {
+        Ok(IrqBindPlan {
             irq_handle,
             bdf: dev.bdf,
-            msix_cap_offset: msix.cap_offset,
-            entry_phys,
+            mode,
             vector: VECTOR_MSIX_BASE + vector_slot as u8,
             vector_slot: vector_slot as u8,
         })
@@ -737,11 +786,12 @@ impl HwTable {
         for slot in to_remove {
             if let Some(binding) = self.irqs[slot].take() {
                 self.vector_used[usize::from(binding.vector_slot)] = false;
-                torn_down.push((
-                    self.devices[dev_index].bdf,
-                    binding.msix_cap_offset,
-                    binding.vector_slot,
-                ));
+                torn_down.push(IrqTeardown {
+                    bdf: self.devices[dev_index].bdf,
+                    cap_offset: binding.cap_offset,
+                    is_msi: binding.is_msi,
+                    vector_slot: binding.vector_slot,
+                });
             }
             // Remove matching handle entry from `irq_handles`.
             let _ = self.irq_handles.remove_by_object(owner, slot);
@@ -774,11 +824,12 @@ impl HwTable {
                 && let Some(binding) = self.irqs.get_mut(irq_slot).and_then(Option::take)
             {
                 self.vector_used[usize::from(binding.vector_slot)] = false;
-                irq_teardowns.push((
-                    self.devices[binding.dev_index].bdf,
-                    binding.msix_cap_offset,
-                    binding.vector_slot,
-                ));
+                irq_teardowns.push(IrqTeardown {
+                    bdf: self.devices[binding.dev_index].bdf,
+                    cap_offset: binding.cap_offset,
+                    is_msi: binding.is_msi,
+                    vector_slot: binding.vector_slot,
+                });
             }
         }
 
@@ -961,5 +1012,157 @@ mod tests {
         table.release_device(7, handle).unwrap();
         let released = table.pci_list_entries();
         assert_eq!(released[1].claimed, 0);
+    }
+
+    #[test]
+    fn msi_fallback_binds_entry_zero_rolls_back_and_tears_down_cleanly() {
+        use crate::pci::{MsiCap, MsixCap};
+
+        let mut wifi_msi64 = sample_device(
+            Bdf {
+                bus: 0,
+                device: 20,
+                function: 3,
+            },
+            0x8086,
+            0x51f0,
+            0x02,
+            0x80,
+            Some(Bar {
+                index: 0,
+                kind: BarKind::Memory64,
+                address: 0xfe04_0000,
+                size: 0x4000,
+                prefetchable: false,
+            }),
+        );
+        wifi_msi64.msi = Some(MsiCap {
+            cap_offset: 0x80,
+            is_64bit: true,
+        });
+
+        let mut audio_msi32 = sample_device(
+            Bdf {
+                bus: 0,
+                device: 31,
+                function: 3,
+            },
+            0x8086,
+            0x51c8,
+            0x04,
+            0x03,
+            None,
+        );
+        audio_msi32.msi = Some(MsiCap {
+            cap_offset: 0x60,
+            is_64bit: false,
+        });
+
+        // Device exposing both MSI-X and MSI must prefer MSI-X.
+        let mut both_dev = sample_device(
+            Bdf {
+                bus: 1,
+                device: 0,
+                function: 0,
+            },
+            0x144d,
+            0xa80a,
+            0x01,
+            0x08,
+            Some(Bar {
+                index: 0,
+                kind: BarKind::Memory64,
+                address: 0xfe10_0000,
+                size: 0x4000,
+                prefetchable: false,
+            }),
+        );
+        both_dev.msix = Some(MsixCap {
+            cap_offset: 0xb0,
+            table_size: 4,
+            table_bar: 0,
+            table_offset: 0x2000,
+            pba_bar: 0,
+            pba_offset: 0x3000,
+        });
+        both_dev.msi = Some(MsiCap {
+            cap_offset: 0x50,
+            is_64bit: true,
+        });
+
+        let mut table = HwTable::new();
+        table.register_devices(vec![wifi_msi64, audio_msi32, both_dev]);
+
+        let h_wifi = table.find_and_claim(10, 0x8086, 0x51f0, 0).unwrap();
+        let h_audio = table.find_and_claim(10, 0x8086, 0x51c8, 0).unwrap();
+        let h_both = table.find_and_claim(10, 0x144d, 0xa80a, 0).unwrap();
+
+        // Non-zero entry index on MSI-only device is rejected with Invalid.
+        assert_eq!(table.prepare_irq_bind(10, h_wifi, 1), Err(HwError::Invalid));
+
+        let plan_wifi = table.prepare_irq_bind(10, h_wifi, 0).unwrap();
+        assert_eq!(
+            plan_wifi.mode,
+            IrqMode::Msi {
+                cap_offset: 0x80,
+                is_64bit: true
+            }
+        );
+        assert_eq!(plan_wifi.vector, VECTOR_MSIX_BASE);
+        assert_eq!(plan_wifi.vector_slot, 0);
+        // Duplicate bind on entry 0 is rejected with Busy.
+        assert_eq!(table.prepare_irq_bind(10, h_wifi, 0), Err(HwError::Busy));
+
+        // Rollback frees both handle and vector slot cleanly.
+        table.rollback_irq_bind(10, plan_wifi.irq_handle);
+        assert_eq!(
+            table.resolve_irq(10, plan_wifi.irq_handle),
+            Err(HwError::Handle)
+        );
+        let plan_wifi2 = table.prepare_irq_bind(10, h_wifi, 0).unwrap();
+        assert_eq!(plan_wifi2.vector_slot, 0);
+
+        let plan_audio = table.prepare_irq_bind(10, h_audio, 0).unwrap();
+        assert_eq!(
+            plan_audio.mode,
+            IrqMode::Msi {
+                cap_offset: 0x60,
+                is_64bit: false
+            }
+        );
+        assert_eq!(plan_audio.vector_slot, 1);
+
+        let plan_both = table.prepare_irq_bind(10, h_both, 0).unwrap();
+        assert_eq!(
+            plan_both.mode,
+            IrqMode::Msix {
+                cap_offset: 0xb0,
+                entry_phys: 0xfe10_2000
+            }
+        );
+        assert_eq!(plan_both.vector_slot, 2);
+
+        // release_device tears down MSI with is_msi == true.
+        let (bdf, released_irqs, _) = table.release_device(10, h_wifi).unwrap();
+        assert_eq!(bdf.device, 20);
+        assert_eq!(
+            released_irqs,
+            vec![IrqTeardown {
+                bdf,
+                cap_offset: 0x80,
+                is_msi: true,
+                vector_slot: 0,
+            }]
+        );
+
+        // close_owner tears down both remaining MSI (audio) and MSI-X (both_dev) cleanly.
+        let (_, mut remaining_irqs, _, _) = table.close_owner(10);
+        remaining_irqs.sort_by_key(|td| td.vector_slot);
+        assert_eq!(remaining_irqs.len(), 2);
+        assert!(remaining_irqs[0].is_msi);
+        assert_eq!(remaining_irqs[0].cap_offset, 0x60);
+        assert!(!remaining_irqs[1].is_msi);
+        assert_eq!(remaining_irqs[1].cap_offset, 0xb0);
+        assert_eq!(table.live_counts(), (0, 0, 0));
     }
 }

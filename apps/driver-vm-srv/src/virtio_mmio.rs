@@ -1,13 +1,20 @@
 // SPDX-License-Identifier: Apache-2.0
 //! OASIS VirtIO 1.2 MMIO (`virtio-net` + `virtio-console`) split-virtqueue transport
-//! and x86 32/64-bit EPT-violation MMIO instruction decoder (`M79`).
+//! backed by scatter-gather [`crate::guest_mem::GuestMem`] (`M79`/`M95`).
 
 use alloc::{collections::VecDeque, format, string::String, vec, vec::Vec};
 use rustic_sdk::vm::VmVcpuState;
 
+use crate::guest_mem::{GuestMem, SliceGuestMem};
+pub use crate::mmio_decode::MmioError;
+
 pub const VIRTIO_MMIO_NET_BASE: u64 = 0xD000_0000;
 pub const VIRTIO_MMIO_CONSOLE_BASE: u64 = 0xD000_1000;
 pub const VIRTIO_MMIO_SLOT_SIZE: u64 = 0x1000;
+/// I/O APIC GSI wired to `virtio-net` (`0xD000_0000`), matching `DEFAULT_CMDLINE`.
+pub const VIRTIO_NET_GSI: u8 = 5;
+/// I/O APIC GSI wired to `virtio-console` (`0xD000_1000`), matching `DEFAULT_CMDLINE`.
+pub const VIRTIO_CONSOLE_GSI: u8 = 6;
 pub const VIRTIO_MMIO_MAGIC: u32 = 0x7472_6976;
 pub const VIRTIO_MMIO_VERSION: u32 = 2;
 pub const VIRTIO_DEV_NET: u32 = 1;
@@ -36,16 +43,7 @@ pub struct VirtioMmioStats {
     pub mac: [u8; 6],
 }
 
-/// Errors encountered while decoding an x86 EPT-violation MMIO access.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum MmioError {
-    InstructionFetchOutOfBounds,
-    UnsupportedOpcode(u8),
-    TruncatedInstruction,
-    UnsupportedAddressing,
-}
-
-/// OASIS VirtIO 1.2 split virtqueue state with bounds-checked guest RAM helpers.
+/// OASIS VirtIO 1.2 split virtqueue state operating over scatter-gather [`GuestMem`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct VirtQueueState {
     pub num: u16,
@@ -58,23 +56,29 @@ pub struct VirtQueueState {
 }
 
 impl VirtQueueState {
-    fn pop_avail(&mut self, ram: &[u8]) -> Option<u16> {
+    fn pop_avail(&mut self, mem: &dyn GuestMem) -> Option<u16> {
         if !self.ready || self.num == 0 || self.num > VIRTQ_MAX_SIZE {
             return None;
         }
-        let avail = u16::from_le_bytes(read_ram(ram, self.driver_gpa.checked_add(2)?)?);
+        let avail = mem.read_u16(self.driver_gpa.checked_add(2)?)?;
         let off = (avail != self.last_avail_idx)
             .then(|| 4 + u64::from(self.last_avail_idx % self.num) * 2)?;
-        let head = u16::from_le_bytes(read_ram(ram, self.driver_gpa.checked_add(off)?)?);
+        let head = mem.read_u16(self.driver_gpa.checked_add(off)?)?;
         (head < self.num).then(|| {
             self.last_avail_idx = self.last_avail_idx.wrapping_add(1);
             head
         })
     }
 
-    fn read_desc(&self, ram: &[u8], idx: u16) -> Option<(u64, u32, u16, u16)> {
-        let d: [u8; 16] = (idx < self.num)
-            .then(|| read_ram(ram, self.desc_gpa.checked_add(u64::from(idx) * 16)?))??;
+    fn read_desc(&self, mem: &dyn GuestMem, idx: u16) -> Option<(u64, u32, u16, u16)> {
+        if idx >= self.num {
+            return None;
+        }
+        let mut d = [0u8; 16];
+        let gpa = self.desc_gpa.checked_add(u64::from(idx) * 16)?;
+        if !mem.read_bytes(gpa, &mut d) {
+            return None;
+        }
         Some((
             u64::from_le_bytes(d[0..8].try_into().ok()?),
             u32::from_le_bytes(d[8..12].try_into().ok()?),
@@ -83,7 +87,7 @@ impl VirtQueueState {
         ))
     }
 
-    fn push_used(&mut self, ram: &mut [u8], head: u16, len: u32) -> Option<()> {
+    fn push_used(&mut self, mem: &mut dyn GuestMem, head: u16, len: u32) -> Option<()> {
         let off = 4 + u64::from(self.used_idx % self.num) * 8;
         let (e, idx) = (
             self.device_gpa.checked_add(off)?,
@@ -91,22 +95,20 @@ impl VirtQueueState {
         );
         let ([h0, h1, h2, h3], [l0, l1, l2, l3]) =
             (u32::from(head).to_le_bytes(), len.to_le_bytes());
-        write_ram(ram, e, [h0, h1, h2, h3, l0, l1, l2, l3]).then_some(())?;
+        mem.write_bytes(e, &[h0, h1, h2, h3, l0, l1, l2, l3])
+            .then_some(())?;
         self.used_idx = self.used_idx.wrapping_add(1);
-        write_ram(ram, idx, self.used_idx.to_le_bytes()).then_some(())
+        mem.write_u16(idx, self.used_idx).then_some(())
     }
 
-    fn chain_bufs(&self, ram: &[u8], head: u16, want_write: bool) -> Vec<(usize, usize)> {
+    fn chain_bufs(&self, mem: &dyn GuestMem, head: u16, want_write: bool) -> Vec<(u64, usize)> {
         let (mut bufs, mut idx) = (Vec::new(), head);
         for _ in 0..self.num {
-            let Some((addr, len, flags, next)) = self.read_desc(ram, idx) else {
+            let Some((addr, len, flags, next)) = self.read_desc(mem, idx) else {
                 break;
             };
-            if ((flags & VIRTQ_DESC_F_WRITE) != 0) == want_write
-                && len > 0
-                && let Ok(a) = usize::try_from(addr)
-            {
-                bufs.push((a, len as usize));
+            if ((flags & VIRTQ_DESC_F_WRITE) != 0) == want_write && len > 0 {
+                bufs.push((addr, len as usize));
             }
             if (flags & VIRTQ_DESC_F_NEXT) == 0 {
                 break;
@@ -116,31 +118,35 @@ impl VirtQueueState {
         bufs
     }
 
-    fn consume_tx(&mut self, ram: &mut [u8], max_bytes: usize) -> Option<Vec<u8>> {
-        let head = self.pop_avail(ram)?;
+    fn consume_tx(&mut self, mem: &mut dyn GuestMem, max_bytes: usize) -> Option<Vec<u8>> {
+        let head = self.pop_avail(mem)?;
         let mut out = Vec::new();
-        for (a, len) in self.chain_bufs(ram, head, false) {
+        for (addr, len) in self.chain_bufs(mem, head, false) {
             let n = len.min(max_bytes.saturating_sub(out.len()));
-            if let Some(s) = a.checked_add(n).and_then(|e| ram.get(a..e)) {
-                out.extend_from_slice(s);
+            if n == 0 {
+                continue;
+            }
+            let prev = out.len();
+            out.resize(prev + n, 0);
+            if !mem.read_bytes(addr, &mut out[prev..prev + n]) {
+                out.truncate(prev);
             }
         }
-        let _ = self.push_used(ram, head, 0);
+        let _ = self.push_used(mem, head, 0);
         Some(out)
     }
 
-    fn deliver_rx(&mut self, ram: &mut [u8], data: &[u8]) -> Option<u32> {
-        let head = self.pop_avail(ram)?;
+    fn deliver_rx(&mut self, mem: &mut dyn GuestMem, data: &[u8]) -> Option<u32> {
+        let head = self.pop_avail(mem)?;
         let mut w = 0usize;
-        for (a, len) in self.chain_bufs(ram, head, true) {
+        for (addr, len) in self.chain_bufs(mem, head, true) {
             let n = len.min(data.len().saturating_sub(w));
-            if let Some(d) = a.checked_add(n).and_then(|e| ram.get_mut(a..e)) {
-                d.copy_from_slice(&data[w..w + n]);
+            if n > 0 && mem.write_bytes(addr, &data[w..w + n]) {
                 w += n;
             }
         }
         let w32 = u32::try_from(w).unwrap_or(0);
-        self.push_used(ram, head, w32).map(|()| w32)
+        self.push_used(mem, head, w32).map(|()| w32)
     }
 }
 
@@ -251,21 +257,26 @@ impl VirtioMmioNet {
         }
     }
 
+    pub const fn interrupt_pending(&self) -> bool {
+        self.transport.interrupt_status != 0
+    }
+
     pub fn take_tx_frames(&mut self) -> Vec<Vec<u8>> {
         core::mem::take(&mut self.tx_frames)
     }
+
     pub fn push_rx_frame(&mut self, frame: Vec<u8>) {
         if !frame.is_empty() && frame.len() <= MAX_PACKET_BYTES {
             self.rx_pending.push_back(frame);
         }
     }
 
-    pub fn flush_rx_to_guest(&mut self, ram: &mut [u8]) -> u64 {
+    pub fn flush_rx_to_guest(&mut self, mem: &mut dyn GuestMem) -> u64 {
         let mut n = 0u64;
         while let Some(frame) = self.rx_pending.front() {
             let mut pkt = vec![0u8; VIRTIO_NET_HDR_LEN + frame.len()];
             pkt[VIRTIO_NET_HDR_LEN..].copy_from_slice(frame);
-            if self.transport.queues[0].deliver_rx(ram, &pkt).is_none() {
+            if self.transport.queues[0].deliver_rx(mem, &pkt).is_none() {
                 break;
             }
             self.rx_pending.pop_front();
@@ -283,12 +294,12 @@ impl VirtioMmioNet {
             .read(VIRTIO_DEV_NET, VIRTIO_NET_F_LO, &cfg, offset, size)
     }
 
-    pub fn mmio_write(&mut self, offset: u64, _size: u8, val: u32, ram: &mut [u8]) {
+    pub fn mmio_write(&mut self, offset: u64, _size: u8, val: u32, mem: &mut dyn GuestMem) {
         let Some(q) = self.transport.write(offset, val) else {
             return;
         };
         if q == 1 {
-            while let Some(raw) = self.transport.queues[1].consume_tx(ram, MAX_PACKET_BYTES) {
+            while let Some(raw) = self.transport.queues[1].consume_tx(mem, MAX_PACKET_BYTES) {
                 if raw.len() > VIRTIO_NET_HDR_LEN {
                     let frame = raw[VIRTIO_NET_HDR_LEN..].to_vec();
                     if self.auto_loopback_reply && self.rx_pending.is_empty() {
@@ -302,7 +313,7 @@ impl VirtioMmioNet {
             }
         }
         if q <= 1 {
-            let _ = self.flush_rx_to_guest(ram);
+            let _ = self.flush_rx_to_guest(mem);
         }
     }
 }
@@ -316,9 +327,14 @@ pub struct VirtioMmioConsole {
 }
 
 impl VirtioMmioConsole {
+    pub const fn interrupt_pending(&self) -> bool {
+        self.transport.interrupt_status != 0
+    }
+
     pub fn take_tx_bytes(&mut self) -> Vec<u8> {
         core::mem::take(&mut self.tx_bytes)
     }
+
     pub fn push_rx_bytes(&mut self, bytes: &[u8]) {
         let cap = MAX_CONSOLE_LOG.saturating_sub(self.rx_pending.len());
         self.rx_pending.extend(bytes.iter().copied().take(cap));
@@ -330,21 +346,21 @@ impl VirtioMmioConsole {
             .read(VIRTIO_DEV_CONSOLE, 0, &cfg, offset, size)
     }
 
-    pub fn mmio_write(&mut self, offset: u64, _size: u8, val: u32, ram: &mut [u8]) {
+    pub fn mmio_write(&mut self, offset: u64, _size: u8, val: u32, mem: &mut dyn GuestMem) {
         let Some(q) = self.transport.write(offset, val) else {
             return;
         };
         if q == 0 {
             while !self.rx_pending.is_empty() {
                 let chunk: Vec<u8> = self.rx_pending.iter().copied().take(64).collect();
-                if self.transport.queues[0].deliver_rx(ram, &chunk).is_none() {
+                if self.transport.queues[0].deliver_rx(mem, &chunk).is_none() {
                     break;
                 }
                 self.rx_pending.drain(..chunk.len());
                 self.transport.interrupt_status |= 1;
             }
         } else if q == 1 {
-            while let Some(d) = self.transport.queues[1].consume_tx(ram, MAX_CONSOLE_LOG) {
+            while let Some(d) = self.transport.queues[1].consume_tx(mem, MAX_CONSOLE_LOG) {
                 let cap = MAX_CONSOLE_LOG.saturating_sub(self.tx_bytes.len());
                 self.tx_bytes.extend_from_slice(&d[..d.len().min(cap)]);
                 self.transport.interrupt_status |= 1;
@@ -366,15 +382,27 @@ impl VirtioMmioBus {
     pub fn new() -> Self {
         Self::default()
     }
+
+    pub const fn net_irq_pending(&self) -> bool {
+        self.net.interrupt_pending()
+    }
+
+    pub const fn console_irq_pending(&self) -> bool {
+        self.console.interrupt_pending()
+    }
+
     pub fn push_rx_frame(&mut self, frame: Vec<u8>) {
         self.net.push_rx_frame(frame);
     }
-    pub fn flush_rx_to_guest(&mut self, ram: &mut [u8]) -> u64 {
-        self.net.flush_rx_to_guest(ram)
+
+    pub fn flush_rx_to_guest(&mut self, mem: &mut dyn GuestMem) -> u64 {
+        self.net.flush_rx_to_guest(mem)
     }
+
     pub fn take_tx_frames(&mut self) -> Vec<Vec<u8>> {
         self.net.take_tx_frames()
     }
+
     pub fn set_auto_loopback_reply(&mut self, en: bool) {
         self.net.auto_loopback_reply = en;
     }
@@ -391,14 +419,14 @@ impl VirtioMmioBus {
         Some(val)
     }
 
-    pub fn mmio_write(&mut self, gpa: u64, size: u8, val: u32, ram: &mut [u8]) -> bool {
+    pub fn mmio_write(&mut self, gpa: u64, size: u8, val: u32, mem: &mut dyn GuestMem) -> bool {
         let Some(rel) = gpa.checked_sub(VIRTIO_MMIO_NET_BASE) else {
             return false;
         };
         let off = rel % VIRTIO_MMIO_SLOT_SIZE;
         match rel / VIRTIO_MMIO_SLOT_SIZE {
-            0 => self.net.mmio_write(off, size, val, ram),
-            1 => self.console.mmio_write(off, size, val, ram),
+            0 => self.net.mmio_write(off, size, val, mem),
+            1 => self.console.mmio_write(off, size, val, mem),
             _ => return false,
         }
         self.mmio_writes = self.mmio_writes.saturating_add(1);
@@ -422,143 +450,14 @@ impl VirtioMmioBus {
     }
 }
 
-/// Decodes and emulates an x86 32/64-bit `EXIT_EPT_VIOLATION` targeting the VirtIO-MMIO
-/// range (`0xD000_0000..0xD000_2000`), updating the guest register file and advancing `RIP`.
+/// Backwards-compatible slice wrapper delegating VirtIO-MMIO EPT exits to [`crate::mmio_decode`].
 pub fn handle_ept_mmio_exit(
     ram: &mut [u8],
     vcpu: &mut VmVcpuState,
     bus: &mut VirtioMmioBus,
 ) -> Result<bool, MmioError> {
-    let gpa = vcpu.guest_phys_addr;
-    if !(VIRTIO_MMIO_NET_BASE..VIRTIO_MMIO_CONSOLE_BASE + VIRTIO_MMIO_SLOT_SIZE).contains(&gpa) {
-        return Ok(false);
-    }
-    let ip = usize::try_from(vcpu.cs_base.wrapping_add(vcpu.rip))
-        .map_err(|_| MmioError::InstructionFetchOutOfBounds)?;
-    let avail = ram.len().saturating_sub(ip).min(15);
-    if avail == 0 {
-        return Err(MmioError::InstructionFetchOutOfBounds);
-    }
-    let mut b = [0u8; 15];
-    b[..avail].copy_from_slice(&ram[ip..ip + avail]);
-    let s = &b[..avail];
-
-    let is_64 = (vcpu.efer & (1 << 10)) != 0 && (vcpu.cs_ar & (1 << 13)) != 0;
-    let (mut pos, mut op16, mut addr_ov, mut rex) = (0usize, false, false, None);
-    while let Some(&byte) = s.get(pos) {
-        match byte {
-            0x66 => op16 = true,
-            0x67 => addr_ov = true,
-            0x26 | 0x2E | 0x36 | 0x3E | 0x64 | 0x65 | 0xF0 | 0xF2 | 0xF3 => {}
-            0x40..=0x4F if is_64 => {
-                rex = Some(byte);
-                pos += 1;
-                break;
-            }
-            _ => break,
-        }
-        pos += 1;
-    }
-    let op = *s.get(pos).ok_or(MmioError::TruncatedInstruction)?;
-    pos += 1;
-    let rex_r = rex.is_some_and(|r| (r & 4) != 0);
-    let (sz, mode) = (if op16 { 2u8 } else { 4u8 }, (is_64, addr_ov));
-
-    let len = match op {
-        0x88..=0x8B => {
-            let (reg, next) = parse_modrm(s, pos, rex_r, mode)?;
-            let w = if (op & 1) == 0 { 1 } else { sz };
-            rw_reg_mmio(
-                bus,
-                ram,
-                vcpu,
-                (gpa, reg, w),
-                (rex.is_some(), (op & 2) != 0),
-            );
-            next
-        }
-        0xC6 | 0xC7 => {
-            let (sub, ea) = parse_modrm(s, pos, false, mode)?;
-            if (sub & 7) != 0 {
-                return Err(MmioError::UnsupportedOpcode(op));
-            }
-            let n = if op == 0xC6 { 1 } else { usize::from(sz) };
-            let mut raw = [0u8; 4];
-            raw[..n].copy_from_slice(s.get(ea..ea + n).ok_or(MmioError::TruncatedInstruction)?);
-            let _ = bus.mmio_write(gpa, n as u8, u32::from_le_bytes(raw), ram);
-            ea + n
-        }
-        0xA1 | 0xA3 => {
-            let moffs = [4, 2, 8, 4][usize::from(is_64) * 2 + usize::from(addr_ov)];
-            if pos + moffs > avail {
-                return Err(MmioError::TruncatedInstruction);
-            }
-            rw_reg_mmio(bus, ram, vcpu, (gpa, 0, sz), (false, op == 0xA1));
-            pos + moffs
-        }
-        _ => return Err(MmioError::UnsupportedOpcode(op)),
-    };
-    vcpu.rip = vcpu.rip.wrapping_add(len as u64);
-    Ok(true)
-}
-
-fn rw_reg_mmio(
-    bus: &mut VirtioMmioBus,
-    ram: &mut [u8],
-    vcpu: &mut VmVcpuState,
-    (gpa, reg, sz): (u64, u8, u8),
-    (rex, is_read): (bool, bool),
-) {
-    let hi8 = sz == 1 && !rex && (4..=7).contains(&reg);
-    let (r, sh) = if hi8 { (reg - 4, 8u32) } else { (reg, 0) };
-    let mask = [0, 0xFF, 0xFFFF, 0, u32::MAX][usize::from(sz)];
-    if is_read {
-        let v = bus.mmio_read(gpa, sz).unwrap_or(0) & mask;
-        let d = gpr_mut(vcpu, r);
-        *d = if sz == 4 {
-            u64::from(v)
-        } else {
-            (*d & !(u64::from(mask) << sh)) | (u64::from(v) << sh)
-        };
-    } else {
-        let val = ((*gpr_mut(vcpu, r) >> sh) as u32) & mask;
-        let _ = bus.mmio_write(gpa, sz, val, ram);
-    }
-}
-
-fn parse_modrm(
-    b: &[u8],
-    pos: usize,
-    rex_r: bool,
-    mode: (bool, bool),
-) -> Result<(u8, usize), MmioError> {
-    if !mode.0 && mode.1 {
-        return Err(MmioError::UnsupportedAddressing);
-    }
-    let m = *b.get(pos).ok_or(MmioError::TruncatedInstruction)?;
-    let (md, reg, rm) = (m >> 6, ((m >> 3) & 7) | (u8::from(rex_r) * 8), m & 7);
-    if md == 3 {
-        return Err(MmioError::UnsupportedAddressing);
-    }
-    let mut cur = pos + 1;
-    if rm == 4 {
-        let sib = *b.get(cur).ok_or(MmioError::TruncatedInstruction)?;
-        cur += 1 + usize::from(md == 0 && (sib & 7) == 5) * 4;
-    } else if md == 0 && rm == 5 {
-        cur += 4;
-    }
-    cur += [0, 1, 4][usize::from(md)];
-    (cur <= b.len())
-        .then_some((reg, cur))
-        .ok_or(MmioError::TruncatedInstruction)
-}
-
-fn gpr_mut(v: &mut VmVcpuState, reg: u8) -> &mut u64 {
-    [
-        &mut v.rax, &mut v.rcx, &mut v.rdx, &mut v.rbx, &mut v.rsp, &mut v.rbp, &mut v.rsi,
-        &mut v.rdi, &mut v.r8, &mut v.r9, &mut v.r10, &mut v.r11, &mut v.r12, &mut v.r13,
-        &mut v.r14, &mut v.r15,
-    ][usize::from(reg & 0xF)]
+    let mut mem = SliceGuestMem::new(ram);
+    crate::mmio_decode::handle_virtio_mmio_exit(&mut mem, vcpu, bus)
 }
 
 fn build_loopback_reply(tx: &[u8], mac: [u8; 6]) -> Vec<u8> {
@@ -569,32 +468,33 @@ fn build_loopback_reply(tx: &[u8], mac: [u8; 6]) -> Vec<u8> {
     r[14..30].copy_from_slice(b"RUSTIC-VMM-RX-OK");
     r
 }
-fn read_ram<const N: usize>(ram: &[u8], gpa: u64) -> Option<[u8; N]> {
-    let o = usize::try_from(gpa).ok()?;
-    ram.get(o..o.checked_add(N)?)?.try_into().ok()
-}
-fn write_ram<const N: usize>(ram: &mut [u8], gpa: u64, b: [u8; N]) -> bool {
-    let Some(d) = usize::try_from(gpa)
-        .ok()
-        .and_then(|o| ram.get_mut(o..o.checked_add(N)?))
-    else {
-        return false;
-    };
-    d.copy_from_slice(&b);
-    true
-}
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::{
         devices::PlatformDevices,
+        guest_mem::ChunkedGuestMem,
         linux_boot::{
             DEFAULT_CMDLINE, MIN_GUEST_RAM_BYTES, build_bzimage_virtio_microguest,
             load_linux_bzimage,
         },
     };
 
+    fn read_ram<const N: usize>(ram: &[u8], gpa: u64) -> Option<[u8; N]> {
+        let o = usize::try_from(gpa).ok()?;
+        ram.get(o..o.checked_add(N)?)?.try_into().ok()
+    }
+    fn write_ram<const N: usize>(ram: &mut [u8], gpa: u64, b: [u8; N]) -> bool {
+        let Some(d) = usize::try_from(gpa)
+            .ok()
+            .and_then(|o| ram.get_mut(o..o.checked_add(N)?))
+        else {
+            return false;
+        };
+        d.copy_from_slice(&b);
+        true
+    }
     fn r16(ram: &[u8], gpa: u64) -> u16 {
         u16::from_le_bytes(read_ram(ram, gpa).unwrap())
     }
@@ -605,20 +505,28 @@ mod tests {
         v.guest_phys_addr = gpa;
         handle_ept_mmio_exit(ram, v, b).unwrap()
     }
-    fn setup_q(b: &mut VirtioMmioBus, ram: &mut [u8], base: u64, q: u32, d: u32) {
-        let regs = [(0x30, q), (0x38, 4), (0x80, d), (0x90, d + 0x1000)];
+    fn setup_q(b: &mut VirtioMmioBus, mem: &mut dyn GuestMem, base: u64, q: u32, d: u64) {
+        let regs = [
+            (0x30, q),
+            (0x38, 4),
+            (0x80, d as u32),
+            (0x84, (d >> 32) as u32),
+            (0x90, (d + 0x1000) as u32),
+            (0x94, ((d + 0x1000) >> 32) as u32),
+            (0xA0, (d + 0x2000) as u32),
+            (0xA4, ((d + 0x2000) >> 32) as u32),
+            (0x44, 1),
+        ];
         for (o, v) in regs {
-            assert!(b.mmio_write(base + o, 4, v, ram));
+            assert!(b.mmio_write(base + o, 4, v, mem));
         }
-        assert!(b.mmio_write(base + 0xA0, 4, d + 0x2000, ram));
-        assert!(b.mmio_write(base + 0x44, 4, 1, ram));
     }
-    fn set_desc(ram: &mut [u8], gpa: u64, addr: u32, len: u32, fnx: u32) {
+    fn set_desc(mem: &mut dyn GuestMem, gpa: u64, addr: u64, len: u32, fnx: u32) {
         let mut d = [0u8; 16];
-        d[0..4].copy_from_slice(&addr.to_le_bytes());
+        d[0..8].copy_from_slice(&addr.to_le_bytes());
         d[8..12].copy_from_slice(&len.to_le_bytes());
         d[12..16].copy_from_slice(&fnx.to_le_bytes());
-        assert!(write_ram(ram, gpa, d));
+        assert!(mem.write_bytes(gpa, &d));
     }
 
     #[test]
@@ -716,7 +624,9 @@ mod tests {
         assert_eq!((bus.net.mmio_read(0x70, 4), v.rcx & 0xFF), (3, 2));
         assert_eq!(v.rip, 0x1010);
 
+        // Long-mode unpaged (CR0.PG=0) instruction decode for compatibility test.
         let mut v64 = VmVcpuState::new_long_mode(0x2000, 0x8000, 0);
+        v64.cr0 &= !(1 << 31);
         ram[0x2000..0x2009]
             .copy_from_slice(&[0x45, 0x8B, 0x4C, 0x24, 0x08, 0x44, 0x89, 0x4F, 0x70]);
         ram[0x2009..0x200C].copy_from_slice(&[0x88, 0x47, 0x70]);
@@ -727,23 +637,49 @@ mod tests {
         assert!(mmio(&mut ram, &mut v64, &mut bus, cb + 0x70));
         assert_eq!((bus.console.mmio_read(0x70, 4), v64.rip), (0, 0x200C));
 
-        setup_q(&mut bus, &mut ram, cb, 1, 0x4000);
-        ram[0x7000..0x700A].copy_from_slice(b"hvc0:hello");
-        set_desc(&mut ram, 0x4000, 0x7000, 10, 0);
-        assert!(write_ram(&mut ram, 0x5002, 1u16.to_le_bytes()));
-        assert!(bus.mmio_write(cb + 0x50, 4, 1, &mut ram));
+        let mut mem = SliceGuestMem::new(&mut ram);
+        setup_q(&mut bus, &mut mem, cb, 1, 0x4000);
+        assert!(mem.write_bytes(0x7000, b"hvc0:hello"));
+        set_desc(&mut mem, 0x4000, 0x7000, 10, 0);
+        assert!(mem.write_u16(0x5002, 1));
+        assert!(bus.mmio_write(cb + 0x50, 4, 1, &mut mem));
         assert_eq!(bus.console.take_tx_bytes(), b"hvc0:hello");
 
         bus.set_auto_loopback_reply(false);
-        setup_q(&mut bus, &mut ram, nb, 0, 0x8000);
-        set_desc(&mut ram, 0x8000, 0xB000, 12, 0x0001_0003);
-        set_desc(&mut ram, 0x8010, 0xB100, 64, 0x0000_0002);
-        assert!(write_ram(&mut ram, 0x9002, 1u16.to_le_bytes()));
+        setup_q(&mut bus, &mut mem, nb, 0, 0x8000);
+        set_desc(&mut mem, 0x8000, 0xB000, 12, 0x0001_0003);
+        set_desc(&mut mem, 0x8010, 0xB100, 64, 0x0000_0002);
+        assert!(mem.write_u16(0x9002, 1));
         bus.push_rx_frame(b"ETH-FRAME-PAYLOAD".to_vec());
-        assert_eq!(bus.flush_rx_to_guest(&mut ram), 1);
-        assert_eq!((r16(&ram, 0xA002), r32(&ram, 0xA008)), (1, 29));
-        assert_eq!(&ram[0xB100..0xB111], b"ETH-FRAME-PAYLOAD");
+        assert_eq!(bus.flush_rx_to_guest(&mut mem), 1);
+        assert_eq!(
+            (mem.read_u16(0xA002), mem.read_u32(0xA008)),
+            (Some(1), Some(29))
+        );
+        let mut rx = [0u8; 17];
+        assert!(mem.read_bytes(0xB100, &mut rx));
+        assert_eq!(&rx, b"ETH-FRAME-PAYLOAD");
         let mac = VirtioMmioBus::format_mac(DEFAULT_VIRTIO_MAC);
         assert_eq!(mac, "02:52:55:53:44:01");
+    }
+
+    #[test]
+    fn virtio_queues_operate_above_4mib_across_scatter_gather_chunks() {
+        let mut c0 = vec![0u8; 4 * 1024 * 1024];
+        let mut c1 = vec![0u8; 4 * 1024 * 1024];
+        let mut chunks: [&mut [u8]; 2] = [&mut c0, &mut c1];
+        let mut mem = ChunkedGuestMem::new(&mut chunks);
+        let mut bus = VirtioMmioBus::new();
+        bus.set_auto_loopback_reply(false);
+
+        // Place TX virtqueue rings in chunk 1 (above 4 MiB) and payload straddling 4 MiB boundary!
+        let desc_gpa = 0x0041_0000u64;
+        setup_q(&mut bus, &mut mem, VIRTIO_MMIO_CONSOLE_BASE, 1, desc_gpa);
+        let buf_gpa = 0x0040_0000u64 - 6; // straddles chunk 0 and chunk 1
+        assert!(mem.write_bytes(buf_gpa, b"SCATTER-GATHER-OK"));
+        set_desc(&mut mem, desc_gpa, buf_gpa, 17, 0);
+        assert!(mem.write_u16(desc_gpa + 0x1002, 1));
+        assert!(bus.mmio_write(VIRTIO_MMIO_CONSOLE_BASE + 0x50, 4, 1, &mut mem));
+        assert_eq!(bus.console.take_tx_bytes(), b"SCATTER-GATHER-OK");
     }
 }

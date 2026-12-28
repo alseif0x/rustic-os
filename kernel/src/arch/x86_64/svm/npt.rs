@@ -7,11 +7,15 @@ use rustic_kernel::{
     memory::PAGE_SIZE,
     vm::{
         EPT_ADDR_MASK, ept_indices,
-        svm::{NPT_PRESENT, encode_npt_leaf_entry, encode_npt_table_entry},
+        svm::{NPT_PRESENT, NPT_PWT, encode_npt_leaf_entry, encode_npt_table_entry},
     },
 };
 
 use crate::arch::memory::Memory;
+
+/// 4 KiB NPT leaf PAT selector bit (`1 << 7`); combined with `NPT_PWT` this indexes
+/// host `IA32_PAT` entry 5 (`0x01` = Write-Combining per `arch::memory::cpu::PAT_LAYOUT`).
+const NPT_PAT: u64 = 1 << 7;
 
 fn read_npt_entry(hhdm: u64, table_phys: u64, index: usize) -> u64 {
     debug_assert!(index < 512 && table_phys.is_multiple_of(PAGE_SIZE));
@@ -86,8 +90,9 @@ pub(crate) fn map_npt_pages(
 }
 
 /// Maps `pages` contiguous 4 KiB MMIO frames starting at `host_phys_base` into the
-/// 4-level AMD NPT at `gpa_base` as Uncacheable (`PCD | PWT`) Read+Write non-executable
-/// entries, recording every newly allocated intermediate table frame in `table_frames`.
+/// 4-level AMD NPT at `gpa_base` as Read+Write non-executable entries: Write-Combining
+/// (`PAT | PWT`) when `prefetchable` is true, or strictly Uncacheable (`PCD | PWT`) when
+/// `prefetchable` is false. Records every newly allocated intermediate frame in `table_frames`.
 pub(crate) fn map_npt_mmio_pages(
     memory: &mut Memory,
     npt_root_phys: u64,
@@ -95,6 +100,7 @@ pub(crate) fn map_npt_mmio_pages(
     gpa_base: u64,
     host_phys_base: u64,
     pages: u64,
+    prefetchable: bool,
 ) -> Result<(), ()> {
     let hhdm = memory.hhdm();
     for page_idx in 0..pages {
@@ -102,7 +108,11 @@ pub(crate) fn map_npt_mmio_pages(
         let gpa = gpa_base.checked_add(off).ok_or(())?;
         let host_phys = host_phys_base.checked_add(off).ok_or(())?;
         let (pt_phys, pt_idx) = walk_or_alloc_pt(memory, npt_root_phys, table_frames, gpa)?;
-        let leaf = encode_npt_leaf_entry(host_phys, EPT_READ | EPT_WRITE, true);
+        let leaf = if prefetchable {
+            encode_npt_leaf_entry(host_phys, EPT_READ | EPT_WRITE, false) | NPT_PAT | NPT_PWT
+        } else {
+            encode_npt_leaf_entry(host_phys, EPT_READ | EPT_WRITE, true)
+        };
         write_npt_entry(hhdm, pt_phys, pt_idx, leaf);
     }
     Ok(())

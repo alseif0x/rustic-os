@@ -1,12 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Ring-3 Intel VT-x / AMD-V hypervisor capability syscalls (`52..=57`, `59`, `M71`/`M78`).
+//! Ring-3 Intel VT-x / AMD-V hypervisor capability syscalls (`52..=57`, `59`, `63`, `M71`/`M78`/`M95`).
 //!
 //! Enforces the calling process's `allow_device` capability gate, pins VMO guest RAM
-//! frames in `VmoTable`, populates 4-level EPT/NPT entries (including UC PCIe MMIO BARs),
-//! and runs persistent `VMRESUME` / `VMRUN` vCPU slices with zero frame leaks.
+//! frames in `VmoTable`, populates 4-level EPT/NPT entries (including UC/WC PCIe MMIO BARs),
+//! forwards bound host PCI MSI/MSI-X interrupts into guest vectors, and runs persistent
+//! `VMRESUME` / `VMRUN` vCPU slices with zero frame leaks.
 
 use super::super::record::Process;
 use crate::arch::{
+    interrupts::dispatch as irq_dispatch,
     iommu,
     memory::{Memory, UserSpace},
     svm, vmx,
@@ -15,8 +17,8 @@ use rustic_abi::runtime::Error;
 use rustic_abi::vm as abi;
 use rustic_kernel::{hw::HwTable, memory::vmo::VmoTable, vm::VmTable};
 
-/// Maximum contiguous MMIO pages mapped per `VM_MAP_PCI_BAR` call (16 MiB).
-const MAX_PCI_BAR_EPT_PAGES: u64 = 4096;
+/// Maximum contiguous MMIO pages mapped per `VM_MAP_PCI_BAR` call (64 MiB).
+const MAX_PCI_BAR_EPT_PAGES: u64 = 16_384;
 
 pub(in super::super) fn dispatch(
     number: u64,
@@ -36,10 +38,11 @@ pub(in super::super) fn dispatch(
         abi::VM_CAPS => vm_caps(args),
         abi::VM_CREATE => vm_create(args, owner, vms, memory),
         abi::VM_MAP_EPT => vm_map_ept(args, owner, vmos, vms, memory),
-        abi::VM_RUN => vm_run(args, owner, space, vms, memory),
+        abi::VM_RUN => vm_run(args, owner, space, hw, vms, memory),
         abi::VM_DESTROY => vm_destroy(args, owner, vmos, vms, memory),
         abi::VM_ATTACH_PCI => vm_attach_pci(args, owner, hw, vms, memory),
         abi::VM_MAP_PCI_BAR => vm_map_pci_bar(args, owner, hw, vms, memory),
+        abi::VM_BIND_PCI_IRQ => vm_bind_pci_irq(args, owner, hw, vms),
         _ => Err(Error::Invalid),
     };
     result.unwrap_or_else(Error::code)
@@ -86,6 +89,10 @@ fn vm_create(
             return Err(Error::Full);
         }
     };
+
+    if !is_svm {
+        vmx::ept::flush_ept_frame(memory.hhdm(), ept_root_phys);
+    }
 
     match vms.register_with_backend(owner, vmxon_phys, vmcs_phys, ept_root_phys, is_svm) {
         Ok(handle) => Ok(handle),
@@ -156,6 +163,10 @@ fn vm_map_ept(
     vm.mapped_guest_pages = vm
         .mapped_guest_pages
         .saturating_add(host_frames.len() as u64);
+    if !vm.attached_pci_bdfs.is_empty() {
+        iommu::sync_vm_domain(memory, vm.iommu_domain_id(), vm.ept_root_phys)
+            .map_err(|_| Error::Full)?;
+    }
     Ok(0)
 }
 
@@ -188,6 +199,7 @@ fn vm_map_pci_bar(
             gpa_base,
             bar.address,
             pages,
+            bar.prefetchable,
         )
     } else {
         vmx::ept::map_ept_mmio_pages(
@@ -197,6 +209,7 @@ fn vm_map_pci_bar(
             gpa_base,
             bar.address,
             pages,
+            bar.prefetchable,
         )
     };
     if map_res.is_err() {
@@ -211,6 +224,7 @@ fn vm_run(
     args: [u64; 3],
     owner: u64,
     space: &UserSpace,
+    hw: &HwTable,
     vms: &mut VmTable,
     memory: &mut Memory,
 ) -> Result<u64, Error> {
@@ -226,6 +240,16 @@ fn vm_run(
 
     let hhdm = memory.hhdm();
     let vm = vms.get_mut(owner, vm_handle).map_err(Error::from)?;
+    vm.retain_valid_irqs(|entry| {
+        hw.resolve_irq(owner, entry.irq_handle)
+            .is_ok_and(|(slot, _)| slot == entry.vector_slot)
+    });
+    if state.inject_irq_pending == 0
+        && let Some(vec) = vm.take_pending_irq(irq_dispatch::msix_count)
+    {
+        state.inject_irq_pending = 1;
+        state.inject_irq_vector = vec;
+    }
     let exit_reason = if vm.is_svm {
         svm::run_vcpu(
             hhdm,
@@ -244,12 +268,14 @@ fn vm_run(
             cpu: vm.vmcs_cpu,
             ept_dirty: vm.ept_dirty,
             vmresume_count: vm.vmresume_count,
+            guest_msrs: vm.guest_msrs,
         };
         let reason = vmx::run_vcpu_state(hhdm, &mut ctx, &mut state);
         vm.vmcs_launched = ctx.launched;
         vm.vmcs_cpu = ctx.cpu;
         vm.ept_dirty = ctx.ept_dirty;
         vm.vmresume_count = ctx.vmresume_count;
+        vm.guest_msrs = ctx.guest_msrs;
         reason
     };
 
@@ -293,6 +319,10 @@ fn vm_attach_pci(
     if vm.attached_pci_bdfs.contains(&tuple) {
         return Ok(0);
     }
+    if !vm.is_svm {
+        vmx::ept::ensure_pdpt0(memory, vm.ept_root_phys, &mut vm.ept_table_frames)
+            .map_err(|_| Error::Full)?;
+    }
     if iommu::assign_device_to_vm_domain(
         memory,
         bdf.bus,
@@ -306,6 +336,26 @@ fn vm_attach_pci(
         return Err(Error::NotFound);
     }
     vm.attached_pci_bdfs.push(tuple);
+    Ok(0)
+}
+
+fn vm_bind_pci_irq(
+    args: [u64; 3],
+    owner: u64,
+    hw: &HwTable,
+    vms: &mut VmTable,
+) -> Result<u64, Error> {
+    let [vm_handle, irq_handle, guest_vector_raw] = args;
+    let guest_vector = abi::validate_guest_irq_vector(guest_vector_raw).ok_or(Error::Invalid)?;
+    let vm = vms.get_mut(owner, vm_handle).map_err(Error::from)?;
+    if guest_vector == 0 {
+        vm.unbind_irq(irq_handle).map_err(Error::from)?;
+        return Ok(0);
+    }
+    let (vector_slot, _) = hw.resolve_irq(owner, irq_handle).map_err(Error::from)?;
+    let initial_count = irq_dispatch::msix_count(vector_slot);
+    vm.bind_irq(irq_handle, vector_slot, guest_vector, initial_count)
+        .map_err(Error::from)?;
     Ok(0)
 }
 

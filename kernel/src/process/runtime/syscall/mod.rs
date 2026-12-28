@@ -105,7 +105,7 @@ pub(super) fn dispatch(
             ));
         }
         44..=45 => return time::dispatch(number, process),
-        52..=57 | 59 => {
+        52..=57 | 59 | 63 => {
             return Action::Return(vm::dispatch(number, process, owner, vmos, hw, vms, memory));
         }
         _ => abi::NOT_SUPPORTED,

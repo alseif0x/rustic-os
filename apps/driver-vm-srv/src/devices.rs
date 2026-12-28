@@ -1,16 +1,23 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Legacy PC platform device emulation (`16550A` UART, PIC/PIT/CMOS/i8042/PCI-cfg),
-//! CPUID hypervisor leaf, and MSR bank for Ring-3 Driver Domain VMs (`M79`).
+//! CPUID hypervisor leaf, x2APIC/TSC-Deadline MSR bank, and integrated APIC/IOAPIC/PCIe bus
+//! for Ring-3 Driver Domain VMs (`M79`/`M95`).
 
 use alloc::{string::String, vec, vec::Vec};
 use rustic_sdk::vm::VmVcpuState;
+
+use crate::{
+    apic::{IoApic, LocalApic},
+    pci_bus::{VirtualPciBar, VirtualPciBus, VirtualPciDevice},
+};
 
 /// Base I/O port for COM1 (`16550A` UART).
 pub const UART_COM1_BASE: u16 = 0x3F8;
 /// Line Status Register (`THRE | TEMT = 0x60`).
 pub const UART_LSR_EMPTY: u8 = 0x60;
-/// Maximum captured serial TX bytes per VM session.
-pub const MAX_SERIAL_LOG_BYTES: usize = 4096;
+/// Maximum retained rolling tail of captured serial TX bytes per VM session (`16 KiB`).
+pub const MAX_SERIAL_LOG_BYTES: usize = 16 * 1024;
+const SERIAL_TRIM_CHUNK: usize = 4096;
 
 /// Hypervisor CPUID base leaf advertising `"RusticOSVMM\0"`.
 pub const CPUID_LEAF_HYPERVISOR: u32 = 0x4000_0000;
@@ -25,15 +32,16 @@ const MSR_IA32_MTRR_DEF_TYPE: u32 = 0x0000_02FF;
 const MSR_IA32_EFER: u32 = 0xC000_0080;
 const MAX_STORED_MSRS: usize = 48;
 
-// CPUID leaf 1 feature bits: Hypervisor Present (31) | SSE3 (0) | SSE4.1 (19) | SSE4.2 (20).
-const CPUID_1_ECX: u32 = (1 << 31) | (1 << 0) | (1 << 19) | (1 << 20);
+// CPUID leaf 1 feature bits:
+// Hypervisor Present (31) | TSC-Deadline (24) | x2APIC (21) | SSE4.2 (20) | SSE4.1 (19) | SSE3 (0).
+const CPUID_1_ECX: u32 = (1 << 31) | (1 << 24) | (1 << 21) | (1 << 20) | (1 << 19) | (1 << 0);
 // FPU, TSC, MSR, PAE, CX8, APIC, SEP, PGE, CMOV, CLFSH, MMX, FXSR, SSE, SSE2.
 const CPUID_1_EDX: u32 = 0x0788_A971;
 // Extended leaf 0x8000_0001 EDX: SYSCALL (11) | NX (20) | PDPE1GB (26) | LM (29).
 const CPUID_EXT1_EDX: u32 = (1 << 11) | (1 << 20) | (1 << 26) | (1 << 29);
 
 /// Passthrough PCIe Wi-Fi device descriptor exposed on virtual bus `00:02.0`
-/// via standard x86 Type-1 PCI configuration space (`0xCF8` / `0xCFC..=0xCFF`).
+/// via both Type-1 PCI config space (`0xCF8`/`0xCFC`) and ECAM (`0xB000_0000`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct VirtualPciWifi {
     pub vendor_id: u16,
@@ -43,11 +51,19 @@ pub struct VirtualPciWifi {
     pub irq_line: u8,
 }
 
-/// Pure-Rust Ring-3 legacy PC platform chipset, UART, CPUID, PCI Type-1, and MSR emulator.
+/// Pure-Rust Ring-3 PC platform chipset, UART, APIC/IOAPIC, virtual PCIe bus, CPUID, and MSR bank.
 #[derive(Clone, Debug)]
 pub struct PlatformDevices {
-    /// Captured `16550A` COM1 TX bytes written by the guest.
+    /// Captured `16550A` COM1 TX bytes written by the guest (rolling tail up to 16 KiB).
     pub serial_out: Vec<u8>,
+    /// Monotonic total COM1 TX byte counter across the VM lifetime.
+    pub serial_total_bytes: u64,
+    /// Emulated Local APIC (`0xFEE0_0000` MMIO + x2APIC/TSC-Deadline MSRs).
+    pub lapic: LocalApic,
+    /// Emulated 24-entry I/O APIC (`0xFEC0_0000` MMIO).
+    pub ioapic: IoApic,
+    /// Multi-device virtual PCIe bus (Type-1 PIO + ECAM MMIO).
+    pub pci_bus: VirtualPciBus,
     uart_ier: u8,
     uart_lcr: u8,
     uart_mcr: u8,
@@ -58,11 +74,6 @@ pub struct PlatformDevices {
     pit_gate: u8,
     cmos_index: u8,
     pci_cfg_addr: u32,
-    wifi_pci: Option<VirtualPciWifi>,
-    wifi_command: u16,
-    wifi_bar0: u32,
-    wifi_bar0_sizing: bool,
-    wifi_irq_line: u8,
     msrs: Vec<(u32, u64)>,
 }
 
@@ -74,20 +85,19 @@ impl Default for PlatformDevices {
 
 impl PlatformDevices {
     /// Creates a reset PC platform device bank ready for Linux `bzImage` boot
-    /// with a virtual Host Bridge (`00:00.0`) and no passthrough Wi-Fi NIC.
+    /// with a virtual Host Bridge (`00:00.0`) and no passthrough devices.
     pub fn new() -> Self {
-        Self::with_wifi_pci(None)
+        Self::with_pci_bus(VirtualPciBus::new())
     }
 
-    /// Creates a reset PC platform device bank exposing a virtual Host Bridge
-    /// (`00:00.0`) and optional passthrough PCIe Wi-Fi controller on `00:02.0`.
-    pub fn with_wifi_pci(wifi: Option<VirtualPciWifi>) -> Self {
-        let (wifi_bar0, wifi_irq_line) = match wifi {
-            Some(w) => (w.bar0_gpa & !0xF, w.irq_line),
-            None => (0, 0),
-        };
+    /// Creates a reset PC platform device bank backed by an explicitly configured [`VirtualPciBus`].
+    pub fn with_pci_bus(pci_bus: VirtualPciBus) -> Self {
         Self {
             serial_out: Vec::new(),
+            serial_total_bytes: 0,
+            lapic: LocalApic::new(),
+            ioapic: IoApic::new(),
+            pci_bus,
             uart_ier: 0,
             uart_lcr: 0x03, // 8N1
             uart_mcr: 0,
@@ -98,11 +108,6 @@ impl PlatformDevices {
             pit_gate: 0,
             cmos_index: 0,
             pci_cfg_addr: 0,
-            wifi_pci: wifi,
-            wifi_command: 0x0006, // Memory Space | Bus Master
-            wifi_bar0,
-            wifi_bar0_sizing: false,
-            wifi_irq_line,
             msrs: vec![
                 (MSR_IA32_APIC_BASE, 0xFEE0_0900),
                 (MSR_IA32_MTRRCAP, 0x0000_0508),
@@ -111,6 +116,34 @@ impl PlatformDevices {
                 (MSR_IA32_MTRR_DEF_TYPE, 0x0C06),
             ],
         }
+    }
+
+    /// Thin backwards-compatible convenience wrapper exposing an optional passthrough
+    /// PCIe Wi-Fi controller on `00:02.0` via [`VirtualPciBus`].
+    pub fn with_wifi_pci(wifi: Option<VirtualPciWifi>) -> Self {
+        let mut pci_bus = VirtualPciBus::new();
+        if let Some(w) = wifi {
+            let mut dev = VirtualPciDevice::new(2, w.vendor_id, w.device_id)
+                .with_subsys(w.vendor_id, w.device_id)
+                .with_class(0x02, 0x80, 0x00, 0x00)
+                .with_irq(w.irq_line, 1);
+            let _ = dev.set_bar(
+                0,
+                VirtualPciBar {
+                    base_gpa: u64::from(w.bar0_gpa),
+                    size: u64::from(w.bar0_size.max(4096)),
+                    is_64bit: false,
+                    prefetchable: false,
+                },
+            );
+            let _ = pci_bus.add_device(dev);
+        }
+        Self::with_pci_bus(pci_bus)
+    }
+
+    /// Asserts an I/O APIC GSI line (`0..24`), delivering its vector to [`Self::lapic`] if unmasked.
+    pub fn raise_gsi(&mut self, gsi: u8) -> bool {
+        self.ioapic.raise_gsi(gsi, &mut self.lapic)
     }
 
     /// Returns captured COM1 serial output decoded as lossy UTF-8.
@@ -164,13 +197,16 @@ impl PlatformDevices {
         advance_rip(vcpu, 2);
     }
 
-    /// Services a single `EXIT_MSR_READ` (`is_write == false`) or `EXIT_MSR_WRITE` (`is_write == true`).
+    /// Services a single `EXIT_MSR_READ` (`is_write == false`) or `EXIT_MSR_WRITE` (`is_write == true`),
+    /// routing x2APIC MSRs (`0x800..=0x83F`) and `IA32_TSC_DEADLINE` (`0x6E0`) to [`Self::lapic`].
     pub fn handle_msr(&mut self, vcpu: &mut VmVcpuState, is_write: bool) {
         let msr = vcpu.rcx as u32;
         if is_write {
             let val = (vcpu.rdx << 32) | (vcpu.rax & 0xFFFF_FFFF);
             if msr == MSR_IA32_EFER {
                 vcpu.efer = val;
+            } else if self.lapic.msr_write(msr, val) {
+                // Serviced by LocalApic (x2APIC or IA32_TSC_DEADLINE).
             } else if let Some(slot) = self.msrs.iter_mut().find(|(k, _)| *k == msr) {
                 slot.1 = val;
             } else if self.msrs.len() < MAX_STORED_MSRS {
@@ -179,6 +215,8 @@ impl PlatformDevices {
         } else {
             let val = if msr == MSR_IA32_EFER {
                 vcpu.efer
+            } else if let Some(apic_val) = self.lapic.msr_read(msr) {
+                apic_val
             } else {
                 self.msrs
                     .iter()
@@ -231,7 +269,13 @@ impl PlatformDevices {
         let dlab = (self.uart_lcr & 0x80) != 0;
         match port {
             0x3F8 if dlab => self.uart_dll = byte,
-            0x3F8 if self.serial_out.len() < MAX_SERIAL_LOG_BYTES => self.serial_out.push(byte),
+            0x3F8 => {
+                if self.serial_out.len() >= MAX_SERIAL_LOG_BYTES {
+                    self.serial_out.drain(..SERIAL_TRIM_CHUNK);
+                }
+                self.serial_out.push(byte);
+                self.serial_total_bytes = self.serial_total_bytes.saturating_add(1);
+            }
             0x3F9 if dlab => self.uart_dlm = byte,
             0x3F9 => self.uart_ier = byte,
             0x3FB => self.uart_lcr = byte,
@@ -259,101 +303,24 @@ impl PlatformDevices {
     }
 
     fn pci_data_read(&self, byte_off: u16, size: u8) -> u32 {
-        let dword = match self.decode_pci_addr() {
-            Some((bus, dev, func, reg)) => self.pci_cfg_read32(bus, dev, func, reg),
-            None => 0xFFFF_FFFF,
+        let Some((bus, dev, func, reg)) = self.decode_pci_addr() else {
+            return match size {
+                1 => 0xFF,
+                2 => 0xFFFF,
+                _ => 0xFFFF_FFFF,
+            };
         };
-        let shift = u32::from(byte_off & 3) * 8;
-        let shifted = dword >> shift;
-        match size {
-            1 => shifted & 0xFF,
-            2 => shifted & 0xFFFF,
-            _ => shifted,
-        }
+        let offset = u16::from(reg) + (byte_off & 3);
+        self.pci_bus.cfg_read(bus, dev, func, offset, size)
     }
 
     fn pci_data_write(&mut self, byte_off: u16, size: u8, val: u32) {
         let Some((bus, dev, func, reg)) = self.decode_pci_addr() else {
             return;
         };
-        let shift = u32::from(byte_off & 3) * 8;
-        let mask: u32 = match size {
-            1 => 0xFF,
-            2 => 0xFFFF,
-            _ => 0xFFFF_FFFF,
-        };
-        let field_mask = mask.wrapping_shl(shift);
-        let old = self.pci_cfg_read32_backing(bus, dev, func, reg);
-        let next = (old & !field_mask) | ((val & mask).wrapping_shl(shift));
-        self.pci_cfg_write32(bus, dev, func, reg, next);
+        let offset = u16::from(reg) + (byte_off & 3);
+        self.pci_bus.cfg_write(bus, dev, func, offset, size, val);
     }
-
-    fn pci_cfg_read32(&self, bus: u8, dev: u8, func: u8, reg: u8) -> u32 {
-        match (bus, dev, func) {
-            (0, 0, 0) => match reg {
-                0x00 => (0x1237u32 << 16) | 0x8086,
-                0x04 => 0x0000_0006,
-                0x08 => 0x0600_0000,
-                0x0C => 0x0000_0000,
-                0x2C => (0x1237u32 << 16) | 0x8086,
-                _ => 0x0000_0000,
-            },
-            (0, 2, 0) => match self.wifi_pci {
-                Some(w) => match reg {
-                    0x00 => (u32::from(w.device_id) << 16) | u32::from(w.vendor_id),
-                    0x04 => u32::from(self.wifi_command),
-                    0x08 => 0x0280_0000,
-                    0x0C => 0x0000_0000,
-                    0x10 => {
-                        if self.wifi_bar0_sizing {
-                            bar_size_mask(w.bar0_size)
-                        } else {
-                            self.wifi_bar0
-                        }
-                    }
-                    0x2C => (u32::from(w.device_id) << 16) | u32::from(w.vendor_id),
-                    0x3C => (1u32 << 8) | u32::from(self.wifi_irq_line),
-                    _ => 0x0000_0000,
-                },
-                None => 0xFFFF_FFFF,
-            },
-            _ => 0xFFFF_FFFF,
-        }
-    }
-
-    fn pci_cfg_read32_backing(&self, bus: u8, dev: u8, func: u8, reg: u8) -> u32 {
-        if (bus, dev, func, reg) == (0, 2, 0, 0x10) && self.wifi_pci.is_some() {
-            return self.wifi_bar0;
-        }
-        self.pci_cfg_read32(bus, dev, func, reg)
-    }
-
-    fn pci_cfg_write32(&mut self, bus: u8, dev: u8, func: u8, reg: u8, val: u32) {
-        let Some(w) = self.wifi_pci else {
-            return;
-        };
-        if (bus, dev, func) != (0, 2, 0) {
-            return;
-        }
-        match reg {
-            0x04 => self.wifi_command = (val & 0xFFFF) as u16,
-            0x10 => {
-                if (val & !0xF) == 0xFFFF_FFF0 {
-                    self.wifi_bar0_sizing = true;
-                } else {
-                    self.wifi_bar0_sizing = false;
-                    self.wifi_bar0 = val & bar_size_mask(w.bar0_size);
-                }
-            }
-            0x3C => self.wifi_irq_line = (val & 0xFF) as u8,
-            _ => {}
-        }
-    }
-}
-
-fn bar_size_mask(bar_size: u32) -> u32 {
-    let pow2 = bar_size.clamp(4096, 1 << 30).next_power_of_two();
-    !(pow2 - 1) & !0xF
 }
 
 fn advance_rip(vcpu: &mut VmVcpuState, fallback: u64) {
@@ -368,6 +335,7 @@ fn advance_rip(vcpu: &mut VmVcpuState, fallback: u64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::apic::{IA32_TSC_DEADLINE_MSR, LAPIC_VERSION_VALUE};
 
     #[test]
     fn uart_tx_captures_serial_and_lsr_reports_ready() {
@@ -417,16 +385,38 @@ mod tests {
         vcpu.rax = 1;
         dev.handle_cpuid(&mut vcpu);
         assert_ne!(vcpu.rcx & (1 << 31), 0);
+        assert_ne!(vcpu.rcx & (1 << 21), 0); // x2APIC
+        assert_ne!(vcpu.rcx & (1 << 24), 0); // TSC-Deadline
     }
 
     #[test]
-    fn msr_read_write_round_trips_architectural_and_custom_registers() {
+    fn msr_read_write_round_trips_architectural_x2apic_and_custom_registers() {
         let mut dev = PlatformDevices::new();
         let mut vcpu = VmVcpuState::new_protected_mode(0x10_0000, 0x0F_F000);
 
         vcpu.rcx = u64::from(MSR_IA32_APIC_BASE);
         dev.handle_msr(&mut vcpu, false);
         assert_eq!((vcpu.rdx << 32) | vcpu.rax, 0xFEE0_0900);
+
+        // x2APIC VERSION MSR (0x803) reads from integrated LocalApic.
+        vcpu.rcx = 0x803;
+        dev.handle_msr(&mut vcpu, false);
+        assert_eq!((vcpu.rdx << 32) | vcpu.rax, u64::from(LAPIC_VERSION_VALUE));
+
+        // Program TSC-Deadline via x2APIC LVT_TIMER (0x832) + IA32_TSC_DEADLINE (0x6E0).
+        vcpu.rcx = 0x832;
+        vcpu.rax = (2 << 17) | 0xEC;
+        vcpu.rdx = 0;
+        dev.handle_msr(&mut vcpu, true);
+
+        vcpu.rcx = u64::from(IA32_TSC_DEADLINE_MSR);
+        vcpu.rax = 0x1234_5678;
+        vcpu.rdx = 0x0000_0001;
+        dev.handle_msr(&mut vcpu, true);
+        vcpu.rax = 0;
+        vcpu.rdx = 0;
+        dev.handle_msr(&mut vcpu, false);
+        assert_eq!((vcpu.rdx << 32) | vcpu.rax, 0x0000_0001_1234_5678);
 
         vcpu.rcx = 0xC000_0082; // IA32_LSTAR
         vcpu.rax = 0x8100_1234;
@@ -544,13 +534,17 @@ mod tests {
         pio_out(&mut dev, &mut vcpu, 0xCFC, 1, 9);
         assert_eq!(pio_in(&mut dev, &mut vcpu, 0xCFC, 4), 0x0000_0109);
 
-        // Command register RW via 2-byte and 1-byte accesses.
+        // Command register RW via 2-byte and 1-byte accesses (Status bit 4 = Cap List set).
         pio_out(&mut dev, &mut vcpu, 0xCF8, 4, pci_addr(0, 2, 0, 0x04));
         assert_eq!(pio_in(&mut dev, &mut vcpu, 0xCFC, 2), 0x0006);
         pio_out(&mut dev, &mut vcpu, 0xCFC, 2, 0x0407);
-        assert_eq!(pio_in(&mut dev, &mut vcpu, 0xCFC, 4), 0x0000_0407);
+        assert_eq!(pio_in(&mut dev, &mut vcpu, 0xCFC, 4), 0x0010_0407);
         pio_out(&mut dev, &mut vcpu, 0xCFC, 1, 0x06);
         assert_eq!(pio_in(&mut dev, &mut vcpu, 0xCFC, 2), 0x0406);
+
+        // CapPtr 0x34 points to PM capability at 0x40.
+        pio_out(&mut dev, &mut vcpu, 0xCF8, 4, pci_addr(0, 2, 0, 0x34));
+        assert_eq!(pio_in(&mut dev, &mut vcpu, 0xCFC, 1), 0x40);
 
         // BAR0 initial GPA -> 0xFFFF_FFFF sizing probe -> 16 KiB size mask -> restore GPA.
         pio_out(&mut dev, &mut vcpu, 0xCF8, 4, pci_addr(0, 2, 0, 0x10));

@@ -1,22 +1,24 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Safe Ring-3 Intel VT-x hypervisor capability client (`M71`).
 //!
-//! Wraps syscalls `52..=56` (`VM_CAPS`, `VM_CREATE`, `VM_MAP_EPT`, `VM_RUN`, `VM_DESTROY`)
-//! in an RAII [`Vm`] handle backed by zero-copy VMO guest memory and provides a pure
-//! 4-level 64-bit identity page-table builder for Ring-3 VMMs.
+//! Wraps syscalls `52..=57`, `59`, and `63` (`VM_CAPS`, `VM_CREATE`, `VM_MAP_EPT`, `VM_RUN`,
+//! `VM_DESTROY`, `VM_ATTACH_PCI`, `VM_MAP_PCI_BAR`, `VM_BIND_PCI_IRQ`) in an RAII [`Vm`] handle
+//! backed by zero-copy VMO guest memory and provides a pure 4-level 64-bit identity page-table
+//! builder for Ring-3 VMMs.
 
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
 use crate::vmo::Vmo;
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
 use rustic_abi::runtime::Error;
 pub use rustic_abi::vm::{
-    CAP_EPT, CAP_IOMMU, CAP_IRQ_INJECT, CAP_NPT, CAP_SVM, CAP_UNRESTRICTED_GUEST, CAP_VMRESUME,
-    CAP_VMX, CAP_VPID, EPT_EXEC, EPT_READ, EPT_RWX, EPT_WRITE, EXIT_CPUID, EXIT_CR_ACCESS,
-    EXIT_ENTRY_FAILED, EXIT_EPT_MISCONFIG, EXIT_EPT_VIOLATION, EXIT_EXCEPTION_OR_NMI,
-    EXIT_EXTERNAL_INTERRUPT, EXIT_HLT, EXIT_INTERRUPT_WINDOW, EXIT_IO, EXIT_MSR_READ,
-    EXIT_MSR_WRITE, EXIT_NMI_WINDOW, EXIT_PREEMPTION_TIMER, EXIT_TRIPLE_FAULT, EXIT_VMCALL,
-    EXIT_XSETBV, VCPU_FLAG_IRQ_WINDOW, VCPU_FLAG_RESUMED, VCPU_FLAG_SYNC_SREGS,
-    VCPU_FLAG_UNRESTRICTED_GUEST, VmVcpuState, pack_ept_gpa, pack_pci_bar_gpa,
+    CAP_EPT, CAP_IOMMU, CAP_IRQ_INJECT, CAP_NPT, CAP_PCI_IRQ_FORWARD, CAP_SVM,
+    CAP_UNRESTRICTED_GUEST, CAP_VMRESUME, CAP_VMX, CAP_VPID, EPT_EXEC, EPT_READ, EPT_RWX,
+    EPT_WRITE, EXIT_CPUID, EXIT_CR_ACCESS, EXIT_ENTRY_FAILED, EXIT_EPT_MISCONFIG,
+    EXIT_EPT_VIOLATION, EXIT_EXCEPTION_OR_NMI, EXIT_EXTERNAL_INTERRUPT, EXIT_HLT,
+    EXIT_INTERRUPT_WINDOW, EXIT_IO, EXIT_MSR_READ, EXIT_MSR_WRITE, EXIT_NMI_WINDOW,
+    EXIT_PREEMPTION_TIMER, EXIT_TRIPLE_FAULT, EXIT_VMCALL, EXIT_XSETBV, MAX_VM_BOUND_IRQS,
+    VCPU_FLAG_IRQ_WINDOW, VCPU_FLAG_RESUMED, VCPU_FLAG_SYNC_SREGS, VCPU_FLAG_UNRESTRICTED_GUEST,
+    VmVcpuState, pack_ept_gpa, pack_pci_bar_gpa, validate_guest_irq_vector,
 };
 
 const PAGE_SIZE: usize = 4096;
@@ -118,7 +120,8 @@ impl Vm {
     }
 
     /// Maps all 4 KiB pages of `pci_dev_handle`'s memory BAR `bar_index` (`0..6`) into this VM's
-    /// EPT/NPT at `guest_phys_addr` as Uncacheable MMIO (`VM_MAP_PCI_BAR = 59`). Returns mapped bytes.
+    /// EPT/NPT at `guest_phys_addr` as Uncacheable (or Write-Combining for prefetchable BARs) MMIO
+    /// (`VM_MAP_PCI_BAR = 59`). Returns mapped bytes.
     pub fn map_pci_bar(
         &self,
         guest_phys_addr: u64,
@@ -136,6 +139,35 @@ impl Vm {
                 pci_dev_handle,
             )
         })
+    }
+
+    /// Binds a host PCI MSI/MSI-X `irq_handle` (domain 4, from `IRQ_BIND`) to automatically
+    /// inject external interrupt `guest_vector` (`32..=255`) into this VM on `VM_RUN`
+    /// (`VM_BIND_PCI_IRQ = 63`).
+    pub fn bind_pci_irq(&self, irq_handle: u64, guest_vector: u8) -> Result<(), Error> {
+        let vector = validate_guest_irq_vector(u64::from(guest_vector))
+            .filter(|&v| v != 0)
+            .ok_or(Error::Invalid)?;
+        // SAFETY: `VM_BIND_PCI_IRQ` passes integer capability handles and a validated x86 vector.
+        Error::decode(unsafe {
+            crate::arch::call(
+                rustic_abi::vm::VM_BIND_PCI_IRQ,
+                self.handle,
+                irq_handle,
+                u64::from(vector),
+            )
+        })?;
+        Ok(())
+    }
+
+    /// Unbinds a previously bound host PCI `irq_handle` from this VM (`VM_BIND_PCI_IRQ = 63`
+    /// with `guest_vector = 0`).
+    pub fn unbind_pci_irq(&self, irq_handle: u64) -> Result<(), Error> {
+        // SAFETY: `VM_BIND_PCI_IRQ` with vector `0` unbinds `irq_handle` using integer args only.
+        Error::decode(unsafe {
+            crate::arch::call(rustic_abi::vm::VM_BIND_PCI_IRQ, self.handle, irq_handle, 0)
+        })?;
+        Ok(())
     }
 
     /// Runs the vCPU until its next hardware VM-Exit, updating `state` in place and returning

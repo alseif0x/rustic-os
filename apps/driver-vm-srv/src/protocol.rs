@@ -8,6 +8,11 @@ pub const HC_HELLO: u64 = 0xD001;
 pub const HC_WIFI_SCAN: u64 = 0xD002;
 pub const HC_BT_STATUS: u64 = 0xD003;
 
+/// Supervisor <-> `driver-vm-srv` persistent lifecycle control-channel opcodes
+/// (mirrored in `apps/supervisor/src/services/driver_vm.rs`).
+pub const DRV_VM_OP_READY: u64 = 1;
+pub const DRV_VM_OP_EXIT: u64 = 2;
+
 /// PCI class/subclass for Wireless Network Controller (`0x02 / 0x80`).
 pub const PCI_CLASS_NETWORK: u8 = 0x02;
 pub const PCI_SUBCLASS_OTHER_NET: u8 = 0x80;
