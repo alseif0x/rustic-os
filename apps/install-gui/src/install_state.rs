@@ -290,6 +290,88 @@ impl WizardState {
             self.profile = String::from("custom");
         }
     }
+
+    /// Applies Clean Edition defaults from `/etc/sys/edition.conf` (`rustic-edition-v1`)
+    /// so `profile=desktop` / `core` / `clean` or `assistant=0` leaves `app_ai = false`.
+    pub fn apply_edition_defaults(&mut self, edition_conf: &str) {
+        let mut parsed_profile: Option<&str> = None;
+        let mut assistant_flag: Option<bool> = None;
+        for line in edition_conf.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            let Some((k, v)) = trimmed.split_once('=') else {
+                continue;
+            };
+            let key = k.trim();
+            let val = v.trim();
+            if key == "format" && val != "rustic-edition-v1" {
+                return;
+            }
+            if key == "profile" && !val.is_empty() {
+                parsed_profile = Some(val);
+            } else if key == "assistant" {
+                if val == "0" || val.eq_ignore_ascii_case("false") || val.eq_ignore_ascii_case("no")
+                {
+                    assistant_flag = Some(false);
+                } else if val == "1"
+                    || val.eq_ignore_ascii_case("true")
+                    || val.eq_ignore_ascii_case("yes")
+                {
+                    assistant_flag = Some(true);
+                }
+            }
+        }
+        let clean_profile = parsed_profile.is_some_and(|p| {
+            p.eq_ignore_ascii_case("desktop")
+                || p.eq_ignore_ascii_case("core")
+                || p.eq_ignore_ascii_case("clean")
+                || p.eq_ignore_ascii_case("developer")
+        });
+        if clean_profile || assistant_flag == Some(false) {
+            self.app_ai = false;
+            self.sync_profile_label();
+        } else if parsed_profile.is_some_and(|p| p.eq_ignore_ascii_case("intelligence"))
+            && assistant_flag != Some(false)
+        {
+            self.app_ai = true;
+            self.sync_profile_label();
+        }
+    }
+
+    /// Renders `/etc/sys/edition.conf` (`rustic-edition-v1`) for the installed target so
+    /// Clean Edition choices are preserved across upgrades and reboots.
+    pub fn render_target_edition_conf(&self) -> String {
+        if self.app_ai {
+            String::from(
+                "format=rustic-edition-v1\n\
+                 profile=intelligence\n\
+                 ai_local=1\n\
+                 llm_bridge=1\n\
+                 mcp=1\n\
+                 assistant=1\n\
+                 guest_agent=1\n\
+                 allow_ai_reinstall_on_upgrade=1\n",
+            )
+        } else {
+            let profile = if !self.app_browser && !self.app_wasm && !self.app_tools {
+                "core"
+            } else {
+                "desktop"
+            };
+            format!(
+                "format=rustic-edition-v1\n\
+                 profile={profile}\n\
+                 ai_local=0\n\
+                 llm_bridge=0\n\
+                 mcp=0\n\
+                 assistant=0\n\
+                 guest_agent=0\n\
+                 allow_ai_reinstall_on_upgrade=0\n"
+            )
+        }
+    }
 }
 
 pub fn parse_hw_summary(summary: &str, state: &mut WizardState) {
@@ -413,6 +495,20 @@ pub fn probe_hardware(bus: &mut impl WizardBus, state: &mut WizardState) {
         state.display_info = format!("{w}x{h}@32 {}", if gop { "UEFI GOP" } else { "Offscreen" });
     }
 
+    if let Ok(resp) = bus.call(&rbus_req(
+        "vfs",
+        "read",
+        "/etc/sys/edition.conf",
+        alloc::vec![(
+            String::from("path"),
+            Value::Str(String::from("/etc/sys/edition.conf")),
+        )],
+    )) && resp.status.is_ok()
+        && let Some(content) = resp.payload.get("content").and_then(Value::as_str)
+    {
+        state.apply_edition_defaults(content);
+    }
+
     refresh_net_status(bus, state);
 }
 
@@ -476,4 +572,57 @@ pub(crate) fn sync_shell_theme(bus: &mut impl WizardBus, state: &mut WizardState
     }
     state.theme = String::from(if snap.dark { "dark" } else { "light" });
     state.shell_theme = snap;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clean_edition_defaults_disable_ai_and_render_preserved_target_conf() {
+        let mut desktop = WizardState::default();
+        assert!(desktop.app_ai);
+        desktop.apply_edition_defaults(
+            "format=rustic-edition-v1\nprofile=desktop\nai_local=0\nassistant=0\n",
+        );
+        assert!(!desktop.app_ai);
+        assert_eq!(desktop.profile, "custom");
+        let rendered = desktop.render_target_edition_conf();
+        assert!(rendered.contains("format=rustic-edition-v1\n"));
+        assert!(rendered.contains("profile=desktop\n"));
+        assert!(rendered.contains("assistant=0\n"));
+        assert!(rendered.contains("allow_ai_reinstall_on_upgrade=0\n"));
+
+        // Round-tripping rendered target conf onto a fresh wizard keeps AI disabled.
+        let mut roundtrip = WizardState::default();
+        roundtrip.apply_edition_defaults(&rendered);
+        assert!(!roundtrip.app_ai);
+
+        // Explicit assistant=0 disables AI even if profile is intelligence.
+        let mut opt_out = WizardState::default();
+        opt_out.apply_edition_defaults(
+            "format=rustic-edition-v1\nprofile=intelligence\nassistant=0\n",
+        );
+        assert!(!opt_out.app_ai);
+
+        // Intelligence profile with assistant enabled preserves app_ai=true.
+        let mut intel = WizardState {
+            app_ai: false,
+            ..WizardState::default()
+        };
+        intel.apply_edition_defaults(
+            "format=rustic-edition-v1\nprofile=intelligence\nassistant=1\n",
+        );
+        assert!(intel.app_ai);
+        assert!(
+            intel
+                .render_target_edition_conf()
+                .contains("profile=intelligence\n")
+        );
+
+        // Unknown edition format does not mutate existing defaults.
+        let mut bad_fmt = WizardState::default();
+        bad_fmt.apply_edition_defaults("format=invalid-v9\nprofile=desktop\nassistant=0\n");
+        assert!(bad_fmt.app_ai);
+    }
 }

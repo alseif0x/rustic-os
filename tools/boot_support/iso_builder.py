@@ -20,6 +20,7 @@ import tempfile
 import zlib
 
 import environment
+import image_profiles
 from . import desktop_runner, gui_launcher, image, net_runner, shell_runner, vfs_runner
 
 ROOT = environment.ROOT
@@ -392,6 +393,12 @@ LIVE_AUTOSTART_CFG = (
     "notify=RusticOS Live - Installer Ready\n"
 )
 
+HEADLESS_LIVE_AUTOSTART_CFG = (
+    "mode=live\n"
+    "apps=\n"
+    "notify=RusticOS Live - Core Ready\n"
+)
+
 INSTALLED_LIMINE_CONF = (
     "timeout: 2\n"
     "serial: yes\n"
@@ -407,34 +414,70 @@ INSTALLED_LIMINE_CONF = (
 )
 
 
-def _locate_standalone_bins():
-    return {
-        "bin/browser-tab.elf": shell_runner.locate_standalone_elf("browser-tab", ROOT),
-        "bin/desktop-term.elf": shell_runner.locate_standalone_elf("desktop-term", ROOT),
-        "bin/files.elf": shell_runner.locate_standalone_elf("files", ROOT),
-        "bin/approvals.elf": shell_runner.locate_standalone_elf("approvals", ROOT),
-        "bin/assistant.elf": shell_runner.locate_standalone_elf("assistant", ROOT),
-        "bin/sysmon.elf": shell_runner.locate_standalone_elf("sysmon", ROOT),
-        "bin/settings.elf": shell_runner.locate_standalone_elf("settings", ROOT),
-        "bin/hwdiag.elf": shell_runner.locate_standalone_elf("hwdiag", ROOT),
-        "bin/wasm-run.elf": shell_runner.locate_standalone_elf("wasm-run", ROOT),
-        "bin/edit.elf": shell_runner.locate_standalone_elf("edit", ROOT),
-        "bin/installer.elf": shell_runner.locate_standalone_elf("installer", ROOT),
-        "bin/install-gui.elf": shell_runner.locate_standalone_elf("install-gui", ROOT),
-        "bin/login-gui.elf": shell_runner.locate_standalone_elf("login-gui", ROOT),
-        "bin/store.elf": shell_runner.locate_standalone_elf("store", ROOT),
-        "bin/editor-gui.elf": shell_runner.locate_standalone_elf("editor-gui", ROOT),
-        "bin/viewer.elf": shell_runner.locate_standalone_elf("viewer", ROOT),
-        "bin/launcher.elf": shell_runner.locate_standalone_elf("launcher", ROOT),
-        "bin/rbus-inspector.elf": shell_runner.locate_standalone_elf("rbus-inspector", ROOT),
-        "bin/rcc.elf": shell_runner.locate_standalone_elf("rcc", ROOT),
-        "bin/std-smoke.elf": shell_runner.locate_standalone_elf("std-smoke", ROOT),
-        "bin/linux-run.elf": shell_runner.locate_standalone_elf("linux-compat", ROOT),
-        "bin/demo3d.elf": shell_runner.locate_standalone_elf("demo3d", ROOT),
-        "bin/sshd.elf": shell_runner.locate_standalone_elf("sshd", ROOT),
-        "bin/app-vm-srv.elf": shell_runner.locate_standalone_elf("app-vm-srv", ROOT),
-        "lib/ld-rustic.so": shell_runner.locate_standalone_elf("ld-rustic", ROOT),
-    }
+def _installed_limine_conf(mode="desktop"):
+    if mode == "desktop":
+        return INSTALLED_LIMINE_CONF
+    return (
+        "timeout: 2\n"
+        "serial: yes\n"
+        "default_entry: 1\n\n"
+        "/RusticOS Slot A\n"
+        "    protocol: limine\n"
+        "    path: boot():/boot/slot-a/kernel.elf\n"
+        f"    cmdline: mode={mode}\n\n"
+        "/RusticOS Slot B\n"
+        "    protocol: limine\n"
+        "    path: boot():/boot/slot-b/kernel.elf\n"
+        f"    cmdline: mode={mode}\n"
+    )
+
+
+def _inventory_output_path(output_path):
+    path = Path(output_path)
+    return path.with_name(f"{path.stem}.inventory.json")
+
+
+def _locate_standalone_bins(profile=None, root=ROOT, env=None):
+    if profile is None:
+        return {
+            "bin/browser-tab.elf": shell_runner.locate_standalone_elf("browser-tab", root, env),
+            "bin/desktop-term.elf": shell_runner.locate_standalone_elf("desktop-term", root, env),
+            "bin/files.elf": shell_runner.locate_standalone_elf("files", root, env),
+            "bin/approvals.elf": shell_runner.locate_standalone_elf("approvals", root, env),
+            "bin/assistant.elf": shell_runner.locate_standalone_elf("assistant", root, env),
+            "bin/sysmon.elf": shell_runner.locate_standalone_elf("sysmon", root, env),
+            "bin/settings.elf": shell_runner.locate_standalone_elf("settings", root, env),
+            "bin/hwdiag.elf": shell_runner.locate_standalone_elf("hwdiag", root, env),
+            "bin/wasm-run.elf": shell_runner.locate_standalone_elf("wasm-run", root, env),
+            "bin/edit.elf": shell_runner.locate_standalone_elf("edit", root, env),
+            "bin/installer.elf": shell_runner.locate_standalone_elf("installer", root, env),
+            "bin/install-gui.elf": shell_runner.locate_standalone_elf("install-gui", root, env),
+            "bin/login-gui.elf": shell_runner.locate_standalone_elf("login-gui", root, env),
+            "bin/store.elf": shell_runner.locate_standalone_elf("store", root, env),
+            "bin/editor-gui.elf": shell_runner.locate_standalone_elf("editor-gui", root, env),
+            "bin/viewer.elf": shell_runner.locate_standalone_elf("viewer", root, env),
+            "bin/launcher.elf": shell_runner.locate_standalone_elf("launcher", root, env),
+            "bin/rbus-inspector.elf": shell_runner.locate_standalone_elf("rbus-inspector", root, env),
+            "bin/rcc.elf": shell_runner.locate_standalone_elf("rcc", root, env),
+            "bin/std-smoke.elf": shell_runner.locate_standalone_elf("std-smoke", root, env),
+            "bin/linux-run.elf": shell_runner.locate_standalone_elf("linux-compat", root, env),
+            "bin/demo3d.elf": shell_runner.locate_standalone_elf("demo3d", root, env),
+            "bin/sshd.elf": shell_runner.locate_standalone_elf("sshd", root, env),
+            "bin/app-vm-srv.elf": shell_runner.locate_standalone_elf("app-vm-srv", root, env),
+            "lib/ld-rustic.so": shell_runner.locate_standalone_elf("ld-rustic", root, env),
+        }
+
+    profile_obj = image_profiles.load_profile(profile, root=root)
+    native_dir = image_profiles.native_output_dir(profile_obj, vfs_runner.target_directory(root, env))
+    located = {}
+    for app_name in profile_obj.standalone_apps:
+        elf = native_dir / f"{app_name}.elf"
+        if not elf.is_file():
+            raise RuntimeError(
+                f"missing profile {profile_obj.id!r} standalone {app_name} ELF at {elf}"
+            )
+        located[image_profiles.standalone_binary_relpath(app_name)] = elf
+    return located
 
 
 def _extract_limine_files(dest_dir):
@@ -465,29 +508,35 @@ def build_bootable_iso(
     wifi_domain_dir=None,
     secure_boot_keys_dir=None,
     shim_dir="/usr/lib/shim",
+    profile=None,
 ):
     """Build a real UEFI bootable ISO-9660 + El Torito Live & Installer CD/USB image (`rustic-os.iso`)."""
     xorriso = shutil.which("xorriso")
     if xorriso is None:
         raise RuntimeError("xorriso is required to build a UEFI bootable .iso (install `xorriso`)")
 
-    esp_image = Path(image.build(mode, image.DEFAULT_MEMORY_MIB)).resolve()
+    profile_obj = image_profiles.load_profile(profile, root=ROOT) if profile is not None else None
+    esp_image = Path(image.build(mode, image.DEFAULT_MEMORY_MIB, profile=profile_obj)).resolve()
     kernel_elf = esp_image.parent / "kernel.elf"
     mkfs_bin = vfs_runner.ensure_mkfs(ROOT)
-    standalone_bins = _locate_standalone_bins()
+    standalone_bins = _locate_standalone_bins(profile=profile_obj)
 
     if output_path is None:
-        output_path = ROOT / "artifacts/live/rustic-os.iso"
+        if profile_obj is not None:
+            output_path = ROOT / f"artifacts/live/rustic-os-{profile_obj.id}.iso"
+        else:
+            output_path = ROOT / "artifacts/live/rustic-os.iso"
     output_path = Path(output_path).resolve()
     output_path.parent.mkdir(parents=True, exist_ok=True)
 
+    inventory = None
     with tempfile.TemporaryDirectory(prefix="rustic-uefi-iso-") as tmp:
         tmp_root = Path(tmp)
         limine_files = _extract_limine_files(tmp_root / "limine")
         kernel_bytes = kernel_elf.read_bytes()
         kernel_sha = hashlib.sha256(kernel_bytes).hexdigest()
 
-        # 1. Populate 16 MiB Live `RusticFS` rootfs image (loaded into RAM by Limine ModuleRequest).
+        # 1. Populate Live `RusticFS` rootfs image (loaded into RAM by Limine ModuleRequest).
         staging = tmp_root / "live-rootfs"
         for rel, src in standalone_bins.items():
             dst = staging / rel
@@ -510,11 +559,21 @@ def build_bootable_iso(
         sys_dir = staging / "etc/sys"
         sys_dir.mkdir(parents=True, exist_ok=True)
         (sys_dir / "live.txt").write_text("live=1\nsource=uefi-iso\n", encoding="utf-8")
-        (sys_dir / "autostart.cfg").write_text(LIVE_AUTOSTART_CFG, encoding="utf-8")
+        autostart_cfg = (
+            HEADLESS_LIVE_AUTOSTART_CFG
+            if (profile_obj is not None and not profile_obj.features["ui"])
+            else LIVE_AUTOSTART_CFG
+        )
+        (sys_dir / "autostart.cfg").write_text(autostart_cfg, encoding="utf-8")
         (sys_dir / "boot-ab.txt").write_text(
             f"active=A\nhealthy=A\nkernel_sha256={kernel_sha}\n",
             encoding="utf-8",
         )
+        if profile_obj is not None:
+            (sys_dir / "edition.conf").write_text(
+                image_profiles.render_edition_conf(profile_obj),
+                encoding="utf-8",
+            )
 
         # Embed installer boot payload under `/install/` so `/bin/installer.elf` can format
         # any blank SATA/NVMe/VirtIO disk inside the VM with zero host assistance.
@@ -523,13 +582,33 @@ def build_bootable_iso(
         install_lic_dir.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(limine_files["BOOTX64.EFI"], install_dir / "BOOTX64.EFI")
         shutil.copyfile(kernel_elf, install_dir / "kernel.elf")
-        (install_dir / "limine.conf").write_text(INSTALLED_LIMINE_CONF, encoding="utf-8")
+        install_limine = (
+            _installed_limine_conf(mode) if profile_obj is not None else INSTALLED_LIMINE_CONF
+        )
+        (install_dir / "limine.conf").write_text(install_limine, encoding="utf-8")
         shutil.copyfile(ROOT / "LICENSE", install_lic_dir / "RUSTIC.txt")
         shutil.copyfile(limine_files["LIMINE.txt"], install_lic_dir / "LIMINE.txt")
 
         staged_wifi_domain = None
         if wifi_domain_dir is not None:
             staged_wifi_domain = _stage_wifi_domain_bundle(wifi_domain_dir, staging)
+
+        # Always enforce staging secret hygiene; for declarative profiles also verify
+        # forbidden-binary/ELF absence and generate the full SBOM & Component Inventory.
+        if profile_obj is not None:
+            native_dir = image_profiles.native_output_dir(
+                profile_obj, vfs_runner.target_directory(ROOT)
+            )
+            inventory = image_profiles.audit_staged_tree_and_binaries(
+                profile_obj,
+                staging,
+                native_dir=native_dir if native_dir.is_dir() else None,
+                kernel_elf=kernel_elf,
+                root=ROOT,
+                strict=True,
+            )
+        else:
+            image_profiles.scan_staging_for_secrets(staging, strict=True)
 
         rootfs_size_mib = _compute_live_rootfs_size_mib(staging)
         live_rootfs_img = tmp_root / "rootfs.rfs"
@@ -614,6 +693,10 @@ def build_bootable_iso(
         )
 
     info = verify_bootable_iso(output_path)
+    inventory_path = None
+    if profile_obj is not None and inventory is not None:
+        inventory_path = _inventory_output_path(output_path)
+        inventory_path.write_text(json.dumps(inventory, indent=2) + "\n", encoding="utf-8")
     meta = {
         "mode": mode,
         "format": "iso",
@@ -621,6 +704,15 @@ def build_bootable_iso(
         "sha256": hashlib.sha256(output_path.read_bytes()).hexdigest(),
         "live_rootfs_mib": rootfs_size_mib,
         "apps": sorted(standalone_bins.keys()),
+        **(
+            {
+                "profile": profile_obj.id,
+                "profile_recipe_sha256": image_profiles.profile_recipe_sha256(profile_obj),
+                "inventory_path": str(inventory_path),
+            }
+            if profile_obj is not None
+            else {}
+        ),
         **({"wifi_domain": staged_wifi_domain} if staged_wifi_domain is not None else {}),
         **({"secure_boot": secure_boot_meta} if secure_boot_meta is not None else {}),
         **info,
@@ -629,17 +721,23 @@ def build_bootable_iso(
     return output_path
 
 
-def build_live_image(mode="desktop", output_path=None):
+def build_live_image(mode="desktop", output_path=None, profile=None):
     """Build a complete standalone flashable UEFI GPT live USB/disk image (`rustic-os-live.img`)."""
-    esp_image = Path(image.build(mode, image.DEFAULT_MEMORY_MIB)).resolve()
+    profile_obj = image_profiles.load_profile(profile, root=ROOT) if profile is not None else None
+    esp_image = Path(image.build(mode, image.DEFAULT_MEMORY_MIB, profile=profile_obj)).resolve()
+    kernel_elf = esp_image.parent / "kernel.elf"
     mkfs_bin = vfs_runner.ensure_mkfs(ROOT)
 
-    standalone_bins = _locate_standalone_bins()
+    standalone_bins = _locate_standalone_bins(profile=profile_obj)
 
     if output_path is None:
-        output_path = ROOT / "artifacts/live/rustic-os-live.img"
+        if profile_obj is not None:
+            output_path = ROOT / f"artifacts/live/rustic-os-{profile_obj.id}-live.img"
+        else:
+            output_path = ROOT / "artifacts/live/rustic-os-live.img"
     output_path = Path(output_path).resolve()
 
+    inventory = None
     with tempfile.TemporaryDirectory(prefix="rustic-live-iso-") as tmp:
         tmp_root = Path(tmp)
         staging = tmp_root / "rootfs"
@@ -703,6 +801,24 @@ def build_live_image(mode="desktop", output_path=None):
             f"active=A\nhealthy=A\nkernel_sha256={kernel_sha}\n",
             encoding="utf-8",
         )
+        if profile_obj is not None:
+            (sys_dir / "edition.conf").write_text(
+                image_profiles.render_edition_conf(profile_obj),
+                encoding="utf-8",
+            )
+            native_dir = image_profiles.native_output_dir(
+                profile_obj, vfs_runner.target_directory(ROOT)
+            )
+            inventory = image_profiles.audit_staged_tree_and_binaries(
+                profile_obj,
+                staging,
+                native_dir=native_dir if native_dir.is_dir() else None,
+                kernel_elf=kernel_elf if kernel_elf.is_file() else kernel_copy,
+                root=ROOT,
+                strict=True,
+            )
+        else:
+            image_profiles.scan_staging_for_secrets(staging, strict=True)
 
         rootfs_img = tmp_root / "rootfs.rfs"
         subprocess.run(
@@ -718,11 +834,24 @@ def build_live_image(mode="desktop", output_path=None):
         assemble_gpt_disk(esp_work, rootfs_img, output_path)
 
     info = verify_gpt_image(output_path)
+    inventory_path = None
+    if profile_obj is not None and inventory is not None:
+        inventory_path = _inventory_output_path(output_path)
+        inventory_path.write_text(json.dumps(inventory, indent=2) + "\n", encoding="utf-8")
     meta = {
         "mode": mode,
         "path": str(output_path),
         "sha256": hashlib.sha256(output_path.read_bytes()).hexdigest(),
         "apps": sorted(standalone_bins.keys()),
+        **(
+            {
+                "profile": profile_obj.id,
+                "profile_recipe_sha256": image_profiles.profile_recipe_sha256(profile_obj),
+                "inventory_path": str(inventory_path),
+            }
+            if profile_obj is not None
+            else {}
+        ),
         **info,
     }
     output_path.with_suffix(".json").write_text(json.dumps(meta, indent=2) + "\n")
@@ -775,7 +904,7 @@ def verify_release_checksums(checksums_path):
     return verified
 
 
-def build_release_kit(version="v1.0", mode="desktop", output_dir=None):
+def build_release_kit(version="v1.0", mode="desktop", output_dir=None, profile=None):
     """Build and verify the reproducible bare-metal Release Kit (`.iso`, `.img`, `SHA256SUMS`)."""
     clean_ver = "".join(
         ch for ch in str(version).strip() if ch.isalnum() or ch in (".", "-", "_")
@@ -783,14 +912,16 @@ def build_release_kit(version="v1.0", mode="desktop", output_dir=None):
     if not clean_ver:
         raise ValueError("release version must not be empty")
 
+    profile_obj = image_profiles.load_profile(profile, root=ROOT) if profile is not None else None
     out_dir = Path(output_dir).resolve() if output_dir else (ROOT / "artifacts/release")
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    iso_path = out_dir / f"rustic-os-{clean_ver}-x86_64.iso"
-    img_path = out_dir / f"rustic-os-{clean_ver}-x86_64.img"
+    suffix = f"-{profile_obj.id}" if profile_obj is not None else ""
+    iso_path = out_dir / f"rustic-os-{clean_ver}{suffix}-x86_64.iso"
+    img_path = out_dir / f"rustic-os-{clean_ver}{suffix}-x86_64.img"
 
-    build_bootable_iso(mode=mode, output_path=iso_path)
-    build_live_image(mode=mode, output_path=img_path)
+    build_bootable_iso(mode=mode, output_path=iso_path, profile=profile_obj)
+    build_live_image(mode=mode, output_path=img_path, profile=profile_obj)
 
     iso_info = verify_bootable_iso(iso_path)
     img_info = verify_gpt_image(img_path)
@@ -818,6 +949,14 @@ def build_release_kit(version="v1.0", mode="desktop", output_dir=None):
         "version": clean_ver,
         "arch": "x86_64",
         "mode": mode,
+        **(
+            {
+                "profile": profile_obj.id,
+                "profile_recipe_sha256": image_profiles.profile_recipe_sha256(profile_obj),
+            }
+            if profile_obj is not None
+            else {}
+        ),
         "git_commit": git_rev,
         "artifacts": {
             iso_path.name: {
@@ -834,7 +973,7 @@ def build_release_kit(version="v1.0", mode="desktop", output_dir=None):
             },
         },
         "checksums_file": checksums_path.name,
-        "apps": sorted(_locate_standalone_bins().keys()),
+        "apps": sorted(_locate_standalone_bins(profile=profile_obj).keys()),
     }
     manifest_path = out_dir / "release-manifest.json"
     manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")

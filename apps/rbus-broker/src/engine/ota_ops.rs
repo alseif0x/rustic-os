@@ -502,12 +502,14 @@ impl<F: BrokerFs> BrokerEngine<F> {
         &mut self,
         pkg_bytes: Vec<u8>,
         trusted: &[[u8; 32]],
+        allow_ai: bool,
         tick: u64,
         canonical_resource: String,
     ) -> Result<ExecSuccess, ExecFailure> {
         let has_kernel = {
             let verified =
                 Package::decode_and_verify(&pkg_bytes, trusted).map_err(map_pkg_error)?;
+            crate::edition::check_pkg_allowed_by_edition(&mut self.fs, &verified, allow_ai)?;
             // Validate ELF64 header strictly BEFORE mutating CoW snapshots or filesystem state.
             validate_package_kernel(&verified)?.is_some()
         };
@@ -680,7 +682,17 @@ impl<F: BrokerFs> BrokerEngine<F> {
                 ));
             };
 
-        self.apply_verified_system_upgrade(pkg_bytes, &trusted, tick, canonical_resource)
+        let allow_ai = match req.arg("allow_ai") {
+            None | Some(Value::Null) => false,
+            Some(Value::Bool(v)) => *v,
+            _ => {
+                return Err(ExecFailure::with_detail(
+                    RBusError::Invalid,
+                    "invalid_allow_ai",
+                ));
+            }
+        };
+        self.apply_verified_system_upgrade(pkg_bytes, &trusted, allow_ai, tick, canonical_resource)
     }
 }
 

@@ -20,11 +20,13 @@ pub mod audit_chain;
 pub mod credential_inject;
 pub mod driver_vm_client;
 pub mod dynamic_services;
+pub mod edition;
 pub mod engine;
 pub mod index;
 pub mod js_ops;
 pub mod keyring;
 mod launch_args;
+#[cfg(feature = "llm-bridge")]
 pub mod llm_client;
 pub mod mission;
 pub mod mission_diff;

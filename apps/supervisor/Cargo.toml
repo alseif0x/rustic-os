@@ -12,7 +12,10 @@ publish.workspace = true
 workspace = true
 
 [features]
+default = ["mcp-adapter", "assistant"]
 native = []
+mcp-adapter = []
+assistant = []
 
 [dependencies]
 rustic-rusticfs = { path = "../../crates/rusticfs" }

@@ -12,7 +12,9 @@ publish.workspace = true
 workspace = true
 
 [features]
+default = ["mcp-adapter"]
 boot-image = ["dep:limine"]
+mcp-adapter = []
 
 [dependencies]
 rustic-abi = { path = "../crates/abi" }

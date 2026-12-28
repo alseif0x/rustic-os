@@ -63,6 +63,20 @@ impl<F: BrokerFs> BrokerEngine<F> {
             .read_file(&pkg_path)
             .map_err(|err| ExecFailure::with_detail(map_vfs_error(err), "package_not_found"))?;
 
+        let allow_ai = match req.arg("allow_ai") {
+            None | Some(Value::Null) => false,
+            Some(Value::Bool(v)) => *v,
+            _ => {
+                return Err(ExecFailure::with_detail(
+                    RBusError::Invalid,
+                    "invalid_allow_ai",
+                ));
+            }
+        };
+        let verified =
+            Package::decode_and_verify(&pkg_bytes, &trusted_pubkeys).map_err(map_pkg_error)?;
+        crate::edition::check_pkg_allowed_by_edition(&mut self.fs, &verified, allow_ai)?;
+
         self.audit_chain.flush_anchor(&mut self.fs);
         let mut pkg_fs = BrokerPkgFs(&mut self.fs);
         let receipt = self
@@ -369,7 +383,17 @@ impl<F: BrokerFs> BrokerEngine<F> {
             .read_file(&pkg_path)
             .map_err(|err| ExecFailure::with_detail(map_vfs_error(err), "package_not_found"))?;
 
-        self.apply_verified_system_upgrade(pkg_bytes, &trusted, tick, pkg_path)
+        let allow_ai = match req.arg("allow_ai") {
+            None | Some(Value::Null) => false,
+            Some(Value::Bool(v)) => *v,
+            _ => {
+                return Err(ExecFailure::with_detail(
+                    RBusError::Invalid,
+                    "invalid_allow_ai",
+                ));
+            }
+        };
+        self.apply_verified_system_upgrade(pkg_bytes, &trusted, allow_ai, tick, pkg_path)
     }
 
     pub(super) fn exec_pkg_health_confirm(&mut self) -> Result<ExecSuccess, ExecFailure> {

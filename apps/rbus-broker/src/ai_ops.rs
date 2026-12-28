@@ -102,6 +102,7 @@ pub(crate) fn register_m19_schemas(registry: &mut SchemaRegistry) {
         ],
     });
 
+    #[cfg(feature = "llm-bridge")]
     registry.register(ServiceDesc {
         name: String::from("llm"),
         version: String::from("0.1.0"),
@@ -373,6 +374,7 @@ impl<F: BrokerFs> BrokerEngine<F> {
         Ok((None, payload, String::from("/work")))
     }
 
+    #[cfg(feature = "llm-bridge")]
     pub(crate) fn exec_llm_info(&mut self) -> Result<ExecSuccess, ExecFailure> {
         let Some(llm) = self.llm.as_mut() else {
             let payload = Value::Map(vec![
@@ -398,6 +400,7 @@ impl<F: BrokerFs> BrokerEngine<F> {
         Ok((None, payload, String::from("service:llm")))
     }
 
+    #[cfg(feature = "llm-bridge")]
     pub(crate) fn exec_llm_complete(
         &mut self,
         req: &CallRequest,
@@ -624,15 +627,19 @@ impl<F: BrokerFs> BrokerEngine<F> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature = "llm-bridge")]
     use alloc::boxed::Box;
     use rustic_rbus::{
         ActionMask, AutonomyMode, ConfirmationPolicy, GrantIssuePayload, ResourceScope, SubjectId,
     };
 
     use crate::engine::{BOOT_GEN, mock_fs::MockFs};
+    #[cfg(feature = "llm-bridge")]
     use crate::llm_client::{LlmBackend, LlmBridgeInfo, LlmCallError};
 
+    #[cfg(feature = "llm-bridge")]
     struct MockLlm;
+    #[cfg(feature = "llm-bridge")]
     impl LlmBackend for MockLlm {
         fn info(&mut self) -> Result<LlmBridgeInfo, LlmCallError> {
             Ok(LlmBridgeInfo {
@@ -672,6 +679,7 @@ mod tests {
             .unwrap();
 
         let mut engine = BrokerEngine::new(fs);
+        #[cfg(feature = "llm-bridge")]
         engine.attach_llm(Box::new(MockLlm));
 
         // Grant agent READ|SNAPSHOT on /work and service:mission, and READ|WRITE on service:llm.
@@ -888,7 +896,8 @@ mod tests {
             1
         );
 
-        // 3. Zero-TCP vsock LLM bridge works for authorized agent.
+        // 3. Zero-TCP vsock LLM bridge works for authorized agent when `llm-bridge` is enabled,
+        //    and returns NotFound when compiled out in Clean Edition.
         let llm_resp = engine.handle_call(
             AGENT,
             &CallRequest {
@@ -905,15 +914,20 @@ mod tests {
             },
             19,
         );
-        assert_eq!(llm_resp.status, Ok(()));
-        assert!(
-            llm_resp
-                .payload
-                .get("body")
-                .and_then(Value::as_str)
-                .unwrap()
-                .contains("vsock-echo")
-        );
+        #[cfg(feature = "llm-bridge")]
+        {
+            assert_eq!(llm_resp.status, Ok(()));
+            assert!(
+                llm_resp
+                    .payload
+                    .get("body")
+                    .and_then(Value::as_str)
+                    .unwrap()
+                    .contains("vsock-echo")
+            );
+        }
+        #[cfg(not(feature = "llm-bridge"))]
+        assert_eq!(llm_resp.status, Err(RBusError::NotFound));
 
         // 4. Workflow trigger rule fires on /work/inbox writes and stages into a persistent mission.
         let add_rule = engine.handle_call(

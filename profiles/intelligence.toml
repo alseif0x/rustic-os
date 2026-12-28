@@ -1,0 +1,100 @@
+# SPDX-License-Identifier: Apache-2.0
+# RusticOS Intelligence — Full Desktop + opt-in local Q8 inference, LLM bridge, MCP, and Copilot (M113 / #317).
+
+[metadata]
+schema = 1
+format = "rustic-image-profile-v1"
+id = "intelligence"
+name = "RusticOS Intelligence"
+description = "Full Desktop plus opt-in local Q8 inference (rustic-ai-local), vsock LLM bridge, MCP adapter, Copilot assistant, and guest agent."
+arch = "x86_64"
+base_mode = "desktop"
+license_allowlist = [
+    "Apache-2.0",
+    "MIT",
+    "MIT OR Apache-2.0",
+    "Apache-2.0 OR MIT",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Zlib",
+    "Unicode-3.0",
+]
+
+[features]
+ui = true
+ai_local = true
+llm_bridge = true
+mcp = true
+assistant = true
+guest_agent = true
+dev_tools = false
+
+[policy]
+allow_ai_reinstall_on_upgrade = true
+require_offline_capable = true
+allow_telemetry = false
+
+[components]
+native_apps = [
+    "sdk-probe",
+    "supervisor",
+    "shell",
+    "virtio-blk-drv",
+    "virtio-vsock-drv",
+    "virtio-rng-drv",
+    "virtio-net-drv",
+    "vfs-srv",
+    "rbus-broker",
+    "mcp-adapter",
+    "net-srv",
+    "nvme-drv",
+    "compositor",
+    "virtio-input-drv",
+    "ahci-drv",
+    "e1000e-drv",
+    "xhci-drv",
+    "virtio-gpu-drv",
+    "virtio-snd-drv",
+    "rtl8169-drv",
+    "hda-drv",
+    "ramdisk-drv",
+    "ps2-drv",
+    "i2c-hid-drv",
+    "driver-vm-srv",
+]
+standalone_apps = [
+    "browser-tab",
+    "desktop-term",
+    "files",
+    "approvals",
+    "assistant",
+    "guest-agent",
+    "sysmon",
+    "settings",
+    "hwdiag",
+    "wasm-run",
+    "edit",
+    "installer",
+    "install-gui",
+    "login-gui",
+    "store",
+    "editor-gui",
+    "viewer",
+    "launcher",
+    "rbus-inspector",
+    "linux-compat",
+    "demo3d",
+    "sshd",
+    "app-vm-srv",
+    "ld-rustic",
+]
+
+[prohibitions]
+forbidden_crates = []
+forbidden_binaries = []
+forbidden_services = []
+
+[hardware]
+min_ram_mib = 2048
+firmware = "uefi-x86_64"

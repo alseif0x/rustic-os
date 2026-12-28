@@ -59,6 +59,7 @@ const BUILTIN_APPS: &[BuiltinApp] = &[
         title: "App Store",
         keywords: "store packages apps update install",
     },
+    #[cfg(feature = "ai-ui")]
     BuiltinApp {
         id: "ai",
         title: "AI Assistant",
@@ -550,4 +551,15 @@ pub(crate) fn rebuild_results(bus: &mut impl LauncherBus, state: &mut LauncherSt
             state.results.len()
         )
     };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn builtin_ai_entry_respects_ai_ui_feature() {
+        let has_ai = BUILTIN_APPS.iter().any(|app| app.id == "ai");
+        assert_eq!(has_ai, cfg!(feature = "ai-ui"));
+    }
 }

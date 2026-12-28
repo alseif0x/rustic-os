@@ -493,7 +493,7 @@ pub fn cmd_ai(args: &[String], rbus: &mut impl ShellRBus, out: &mut Vec<u8>) -> 
             let off = u8::from(p.get("offline").and_then(Value::as_bool).unwrap_or(true));
             let line = format!(
                 "ai engine={} quant={} offline={off} params={} intents={} inferences={} macs={}\n",
-                s("engine", "rustic-ai-local-q8"),
+                s("engine", "unknown"),
                 s("quant_format", "Q8_0"),
                 u("params", 0),
                 u("intents", 8),

@@ -123,7 +123,7 @@ def encode(document, artifact_sha256):
     )
 
 
-def build_one(root, env, offline, name, manifest_name=None):
+def build_one(root, env, offline, name, manifest_name=None, profile=None):
     env = (os.environ if env is None else env).copy()
     document = None
     if manifest_name is not None:
@@ -132,13 +132,20 @@ def build_one(root, env, offline, name, manifest_name=None):
             raise ValueError("manifest text exceeds 4096 bytes")
         document = tomllib.loads(descriptor.read_text())
         encode(document, bytes(32))
+    profile_obj = None
+    feature_args = ["--features", "native"]
+    if profile is not None:
+        import image_profiles
+
+        profile_obj = image_profiles.load_profile(profile, root=root)
+        no_default, features = image_profiles.cargo_build_args_for(profile_obj, "rustic-" + name)
+        feature_args = image_profiles.cargo_feature_cli_flags(no_default, features)
     command = [
         "cargo",
         "build",
         "-p",
         "rustic-" + name,
-        "--features",
-        "native",
+        *feature_args,
         "--target",
         "x86_64-unknown-none",
         "--release",
@@ -154,8 +161,13 @@ def build_one(root, env, offline, name, manifest_name=None):
     elf_bytes = elf.read_bytes()
     if not 64 <= len(elf_bytes) <= MAX_ELF_BYTES:
         raise ValueError("application ELF exceeds loader budget")
-    output = target / "native"
-    output.mkdir(exist_ok=True)
+    if profile_obj is not None:
+        import image_profiles
+
+        output = image_profiles.native_output_dir(profile_obj, target)
+    else:
+        output = target / "native"
+    output.mkdir(parents=True, exist_ok=True)
     artifacts = []
     if manifest_name is not None:
         manifest = encode(document, hashlib.sha256(elf_bytes).digest())
@@ -170,14 +182,48 @@ def build_one(root, env, offline, name, manifest_name=None):
     return output.resolve()
 
 
-def build(root=ROOT, env=None, offline=False):
+def build(root=ROOT, env=None, offline=False, profile=None):
+    if profile is None:
+        output = None
+        for name, manifest_name in NATIVE_APPS:
+            output = build_one(root, env, offline, name, manifest_name)
+        for name in STANDALONE_APPS:
+            output = build_one(root, env, offline, name, None)
+        return output
+
+    import image_profiles
+
+    profile_obj = image_profiles.load_profile(profile, root=root)
+    native_set = set(profile_obj.native_apps)
+    standalone_set = set(profile_obj.standalone_apps)
+    expected_files = set()
     output = None
     for name, manifest_name in NATIVE_APPS:
-        output = build_one(root, env, offline, name, manifest_name)
+        if name in native_set:
+            output = build_one(root, env, offline, name, manifest_name, profile=profile_obj)
+            descriptor = tomllib.loads((root / ("apps/" + name + "/app.toml")).read_text())
+            expected_files.add(descriptor["executable"])
+            expected_files.add(manifest_name)
     for name in STANDALONE_APPS:
-        output = build_one(root, env, offline, name, None)
+        if name in standalone_set:
+            output = build_one(root, env, offline, name, None, profile=profile_obj)
+            expected_files.add(name + ".elf")
+    if output is not None and output.is_dir():
+        for existing in list(output.iterdir()):
+            if existing.is_file() and existing.name not in expected_files:
+                existing.unlink()
     return output
 
 
 if __name__ == "__main__":
-    print(build())
+    import argparse
+
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--profile",
+        default=None,
+        help="optional declarative image profile name or .toml path (outputs to target/native-<id>/)",
+    )
+    parser.add_argument("--offline", action="store_true", help="pass --offline to Cargo")
+    args = parser.parse_args()
+    print(build(offline=args.offline, profile=args.profile))

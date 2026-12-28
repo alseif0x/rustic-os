@@ -13,10 +13,10 @@ use alloc::{format, string::String, vec::Vec};
 use rustic_sdk::{rbus::Value, runtime};
 
 use super::assistant_policy::{
-    ASSISTANT_MAX_TTL_TICKS, AssistantEgressTarget, assistant_grants,
+    ASSISTANT_MAX_TTL_TICKS, AssistantEgressTarget, EDITION_CONF_PATH, assistant_grants,
     build_pid_deny_egress_request, build_session_egress_policy_request, build_session_open_request,
     build_session_stop_request, compute_assistant_grant_expires_tick,
-    parse_assistant_endpoint_egress,
+    edition_conf_disables_assistant, parse_assistant_endpoint_egress,
 };
 use super::launchers::spawn_bound_launcher_elf_with_session;
 use super::{LauncherSpec, PendingRBusChild, RBusStack, TrackedJob, VfsStack};
@@ -132,6 +132,18 @@ pub(super) fn launch_assistant_app(
     jobs: &mut Vec<TrackedJob>,
     pending_rbus: &[PendingRBusChild],
 ) {
+    if let Ok(raw) = vfs.client.read_to_vec(EDITION_CONF_PATH)
+        && let Ok(text) = core::str::from_utf8(&raw)
+        && edition_conf_disables_assistant(text)
+    {
+        super::desktop::notify_desktop_toast(
+            rbus,
+            "AI Assistant Disabled",
+            "Disabled by /etc/sys/edition.conf",
+        );
+        return;
+    }
+
     let configured_url = vfs
         .client
         .read_to_vec("/etc/assistant/endpoint.txt")

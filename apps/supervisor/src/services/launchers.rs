@@ -15,6 +15,7 @@ use rustic_sdk::{
 
 use super::*;
 
+#[cfg(feature = "assistant")]
 use super::assistant_launch::AssistantSessionSetup;
 use super::child_binding::ChildBinding;
 use super::desktop::{notify_desktop_toast, query_active_session};
@@ -84,7 +85,17 @@ pub(super) fn spawn_bound_launcher_elf(
     spec: LauncherSpec<'_>,
     binding: Option<ChildBinding>,
 ) -> Option<u64> {
-    spawn_bound_launcher_elf_with_session(me, vfs, rbus, jobs, pending_rbus, spec, binding, None)
+    spawn_bound_launcher_elf_with_session(
+        me,
+        vfs,
+        rbus,
+        jobs,
+        pending_rbus,
+        spec,
+        binding,
+        #[cfg(feature = "assistant")]
+        None,
+    )
 }
 
 /// Spawns a child ELF with optional pre-start `AgentSession` + egress setup, explicit grant TTL,
@@ -98,7 +109,7 @@ pub(super) fn spawn_bound_launcher_elf_with_session(
     pending_rbus: &[PendingRBusChild],
     spec: LauncherSpec<'_>,
     binding: Option<ChildBinding>,
-    agent_session: Option<&AssistantSessionSetup<'_>>,
+    #[cfg(feature = "assistant")] agent_session: Option<&AssistantSessionSetup<'_>>,
 ) -> Option<u64> {
     if jobs.len() + pending_rbus.len() >= MAX_JOBS {
         return None;
@@ -147,20 +158,23 @@ pub(super) fn spawn_bound_launcher_elf_with_session(
     };
 
     let subject = SubjectId::new(DEFAULT_BOOT_GEN, child_pid);
-    let mut opened_session_id: Option<u64> = None;
-    let mut effective_expires_tick = spec.expires_tick;
-    if let Some(setup) = agent_session {
+    #[cfg(feature = "assistant")]
+    let (opened_session_id, effective_expires_tick) = if let Some(setup) = agent_session {
         let Some((sid, session_grant_exp)) = setup.establish(rbus, child_pid) else {
             let _ = rbus.client.revoke_subject(subject);
             kill_and_reap(child_pid);
             return None;
         };
-        opened_session_id = Some(sid);
-        effective_expires_tick = Some(match effective_expires_tick {
+        let eff = Some(match spec.expires_tick {
             Some(req_exp) => req_exp.min(session_grant_exp),
             None => session_grant_exp,
         });
-    }
+        (Some(sid), eff)
+    } else {
+        (None, spec.expires_tick)
+    };
+    #[cfg(not(feature = "assistant"))]
+    let effective_expires_tick = spec.expires_tick;
 
     for (scope, actions, confirmation) in spec.grants {
         let payload = GrantIssuePayload {
@@ -173,6 +187,7 @@ pub(super) fn spawn_bound_launcher_elf_with_session(
             snapshot_name: None,
         };
         if rbus.client.grant_issue(&payload).is_err() {
+            #[cfg(feature = "assistant")]
             if let Some(sid) = opened_session_id {
                 AssistantSessionSetup::rollback(rbus, sid);
             }
@@ -185,6 +200,7 @@ pub(super) fn spawn_bound_launcher_elf_with_session(
     if let Some(binding) = binding
         && !binding.bind(rbus, child_pid)
     {
+        #[cfg(feature = "assistant")]
         if let Some(sid) = opened_session_id {
             AssistantSessionSetup::rollback(rbus, sid);
         }
@@ -205,6 +221,7 @@ pub(super) fn spawn_bound_launcher_elf_with_session(
     ])
     .is_err()
     {
+        #[cfg(feature = "assistant")]
         if let Some(sid) = opened_session_id {
             AssistantSessionSetup::rollback(rbus, sid);
         }
@@ -1354,7 +1371,16 @@ pub(super) fn dispatch_desktop_app_launch(
                 );
             }
         }
+        #[cfg(feature = "assistant")]
         "ai" => super::assistant_launch::launch_assistant_app(me, vfs, rbus, jobs, pending_rbus),
+        #[cfg(not(feature = "assistant"))]
+        "ai" => {
+            notify_desktop_toast(
+                rbus,
+                "AI Assistant Disabled",
+                "Disabled in this Clean Edition build",
+            );
+        }
         "browser" | "firefox" => {
             app_domain::launch_default_browser_app(me, vfs, rbus, jobs, pending_rbus, false, None)
         }

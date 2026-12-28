@@ -45,7 +45,8 @@ const fn app(id: &'static str, label: &'static str, icon: IconId) -> DockPinnedA
     DockPinnedApp { id, label, icon }
 }
 
-/// The 8 pinned Aurora Forge v5 Dock applications.
+/// Pinned Aurora Forge v5 Dock applications (8 with `ai-ui`, 7 in Clean Edition).
+#[cfg(feature = "ai-ui")]
 pub const DOCK_PINNED_APPS: [DockPinnedApp; 8] = [
     app("terminal", "Terminal", IconId::Terminal),
     app("browser", "Firefox", IconId::Browser),
@@ -53,6 +54,18 @@ pub const DOCK_PINNED_APPS: [DockPinnedApp; 8] = [
     app("notes", "Editor", IconId::Editor),
     app("store", "Store", IconId::Store),
     app("ai", "Copilot", IconId::Copilot),
+    app("guard", "Shield", IconId::ShieldCheck),
+    app("settings", "Settings", IconId::Settings),
+];
+
+/// Pinned Aurora Forge v5 Dock applications (Clean Edition without Copilot).
+#[cfg(not(feature = "ai-ui"))]
+pub const DOCK_PINNED_APPS: [DockPinnedApp; 7] = [
+    app("terminal", "Terminal", IconId::Terminal),
+    app("browser", "Firefox", IconId::Browser),
+    app("files", "Files", IconId::Files),
+    app("notes", "Editor", IconId::Editor),
+    app("store", "Store", IconId::Store),
     app("guard", "Shield", IconId::ShieldCheck),
     app("settings", "Settings", IconId::Settings),
 ];
@@ -182,31 +195,27 @@ pub fn work_area(desktop: &Desktop) -> Rect {
 }
 
 pub(super) fn pinned_index_for_window(title: &str) -> Option<usize> {
-    match WindowChrome::app_icon_for_title(title) {
-        IconId::Terminal => Some(0),
-        IconId::Browser => Some(1),
-        IconId::Files => Some(2),
-        IconId::Editor => Some(3),
-        IconId::Store => Some(4),
-        IconId::Copilot => Some(5),
-        IconId::ShieldCheck | IconId::Shield => Some(6),
-        IconId::Settings => Some(7),
-        _ => None,
-    }
+    let icon = match WindowChrome::app_icon_for_title(title) {
+        IconId::Shield => IconId::ShieldCheck,
+        other => other,
+    };
+    DOCK_PINNED_APPS.iter().position(|a| a.icon == icon)
 }
 
 pub(super) fn dock_launcher_id_to_index(id: &str) -> Option<usize> {
-    match id {
-        "terminal" => Some(0),
-        "browser" => Some(1),
-        "files" => Some(2),
-        "notes" | "editor" => Some(3),
-        "store" => Some(4),
-        "ai" | "copilot" => Some(5),
-        "guard" | "shield" | "approvals" | "agents" => Some(6),
-        "settings" => Some(7),
-        _ => None,
-    }
+    let canonical = match id {
+        "terminal" => "terminal",
+        "browser" => "browser",
+        "files" => "files",
+        "notes" | "editor" => "notes",
+        "store" => "store",
+        #[cfg(feature = "ai-ui")]
+        "ai" | "copilot" => "ai",
+        "guard" | "shield" | "approvals" | "agents" => "guard",
+        "settings" => "settings",
+        _ => return None,
+    };
+    DOCK_PINNED_APPS.iter().position(|a| a.id == canonical)
 }
 
 pub(super) fn dock_pinned_id(idx: usize) -> &'static str {
@@ -365,7 +374,7 @@ fn compute_top_bar_layout(desktop: &Desktop) -> Option<TopBarLayout> {
 }
 
 pub(super) struct DockTiles {
-    pub(super) pinned: [Rect; 8],
+    pub(super) pinned: [Rect; DOCK_PINNED_APPS.len()],
     pub(super) divider_x: Option<i32>,
     pub(super) unpinned: Vec<(WindowId, Rect)>,
     pub(super) content_w: u32,
@@ -404,7 +413,7 @@ fn layout_tile_strip(
     let content_w = calc_w(tile, gap, px, n_unp).min(band_w);
     let mut x = band_x + (band_w.saturating_sub(content_w) / 2) as i32 + px as i32;
     let ty = bar_y + (bar_h.saturating_sub(tile) / 2) as i32 - dp(1, s) as i32;
-    let mut pinned = [Rect::default(); 8];
+    let mut pinned = [Rect::default(); DOCK_PINNED_APPS.len()];
     for (i, slot) in pinned.iter_mut().enumerate() {
         *slot = Rect::new(x, ty, tile, tile);
         x += tile as i32 + if i + 1 < n_pin { gap as i32 } else { 0 };
@@ -817,5 +826,25 @@ mod tests {
         );
         assert_eq!(WindowChrome::app_icon_for_title("Firefox"), IconId::Browser);
         assert_eq!(pinned_index_for_window("Mozilla Firefox"), Some(1));
+    }
+
+    #[test]
+    fn dock_copilot_pin_respects_ai_ui_feature_gate() {
+        #[cfg(feature = "ai-ui")]
+        {
+            assert_eq!(DOCK_PINNED_APPS.len(), 8);
+            assert!(DOCK_PINNED_APPS.iter().any(|a| a.id == "ai"));
+            assert_eq!(dock_launcher_id_to_index("ai"), Some(5));
+            assert_eq!(dock_launcher_id_to_index("settings"), Some(7));
+        }
+        #[cfg(not(feature = "ai-ui"))]
+        {
+            assert_eq!(DOCK_PINNED_APPS.len(), 7);
+            assert!(!DOCK_PINNED_APPS.iter().any(|a| a.id == "ai"));
+            assert_eq!(dock_launcher_id_to_index("ai"), None);
+            assert_eq!(dock_launcher_id_to_index("copilot"), None);
+            assert_eq!(dock_launcher_id_to_index("guard"), Some(5));
+            assert_eq!(dock_launcher_id_to_index("settings"), Some(6));
+        }
     }
 }

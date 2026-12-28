@@ -1121,8 +1121,20 @@ pub(crate) fn resolve_scope(
                 Ok(workspace_target(scope))
             }
         },
-        svc @ ("pkg" | "ui" | "pty" | "js" | "mission" | "approval" | "llm" | "ai" | "keyring"
-        | "session" | "sys" | "ssh" | "agent" | "run" | "apps") => Ok((
+        svc @ ("pkg" | "ui" | "pty" | "js" | "mission" | "approval" | "keyring" | "session"
+        | "sys" | "ssh" | "agent" | "run" | "apps") => Ok((
+            ResourceScope::Service(String::from(svc)),
+            format!("service:{svc}"),
+            String::new(),
+        )),
+        #[cfg(feature = "llm-bridge")]
+        svc @ "llm" => Ok((
+            ResourceScope::Service(String::from(svc)),
+            format!("service:{svc}"),
+            String::new(),
+        )),
+        #[cfg(feature = "ai-local")]
+        svc @ "ai" => Ok((
             ResourceScope::Service(String::from(svc)),
             format!("service:{svc}"),
             String::new(),

@@ -18,6 +18,29 @@ pub(crate) const ASSISTANT_TTL_MS: u64 = 28_800_000;
 /// Mandatory bounded grant TTL at 100 Hz (`8 * 3600 * 100 = 2_880_000` ticks).
 pub(crate) const ASSISTANT_MAX_TTL_TICKS: u64 = 2_880_000;
 
+/// Canonical VFS path for `/etc/sys/edition.conf`.
+pub(crate) const EDITION_CONF_PATH: &str = "/etc/sys/edition.conf";
+
+/// Returns `true` when `/etc/sys/edition.conf` explicitly disables the assistant
+/// (`assistant=0` or `assistant=false`), refusing launch before opening an agent session.
+pub(crate) fn edition_conf_disables_assistant(raw: &str) -> bool {
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if let Some((k, v)) = trimmed.split_once('=')
+            && k.trim().eq_ignore_ascii_case("assistant")
+        {
+            let val = v.trim();
+            if val == "0" || val.eq_ignore_ascii_case("false") || val.eq_ignore_ascii_case("no") {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// Exact `(host, port)` HTTPS egress destination parsed from `/etc/assistant/endpoint.txt`,
 /// with optional pinned IP for local QEMU `*.rustic.test` / `10.0.2.2` fixture endpoints.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -442,5 +465,20 @@ mod tests {
             ("agent", "session_stop")
         );
         assert_eq!(stop_req.arg("session_id").and_then(Value::as_u64), Some(7));
+    }
+
+    #[test]
+    fn edition_conf_assistant_zero_refuses_launch() {
+        assert_eq!(EDITION_CONF_PATH, "/etc/sys/edition.conf");
+        assert!(edition_conf_disables_assistant(
+            "format=rustic-edition-v1\nprofile=desktop\nassistant=0\n"
+        ));
+        assert!(edition_conf_disables_assistant(
+            "# clean desktop\nassistant = false\n"
+        ));
+        assert!(!edition_conf_disables_assistant(
+            "format=rustic-edition-v1\nprofile=intelligence\nassistant=1\n"
+        ));
+        assert!(!edition_conf_disables_assistant(""));
     }
 }

@@ -12,7 +12,9 @@ publish.workspace = true
 workspace = true
 
 [features]
+default = ["ai-ui"]
 native = []
+ai-ui = []
 
 [dependencies]
 rustic-sdk = { path = "../../crates/sdk" }

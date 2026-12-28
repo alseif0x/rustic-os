@@ -24,7 +24,10 @@ const RAIL_WIDTH_DP: u32 = 48;
 
 const DRAWER_TABS: [(QuickDrawerTab, IconId, &str); 4] = [
     (QuickDrawerTab::Performance, IconId::Bolt, "Performance"),
+    #[cfg(feature = "ai-ui")]
     (QuickDrawerTab::AiCow, IconId::Snapshot, "AI & CoW"),
+    #[cfg(not(feature = "ai-ui"))]
+    (QuickDrawerTab::AiCow, IconId::Snapshot, "CoW & Guard"),
     (QuickDrawerTab::Notifications, IconId::Bell, "Notifications"),
     (QuickDrawerTab::Focus, IconId::Sliders, "Focus & Audio"),
 ];
@@ -138,10 +141,12 @@ impl Desktop {
                 let btn_h = dp(36, s);
                 let snap_y = top_y + (status_h + gap) as i32;
                 let appr_y = snap_y + (btn_h + gap) as i32;
+                #[cfg(feature = "ai-ui")]
                 let copilot_y = appr_y + (dp(44, s) + gap) as i32;
                 match id {
                     "cow_snapshot" => Some(Rect::new(bx, snap_y, bw, btn_h)),
                     "approvals" => Some(Rect::new(bx, appr_y, bw, dp(44, s))),
+                    #[cfg(feature = "ai-ui")]
                     "copilot" => Some(Rect::new(bx, copilot_y, bw, btn_h)),
                     _ => None,
                 }
@@ -595,6 +600,7 @@ impl Desktop {
             );
         }
 
+        #[cfg(feature = "ai-ui")]
         if let Some(cop_r) = self.quick_drawer_item_rect("copilot") {
             let hov = cop_r.contains_point(px, py);
             let bg = if hov {
@@ -961,11 +967,14 @@ impl Desktop {
                     .is_some_and(|r| r.contains_point(px, py))
                 {
                     outcomes.push(DesktopOutcome::LaunchRequested(String::from("guard")));
-                } else if self
-                    .quick_drawer_item_rect("copilot")
-                    .is_some_and(|r| r.contains_point(px, py))
-                {
-                    outcomes.push(DesktopOutcome::LaunchRequested(String::from("ai")));
+                } else {
+                    #[cfg(feature = "ai-ui")]
+                    if self
+                        .quick_drawer_item_rect("copilot")
+                        .is_some_and(|r| r.contains_point(px, py))
+                    {
+                        outcomes.push(DesktopOutcome::LaunchRequested(String::from("ai")));
+                    }
                 }
             }
             QuickDrawerTab::Notifications => {

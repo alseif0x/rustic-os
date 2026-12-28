@@ -60,9 +60,30 @@ fn default_schema_exposes_all_first_party_services_and_actions() {
     assert_eq!(
         reg.list_services(),
         vec![
-            "vfs", "snap", "audit", "pkg", "net", "ui", "approval", "audio", "index", "llm",
-            "workflow", "keyring", "session", "sys", "pty", "js", "mission", "ai", "ssh", "agent",
-            "run", "apps",
+            "vfs",
+            "snap",
+            "audit",
+            "pkg",
+            "net",
+            "ui",
+            "approval",
+            "audio",
+            "index",
+            #[cfg(feature = "llm-bridge")]
+            "llm",
+            "workflow",
+            "keyring",
+            "session",
+            "sys",
+            "pty",
+            "js",
+            "mission",
+            #[cfg(feature = "ai-local")]
+            "ai",
+            "ssh",
+            "agent",
+            "run",
+            "apps",
         ]
     );
 
@@ -248,9 +269,16 @@ fn default_schema_exposes_all_first_party_services_and_actions() {
         ]
     );
 
-    let ai = reg.describe("ai").unwrap();
-    let ai_actions: Vec<&str> = ai.actions.iter().map(|a| a.name.as_str()).collect();
-    assert_eq!(ai_actions, vec!["info", "infer", "plan_mission"]);
+    #[cfg(feature = "ai-local")]
+    {
+        let ai = reg.describe("ai").unwrap();
+        let ai_actions: Vec<&str> = ai.actions.iter().map(|a| a.name.as_str()).collect();
+        assert_eq!(ai_actions, vec!["info", "infer", "plan_mission"]);
+    }
+    #[cfg(not(feature = "ai-local"))]
+    assert!(reg.describe("ai").is_none());
+    #[cfg(not(feature = "llm-bridge"))]
+    assert!(reg.describe("llm").is_none());
 
     let ssh = reg.describe("ssh").unwrap();
     let ssh_actions: Vec<&str> = ssh.actions.iter().map(|a| a.name.as_str()).collect();

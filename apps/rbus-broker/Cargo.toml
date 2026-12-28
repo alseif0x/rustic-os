@@ -12,11 +12,14 @@ publish.workspace = true
 workspace = true
 
 [features]
+default = ["ai-local", "llm-bridge"]
 native = []
+ai-local = ["dep:rustic-ai-local"]
+llm-bridge = []
 
 [dependencies]
 rustic-agent = { path = "../../crates/agent" }
-rustic-ai-local = { path = "../../crates/ai-local" }
+rustic-ai-local = { path = "../../crates/ai-local", optional = true }
 rustic-crypto = { path = "../../crates/crypto" }
 rustic-net = { path = "../../crates/net" }
 rustic-pkg = { path = "../../crates/pkg" }
