@@ -156,9 +156,20 @@ name = "rustic-context-srv"
 version = "5.0.0"
 dependencies = [
  "rustic-agent",
+ "rustic-continuum",
  "rustic-rbus",
  "rustic-rbus-broker",
  "rustic-sdk",
+]
+
+[[package]]
+name = "rustic-continuum"
+version = "5.0.0"
+dependencies = [
+ "rustic-agent",
+ "rustic-crypto",
+ "rustic-rbus",
+ "rustic-rusticfs",
 ]
 
 [[package]]
