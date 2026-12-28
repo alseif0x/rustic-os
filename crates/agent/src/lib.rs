@@ -12,6 +12,7 @@ pub mod approval;
 pub mod autonomy_presets;
 mod context_cursor;
 pub mod context_deltas;
+pub mod continuum_privacy;
 pub mod contract;
 mod contract_render;
 pub mod diff;
@@ -41,6 +42,21 @@ pub use context_deltas::{
     FILE_CONTEXT_KINDS_MASK, MAX_CONTEXT_SUMMARY_CHARS, MAX_DELTA_PAGE_LIMIT,
     MAX_DELTA_RESPONSE_BYTES, MAX_SNAPSHOT_ENTRIES, NewContextEvent, ParsedCursor, ResyncReason,
     SnapshotObject, compute_object_ref, fnv1a_64, is_vault_context_path, sanitize_context_summary,
+};
+
+pub use continuum_privacy::{
+    AuditObligationKind, AuditObligationLink, CONTINUUM_PRIVACY_SCHEMA_VERSION, CallerAuthView,
+    CaptureEventInput, CaptureOutcome, CaptureSourceKind, CausalGraphNode, CompactInterruptPoint,
+    CompactionPhase, CompactionReport, ContinuumPrivacyPolicy, ContinuumPrivacyStore,
+    CoverageLossReason, DerivedCacheInput, DerivedCacheView, EvidenceGap, ExclusionReason,
+    GapReason, JOURNAL_ENTRY_OVERHEAD_BYTES, JournalEntry, JournalOpKind, JournalViewEntry,
+    LiveWorkspaceFile, MAX_EVIDENCE_GAPS, MAX_METADATA_NOTE_LEN, MAX_SCOPES_PER_POLICY,
+    MAX_SPACE_ID_LEN, MAX_SYNTHETIC_MARKERS, ManualFileOpKind, ManualFileOpReceipt,
+    ManualFileOpRequest, NewRecoveryPlanParams, PINNED_REVISION_OVERHEAD_BYTES, PinRevisionRequest,
+    PinnedRevision, PinnedRevisionView, PrivacyError, PromotionCheckResult, RebootRecoveryReport,
+    RecoveryPlan, RecoveryPlanState, RedactedDiagnosticsExport, RevisionExpirationReport,
+    RevocationInvalidationReport, contains_sensitive_marker, evaluate_capture_eligibility,
+    execute_manual_file_op_allowed, is_hard_excluded_path, redact_continuum_text,
 };
 
 pub use contract::{
