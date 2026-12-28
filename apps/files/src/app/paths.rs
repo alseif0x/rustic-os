@@ -68,6 +68,7 @@ pub(super) fn file_badge_color(entry: &DirRow) -> u32 {
     } else if ext.eq_ignore_ascii_case("wav") {
         BADGE_AUDIO_COLOR
     } else if is_tar_gz_path(&entry.name)
+        || compat_file_badge(&entry.name).is_some()
         || ext.eq_ignore_ascii_case("wasm")
         || ext.eq_ignore_ascii_case("rpkg")
     {
@@ -92,6 +93,7 @@ pub(super) fn file_icon_id(entry: &DirRow) -> u16 {
     }
     let ext = entry.name.rsplit('.').next().unwrap_or("");
     if is_tar_gz_path(&entry.name)
+        || compat_file_badge(&entry.name).is_some()
         || ext.eq_ignore_ascii_case("wasm")
         || ext.eq_ignore_ascii_case("rpkg")
     {
@@ -135,6 +137,38 @@ pub fn media_file_label(path: &str) -> Option<&'static str> {
         Some("PPM Image")
     } else if ext.eq_ignore_ascii_case("svg") {
         Some("SVG Vector")
+    } else {
+        None
+    }
+}
+
+fn has_nonempty_stem_ext(name: &str, ext: &str) -> bool {
+    let base = name.trim().rsplit(['/', '\\']).next().unwrap_or("");
+    base.len() > ext.len()
+        && base
+            .get(base.len() - ext.len()..)
+            .is_some_and(|tail| tail.eq_ignore_ascii_case(ext))
+}
+
+/// Returns `(compact_badge, human_label)` for Windows/Linux App-Domain compatibility files.
+pub(super) fn compat_file_badge(name: &str) -> Option<(&'static str, &'static str)> {
+    if has_nonempty_stem_ext(name, ".exe") {
+        Some(("[Win]", "Windows App (Wine/Proton)"))
+    } else if has_nonempty_stem_ext(name, ".msi") {
+        Some(("[MSI]", "Windows Installer (Wine)"))
+    } else if has_nonempty_stem_ext(name, ".desktop") {
+        Some(("[Linux]", "Linux Desktop App"))
+    } else {
+        None
+    }
+}
+
+/// Returns the launch hint displayed in the preview pane for Windows/Linux compatibility files.
+pub(super) fn compat_launch_hint(name: &str) -> Option<&'static str> {
+    if has_nonempty_stem_ext(name, ".exe") || has_nonempty_stem_ext(name, ".msi") {
+        Some("Launch in isolated Wine/Proton prefix")
+    } else if has_nonempty_stem_ext(name, ".desktop") {
+        Some("Launch in Linux App-Domain")
     } else {
         None
     }

@@ -12,8 +12,27 @@ use rustic_sdk::ui_kit::{
     WEIGHT_BOLD, WEIGHT_MEDIUM, WEIGHT_REGULAR, center_text_y, icon,
 };
 
-use super::paths::{file_badge_color, file_icon_id, is_tar_gz_path, truncate_chars};
+use super::paths::{
+    compat_file_badge, compat_launch_hint, file_badge_color, file_icon_id, is_tar_gz_path,
+    truncate_chars,
+};
 use super::*;
+
+const NODE_COMPAT_BADGE: u64 = 250;
+const NODE_COMPAT_HINT: u64 = 251;
+
+fn compat_badge_tone(badge: &str) -> BadgeTone {
+    match badge {
+        "[Win]" => BadgeTone::Info,
+        "[MSI]" => BadgeTone::Warning,
+        "[Linux]" => BadgeTone::Success,
+        _ => BadgeTone::Neutral,
+    }
+}
+
+fn compat_badge_width(badge: &str) -> u64 {
+    if badge == "[Linux]" { 52 } else { 44 }
+}
 
 impl FilesState {
     /// Encodes the Aurora Forge v5 file manager semantic tree and draw commands for `ui.set_scene`.
@@ -370,8 +389,15 @@ impl FilesState {
                 if row_y + row_h > y + h.saturating_sub(4) {
                     break;
                 }
+                let compat = if entry.is_dir {
+                    None
+                } else {
+                    compat_file_badge(&entry.name)
+                };
                 let label = if entry.is_dir {
                     format!("[DIR] {}", entry.name)
+                } else if let Some((badge, _)) = compat {
+                    format!("{badge} {} ({} B)", entry.name, entry.size)
                 } else {
                     format!("{} ({} B)", entry.name, entry.size)
                 };
@@ -394,12 +420,25 @@ impl FilesState {
                 } else {
                     pal.text_primary
                 };
+                let pill_badge = compat.and_then(|(badge, _)| {
+                    let bw = compat_badge_width(badge);
+                    (row_w >= bw + 88).then_some((badge, bw))
+                });
+                let text_max_chars = if let Some((_, bw)) = pill_badge {
+                    (row_w.saturating_sub(34 + bw + 6) / u64::from(CHAR_WIDTH)).max(6) as usize
+                } else {
+                    row_max_chars
+                };
                 let display_name = if entry.is_dir {
                     format!("{}/", entry.name)
+                } else if pill_badge.is_some() {
+                    format!("{} ({} B)", entry.name, entry.size)
+                } else if let Some((badge, _)) = compat {
+                    format!("{badge} {} ({} B)", entry.name, entry.size)
                 } else {
                     format!("{} ({} B)", entry.name, entry.size)
                 };
-                let drawn = truncate_chars(&display_name, row_max_chars);
+                let drawn = truncate_chars(&display_name, text_max_chars);
                 let weight = if entry.is_dir || selected {
                     WEIGHT_MEDIUM
                 } else {
@@ -414,6 +453,17 @@ impl FilesState {
                     fg,
                     &drawn,
                 );
+                if let Some((badge, bw)) = pill_badge {
+                    sb.badge(
+                        badge,
+                        compat_badge_tone(badge),
+                        row_x + row_w.saturating_sub(bw + 4),
+                        row_y + 3,
+                        bw,
+                        18,
+                        pal,
+                    );
+                }
 
                 let actions: &[&str] = if entry.is_dir {
                     &["focus", "click"]
@@ -465,16 +515,24 @@ impl FilesState {
         sb.card(pal, x, y, w, h, 10);
         sb.divider(pal, x + 1, y + 30, w.saturating_sub(2));
 
-        let preview_heading = match &self.preview_path {
-            Some(path) => format!("Preview: {path}"),
-            None => String::from("Preview: (select a file)"),
+        let compat = self.preview_path.as_deref().and_then(compat_file_badge);
+        let compat_hint = self.preview_path.as_deref().and_then(compat_launch_hint);
+        let preview_heading = match (&self.preview_path, compat) {
+            (Some(path), Some((badge, _))) => format!("Preview: {badge} {path}"),
+            (Some(path), None) => format!("Preview: {path}"),
+            (None, _) => String::from("Preview: (select a file)"),
         };
+        let header_pill = compat.and_then(|(badge, _)| {
+            let bw = compat_badge_width(badge);
+            (w >= 210).then_some((badge, bw))
+        });
         let inner_w = w.saturating_sub(20).max(40);
-        let heading_w = if self.preview_path.is_some() {
-            inner_w.saturating_sub(62).max(40)
+        let reserved_right = if self.preview_path.is_some() {
+            62 + header_pill.map_or(0, |(_, bw)| bw + 6)
         } else {
-            inner_w
+            0
         };
+        let heading_w = inner_w.saturating_sub(reserved_right).max(40);
         let preview_max_chars = (inner_w / u64::from(CHAR_WIDTH)).max(6) as usize;
         let heading_max_chars = (heading_w / u64::from(CHAR_WIDTH)).max(6) as usize;
 
@@ -505,6 +563,17 @@ impl FilesState {
 
         if self.preview_path.is_some() {
             let open_x = x + w.saturating_sub(62);
+            if let Some((badge, bw)) = header_pill {
+                sb.badge(
+                    badge,
+                    compat_badge_tone(badge),
+                    open_x.saturating_sub(bw + 6),
+                    y + 6,
+                    bw,
+                    18,
+                    pal,
+                );
+            }
             sb.button(
                 NODE_OPEN_FILE,
                 "open_file",
@@ -518,7 +587,61 @@ impl FilesState {
             );
         }
 
-        if self.preview_lines.is_empty() {
+        let bottom_limit = y + h.saturating_sub(6);
+        let mut body_y = y + 38;
+        if let Some((badge, kind_label)) = compat {
+            let badge_line = format!("{badge} {kind_label}");
+            let badge_draw = truncate_chars(&badge_line, preview_max_chars);
+            sb.push_node(
+                NODE_COMPAT_BADGE,
+                "label",
+                "compat_badge",
+                &badge_line,
+                "",
+                false,
+                (x + 10, body_y, inner_w, u64::from(LINE_HEIGHT)),
+                &[],
+            );
+            if body_y + u64::from(LINE_HEIGHT) <= bottom_limit {
+                sb.text_px(
+                    x + 10,
+                    body_y,
+                    12,
+                    WEIGHT_MEDIUM,
+                    FAMILY_SANS,
+                    pal.accent,
+                    &badge_draw,
+                );
+            }
+            body_y += u64::from(LINE_HEIGHT);
+            if let Some(hint) = compat_hint {
+                let hint_draw = truncate_chars(hint, preview_max_chars);
+                sb.push_node(
+                    NODE_COMPAT_HINT,
+                    "label",
+                    "compat_hint",
+                    hint,
+                    "",
+                    false,
+                    (x + 10, body_y, inner_w, u64::from(LINE_HEIGHT)),
+                    &[],
+                );
+                if body_y + u64::from(LINE_HEIGHT) <= bottom_limit {
+                    sb.text_px(
+                        x + 10,
+                        body_y,
+                        12,
+                        WEIGHT_REGULAR,
+                        FAMILY_SANS,
+                        pal.text_secondary,
+                        &hint_draw,
+                    );
+                }
+                body_y += u64::from(LINE_HEIGHT);
+            }
+        }
+
+        if self.preview_lines.is_empty() && compat.is_none() {
             let hint = truncate_chars("Click a file to preview.", preview_max_chars);
             sb.text_px(
                 x + 12,
@@ -530,9 +653,8 @@ impl FilesState {
                 &hint,
             );
         } else {
-            let bottom_limit = y + h.saturating_sub(6);
             for (idx, line) in self.preview_lines.iter().take(visible_preview).enumerate() {
-                let line_y = y + 38 + (idx as u64) * u64::from(LINE_HEIGHT);
+                let line_y = body_y + (idx as u64) * u64::from(LINE_HEIGHT);
                 let name = format!("preview_{idx}");
                 sb.push_node(
                     NODE_PREVIEW_BASE + idx as u64,

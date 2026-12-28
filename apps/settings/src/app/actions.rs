@@ -1169,26 +1169,7 @@ pub(super) fn refresh_apps_status(bus: &mut impl SettingsBus, state: &mut Settin
     if let Ok(resp) = bus.call(&rbus_req("apps", "status", "service:apps", Vec::new()))
         && resp.status.is_ok()
     {
-        if let Some(db) = resp.payload.get("default_browser").and_then(Value::as_str)
-            && !db.is_empty()
-        {
-            state.default_browser = String::from(db);
-        }
-        if let Some(eb) = resp
-            .payload
-            .get("effective_browser")
-            .and_then(Value::as_str)
-            && !eb.is_empty()
-        {
-            state.effective_browser = String::from(eb);
-        }
-        if let Some(ff) = resp
-            .payload
-            .get("firefox_available")
-            .and_then(Value::as_bool)
-        {
-            state.firefox_available = ff;
-        }
+        super::apply_apps_status_payload(state, &resp.payload);
     }
 }
 
@@ -1215,10 +1196,13 @@ pub(super) fn set_default_browser(
                     .unwrap_or(mode),
             );
             state.default_browser = saved.clone();
+            state.compat.default_browser = saved.clone();
             refresh_apps_status(bus, state);
             state.default_browser = saved.clone();
+            state.compat.default_browser = saved.clone();
             if saved == "browser-tab" {
                 state.effective_browser = String::from("browser-tab");
+                state.compat.effective_browser = String::from("browser-tab");
             }
             let label = match saved.as_str() {
                 "firefox" => "Firefox",

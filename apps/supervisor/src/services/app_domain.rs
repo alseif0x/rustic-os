@@ -15,10 +15,18 @@ use rustic_sdk::{
 pub(crate) const APP_VM_SRV_ELF_PATH: &str = "/bin/app-vm-srv.elf";
 /// Tracked job name recorded for the managed Linux App-Domain VMM.
 pub(crate) const APP_VM_JOB_NAME: &str = "app-vm-srv";
+/// Tracked job name recorded for the managed Windows/Wine App-Domain VMM.
+pub(crate) const WIN_APP_VM_JOB_NAME: &str = "win-app-vm-srv";
 /// Offline Linux App-Domain guest kernel bundle path.
 pub(crate) const LINUX_APP_BUNDLE_BZIMAGE: &str = "/var/pkg/app-domain/bzImage";
-/// Read-only RBus workspace scope granting `app-vm-srv` access to its bundle directory.
+/// Offline Windows App-Domain guest kernel bundle path.
+pub(crate) const WIN_APP_BUNDLE_BZIMAGE: &str = "/var/pkg/win-domain/bzImage";
+/// Read-only RBus workspace scope granting Linux `app-vm-srv` access to its bundle directory.
 pub(crate) const APP_DOMAIN_BUNDLE_SCOPE: &str = "/var/pkg/app-domain";
+/// Read-only RBus workspace scope granting Windows `app-vm-srv` access to its bundle directory.
+pub(crate) const WIN_APP_DOMAIN_BUNDLE_SCOPE: &str = "/var/pkg/win-domain";
+/// Maximum length of an isolated Wine prefix name (`[a-z0-9._-]{1,48}`).
+pub(crate) const MAX_WIN_PREFIX_LEN: usize = 48;
 /// Persisted default browser home URL path.
 pub(crate) const BROWSER_HOME_PATH: &str = "/etc/browser/home.txt";
 /// Fallback home URL when `/etc/browser/home.txt` is absent or invalid.
@@ -191,6 +199,21 @@ pub(crate) fn format_browser_tab_args(url: &str) -> String {
 pub(crate) fn app_vm_srv_grants(
     user_home: &str,
 ) -> Vec<(ResourceScope, ActionMask, ConfirmationPolicy)> {
+    app_vm_srv_grants_for_bundle(user_home, APP_DOMAIN_BUNDLE_SCOPE)
+}
+
+/// Builds the explicit least-privilege `ADR-0002` RBus grants issued to the Windows/Wine
+/// `/bin/app-vm-srv.elf` instance (scoped to `/home/<user>` and `/var/pkg/win-domain`).
+pub(crate) fn win_app_vm_srv_grants(
+    user_home: &str,
+) -> Vec<(ResourceScope, ActionMask, ConfirmationPolicy)> {
+    app_vm_srv_grants_for_bundle(user_home, WIN_APP_DOMAIN_BUNDLE_SCOPE)
+}
+
+fn app_vm_srv_grants_for_bundle(
+    user_home: &str,
+    bundle_scope: &str,
+) -> Vec<(ResourceScope, ActionMask, ConfirmationPolicy)> {
     let home = normalize_app_vm_home(user_home);
     vec![
         (
@@ -219,11 +242,129 @@ pub(crate) fn app_vm_srv_grants(
             ConfirmationPolicy::None,
         ),
         (
-            ResourceScope::Workspace(String::from(APP_DOMAIN_BUNDLE_SCOPE)),
+            ResourceScope::Workspace(String::from(bundle_scope)),
             ActionMask::READ,
             ConfirmationPolicy::None,
         ),
     ]
+}
+
+fn has_nonempty_stem_extension(path: &str, ext: &str) -> bool {
+    let base = path.trim().rsplit(['/', '\\']).next().unwrap_or("");
+    base.len() > ext.len()
+        && base
+            .get(base.len() - ext.len()..)
+            .is_some_and(|tail| tail.eq_ignore_ascii_case(ext))
+}
+
+/// Returns `true` when `path` ends with a Windows executable or installer extension
+/// (`.exe` or `.msi`, case-insensitively) with a non-empty filename stem.
+pub(crate) fn is_windows_executable_path(path: &str) -> bool {
+    has_nonempty_stem_extension(path, ".exe") || has_nonempty_stem_extension(path, ".msi")
+}
+
+/// Returns `true` when `path` ends with a Linux `.desktop` launcher extension
+/// (case-insensitively) with a non-empty filename stem.
+pub(crate) fn is_linux_desktop_path(path: &str) -> bool {
+    has_nonempty_stem_extension(path, ".desktop")
+}
+
+fn extract_win_stem(path: &str) -> &str {
+    let base = path.rsplit(['/', '\\']).next().unwrap_or(path).trim();
+    let lower = base.to_ascii_lowercase();
+    for ext in [".exe", ".msi", ".bat", ".cmd"] {
+        if lower.ends_with(ext) && base.len() > ext.len() {
+            return &base[..base.len() - ext.len()];
+        }
+    }
+    base
+}
+
+fn is_valid_win_prefix(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    !bytes.is_empty()
+        && bytes.len() <= MAX_WIN_PREFIX_LEN
+        && bytes[0] != b'.'
+        && !raw.contains("..")
+        && bytes.iter().all(|&b| {
+            b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'-')
+        })
+}
+
+/// Derives a strictly sanitized isolated Wine prefix identifier (`[a-z0-9._-]{1,48}`,
+/// no leading `.`, no `..`) from a Windows `.exe`/`.msi` path, matching
+/// `apps/app-vm-srv/src/wine_domain.rs`.
+pub(crate) fn derive_win_prefix_from_path(path: &str) -> String {
+    let stem = extract_win_stem(path.trim());
+    let mut out = String::new();
+    let mut last_dash = false;
+    for b in stem.bytes() {
+        if out.len() >= MAX_WIN_PREFIX_LEN {
+            break;
+        }
+        if b.is_ascii_alphanumeric() {
+            out.push(b.to_ascii_lowercase() as char);
+            last_dash = false;
+        } else if b == b'_' {
+            if !out.is_empty() {
+                out.push('_');
+                last_dash = false;
+            }
+        } else if !out.is_empty() && !last_dash {
+            out.push('-');
+            last_dash = true;
+        }
+    }
+    while out.ends_with('-') || out.ends_with('_') {
+        out.pop();
+    }
+    if is_valid_win_prefix(&out) {
+        out
+    } else {
+        String::from("default")
+    }
+}
+
+/// Derives a validated Linux App-Domain `app_id` stem from a `.desktop` path
+/// (`[a-zA-Z0-9._-]{1,64}`, no `..`), matching `desktop_scan.c`.
+pub(crate) fn derive_desktop_app_id(path: &str) -> Option<String> {
+    if !is_linux_desktop_path(path) {
+        return None;
+    }
+    let base = path.trim().rsplit(['/', '\\']).next().unwrap_or("");
+    let stem = &base[..base.len() - ".desktop".len()];
+    let mut out = String::new();
+    for b in stem.bytes() {
+        if out.len() >= 64 {
+            break;
+        }
+        if b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-') {
+            out.push(b as char);
+        } else if b == b' ' {
+            out.push('-');
+        }
+    }
+    if out.is_empty() || out.contains("..") {
+        return None;
+    }
+    Some(out)
+}
+
+/// Validates a file path forwarded via `apps.launch` `args` (non-empty, `<= 512` bytes,
+/// no `..`, no ASCII control bytes, and no shell metacharacters).
+pub(crate) fn is_safe_launch_path_arg(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    !trimmed.is_empty()
+        && trimmed.len() <= MAX_BROWSER_URL_BYTES
+        && !trimmed.contains("..")
+        && !trimmed.bytes().any(|b| {
+            b < 0x20
+                || b == 0x7f
+                || matches!(
+                    b,
+                    b';' | b'|' | b'&' | b'`' | b'$' | b'<' | b'>' | b'(' | b')'
+                )
+        })
 }
 
 /// Parsed subset of `apps.status` RBus telemetry used by supervisor routing and launch logic.
@@ -231,6 +372,7 @@ pub(crate) fn app_vm_srv_grants(
 pub(crate) struct AppsStatusSnapshot {
     pub(crate) default_browser: String,
     pub(crate) linux_running: bool,
+    pub(crate) windows_running: bool,
     pub(crate) firefox_available: bool,
     pub(crate) bundle_present: bool,
     pub(crate) linux_enabled: bool,
@@ -243,6 +385,7 @@ impl Default for AppsStatusSnapshot {
         Self {
             default_browser: String::from("auto"),
             linux_running: false,
+            windows_running: false,
             firefox_available: false,
             bundle_present: false,
             linux_enabled: true,
@@ -261,6 +404,10 @@ impl AppsStatusSnapshot {
             .unwrap_or_else(|| String::from("auto"));
         let linux_running = payload
             .get("linux_running")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let windows_running = payload
+            .get("windows_running")
             .and_then(Value::as_bool)
             .unwrap_or(false);
         let firefox_available = payload
@@ -287,6 +434,7 @@ impl AppsStatusSnapshot {
         Self {
             default_browser,
             linux_running,
+            windows_running,
             firefox_available,
             bundle_present,
             linux_enabled,
@@ -296,35 +444,65 @@ impl AppsStatusSnapshot {
     }
 }
 
-/// Builds an `apps.status` RBus query request.
-pub(crate) fn build_apps_status_request() -> CallRequest {
+fn apps_call(action: &str, args: Vec<(String, Value)>) -> CallRequest {
     CallRequest {
         service: String::from("apps"),
-        action: String::from("status"),
+        action: String::from(action),
         resource: String::from("service:apps"),
-        args: Vec::new(),
+        args,
         expected_version: None,
         idempotency_key: None,
         confirmed: false,
     }
 }
 
+/// Builds an `apps.status` RBus query request.
+pub(crate) fn build_apps_status_request() -> CallRequest {
+    apps_call("status", Vec::new())
+}
+
 /// Builds an `apps.launch` RBus request targeting Linux App-Domain Firefox with a sanitized URL.
 pub(crate) fn build_firefox_launch_request(url: &str) -> CallRequest {
     let safe_url = sanitize_browser_url(url).unwrap_or_else(|| String::from(DEFAULT_BROWSER_URL));
-    CallRequest {
-        service: String::from("apps"),
-        action: String::from("launch"),
-        resource: String::from("service:apps"),
-        args: vec![
+    apps_call(
+        "launch",
+        vec![
             (String::from("app_id"), Value::Str(String::from("firefox"))),
             (String::from("domain"), Value::Str(String::from("linux"))),
             (String::from("url"), Value::Str(safe_url)),
         ],
-        expected_version: None,
-        idempotency_key: None,
-        confirmed: false,
+    )
+}
+
+/// Builds an `apps.launch` RBus request targeting the Windows/Wine App-Domain for a `.exe`
+/// or `.msi` path inside its own isolated per-app Wine prefix.
+pub(crate) fn build_windows_launch_request(path: &str) -> Option<CallRequest> {
+    let trimmed = path.trim();
+    if !is_windows_executable_path(trimmed) || !is_safe_launch_path_arg(trimmed) {
+        return None;
     }
+    let prefix = derive_win_prefix_from_path(trimmed);
+    Some(apps_call(
+        "launch",
+        vec![
+            (String::from("app_id"), Value::Str(prefix.clone())),
+            (String::from("domain"), Value::Str(String::from("windows"))),
+            (String::from("args"), Value::Str(String::from(trimmed))),
+            (String::from("prefix"), Value::Str(prefix)),
+        ],
+    ))
+}
+
+/// Builds an `apps.launch` RBus request targeting the Linux App-Domain for a `.desktop` file.
+pub(crate) fn build_linux_desktop_launch_request(path: &str) -> Option<CallRequest> {
+    let app_id = derive_desktop_app_id(path)?;
+    Some(apps_call(
+        "launch",
+        vec![
+            (String::from("app_id"), Value::Str(app_id)),
+            (String::from("domain"), Value::Str(String::from("linux"))),
+        ],
+    ))
 }
 
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
@@ -349,10 +527,10 @@ mod guest {
     /// when the Linux App-Domain bundle exists on disk but `app-vm-srv` is not running yet.
     const APP_DOMAIN_PENDING_POLL_TICKS: u64 = 100;
 
-    fn is_app_vm_job_live(jobs: &mut Vec<TrackedJob>, rbus: &mut RBusStack) -> bool {
+    fn is_named_job_live(jobs: &mut Vec<TrackedJob>, rbus: &mut RBusStack, job_name: &str) -> bool {
         let mut idx = 0usize;
         while idx < jobs.len() {
-            if jobs[idx].name == APP_VM_JOB_NAME {
+            if jobs[idx].name == job_name {
                 if try_reap(jobs[idx].pid) {
                     let pid = jobs.swap_remove(idx).pid;
                     let _ = rbus
@@ -367,9 +545,18 @@ mod guest {
         false
     }
 
+    fn is_app_vm_job_live(jobs: &mut Vec<TrackedJob>, rbus: &mut RBusStack) -> bool {
+        is_named_job_live(jobs, rbus, APP_VM_JOB_NAME)
+    }
+
     fn has_linux_app_bundle(vfs: &mut VfsStack) -> bool {
         vfs.client.stat(APP_VM_SRV_ELF_PATH).is_ok()
             && vfs.client.stat(LINUX_APP_BUNDLE_BZIMAGE).is_ok()
+    }
+
+    fn has_windows_app_bundle(vfs: &mut VfsStack) -> bool {
+        vfs.client.stat(APP_VM_SRV_ELF_PATH).is_ok()
+            && vfs.client.stat(WIN_APP_BUNDLE_BZIMAGE).is_ok()
     }
 
     fn query_apps_status(rbus: &mut RBusStack) -> AppsStatusSnapshot {
@@ -380,31 +567,16 @@ mod guest {
         }
     }
 
-    /// Ensures the standalone Ring-3 `/bin/app-vm-srv.elf` Linux App-Domain VMM is running
-    /// under least-privilege `abi::VM_GRANT` (`23`, NEVER `allow_device`).
-    ///
-    /// Returns `false` immediately without spawning or stalling when `/bin/app-vm-srv.elf`
-    /// or `/var/pkg/app-domain/bzImage` is absent (e.g., CI QEMU images without a bundle).
-    pub(in super::super) fn ensure_linux_app_domain_running(
+    #[allow(clippy::too_many_arguments)]
+    fn spawn_app_domain_vm(
         me: u64,
         vfs: &mut VfsStack,
         rbus: &mut RBusStack,
         jobs: &mut Vec<TrackedJob>,
-        pending_rbus: &[PendingRBusChild],
+        domain: &str,
+        job_name: &str,
+        ram_mib: u64,
     ) -> bool {
-        if is_app_vm_job_live(jobs, rbus) {
-            return true;
-        }
-        if !has_linux_app_bundle(vfs) {
-            return false;
-        }
-        if jobs.len() + pending_rbus.len() >= MAX_JOBS {
-            return false;
-        }
-        let status = query_apps_status(rbus);
-        if !status.linux_enabled {
-            return false;
-        }
         let (_, active_home, _) = query_active_session(rbus);
         let user_home = normalize_app_vm_home(&active_home);
         let _ = vfs.client.mkdir("/home");
@@ -435,7 +607,7 @@ mod guest {
             return false;
         }
 
-        // Attach a single VFS client covering `/var/pkg/app-domain` (streamed READ) and
+        // Attach a single VFS client covering the bundle directory (streamed READ) and
         // `/home/<user>` (strictly confined inside `app-vm-srv`'s `VfsFsBackend`).
         // Explicitly omits `VfsRights::SNAPSHOT` and `VfsRights::ADMIN`.
         let Ok(vfs_pair) = runtime::control([abi::CONNECT, vfs.vfs_pid, child_pid, 0, 0, 0, 0, 0])
@@ -459,7 +631,7 @@ mod guest {
             return false;
         }
 
-        let args = format_app_vm_args(&user_home, "linux", status.ram_mib, child_vfs_ep);
+        let args = format_app_vm_args(&user_home, domain, ram_mib, child_vfs_ep);
         let Some((arg_vmo, arg_len)) = build_arg_vmo(&args) else {
             kill_and_reap(child_pid);
             return false;
@@ -468,14 +640,18 @@ mod guest {
             kill_and_reap(child_pid);
             return false;
         };
-
         let Ok(child_rbus_ep) = connect_unprivileged_rbus(rbus, child_pid) else {
             kill_and_reap(child_pid);
             return false;
         };
 
         let subject = SubjectId::new(DEFAULT_BOOT_GEN, child_pid);
-        for (scope, actions, confirmation) in app_vm_srv_grants(&user_home) {
+        let grants = if domain == "windows" {
+            win_app_vm_srv_grants(&user_home)
+        } else {
+            app_vm_srv_grants(&user_home)
+        };
+        for (scope, actions, confirmation) in grants {
             let payload = GrantIssuePayload {
                 subject,
                 scope,
@@ -512,9 +688,151 @@ mod guest {
         jobs.push(TrackedJob {
             pid: child_pid,
             auto_reap: true,
-            name: String::from(APP_VM_JOB_NAME),
+            name: String::from(job_name),
         });
         true
+    }
+
+    /// Ensures the standalone Ring-3 `/bin/app-vm-srv.elf` Linux App-Domain VMM is running
+    /// under least-privilege `abi::VM_GRANT` (`23`, NEVER `allow_device`).
+    pub(in super::super) fn ensure_linux_app_domain_running(
+        me: u64,
+        vfs: &mut VfsStack,
+        rbus: &mut RBusStack,
+        jobs: &mut Vec<TrackedJob>,
+        pending_rbus: &[PendingRBusChild],
+    ) -> bool {
+        if is_app_vm_job_live(jobs, rbus) {
+            return true;
+        }
+        if !has_linux_app_bundle(vfs) || jobs.len() + pending_rbus.len() >= MAX_JOBS {
+            return false;
+        }
+        let status = query_apps_status(rbus);
+        if !status.linux_enabled {
+            return false;
+        }
+        spawn_app_domain_vm(
+            me,
+            vfs,
+            rbus,
+            jobs,
+            "linux",
+            APP_VM_JOB_NAME,
+            status.ram_mib,
+        )
+    }
+
+    /// Ensures the standalone Ring-3 `/bin/app-vm-srv.elf` Windows/Wine App-Domain VMM is
+    /// running under least-privilege `abi::VM_GRANT` (`23`, NEVER `allow_device`), scoped
+    /// to `/home/<user>` and `/var/pkg/win-domain`, and tracked as `"win-app-vm-srv"`.
+    pub(in super::super) fn ensure_windows_app_domain_running(
+        me: u64,
+        vfs: &mut VfsStack,
+        rbus: &mut RBusStack,
+        jobs: &mut Vec<TrackedJob>,
+        pending_rbus: &[PendingRBusChild],
+    ) -> bool {
+        if is_named_job_live(jobs, rbus, WIN_APP_VM_JOB_NAME) {
+            return true;
+        }
+        if !has_windows_app_bundle(vfs) || jobs.len() + pending_rbus.len() >= MAX_JOBS {
+            return false;
+        }
+        let status = query_apps_status(rbus);
+        spawn_app_domain_vm(
+            me,
+            vfs,
+            rbus,
+            jobs,
+            "windows",
+            WIN_APP_VM_JOB_NAME,
+            status.ram_mib,
+        )
+    }
+
+    /// Launches a Windows `.exe`/`.msi` inside its own isolated Wine/Proton prefix in the
+    /// Windows App-Domain VM, or shows an actionable toast when the bundle is absent.
+    pub(in super::super) fn launch_windows_executable(
+        me: u64,
+        vfs: &mut VfsStack,
+        rbus: &mut RBusStack,
+        jobs: &mut Vec<TrackedJob>,
+        pending_rbus: &[PendingRBusChild],
+        path: &str,
+    ) {
+        let Some(launch_req) = build_windows_launch_request(path) else {
+            notify_desktop_toast(
+                rbus,
+                "Windows Compatibility",
+                "Invalid Windows executable path",
+            );
+            return;
+        };
+        let status = query_apps_status(rbus);
+        let vm_ready = status.windows_running
+            || ensure_windows_app_domain_running(me, vfs, rbus, jobs, pending_rbus);
+        if !vm_ready {
+            notify_desktop_toast(
+                rbus,
+                "Windows Compatibility",
+                "Install /var/pkg/win-domain bundle via build_win_app_domain.py to run .exe/.msi apps",
+            );
+            return;
+        }
+        if !rbus
+            .client
+            .call(&launch_req)
+            .is_ok_and(|r| r.status.is_ok())
+        {
+            notify_desktop_toast(
+                rbus,
+                "Windows Compatibility",
+                "Failed to queue Windows app launch in App-Domain",
+            );
+        }
+    }
+
+    /// Launches a Linux `.desktop` launcher inside the isolated Linux App-Domain VM, or
+    /// shows a friendly toast when the Linux App-Domain bundle is not installed.
+    pub(in super::super) fn launch_linux_desktop_file(
+        me: u64,
+        vfs: &mut VfsStack,
+        rbus: &mut RBusStack,
+        jobs: &mut Vec<TrackedJob>,
+        pending_rbus: &[PendingRBusChild],
+        path: &str,
+    ) {
+        let Some(launch_req) = build_linux_desktop_launch_request(path) else {
+            notify_desktop_toast(
+                rbus,
+                "Linux App-Domain",
+                "Invalid .desktop application launcher path",
+            );
+            return;
+        };
+        let status = query_apps_status(rbus);
+        let vm_ready = status.linux_running
+            || ensure_linux_app_domain_running(me, vfs, rbus, jobs, pending_rbus);
+        if !vm_ready {
+            notify_desktop_toast(
+                rbus,
+                "Linux App-Domain",
+                "Install /var/pkg/app-domain bundle to run Linux .desktop apps",
+            );
+            return;
+        }
+        if !rbus
+            .client
+            .call(&launch_req)
+            .is_ok_and(|r| r.status.is_ok())
+        {
+            notify_desktop_toast(
+                rbus,
+                "Linux App-Domain",
+                "Failed to queue Linux .desktop app launch",
+            );
+        }
     }
 
     /// Launches the native offline Ring-3 `/bin/browser-tab.elf` fallback browser.
@@ -679,7 +997,10 @@ mod guest {
 }
 
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
-pub(super) use guest::{autostart_linux, launch_default_browser_app, poll_pending};
+pub(super) use guest::{
+    autostart_linux, launch_default_browser_app, launch_linux_desktop_file,
+    launch_windows_executable, poll_pending,
+};
 
 #[cfg(test)]
 mod tests {
@@ -970,6 +1291,7 @@ mod tests {
                 Value::Str(String::from("firefox")),
             ),
             (String::from("linux_running"), Value::Bool(true)),
+            (String::from("windows_running"), Value::Bool(true)),
             (String::from("firefox_available"), Value::Bool(true)),
             (String::from("bundle_present"), Value::Bool(true)),
             (String::from("linux_enabled"), Value::Bool(true)),
@@ -978,9 +1300,165 @@ mod tests {
         ]);
         let parsed = AppsStatusSnapshot::from_payload(&status_payload);
         assert_eq!(parsed.default_browser, "firefox");
-        assert!(parsed.linux_running && parsed.firefox_available && parsed.bundle_present);
+        assert!(parsed.linux_running && parsed.windows_running);
+        assert!(parsed.firefox_available && parsed.bundle_present);
         assert!(parsed.linux_enabled);
         assert_eq!(parsed.ram_mib, 2048);
         assert_eq!(parsed.pending_count, 3);
+    }
+
+    #[test]
+    fn windows_executable_and_linux_desktop_path_helpers_and_prefix_derivation() {
+        for p in [
+            "/home/alice/Downloads/Notepad++ Setup.exe",
+            "/work/APP.EXE",
+            "/home/alice/Installer_v2.MSI",
+            "/mnt/usb/pkg.Msi",
+            "C:\\Program Files\\7-Zip\\7zFM.exe",
+        ] {
+            assert!(is_windows_executable_path(p), "expected {p}");
+            assert!(!is_linux_desktop_path(p), "unexpected desktop {p}");
+        }
+        for p in [
+            "/home/alice/Desktop/firefox.desktop",
+            "/usr/share/applications/org.mozilla.firefox.Desktop",
+            "/work/LibreOffice Writer.DESKTOP",
+        ] {
+            assert!(is_linux_desktop_path(p), "expected {p}");
+            assert!(!is_windows_executable_path(p), "unexpected win {p}");
+        }
+        for p in [
+            "",
+            "/",
+            "/work/readme.txt",
+            "/work/setup.exe.txt",
+            "/work/pkg.msi.bak",
+            "/work/app.desktop.bak",
+            "/work/.exe",
+            "/work/.msi",
+            "/work/.desktop",
+            "/work/exe",
+        ] {
+            assert!(
+                !is_windows_executable_path(p) && !is_linux_desktop_path(p),
+                "reject {p}"
+            );
+        }
+
+        // Prefix sanitization matches `apps/app-vm-srv/src/wine_domain.rs`.
+        for (path, expected) in [
+            ("/home/alice/Downloads/Notepad++ Setup.exe", "notepad-setup"),
+            ("/home/alice/Installer_v2.MSI", "installer_v2"),
+            ("C:\\Program Files\\7-Zip\\7zFM.exe", "7zfm"),
+            ("/home/alice/..hidden..App.v1.2.exe", "hidden-app-v1-2"),
+            ("/home/alice/....exe", "default"),
+            ("", "default"),
+        ] {
+            assert_eq!(derive_win_prefix_from_path(path), expected);
+        }
+        let long_pfx = derive_win_prefix_from_path(&format!("/home/alice/{}.exe", "A".repeat(80)));
+        assert_eq!(long_pfx.len(), MAX_WIN_PREFIX_LEN);
+        assert!(is_valid_win_prefix(&long_pfx));
+
+        // `.desktop` app_id extraction matches `desktop_scan.c`.
+        assert_eq!(
+            derive_desktop_app_id("/home/alice/Desktop/firefox.desktop").as_deref(),
+            Some("firefox")
+        );
+        assert_eq!(
+            derive_desktop_app_id("/usr/share/applications/org.mozilla.firefox.Desktop").as_deref(),
+            Some("org.mozilla.firefox")
+        );
+        assert_eq!(
+            derive_desktop_app_id("/home/alice/Desktop/LibreOffice Writer.desktop").as_deref(),
+            Some("LibreOffice-Writer")
+        );
+        assert_eq!(derive_desktop_app_id("/home/alice/bad..id.desktop"), None);
+        assert_eq!(derive_desktop_app_id("/home/alice/readme.txt"), None);
+    }
+
+    #[test]
+    fn windows_app_domain_grants_and_launch_request_builders_are_least_privilege() {
+        assert_eq!(WIN_APP_VM_JOB_NAME, "win-app-vm-srv");
+        assert_eq!(WIN_APP_BUNDLE_BZIMAGE, "/var/pkg/win-domain/bzImage");
+        assert_eq!(WIN_APP_DOMAIN_BUNDLE_SCOPE, "/var/pkg/win-domain");
+
+        let grants = win_app_vm_srv_grants("/home/alice");
+        assert_eq!(grants.len(), 6);
+        assert_eq!(
+            grants[4].0,
+            ResourceScope::Workspace(String::from("/home/alice"))
+        );
+        assert_eq!(
+            grants[5].0,
+            ResourceScope::Workspace(String::from("/var/pkg/win-domain"))
+        );
+        assert_eq!(grants[5].1, ActionMask::READ);
+        for (scope, _, _) in &grants {
+            assert!(!matches!(
+                scope,
+                ResourceScope::Workspace(p) if p == "/vault"
+            ));
+            assert!(!matches!(
+                scope,
+                ResourceScope::Service(s) if matches!(s.as_str(), "net" | "sys" | "keyring")
+            ));
+        }
+
+        let win_req = build_windows_launch_request("/home/alice/Downloads/Notepad++ Setup.exe")
+            .expect("valid windows launch");
+        assert_eq!(
+            (win_req.service.as_str(), win_req.action.as_str()),
+            ("apps", "launch")
+        );
+        assert_eq!(
+            win_req.arg("app_id").and_then(Value::as_str),
+            Some("notepad-setup")
+        );
+        assert_eq!(
+            win_req.arg("domain").and_then(Value::as_str),
+            Some("windows")
+        );
+        assert_eq!(
+            win_req.arg("args").and_then(Value::as_str),
+            Some("/home/alice/Downloads/Notepad++ Setup.exe")
+        );
+        assert_eq!(
+            win_req.arg("prefix").and_then(Value::as_str),
+            Some("notepad-setup")
+        );
+
+        let msi_req = build_windows_launch_request("/home/alice/Setup_v2.MSI").expect("valid msi");
+        assert_eq!(
+            msi_req.arg("app_id").and_then(Value::as_str),
+            Some("setup_v2")
+        );
+        assert_eq!(
+            msi_req.arg("prefix").and_then(Value::as_str),
+            Some("setup_v2")
+        );
+
+        for bad in [
+            "/home/alice/readme.txt",
+            "/home/alice/../etc/evil.exe",
+            "/home/alice/evil;rm.exe",
+            "/home/alice/bad$(id).msi",
+            "/home/alice/line\nbreak.exe",
+        ] {
+            assert_eq!(build_windows_launch_request(bad), None, "reject {bad}");
+        }
+
+        let dreq = build_linux_desktop_launch_request("/home/alice/Desktop/firefox.desktop")
+            .expect("valid desktop launch");
+        assert_eq!(
+            (dreq.service.as_str(), dreq.action.as_str()),
+            ("apps", "launch")
+        );
+        assert_eq!(dreq.arg("app_id").and_then(Value::as_str), Some("firefox"));
+        assert_eq!(dreq.arg("domain").and_then(Value::as_str), Some("linux"));
+        assert_eq!(
+            build_linux_desktop_launch_request("/home/alice/bad..app.desktop"),
+            None
+        );
     }
 }
