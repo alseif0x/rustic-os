@@ -159,6 +159,7 @@ pub enum ResultTarget {
     LinuxApp(String),
     WindowsApp(String),
     MacOsApp(String),
+    AndroidApp(String),
     OpenUrl(String),
 }
 
@@ -419,8 +420,8 @@ fn discover_installed_apps(bus: &mut impl LauncherBus, state: &mut LauncherState
 }
 
 /// Parses `apps.list` TSV (`id\tname\texec\tdomain\ticon\tcategories`) into discovered Linux,
-/// Windows, and macOS App-Domain applications, skipping unsupported domains and duplicate Linux
-/// `"firefox"`.
+/// Windows, macOS, and Android App-Domain applications, skipping unsupported domains and duplicate
+/// Linux `"firefox"`.
 pub fn parse_guest_apps_tsv(tsv: &str) -> Vec<LinuxDesktopApp> {
     let mut apps: Vec<LinuxDesktopApp> = Vec::new();
     for line in tsv.lines() {
@@ -442,6 +443,8 @@ pub fn parse_guest_apps_tsv(tsv: &str) -> Vec<LinuxDesktopApp> {
             "windows"
         } else if raw_domain.eq_ignore_ascii_case("macos") {
             "macos"
+        } else if raw_domain.eq_ignore_ascii_case("android") {
+            "android"
         } else {
             continue;
         };
@@ -624,10 +627,11 @@ fn rebuild_results(bus: &mut impl LauncherBus, state: &mut LauncherState) {
         }
     }
 
-    // 3. Discovered Linux, Windows & macOS App-Domain applications (`apps.list`).
+    // 3. Discovered Linux, Windows, macOS & Android App-Domain applications (`apps.list`).
     for app in &state.linux_apps {
         let is_win = app.domain.eq_ignore_ascii_case("windows");
         let is_mac = app.domain.eq_ignore_ascii_case("macos");
+        let is_and = app.domain.eq_ignore_ascii_case("android");
         let primary_match =
             q.is_empty() || contains_ascii_ci(&app.name, q) || contains_ascii_ci(&app.id, q);
         let domain_kw_match = if is_win {
@@ -637,6 +641,11 @@ fn rebuild_results(bus: &mut impl LauncherBus, state: &mut LauncherState) {
                 || contains_ascii_ci("mac", q)
                 || contains_ascii_ci("darling", q)
                 || contains_ascii_ci("darwin", q)
+        } else if is_and {
+            contains_ascii_ci("android", q)
+                || contains_ascii_ci("waydroid", q)
+                || contains_ascii_ci("apk", q)
+                || contains_ascii_ci("xapk", q)
         } else {
             contains_ascii_ci("linux", q)
         };
@@ -650,6 +659,8 @@ fn rebuild_results(bus: &mut impl LauncherBus, state: &mut LauncherState) {
                     format!("Windows App ({})", app.id)
                 } else if is_mac {
                     format!("macOS App ({})", app.id)
+                } else if is_and {
+                    format!("Android App ({})", app.id)
                 } else {
                     format!("Linux App ({})", app.id)
                 }
@@ -660,6 +671,8 @@ fn rebuild_results(bus: &mut impl LauncherBus, state: &mut LauncherState) {
                 ("WIN", ResultTarget::WindowsApp(app.id.clone()))
             } else if is_mac {
                 ("MAC", ResultTarget::MacOsApp(app.id.clone()))
+            } else if is_and {
+                ("AND", ResultTarget::AndroidApp(app.id.clone()))
             } else {
                 ("LINUX", ResultTarget::LinuxApp(app.id.clone()))
             };
@@ -773,10 +786,12 @@ fn activate_result(bus: &mut impl LauncherBus, target: &ResultTarget) -> bool {
         }
         ResultTarget::LinuxApp(app_id)
         | ResultTarget::WindowsApp(app_id)
-        | ResultTarget::MacOsApp(app_id) => {
+        | ResultTarget::MacOsApp(app_id)
+        | ResultTarget::AndroidApp(app_id) => {
             let domain = match target {
                 ResultTarget::WindowsApp(_) => "windows",
                 ResultTarget::MacOsApp(_) => "macos",
+                ResultTarget::AndroidApp(_) => "android",
                 _ => "linux",
             };
             let req = rbus_req(

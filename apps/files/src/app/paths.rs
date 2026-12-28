@@ -165,7 +165,7 @@ pub(super) fn is_macos_app_bundle(name: &str) -> bool {
     has_nonempty_stem_ext(trimmed, ".app")
 }
 
-/// Returns `(compact_badge, human_label)` for Windows/Linux/macOS App-Domain compatibility files.
+/// Returns `(compact_badge, human_label)` for Windows/Linux/macOS/Android App-Domain files.
 pub(super) fn compat_file_badge(name: &str) -> Option<(&'static str, &'static str)> {
     if has_nonempty_stem_ext(name, ".exe") {
         Some(("[Win]", "Windows App (Wine/Proton)"))
@@ -179,12 +179,18 @@ pub(super) fn compat_file_badge(name: &str) -> Option<(&'static str, &'static st
         Some(("[DMG]", "macOS Disk Image (Darling)"))
     } else if has_nonempty_stem_ext(name, ".pkg") {
         Some(("[PKG]", "macOS Installer Package (Darling)"))
+    } else if has_nonempty_stem_ext(name, ".apk") {
+        Some(("[APK]", "Android App Package (Waydroid)"))
+    } else if has_nonempty_stem_ext(name, ".xapk") {
+        Some(("[XAPK]", "Android Split Package (Waydroid)"))
+    } else if has_nonempty_stem_ext(name, ".aab") {
+        Some(("[AAB]", "Android App Bundle (Requires bundletool)"))
     } else {
         None
     }
 }
 
-/// Returns the launch hint displayed in the preview pane for Windows/Linux/macOS compatibility files.
+/// Returns the launch hint displayed in the preview pane for App-Domain compatibility files.
 pub(super) fn compat_launch_hint(name: &str) -> Option<&'static str> {
     if has_nonempty_stem_ext(name, ".exe") || has_nonempty_stem_ext(name, ".msi") {
         Some("Launch in isolated Wine/Proton prefix")
@@ -196,8 +202,32 @@ pub(super) fn compat_launch_hint(name: &str) -> Option<&'static str> {
         Some("Mount & run in isolated Darling prefix")
     } else if has_nonempty_stem_ext(name, ".pkg") {
         Some("Install in isolated Darling prefix")
+    } else if has_nonempty_stem_ext(name, ".apk") {
+        Some("Install & run in isolated Waydroid profile")
+    } else if has_nonempty_stem_ext(name, ".xapk") {
+        Some("Install split APK in Waydroid profile")
+    } else if has_nonempty_stem_ext(name, ".aab") {
+        Some("Convert .aab to .apk with bundletool first")
     } else {
         None
+    }
+}
+
+/// Returns `true` for binary App-Domain packages/bundles whose preview renders metadata via
+/// `vfs.stat` without issuing `vfs.read` on binary archive/image bytes.
+pub(super) fn uses_metadata_compat_preview(badge: &str) -> bool {
+    matches!(
+        badge,
+        "[macOS]" | "[DMG]" | "[PKG]" | "[APK]" | "[XAPK]" | "[AAB]"
+    )
+}
+
+/// Formats the second preview metadata line for a compatibility package/bundle.
+pub(super) fn compat_preview_action_line(badge: &str, hint: &str) -> String {
+    if badge == "[AAB]" {
+        String::from(hint)
+    } else {
+        format!("Click [Open] to {hint}")
     }
 }
 

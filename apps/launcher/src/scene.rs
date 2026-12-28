@@ -44,12 +44,15 @@ fn result_icon(item: &SearchResult) -> u16 {
             "demo3d" => icon::BOLT,
             _ => icon::HEX_LOGO,
         },
-        ResultTarget::LinuxApp(id) | ResultTarget::WindowsApp(id) | ResultTarget::MacOsApp(id) => {
+        ResultTarget::LinuxApp(id)
+        | ResultTarget::WindowsApp(id)
+        | ResultTarget::MacOsApp(id)
+        | ResultTarget::AndroidApp(id) => {
             if id.contains("term") || id.contains("putty") {
                 icon::TERMINAL
             } else if id.contains("code") || id.contains("ide") {
                 icon::CODE
-            } else if id.contains("browser") || id.contains("chrom") {
+            } else if id.contains("browser") || id.contains("chrom") || id.contains("fennec") {
                 icon::BROWSER
             } else if id.contains("edit") || id.contains("vim") || id.contains("notepad") {
                 icon::EDITOR
@@ -90,6 +93,7 @@ fn result_shortcut_or_badge(item: &SearchResult) -> (&'static str, BadgeTone) {
         ResultTarget::LinuxApp(_) => ("[Linux]", BadgeTone::Info),
         ResultTarget::WindowsApp(_) => ("[Win]", BadgeTone::Warning),
         ResultTarget::MacOsApp(_) => ("[MAC]", BadgeTone::Accent),
+        ResultTarget::AndroidApp(_) => ("[AND]", BadgeTone::Success),
         ResultTarget::OpenUrl(_) => ("URL", BadgeTone::Accent),
         ResultTarget::File(_) => match item.badge {
             "PKG" => ("PKG", BadgeTone::Success),
@@ -488,6 +492,92 @@ mod tests {
                 "keyword `{kw}` should match a macOS app"
             );
             assert_eq!(kw_bus.launched[0].1, "macos");
+        }
+    }
+
+    #[test]
+    fn spotlight_discovers_android_apps_by_name_and_keywords_and_launches() {
+        let tsv = "gimp\tGIMP\t/usr/bin/gimp\tlinux\tgimp\tGraphics\n\
+                   notepadpp\tNotepad++\tnotepad++.exe\twindows\tnotepadpp\tEditor\n\
+                   demotool\tDemo Tool\t/var/apps/mac/demotool/Applications/DemoTool.app\tmacos\tdemotool\tUtility\n\
+                   org.fdroid.fdroid\tF-Droid\t/usr/bin/waydroid\tandroid\tfdroid\tStore\n\
+                   org.mozilla.fennec_fdroid\tFennec Browser\t/usr/bin/waydroid\tandroid\tfen\t\n\
+                   org.fdroid.fdroid\tDuplicate F-Droid\t/dup\tandroid\tdup\tStore\n\
+                   other\tOther OS\t/bin/other\tplan9\tother\tUtility\n";
+
+        let parsed = parse_guest_apps_tsv(tsv);
+        assert_eq!(parsed.len(), 5);
+        assert!(
+            parsed
+                .iter()
+                .any(|a| a.id == "org.fdroid.fdroid" && a.domain == "android")
+        );
+        assert!(
+            parsed
+                .iter()
+                .any(|a| a.id == "org.mozilla.fennec_fdroid" && a.domain == "android")
+        );
+
+        // Match by name -> renders [AND] badge pill + Result:AND:F-Droid and launches domain="android".
+        let mut by_name = MockMacLauncherBus::new(
+            tsv,
+            [
+                ("set_value", NODE_QUERY, "F-Droid"),
+                ("submit", NODE_QUERY, "F-Droid"),
+            ],
+        );
+        execute(&mut by_name, &LauncherConfig::default()).unwrap();
+        assert_eq!(
+            by_name.launched,
+            vec![(String::from("org.fdroid.fdroid"), String::from("android"))]
+        );
+        assert!(by_name.last_cmds.iter().any(|c| {
+            c.get("text")
+                .and_then(Value::as_str)
+                .is_some_and(|t| t == "[AND]")
+        }));
+        assert!(
+            by_name
+                .last_nodes
+                .iter()
+                .any(|n| n.get("name").and_then(Value::as_str) == Some("Result:AND:F-Droid"))
+        );
+
+        // Empty categories formats detail as "Android App (<id>)".
+        let mut by_empty_cat = MockMacLauncherBus::new(
+            tsv,
+            [
+                ("set_value", NODE_QUERY, "fennec"),
+                ("submit", NODE_QUERY, "fennec"),
+            ],
+        );
+        execute(&mut by_empty_cat, &LauncherConfig::default()).unwrap();
+        assert_eq!(
+            by_empty_cat.launched,
+            vec![(
+                String::from("org.mozilla.fennec_fdroid"),
+                String::from("android"),
+            )]
+        );
+        assert!(by_empty_cat.last_nodes.iter().any(|n| {
+            n.get("text")
+                .and_then(Value::as_str)
+                .is_some_and(|t| t.contains("Android App (org.mozilla.fennec_fdroid)"))
+        }));
+
+        // Match by domain keywords: "android", "waydroid", "apk", and "xapk".
+        for kw in ["android", "waydroid", "apk", "xapk"] {
+            let mut kw_bus = MockMacLauncherBus::new(
+                tsv,
+                [("set_value", NODE_QUERY, kw), ("submit", NODE_QUERY, kw)],
+            );
+            execute(&mut kw_bus, &LauncherConfig::default()).unwrap();
+            assert_eq!(
+                kw_bus.launched.len(),
+                1,
+                "keyword `{kw}` should match an Android app"
+            );
+            assert_eq!(kw_bus.launched[0].1, "android");
         }
     }
 }

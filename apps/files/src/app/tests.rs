@@ -1235,3 +1235,225 @@ fn macos_app_dir_dmg_and_pkg_preview_without_dir_read_launch_and_render_badges()
         Some("Install in isolated Darling prefix")
     );
 }
+
+#[test]
+fn android_compat_badges_icons_colors_tones_and_hints_classify_apk_xapk_and_aab() {
+    use rustic_sdk::ui_kit::{BadgeTone, icon};
+
+    for valid_apk in ["F-Droid.apk", "/home/alice/Downloads/APP.APK"] {
+        assert_eq!(
+            paths::compat_file_badge(valid_apk),
+            Some(("[APK]", "Android App Package (Waydroid)"))
+        );
+        assert_eq!(
+            paths::compat_launch_hint(valid_apk),
+            Some("Install & run in isolated Waydroid profile")
+        );
+    }
+    for valid_xapk in ["SplitGame.xapk", "/work/BUNDLE.XAPK"] {
+        assert_eq!(
+            paths::compat_file_badge(valid_xapk),
+            Some(("[XAPK]", "Android Split Package (Waydroid)"))
+        );
+        assert_eq!(
+            paths::compat_launch_hint(valid_xapk),
+            Some("Install split APK in Waydroid profile")
+        );
+    }
+    for valid_aab in ["Release.aab", "/home/alice/Downloads/APP.AAB"] {
+        assert_eq!(
+            paths::compat_file_badge(valid_aab),
+            Some(("[AAB]", "Android App Bundle (Requires bundletool)"))
+        );
+        assert_eq!(
+            paths::compat_launch_hint(valid_aab),
+            Some("Convert .aab to .apk with bundletool first")
+        );
+    }
+
+    for plain in [
+        "",
+        ".apk",
+        ".xapk",
+        ".aab",
+        "app.apk.txt",
+        "split.xapk.bak",
+        "release.aab.old",
+        "apk",
+        "xapk",
+        "aab",
+    ] {
+        assert_eq!(paths::compat_file_badge(plain), None, "reject {plain}");
+        assert_eq!(paths::compat_launch_hint(plain), None, "reject {plain}");
+    }
+
+    assert_eq!(scene::compat_badge_tone("[APK]"), BadgeTone::Success);
+    assert_eq!(scene::compat_badge_width("[APK]"), 44);
+    assert_eq!(scene::compat_badge_tone("[XAPK]"), BadgeTone::Info);
+    assert_eq!(scene::compat_badge_width("[XAPK]"), 48);
+    assert_eq!(scene::compat_badge_tone("[AAB]"), BadgeTone::Warning);
+    assert_eq!(scene::compat_badge_width("[AAB]"), 44);
+
+    for name in ["F-Droid.apk", "SplitGame.xapk", "Release.aab"] {
+        let row = DirRow {
+            name: String::from(name),
+            is_dir: false,
+            size: 16,
+        };
+        assert_eq!(paths::file_badge_color(&row), BADGE_PKG_COLOR);
+        assert_eq!(paths::file_icon_id(&row), icon::PACKAGE);
+    }
+}
+
+#[test]
+fn android_apk_xapk_and_aab_preview_without_vfs_read_render_badges_and_dispatch_open() {
+    let mut bus = MockFilesBus::new();
+    bus.fs.files.insert(
+        String::from("/work/F-Droid.apk"),
+        vec![b'P', b'K', 0x03, 0x04, 0x14, 0x00, 0x00, 0x00],
+    );
+    bus.fs.files.insert(
+        String::from("/work/Release.aab"),
+        vec![b'P', b'K', 0x03, 0x04, 0x01, 0x02],
+    );
+    bus.fs.files.insert(
+        String::from("/work/SplitGame.xapk"),
+        vec![b'P', b'K', 0x03, 0x04, 0x00, 0x01, 0x02, 0x03, 0x04, 0x05],
+    );
+
+    // Enter `/work`. Sorted files:
+    // 0: F-Droid.apk, 1: Release.aab, 2: SplitGame.xapk, 3: welcome.txt.
+    bus.push_click(NODE_ENTRY_BASE + 1);
+    // Single-click `F-Droid.apk` (preview), then double-click to dispatch `sys.open_file`.
+    bus.push_click(NODE_ENTRY_BASE);
+    bus.push_click(NODE_ENTRY_BASE);
+    // Single-click `SplitGame.xapk` (preview), then click `[Open]` button.
+    bus.push_click(NODE_ENTRY_BASE + 2);
+    bus.push_click(NODE_OPEN_FILE);
+    // Single-click `Release.aab` (preview), then right-click -> Open.
+    bus.push_click(NODE_ENTRY_BASE + 1);
+    bus.steps.push_back(MockStep::Event {
+        node_id: NODE_ENTRY_BASE + 1,
+        action: "context_menu",
+        arg: String::from("40,92"),
+    });
+    bus.push_click(NODE_CTX_OPEN);
+    bus.push_close();
+
+    let report = execute(&FilesConfig::default(), &mut bus).unwrap();
+    assert_eq!(report.cwd, "/work");
+    assert_eq!(
+        bus.opened_files,
+        vec![
+            String::from("/work/F-Droid.apk"),
+            String::from("/work/SplitGame.xapk"),
+            String::from("/work/Release.aab"),
+        ]
+    );
+    // Previewing `.apk`/`.xapk`/`.aab` binary ZIP packages must NEVER call `vfs.read`.
+    assert!(
+        bus.vfs_read_paths.is_empty(),
+        "expected zero vfs.read calls for Android packages, saw {:?}",
+        bus.vfs_read_paths
+    );
+
+    // Scene 1: `/work` listing renders `[APK]`, `[XAPK]`, `[AAB]` badges.
+    let (list_nodes, list_cmds) = &bus.scenes[1];
+    assert_eq!(
+        MockFilesBus::find_node_by_name(list_nodes, "F-Droid.apk")
+            .and_then(|n| n.get("text").and_then(Value::as_str)),
+        Some("[APK] F-Droid.apk (8 B)")
+    );
+    assert_eq!(
+        MockFilesBus::find_node_by_name(list_nodes, "Release.aab")
+            .and_then(|n| n.get("text").and_then(Value::as_str)),
+        Some("[AAB] Release.aab (6 B)")
+    );
+    assert_eq!(
+        MockFilesBus::find_node_by_name(list_nodes, "SplitGame.xapk")
+            .and_then(|n| n.get("text").and_then(Value::as_str)),
+        Some("[XAPK] SplitGame.xapk (10 B)")
+    );
+    for badge in ["[APK]", "[XAPK]", "[AAB]"] {
+        assert!(
+            list_cmds
+                .iter()
+                .any(|c| c.get("text").and_then(Value::as_str) == Some(badge)),
+            "expected badge draw command `{badge}`"
+        );
+    }
+
+    // Scene 2: `F-Droid.apk` preview metadata.
+    let apk_nodes = &bus.scenes[2].0;
+    assert_eq!(
+        MockFilesBus::find_node_by_name(apk_nodes, "preview_title")
+            .and_then(|n| n.get("text").and_then(Value::as_str)),
+        Some("Preview: [APK] /work/F-Droid.apk")
+    );
+    assert_eq!(
+        MockFilesBus::find_node_by_name(apk_nodes, "compat_badge")
+            .and_then(|n| n.get("text").and_then(Value::as_str)),
+        Some("[APK] Android App Package (Waydroid)")
+    );
+    assert_eq!(
+        MockFilesBus::find_node_by_name(apk_nodes, "compat_hint")
+            .and_then(|n| n.get("text").and_then(Value::as_str)),
+        Some("Install & run in isolated Waydroid profile")
+    );
+    assert_eq!(
+        MockFilesBus::find_node_by_name(apk_nodes, "preview_0")
+            .and_then(|n| n.get("text").and_then(Value::as_str)),
+        Some("[Android App Package (Waydroid): 8 bytes]")
+    );
+
+    // Scene 4: `SplitGame.xapk` preview metadata.
+    let xapk_nodes = &bus.scenes[4].0;
+    assert_eq!(
+        MockFilesBus::find_node_by_name(xapk_nodes, "preview_title")
+            .and_then(|n| n.get("text").and_then(Value::as_str)),
+        Some("Preview: [XAPK] /work/SplitGame.xapk")
+    );
+    assert_eq!(
+        MockFilesBus::find_node_by_name(xapk_nodes, "compat_badge")
+            .and_then(|n| n.get("text").and_then(Value::as_str)),
+        Some("[XAPK] Android Split Package (Waydroid)")
+    );
+    assert_eq!(
+        MockFilesBus::find_node_by_name(xapk_nodes, "compat_hint")
+            .and_then(|n| n.get("text").and_then(Value::as_str)),
+        Some("Install split APK in Waydroid profile")
+    );
+    assert_eq!(
+        MockFilesBus::find_node_by_name(xapk_nodes, "preview_0")
+            .and_then(|n| n.get("text").and_then(Value::as_str)),
+        Some("[Android Split Package (Waydroid): 10 bytes]")
+    );
+
+    // Scene 6: `Release.aab` preview metadata.
+    let aab_nodes = &bus.scenes[6].0;
+    assert_eq!(
+        MockFilesBus::find_node_by_name(aab_nodes, "preview_title")
+            .and_then(|n| n.get("text").and_then(Value::as_str)),
+        Some("Preview: [AAB] /work/Release.aab")
+    );
+    assert_eq!(
+        MockFilesBus::find_node_by_name(aab_nodes, "compat_badge")
+            .and_then(|n| n.get("text").and_then(Value::as_str)),
+        Some("[AAB] Android App Bundle (Requires bundletool)")
+    );
+    assert_eq!(
+        MockFilesBus::find_node_by_name(aab_nodes, "compat_hint")
+            .and_then(|n| n.get("text").and_then(Value::as_str)),
+        Some("Convert .aab to .apk with bundletool first")
+    );
+    assert_eq!(
+        MockFilesBus::find_node_by_name(aab_nodes, "preview_0")
+            .and_then(|n| n.get("text").and_then(Value::as_str)),
+        Some("[Android App Bundle (Requires bundletool): 6 bytes]")
+    );
+    assert_eq!(
+        MockFilesBus::find_node_by_name(aab_nodes, "preview_1")
+            .and_then(|n| n.get("text").and_then(Value::as_str)),
+        Some("Convert .aab to .apk with bundletool first")
+    );
+}

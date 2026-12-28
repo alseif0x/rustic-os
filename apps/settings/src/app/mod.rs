@@ -150,6 +150,7 @@ mod scene;
 mod scene_appearance;
 mod scene_compat;
 mod scene_compat_mac;
+mod scene_compat_mobile;
 mod scene_hardware;
 mod scene_tabs;
 mod scene_wifi;
@@ -170,6 +171,7 @@ pub use scene::{
 };
 pub use scene_compat::*;
 pub use scene_compat_mac::*;
+pub use scene_compat_mobile::*;
 pub use scene_hardware::*;
 
 #[derive(Clone, Debug, PartialEq, Eq)]

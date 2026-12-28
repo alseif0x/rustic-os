@@ -21,20 +21,21 @@ use super::*;
 const NODE_COMPAT_BADGE: u64 = 250;
 const NODE_COMPAT_HINT: u64 = 251;
 
-fn compat_badge_tone(badge: &str) -> BadgeTone {
+pub(super) fn compat_badge_tone(badge: &str) -> BadgeTone {
     match badge {
-        "[Win]" | "[DMG]" => BadgeTone::Info,
-        "[MSI]" | "[PKG]" => BadgeTone::Warning,
-        "[Linux]" => BadgeTone::Success,
+        "[Win]" | "[DMG]" | "[XAPK]" => BadgeTone::Info,
+        "[MSI]" | "[PKG]" | "[AAB]" => BadgeTone::Warning,
+        "[Linux]" | "[APK]" => BadgeTone::Success,
         "[macOS]" => BadgeTone::Accent,
         _ => BadgeTone::Neutral,
     }
 }
 
-fn compat_badge_width(badge: &str) -> u64 {
+pub(super) fn compat_badge_width(badge: &str) -> u64 {
     match badge {
         "[macOS]" => 54,
         "[Linux]" => 52,
+        "[XAPK]" => 48,
         _ => 44,
     }
 }

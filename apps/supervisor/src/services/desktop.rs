@@ -566,6 +566,16 @@ pub(super) fn poll_sys_control(
         } else if mac_app_domain::is_macos_bundle_path(open_path) {
             mac_app_domain::launch_macos_bundle(me, vfs, rbus, jobs, pending_rbus, open_path);
             publish_live_telemetry(rbus, jobs, desktop_session, true);
+        } else if android_app_domain::is_android_package_path(open_path) {
+            android_app_domain::launch_android_package(
+                me,
+                vfs,
+                rbus,
+                jobs,
+                pending_rbus,
+                open_path,
+            );
+            publish_live_telemetry(rbus, jobs, desktop_session, true);
         } else if is_viewer_media_path(open_path) {
             launch_viewer_app(me, vfs, rbus, jobs, pending_rbus, open_path);
             publish_live_telemetry(rbus, jobs, desktop_session, true);

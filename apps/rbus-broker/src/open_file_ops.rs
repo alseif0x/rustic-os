@@ -16,8 +16,9 @@ use crate::launch_args::launch_path;
 
 /// Extensions the desktop launches as programs, installers, bundles, or desktop entries instead of
 /// showing as documents. Opening any of these requires `ActionMask::EXEC` on `service:sys`.
-const LAUNCHABLE_EXTENSIONS: [&str; 9] = [
-    ".elf", ".wasm", ".rpkg", ".exe", ".msi", ".desktop", ".app", ".dmg", ".pkg",
+const LAUNCHABLE_EXTENSIONS: [&str; 12] = [
+    ".elf", ".wasm", ".rpkg", ".exe", ".msi", ".desktop", ".app", ".dmg", ".pkg", ".apk", ".xapk",
+    ".aab",
 ];
 
 /// Queued open request, drained by `supervisor` through `sys.poll_control`.
@@ -144,7 +145,7 @@ mod tests {
     }
 
     #[test]
-    fn is_launchable_matches_all_nine_extensions_case_insensitively_and_rejects_documents() {
+    fn is_launchable_matches_all_twelve_extensions_case_insensitively_and_rejects_documents() {
         for launchable in [
             "/work/app.elf",
             "/work/APP.ELF",
@@ -164,6 +165,12 @@ mod tests {
             "/home/alice/Downloads/DISK.DMG",
             "/home/alice/Downloads/Setup.pkg",
             "/home/alice/Downloads/Installer.Pkg",
+            "/home/alice/Downloads/F-Droid.apk",
+            "/home/alice/Downloads/APP.APK",
+            "/home/alice/Downloads/SplitGame.xapk",
+            "/home/alice/Downloads/BUNDLE.XAPK",
+            "/home/alice/Downloads/Release.aab",
+            "/home/alice/Downloads/APP.AAB",
         ] {
             assert!(
                 is_launchable(launchable),
@@ -182,6 +189,9 @@ mod tests {
             "/work/foo.app.txt",
             "/work/disk.dmg.bak",
             "/work/setup.pkg.old",
+            "/work/app.apk.txt",
+            "/work/split.xapk.bak",
+            "/work/release.aab.old",
             "/work/Demo.app/Contents/Info.plist",
             "/work/exe",
             "/work/msi",
@@ -189,6 +199,9 @@ mod tests {
             "/work/app",
             "/work/dmg",
             "/work/pkg",
+            "/work/apk",
+            "/work/xapk",
+            "/work/aab",
         ] {
             assert!(
                 !is_launchable(non_launchable),
@@ -340,6 +353,89 @@ mod tests {
         for outside in ["/etc/secret.app", "/etc/secret.dmg", "/etc/secret.pkg"] {
             assert_eq!(
                 engine.handle_call(AGENT, &open_req(outside), 24).status,
+                Err(RBusError::Denied),
+                "expected READ scope denial for {outside}"
+            );
+        }
+    }
+
+    #[test]
+    fn sys_open_file_requires_exec_capability_for_android_apk_xapk_and_aab() {
+        let mut engine = BrokerEngine::new(MockFs::new());
+        grant_scope(
+            &mut engine,
+            ResourceScope::Service(String::from("sys")),
+            ActionMask::WRITE,
+            1,
+        );
+        grant_scope(
+            &mut engine,
+            ResourceScope::Workspace(String::from("/work")),
+            ActionMask::READ,
+            2,
+        );
+
+        // Without EXEC on service:sys, all Android package/bundle extensions (including
+        // canonicalized `/.` and trailing `/` tricks) must be denied.
+        for path in [
+            "/work/App.apk",
+            "/work/APP.APK",
+            "/work/App.APK/.",
+            "/work/App.apk/",
+            "/work/Bundle.xapk",
+            "/work/Bundle.xapk/.",
+            "/work/BUNDLE.XAPK/",
+            "/work/Release.aab",
+            "/work/Release.aab/.",
+            "/work/RELEASE.AAB/",
+        ] {
+            assert_eq!(
+                engine.handle_call(AGENT, &open_req(path), 30).status,
+                Err(RBusError::Denied),
+                "expected EXEC denial for {path}"
+            );
+        }
+        assert_eq!(poll_control_open_path(&mut engine), "");
+
+        // Non-launchable files whose stem merely contains `.apk`/`.xapk`/`.aab` remain allowed.
+        for plain in [
+            "/work/app.apk.txt",
+            "/work/split.xapk.bak",
+            "/work/release.aab.old",
+        ] {
+            assert_eq!(
+                engine.handle_call(AGENT, &open_req(plain), 31).status,
+                Ok(()),
+                "expected plain document allowed without EXEC: {plain}"
+            );
+            assert_eq!(poll_control_open_path(&mut engine), plain);
+        }
+
+        // Grant EXEC on service:sys: Android packages inside /work succeed and canonicalize `/.`
+        // cleanly, while paths outside the caller's READ scope remain denied.
+        grant_scope(
+            &mut engine,
+            ResourceScope::Service(String::from("sys")),
+            ActionMask::WRITE | ActionMask::EXEC,
+            32,
+        );
+        for (raw, canonical) in [
+            ("/work/App.apk", "/work/App.apk"),
+            ("/work/App.APK/.", "/work/App.APK"),
+            ("/work/Bundle.xapk/.", "/work/Bundle.xapk"),
+            ("/work/Release.aab/.", "/work/Release.aab"),
+        ] {
+            assert_eq!(
+                engine.handle_call(AGENT, &open_req(raw), 33).status,
+                Ok(()),
+                "expected allowed launch with EXEC for {raw}"
+            );
+            assert_eq!(poll_control_open_path(&mut engine), canonical);
+        }
+
+        for outside in ["/etc/secret.apk", "/etc/secret.xapk", "/etc/secret.aab"] {
+            assert_eq!(
+                engine.handle_call(AGENT, &open_req(outside), 34).status,
                 Err(RBusError::Denied),
                 "expected READ scope denial for {outside}"
             );

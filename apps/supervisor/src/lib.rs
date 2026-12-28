@@ -9,6 +9,9 @@
 extern crate alloc;
 
 #[cfg(test)]
+#[path = "services/android_app_domain.rs"]
+mod android_app_domain;
+#[cfg(test)]
 #[path = "services/app_domain.rs"]
 mod app_domain;
 #[cfg(test)]

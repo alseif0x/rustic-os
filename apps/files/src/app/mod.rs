@@ -165,8 +165,8 @@ mod scene;
 mod tests;
 
 use paths::{
-    compat_file_badge, compat_launch_hint, is_macos_app_bundle, is_tar_gz_path,
-    sanitize_display_line, tokenize_kv_args,
+    compat_file_badge, compat_launch_hint, compat_preview_action_line, is_macos_app_bundle,
+    is_tar_gz_path, sanitize_display_line, tokenize_kv_args, uses_metadata_compat_preview,
 };
 pub use paths::{join_path, media_file_label, normalize_dir_path, parent_path, parse_size_arg};
 use scene::push_files_scene;
@@ -466,7 +466,7 @@ impl FilesState {
 
     fn load_preview(&mut self, full_path: &str, bus: &mut impl FilesBus) {
         if let Some((badge, kind_label)) = compat_file_badge(full_path)
-            && matches!(badge, "[macOS]" | "[DMG]" | "[PKG]")
+            && uses_metadata_compat_preview(badge)
         {
             let hint = compat_launch_hint(full_path).unwrap_or("Launch in isolated Darling prefix");
             let entry_info = self
@@ -511,7 +511,7 @@ impl FilesState {
                     .unwrap_or(0);
                 self.preview_lines = vec![
                     format!("[{kind_label}: {size} bytes]"),
-                    format!("Click [Open] to {hint}"),
+                    compat_preview_action_line(badge, hint),
                 ];
                 self.status = format!("Selected {kind_label} ({size} bytes)");
             }
