@@ -204,6 +204,9 @@ impl<F: BrokerFs> BrokerEngine<F> {
             ("net", "tcp_listen" | "tcp_unlisten" | "tcp_accept" | "tcp_io" | "tcp_close") => {
                 self.exec_net_tcp_server(caller, req)
             }
+            ("net", "isolate") => self.exec_net_isolate(caller, req, tick),
+            ("net", "isolate_restore") => self.exec_net_isolate_restore(caller, tick),
+            ("net", "isolate_status") => self.exec_net_isolate_status(tick),
             ("ssh", _) => self.exec_ssh_action(caller, req),
             ("ui", "info") => self.exec_ui_info(),
             ("ui", "windows") => self.exec_ui_windows(),
@@ -288,6 +291,9 @@ impl<F: BrokerFs> BrokerEngine<F> {
             ("sys", "set_diag") => self.exec_sys_set_diag(caller, req),
             ("sys", "driver_domains") => self.exec_sys_driver_domains(),
             ("sys", "set_driver_domain_policy") => self.exec_sys_set_driver_domain_policy(req),
+            ("sys", "private_mode") => self.exec_sys_private_mode(caller, req, tick),
+            ("sys", "privacy_radar") => self.exec_sys_privacy_radar(caller, req, tick),
+            ("sys", "inspect_target") => self.exec_sys_inspect_target(caller, req, tick),
             ("audio", "info") => self.exec_audio_info(),
             ("audio", "volume") => self.exec_audio_volume(req),
             ("audio", "mute") => self.exec_audio_mute(req),
@@ -379,6 +385,7 @@ impl<F: BrokerFs> BrokerEngine<F> {
             ("agent", "pair_request") => self.exec_agent_pair_request(caller, req, tick),
             ("agent", "pair_poll") => self.exec_agent_pair_poll(caller, req, tick),
             ("agent", "pair_cancel") => self.exec_agent_pair_cancel(caller, req),
+            ("agent", "stop_all") => self.exec_agent_stop_all(caller, req, tick),
             ("run", _) => self.exec_run_action(caller, req, tick),
             ("apps", "wine_prefixes") => self.exec_apps_wine_prefixes(),
             ("apps", "wine_reset_prefix") => self.exec_apps_wine_reset_prefix(req),

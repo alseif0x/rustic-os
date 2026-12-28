@@ -1048,4 +1048,124 @@ impl GuardState {
             }
         }
     }
+
+    // --- Trust Center Controls (hardware-origin gated in mod.rs) ---
+
+    pub(super) fn trigger_stop_all_agents(&mut self, bus: &mut impl GuardBus) {
+        let req = super::trust_center::trust_call(
+            "agent",
+            "stop_all",
+            "service:agent",
+            vec![("reason", Value::Str(String::from("trust_center_stop_all")))],
+        );
+        if let Ok(r) = bus.call(&req)
+            && r.status.is_ok()
+        {
+            let s = r
+                .payload
+                .get("stopped_sessions")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let g = r
+                .payload
+                .get("revoked_grants")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let e = r
+                .payload
+                .get("outstanding_external_effects")
+                .and_then(Value::as_list)
+                .map_or(0, <[Value]>::len);
+            self.decisions += 1;
+            self.paused_sessions.clear();
+            self.trust_center.last_stop_all_summary =
+                format!("StopAll: {s} sess, {g} grants, {e} unconfirmed");
+            self.refresh(bus);
+            self.status_line = format!(
+                "Stopped all agents ({s} sessions, {g} grants revoked, {e} need reconciliation)"
+            );
+        } else {
+            self.status_line = String::from("Failed to execute agent.stop_all");
+        }
+    }
+
+    pub(super) fn trigger_toggle_net_isolation_15m(&mut self, bus: &mut impl GuardBus) {
+        let restoring = self.trust_center.net_isolated;
+        let req = if restoring {
+            super::trust_center::trust_call("net", "isolate_restore", "service:net", Vec::new())
+        } else {
+            super::trust_center::trust_call(
+                "net",
+                "isolate",
+                "service:net",
+                vec![
+                    ("scope", Value::Str(String::from("all"))),
+                    (
+                        "ttl_ms",
+                        Value::U64(super::trust_center::TRUST_ISOLATION_TTL_MS),
+                    ),
+                    (
+                        "reason",
+                        Value::Str(String::from("trust_center_15m_isolation")),
+                    ),
+                ],
+            )
+        };
+        if let Ok(r) = bus.call(&req)
+            && r.status.is_ok()
+        {
+            self.decisions += 1;
+            self.trust_center.net_isolated = !restoring;
+            self.trust_center.net_scope = if restoring {
+                String::new()
+            } else {
+                String::from("all")
+            };
+            self.trust_center.net_remaining_ticks = if restoring {
+                0
+            } else {
+                r.payload
+                    .get("remaining_ticks")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(90_000)
+            };
+            self.refresh_trust_center(bus);
+            self.status_line = String::from(if restoring {
+                "Restored local network connectivity"
+            } else {
+                "Network isolated (all, 15m) — local restore ready"
+            });
+        } else {
+            self.status_line = String::from("Failed to update network isolation");
+        }
+    }
+
+    pub(super) fn trigger_toggle_private_mode(&mut self, bus: &mut impl GuardBus) {
+        let next = !self.trust_center.private_mode;
+        let req = super::trust_center::trust_call(
+            "sys",
+            "private_mode",
+            "service:sys",
+            vec![("enabled", Value::Bool(next))],
+        );
+        if let Ok(r) = bus.call(&req)
+            && r.status.is_ok()
+        {
+            self.decisions += 1;
+            self.trust_center.private_mode = r
+                .payload
+                .get("enabled")
+                .and_then(Value::as_bool)
+                .unwrap_or(next);
+            self.trust_center.retain_required_audit = true;
+            self.refresh_trust_center(bus);
+            self.status_line = String::from(if self.trust_center.private_mode {
+                "Private Mode ON (optional indexing/deltas off; audit retained)"
+            } else {
+                "Private Mode OFF (audit retained)"
+            });
+        } else {
+            self.status_line = String::from("Failed to toggle Private Mode");
+        }
+    }
 }

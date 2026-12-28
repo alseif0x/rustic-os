@@ -23,7 +23,9 @@ use super::{
     NODE_APPROVAL_PREV, NODE_APPROVAL_SELECT_BASE, NODE_APPROVE_BASE, NODE_AUDIT_VERIFY,
     NODE_AUDIT_VERIFY_LABEL, NODE_DENY_BASE, NODE_DIFF_BASE, NODE_DIFF_LABEL, NODE_FW_ALLOW_BASE,
     NODE_FW_DENY_BASE, NODE_HISTORY_UNDO_BASE, NODE_PERM_SUB_FIREWALL, NODE_PERM_SUB_GRANTS,
-    NODE_PERM_SUB_POLICY, NODE_POLICY_RELOAD, NODE_REVOKE_BASE, NODE_ROLLBACK_BASE,
+    NODE_PERM_SUB_POLICY, NODE_PERM_SUB_TRUST, NODE_POLICY_RELOAD, NODE_REVOKE_BASE,
+    NODE_ROLLBACK_BASE, NODE_TRUST_ISOLATE_NET, NODE_TRUST_PRIVATE_MODE, NODE_TRUST_STOP_ALL,
+    NODE_TRUST_SUMMARY_LABEL,
 };
 
 /// Wraps full approval payload text into an untruncated sequence of lines (preserving explicit
@@ -659,21 +661,28 @@ impl GuardState {
                 "perm_sub_grants",
                 grants_lbl.as_str(),
                 PermSubview::Grants,
-                90u64,
+                84u64,
             ),
             (
                 NODE_PERM_SUB_POLICY,
                 "perm_sub_policy",
                 policy_lbl.as_str(),
                 PermSubview::Policy,
-                108u64,
+                96u64,
             ),
             (
                 NODE_PERM_SUB_FIREWALL,
                 "perm_sub_firewall",
                 fw_lbl.as_str(),
                 PermSubview::Firewall,
-                122u64,
+                110u64,
+            ),
+            (
+                NODE_PERM_SUB_TRUST,
+                "perm_sub_trust",
+                "Trust",
+                PermSubview::TrustCenter,
+                64u64,
             ),
         ];
         for (nid, name, lbl, sub, bw) in sub_specs {
@@ -903,6 +912,9 @@ impl GuardState {
                         );
                     }
                 }
+            }
+            PermSubview::TrustCenter => {
+                self.render_trust_center_subview(sb, pal, x, body_y, card_w, body_limit);
             }
         }
     }
@@ -1187,5 +1199,93 @@ impl GuardState {
                 );
             }
         }
+    }
+
+    pub(super) fn render_trust_center_subview(
+        &self,
+        sb: &mut SceneBuilder,
+        pal: &ThemePalette,
+        x: u64,
+        body_y: u64,
+        card_w: u64,
+        body_limit: u64,
+    ) {
+        let max_x = x + card_w.saturating_sub(10);
+        let mut bx = x + 10;
+        let (nl, ns) = if self.trust_center.net_isolated {
+            ("Restore Net [N]", ButtonStyle::Success)
+        } else {
+            ("Isolate 15m [N]", ButtonStyle::Warning)
+        };
+        let (pl, ps) = if self.trust_center.private_mode {
+            ("Private: ON [P]", ButtonStyle::Primary)
+        } else {
+            ("Private: OFF [P]", ButtonStyle::Secondary)
+        };
+        let specs = [
+            (
+                NODE_TRUST_STOP_ALL,
+                "trust_stop_all",
+                "Stop All [S]",
+                ButtonStyle::Danger,
+                112,
+            ),
+            (NODE_TRUST_ISOLATE_NET, "trust_isolate_net", nl, ns, 132),
+            (NODE_TRUST_PRIVATE_MODE, "trust_private_mode", pl, ps, 136),
+        ];
+        if body_y + 22 <= body_limit {
+            for (nid, name, lbl, style, bw) in specs {
+                if bx + bw <= max_x {
+                    sb.button(nid, name, lbl, style, bx, body_y, bw, 22, pal);
+                    bx += bw + 8;
+                }
+            }
+        }
+        let max_ch = (card_w.saturating_sub(24) / 7).max(16) as usize;
+        let (l1, l2) = (
+            self.trust_center.policy_summary_line(),
+            self.trust_center.coverage_gaps_line(),
+        );
+        if body_y + 38 <= body_limit {
+            let col = if self.trust_center.net_isolated {
+                pal.warning
+            } else {
+                pal.text_primary
+            };
+            sb.text_px(
+                x + 12,
+                body_y + 26,
+                10,
+                WEIGHT_BOLD,
+                FAMILY_MONO,
+                col,
+                &clip_chars(&l1, max_ch),
+            );
+        }
+        if body_y + 52 <= body_limit {
+            let t2 = clip_chars(&l2, max_ch);
+            sb.text_px(
+                x + 12,
+                body_y + 40,
+                10,
+                WEIGHT_MEDIUM,
+                FAMILY_MONO,
+                pal.text_muted,
+                &t2,
+            );
+        }
+        let y_lbl = body_y.min(body_limit.saturating_sub(14));
+        let sum = format!("{l1} | {l2}");
+        let rect = (x + 12, y_lbl, card_w.saturating_sub(24), 14);
+        sb.push_node(
+            NODE_TRUST_SUMMARY_LABEL,
+            "label",
+            "trust_center_summary",
+            &sum,
+            "",
+            false,
+            rect,
+            &[],
+        );
     }
 }

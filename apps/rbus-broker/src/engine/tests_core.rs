@@ -190,6 +190,9 @@ fn default_schema_exposes_all_first_party_services_and_actions() {
             "tcp_accept",
             "tcp_io",
             "tcp_close",
+            "isolate",
+            "isolate_restore",
+            "isolate_status",
         ]
     );
 

@@ -143,7 +143,7 @@ impl<F: BrokerFs> BrokerEngine<F> {
         appended: bool,
         tick: u64,
     ) {
-        if is_indexable_path(norm_path) {
+        if is_indexable_path(norm_path) && !self.trust_center.suppress_optional_index() {
             if appended {
                 if let Ok(full) = self.fs.read_file(norm_path) {
                     self.index.upsert(norm_path, &full);

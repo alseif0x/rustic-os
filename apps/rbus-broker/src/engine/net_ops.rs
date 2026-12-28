@@ -418,6 +418,7 @@ impl<F: BrokerFs> BrokerEngine<F> {
             None => None,
         };
         let forced_ip = explicit_ip.map(format_ipv4);
+        self.check_network_isolation(caller, host, forced_ip.as_deref(), tick)?;
         self.check_app_egress(
             caller,
             "dns",
@@ -478,6 +479,7 @@ impl<F: BrokerFs> BrokerEngine<F> {
             None => None,
         };
         let forced_ip = explicit_ip.map(format_ipv4);
+        self.check_network_isolation(caller, host, forced_ip.as_deref(), tick)?;
         self.check_app_egress(
             caller,
             "dns",
@@ -530,6 +532,7 @@ impl<F: BrokerFs> BrokerEngine<F> {
             None => None,
         };
         let forced_ip = ip.map(format_ipv4);
+        self.check_network_isolation(caller, host, forced_ip.as_deref(), tick)?;
         self.check_app_egress(
             caller,
             "https",
@@ -567,6 +570,7 @@ impl<F: BrokerFs> BrokerEngine<F> {
         let dst_ip = rustic_net::parse_ipv6_literal(ip_raw)
             .ok_or_else(|| ExecFailure::with_detail(RBusError::Invalid, "invalid_ipv6"))?;
         let canonical = rustic_net::format_ipv6(dst_ip);
+        self.check_network_isolation(caller, ip_raw, Some(&canonical), tick)?;
         self.check_app_egress(
             caller,
             "icmp6",
@@ -617,6 +621,7 @@ impl<F: BrokerFs> BrokerEngine<F> {
             HttpMethod::Post => ActionMask::WRITE,
         };
         let forced_ip = rustic_net::format_ipv6(ip6);
+        self.check_network_isolation(caller, host, Some(&forced_ip), tick)?;
         self.check_app_egress(
             caller,
             "https",
@@ -683,6 +688,7 @@ impl<F: BrokerFs> BrokerEngine<F> {
             HttpMethod::Post => ActionMask::WRITE,
         };
         let forced_ip = ip.map(TargetIp::to_canonical_string);
+        self.check_network_isolation(caller, host, forced_ip.as_deref(), tick)?;
         self.check_app_egress(
             caller,
             "https",
@@ -791,6 +797,7 @@ impl<F: BrokerFs> BrokerEngine<F> {
             .unwrap_or(DEFAULT_DNS_SERVER_IP);
         let server_str = format_ipv4(server_ip);
         let forced_ip = explicit_ip.map(format_ipv4);
+        self.check_network_isolation(caller, &server_str, forced_ip.as_deref(), tick)?;
         self.check_app_egress(
             caller,
             "udp",
@@ -948,6 +955,7 @@ impl<F: BrokerFs> BrokerEngine<F> {
         };
         let credential = optional_str_arg(req, "credential")?;
         let forced_ip = ip.map(format_ipv4);
+        self.check_network_isolation(caller, host, forced_ip.as_deref(), tick)?;
         self.check_app_egress(
             caller,
             "https",

@@ -173,6 +173,8 @@ pub(crate) fn register_sys_diag_actions(actions: &mut Vec<ActionDesc>) {
             )],
         },
     ]);
+    crate::trust_center_ops::register_sys_trust_actions(actions);
+    crate::trust_inspector::register_sys_inspector_actions(actions);
 }
 
 impl<F: BrokerFs> BrokerEngine<F> {

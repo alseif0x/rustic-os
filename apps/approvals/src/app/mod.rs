@@ -24,6 +24,7 @@ mod state;
 mod tests;
 #[cfg(test)]
 mod tests_mock;
+mod trust_center;
 mod trusted;
 
 use alloc::format;
@@ -112,6 +113,11 @@ pub(super) const NODE_PERM_SUB_GRANTS: u64 = 410;
 pub(super) const NODE_PERM_SUB_POLICY: u64 = 411;
 pub(super) const NODE_PERM_SUB_FIREWALL: u64 = 412;
 pub(super) const NODE_POLICY_RELOAD: u64 = 413;
+pub(super) const NODE_PERM_SUB_TRUST: u64 = 414;
+pub(super) const NODE_TRUST_STOP_ALL: u64 = 415;
+pub(super) const NODE_TRUST_ISOLATE_NET: u64 = 416;
+pub(super) const NODE_TRUST_PRIVATE_MODE: u64 = 417;
+pub(super) const NODE_TRUST_SUMMARY_LABEL: u64 = 418;
 pub(super) const NODE_APPROVAL_SELECT_BASE: u64 = 420;
 pub(super) const NODE_APPROVE_BASE: u64 = 440;
 pub(super) const NODE_DENY_BASE: u64 = 460;
@@ -404,6 +410,7 @@ fn refresh_on_idle(state: &mut GuardState, bus: &mut impl GuardBus) -> bool {
     let prev_subjects = state.subjects.clone();
     let prev_audit = state.audit_rows.clone();
     let prev_fw = state.fw_rows.clone();
+    let prev_trust = state.trust_center.clone();
     let theme_changed = state.sync_theme(bus);
     state.refresh(bus);
     let next_diff_key = state
@@ -422,6 +429,7 @@ fn refresh_on_idle(state: &mut GuardState, bus: &mut impl GuardBus) -> bool {
         || state.subjects != prev_subjects
         || state.audit_rows != prev_audit
         || state.fw_rows != prev_fw
+        || state.trust_center != prev_trust
 }
 
 /// Returns `true` for every security-sensitive decision control that MUST verify
@@ -444,6 +452,9 @@ pub(super) fn is_privileged_decision_node(node_id: u64) -> bool {
             | NODE_APPROVAL_APPROVE_MISSION
             | NODE_APPROVAL_DENY
             | NODE_POLICY_RELOAD
+            | NODE_TRUST_STOP_ALL
+            | NODE_TRUST_ISOLATE_NET
+            | NODE_TRUST_PRIVATE_MODE
     ) || (NODE_RUN_CANCEL_BASE..NODE_RUN_CANCEL_BASE + MAX_VISIBLE_RUNS as u64).contains(&node_id)
         || (NODE_APPROVE_BASE..NODE_APPROVE_BASE + MAX_VISIBLE_APPROVALS as u64).contains(&node_id)
         || (NODE_DENY_BASE..NODE_DENY_BASE + MAX_VISIBLE_APPROVALS as u64).contains(&node_id)
@@ -533,6 +544,9 @@ fn handle_key(
             }
         }
         AgentsTab::Permissions => {
+            if state.handle_trust_center_key(arg, allow_decision_click, bus) {
+                return;
+            }
             let (_, vis) = state.estimated_approval_content_metrics();
             let page = (vis as isize).max(2);
             match arg {
@@ -736,6 +750,13 @@ fn handle_click(
             state.perm_subview = PermSubview::Firewall;
             state.refresh_app_firewall(bus);
         }
+        NODE_PERM_SUB_TRUST => {
+            state.perm_subview = PermSubview::TrustCenter;
+            state.refresh_trust_center(bus);
+        }
+        NODE_TRUST_STOP_ALL => state.trigger_stop_all_agents(bus),
+        NODE_TRUST_ISOLATE_NET => state.trigger_toggle_net_isolation_15m(bus),
+        NODE_TRUST_PRIVATE_MODE => state.trigger_toggle_private_mode(bus),
         NODE_POLICY_RELOAD => state.reload_agent_policy(bus),
 
         // History tab controls

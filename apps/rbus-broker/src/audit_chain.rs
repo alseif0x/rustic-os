@@ -737,8 +737,14 @@ fn is_anchor_checkpoint_event(entry: &AuditEntry) -> bool {
             | ("pkg", "rollback")
             | (
                 "agent",
-                "session_stop" | "session_expire" | "session_disconnect"
+                "session_stop"
+                    | "session_expire"
+                    | "session_disconnect"
+                    | "stop_all"
+                    | "stop_all_enforced",
             )
+            | ("net", "isolate" | "isolate_restore")
+            | ("sys", "private_mode")
             | ("audit", "verify" | "rollback_detected")
     )
 }

@@ -228,6 +228,7 @@ pub(crate) fn register_agent_schema(registry: &mut SchemaRegistry) {
                     "Pending Trusted System Prompt ID",
                 )],
             },
+            crate::trust_center_ops::agent_stop_all_action_desc(),
         ],
     });
 }

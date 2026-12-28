@@ -18,6 +18,7 @@ use super::model::{
     SubjectGrants,
 };
 use super::render_security::wrap_full_content_lines;
+use super::trust_center::TrustCenterUiState;
 use super::trusted::{PendingTrustedPrompt, STATUS_AWAITING_TRUSTED_PROMPT};
 use super::{GuardBus, MAX_VISIBLE_AUDIT, MAX_VISIBLE_FW, MAX_VISIBLE_SNAPS, MAX_VISIBLE_SUBJECTS};
 
@@ -69,6 +70,7 @@ pub(super) struct GuardState {
     pub(super) fw_rows: Vec<AppFirewallRow>,
     pub(super) fw_total_allowed: u64,
     pub(super) fw_total_blocked: u64,
+    pub(super) trust_center: TrustCenterUiState,
 
     // Compositor Trusted System Prompt (P1 #8)
     pub(super) pending_trusted: Option<PendingTrustedPrompt>,
@@ -120,6 +122,7 @@ impl GuardState {
             fw_rows: Vec::new(),
             fw_total_allowed: 0,
             fw_total_blocked: 0,
+            trust_center: TrustCenterUiState::default(),
             pending_trusted: None,
             snapshots: Vec::new(),
             audit_rows: Vec::new(),
@@ -189,6 +192,7 @@ impl GuardState {
         self.refresh_snapshots(bus);
         self.refresh_audit_and_grants(bus);
         self.refresh_app_firewall(bus);
+        self.refresh_trust_center(bus);
 
         if let Some(mid) = self.selected_mission_id {
             let mission_meta = self.missions.iter().find(|m| m.id == mid);

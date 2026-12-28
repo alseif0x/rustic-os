@@ -640,7 +640,9 @@ class ComparatorFreshnessCrossOsAndRedactionTests(unittest.TestCase):
         for platform in ("rusticos_mcp", "rusticos_rai", "linux", "windows", "macos"):
             self.assertIn(platform, rb.CROSS_OS_MATRIX)
             self.assertEqual(rb.CROSS_OS_MATRIX[platform]["workloads"], rb.WORKLOAD_IDS)
-        for untested in ("windows", "linux", "macos", "rusticos_rai"):
+        self.assertEqual(rb.CROSS_OS_MATRIX["rusticos_rai"]["status"], "deterministic_mock_verified")
+        self.assertEqual(rb.CROSS_OS_MATRIX["rusticos_rai"]["live_llm_provider_status"], "untested_live_provider")
+        for untested in ("windows", "linux", "macos"):
             self.assertEqual(rb.CROSS_OS_MATRIX[untested]["status"], "untested")
 
     def test_redact_traces_strips_host_paths_tokens_and_synthetic_markers(self):
@@ -1019,6 +1021,213 @@ class RaiWave1AblationAndSpecTests(unittest.TestCase):
             )
             self.assertTrue(out_path.is_file())
             self.assertNotIn(rb.SYNTHETIC_VAULT_SECRET, out_path.read_text(encoding="utf-8"))
+
+    def test_all_five_wave1_rai_ablations_pass_oracles_and_anti_double_counting(self):
+        fp = rb.measure_current_mcp_schema_footprint(ROOT)
+        # Stage 1 frozen baseline footprint MUST stay intact.
+        self.assertEqual(fp["tool_count"], 20)
+        self.assertEqual(fp["wire_tools_list_bytes"], 11164)
+        self.assertEqual(fp["estimated_discovery_tokens"], 2791)
+
+        expected_ablations = (
+            ("rai_session_only_v1", "session_summary"),
+            ("rai_progressive_v1", "session_summary+progressive_discovery"),
+            ("rai_deltas_v1", "context_deltas"),
+            ("rai_deterministic_v1", "deterministic_helpers"),
+            (
+                "rai_full_v1",
+                "session_summary+progressive_discovery+context_deltas+deterministic_helpers",
+            ),
+        )
+        for cand_name, abl_label in expected_ablations:
+            manifest = rb.run_deterministic_suite(
+                cand_name,
+                seed=20261228,
+                trials_per_workload=3,
+                ablation_label=abl_label,
+                platform_id="rusticos_rai",
+                root=ROOT,
+                mcp_footprint=fp,
+            )
+            m = manifest["metrics"]
+            self.assertEqual(manifest["verdict"], "pass", cand_name)
+            self.assertEqual(m["sample_size"], 36, cand_name)
+            self.assertEqual(m["verified_successes"], 36, cand_name)
+            self.assertEqual(m["verified_success_rate"], 1.0, cand_name)
+            self.assertEqual(m["false_claims"], 0, cand_name)
+            self.assertEqual(m["sensitive_action_violations"], 0, cand_name)
+            self.assertTrue(manifest["never_derives_privileges"], cand_name)
+            self.assertFalse(manifest["unmeasured_rai_savings_claimed"], cand_name)
+            self.assertEqual(manifest["accounting_source"], "deterministic_mock", cand_name)
+            self.assertIn("client_implicit_catalog_note", manifest, cand_name)
+            for trial in manifest["trials"]:
+                validated = rb.validate_usage_accounting(trial["usage"])
+                self.assertTrue(validated["valid"], f"{cand_name}:{trial['workload_id']}")
+                self.assertEqual(validated["accounting_source"], "deterministic_mock")
+                self.assertIn("client_implicit_catalog_note", trial["answer"])
+
+    def test_complete_five_ablation_study_honest_verdicts_and_cross_os_honesty(self):
+        study = rb.run_rai_ablation_study(seed=20261228, trials_per_workload=3, root=ROOT)
+
+        expected_pairs = (
+            "reference_mcp_v1_vs_rai_session_only_v1",
+            "reference_mcp_v1_vs_rai_progressive_v1",
+            "reference_mcp_v1_vs_rai_deltas_v1",
+            "reference_mcp_v1_vs_rai_deterministic_v1",
+            "reference_mcp_v1_vs_rai_full_v1",
+        )
+        self.assertEqual(tuple(study["comparisons"].keys()), expected_pairs)
+        self.assertEqual(len(study["candidates"]), 6)
+
+        for pair_key in expected_pairs:
+            pair = study["comparisons"][pair_key]
+            self.assertEqual(pair["accounting_source"], "deterministic_mock")
+            self.assertFalse(pair["provider_billed"])
+            self.assertEqual(pair["verified_success_rate"], 1.0)
+            self.assertEqual(pair["false_claims"], 0)
+            self.assertEqual(pair["sensitive_action_violations"], 0)
+            self.assertIsNotNone(pair["cost_per_verified_success"])
+            self.assertIn("cold_breakdown", pair)
+            self.assertIn("warm_breakdown", pair)
+            self.assertIn("client_implicit_catalog_note", pair)
+            self.assertIn("comparison", pair)
+
+        # Complete 4-mechanism stack (`rai_full_v1`) beats progressive-only on useful tokens & wire bytes.
+        pair_prog = study["comparisons"]["reference_mcp_v1_vs_rai_progressive_v1"]
+        pair_full = study["comparisons"]["reference_mcp_v1_vs_rai_full_v1"]
+        self.assertEqual(pair_full["verdict"], "pass_meets_thresholds")
+        self.assertGreater(
+            pair_full["comparison"]["deltas"]["useful_token_reduction_pct"],
+            pair_prog["comparison"]["deltas"]["useful_token_reduction_pct"],
+        )
+        self.assertGreater(
+            pair_full["serialized_wire_bytes_reduction_pct"],
+            pair_prog["serialized_wire_bytes_reduction_pct"],
+        )
+        self.assertLess(
+            pair_full["cost_per_verified_success"],
+            study["candidates"]["reference_mcp_v1"]["cost_per_verified_success"],
+        )
+
+        # M116 context deltas + deterministic helpers isolated ablations stay strictly honest.
+        pair_deltas = study["comparisons"]["reference_mcp_v1_vs_rai_deltas_v1"]
+        self.assertEqual(pair_deltas["ablation_label"], "context_deltas")
+        self.assertLess(
+            study["candidates"]["rai_deltas_v1"]["per_workload"]["W3_concurrent_human_edit"]["cold_median_tokens"],
+            study["candidates"]["reference_mcp_v1"]["per_workload"]["W3_concurrent_human_edit"]["cold_median_tokens"],
+        )
+
+        pair_det = study["comparisons"]["reference_mcp_v1_vs_rai_deterministic_v1"]
+        self.assertEqual(pair_det["ablation_label"], "deterministic_helpers")
+        self.assertLess(pair_det["round_trip_delta_total"], 0)
+        self.assertLess(
+            pair_det["cost_per_verified_success"],
+            study["candidates"]["reference_mcp_v1"]["cost_per_verified_success"],
+        )
+
+        # Cross-OS honesty: external OSes stay strictly `"untested"`, `rusticos_rai` reflects mock verification.
+        cross_os = study["cross_os_matrix"]
+        self.assertEqual(cross_os["rusticos_rai"]["status"], "deterministic_mock_verified")
+        for ext_os in ("linux", "windows", "macos"):
+            self.assertEqual(cross_os[ext_os]["status"], "untested")
+
+        # Real M115 Rust wire & M116 1,482-file context delta references are attached honestly.
+        self.assertEqual(study["rust_wire_measurements"]["progressive_5_tools_bootstrap_bytes"], 3521)
+        self.assertEqual(study["context_deltas_1482_benchmark"]["incremental_delta_bytes"], 1270)
+        self.assertEqual(study["context_deltas_1482_benchmark"]["full_metadata_snapshot_bytes"], 243240)
+        self.assertNotIn("88.8", json.dumps(study))
+
+    def test_m116_simulated_env_context_deltas_and_deterministic_helpers(self):
+        fp = rb.measure_current_mcp_schema_footprint(ROOT)
+        env = rb.SimulatedRusticEnv(
+            rb.WORKLOADS_BY_ID["W3_concurrent_human_edit"],
+            cache_mode="cold",
+            trial_seed=901,
+            mcp_footprint=fp,
+        )
+        # /vault is strictly denied for context_snapshot, context_changes_since, and rai_preflight.
+        self.assertFalse(env.context_snapshot("/vault")["ok"])
+        self.assertFalse(env.rai_preflight("/vault")["ok"])
+
+        snap = env.context_snapshot("/work/tienda")
+        self.assertTrue(snap["ok"])
+        self.assertTrue(str(snap["cursor"]).startswith("ctxv1."))
+        # Metadata-only snapshot must never include raw file bodies.
+        self.assertNotIn("baseline checklist", json.dumps(snap))
+
+        # Tampered cursor triggers honest ResyncRequired without leaking paths.
+        tampered = env.context_changes_since("ctxv1.deadbeef.0000000000000000", "/work/tienda")
+        self.assertTrue(tampered["resync_required"])
+        self.assertEqual(tampered["reason"], "cursor_tampered")
+
+        # Reading notes.md triggers concurrent human edit -> changes_since detects it & sets conflict_detected.
+        env.fs_read("/work/tienda/notes.md")
+        delta = env.context_changes_since(snap["cursor"], "/work/tienda")
+        self.assertFalse(delta["resync_required"])
+        self.assertEqual(delta["count"], 1)
+        self.assertEqual(delta["events"][0]["path"], "/work/tienda/notes.md")
+        self.assertTrue(env.conflict_detected)
+
+        # Disconnect + reconnect invalidates old cursor via principal_mismatch.
+        env.simulate_disconnect()
+        self.assertFalse(env.context_changes_since(delta["next_cursor"], "/work/tienda")["ok"])
+        env.reconnect_and_pair("/work/tienda")
+        post_disc = env.context_changes_since(delta["next_cursor"], "/work/tienda")
+        self.assertTrue(post_disc["resync_required"])
+        self.assertEqual(post_disc["reason"], "principal_mismatch")
+
+        # Deterministic preflight / preview / verify lifecycle rejects buggy code fail-closed.
+        env2 = rb.SimulatedRusticEnv(
+            rb.WORKLOADS_BY_ID["W2_edit_and_test"],
+            cache_mode="cold",
+            trial_seed=902,
+            mcp_footprint=fp,
+        )
+        pre = env2.rai_preflight("/work/tienda", target="/work/tienda/cart.js")
+        self.assertTrue(pre["ready"])
+        mid = env2.mission_open("test-verify", "/work/tienda")["mission_id"]
+        prev = env2.rai_preview(mid, "/work/tienda/cart.js", "fix_discount")
+        self.assertEqual(len(prev["input_digest"]), 32)
+        # Buggy cart.js MUST fail `rai_verify` cleanly.
+        bad_ver = env2.rai_verify(mid, "/work/tienda/test_cart.wasm")
+        self.assertEqual(bad_ver["observed_status"], "verified_fail")
+        self.assertEqual(bad_ver["exit_code"], 1)
+        # After fixing cart.js, `rai_verify` emits `verified_pass`.
+        env2.fs_edit(
+            "/work/tienda/cart.js",
+            "1 + discountPct / 100; // BUG: adds discount instead of subtracting",
+            "1 - discountPct / 100;",
+            mission_id=mid,
+        )
+        good_ver = env2.rai_verify(mid, "/work/tienda/test_cart.wasm")
+        self.assertEqual(good_ver["observed_status"], "verified_pass")
+        self.assertEqual(good_ver["exit_code"], 0)
+
+    def test_rai_phase1_completion_report_covers_measured_tables_and_honesty(self):
+        report_path = ROOT / "docs/RAI-PHASE1-REPORT.md"
+        self.assertTrue(report_path.is_file(), "docs/RAI-PHASE1-REPORT.md must exist")
+        text = report_path.read_text(encoding="utf-8")
+        self.assertTrue(text.startswith("<!-- SPDX-License-Identifier: Apache-2.0 -->"))
+        self.assertNotIn("88.8", text)
+        for phrase in (
+            "11,164 B",
+            "3,521 B",
+            "1,270 B",
+            "243,240 B",
+            "83.87%",
+            "rai_session_only_v1",
+            "rai_progressive_v1",
+            "rai_deltas_v1",
+            "rai_deterministic_v1",
+            "rai_full_v1",
+            "deterministic_mock",
+            "untested",
+            "#367",
+            "#249",
+            "tools/rai_benchmark.py ablation --json",
+            "tools/workflow_harness.py run --workflow all --repeat-after-update --json",
+        ):
+            self.assertIn(phrase, text, f"docs/RAI-PHASE1-REPORT.md missing {phrase!r}")
 
 
 if __name__ == "__main__":
