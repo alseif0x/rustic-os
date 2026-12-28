@@ -14,9 +14,71 @@ pub const DRV_VM_OP_READY: u64 = 1;
 pub const DRV_VM_OP_EXIT: u64 = 2;
 pub const DRV_VM_OP_ATTACH_AUX: u64 = 3;
 
-/// Auxiliary passthrough claim flags passed in word 3 of [`DRV_VM_OP_ATTACH_AUX`].
+/// Auxiliary passthrough claim & policy flags passed in word 3 of [`DRV_VM_OP_ATTACH_AUX`].
 pub const AUX_FLAG_CLAIM_AUDIO: u64 = 1 << 0;
 pub const AUX_FLAG_CLAIM_I2C_INPUT: u64 = 1 << 1;
+pub const AUX_FLAG_DISABLE_NET: u64 = 1 << 2;
+pub const AUX_FLAG_DISABLE_STORAGE: u64 = 1 << 3;
+pub const AUX_FLAG_STRICT_ISOLATION: u64 = 1 << 4;
+
+/// Returns `true` when `aux_flags` permits PCIe network passthrough (Wi-Fi / exotic Ethernet).
+pub const fn aux_allows_net_passthrough(aux_flags: u64) -> bool {
+    (aux_flags & AUX_FLAG_DISABLE_NET) == 0
+}
+
+/// Returns `true` when `aux_flags` permits PCIe Intel VMD / RAID / SAS storage passthrough.
+pub const fn aux_allows_storage_passthrough(aux_flags: u64) -> bool {
+    (aux_flags & AUX_FLAG_DISABLE_STORAGE) == 0
+}
+
+/// Returns `true` when `aux_flags` permits PCIe audio passthrough (`AUX_FLAG_CLAIM_AUDIO`).
+pub const fn aux_allows_audio_passthrough(aux_flags: u64) -> bool {
+    (aux_flags & AUX_FLAG_CLAIM_AUDIO) != 0
+}
+
+/// Returns `true` when `aux_flags` permits Intel LPSS I2C HID passthrough
+/// (`AUX_FLAG_CLAIM_I2C_INPUT`), while still strictly forbidding USB xHCI (`0x0C/0x03`).
+pub const fn aux_allows_input_passthrough(aux_flags: u64) -> bool {
+    (aux_flags & AUX_FLAG_CLAIM_I2C_INPUT) != 0
+}
+
+/// Returns `true` when `aux_flags` requests Strict multi-domain isolation (`>= 8 GiB` host RAM).
+pub const fn aux_strict_isolation_enabled(aux_flags: u64) -> bool {
+    (aux_flags & AUX_FLAG_STRICT_ISOLATION) != 0
+}
+
+/// Pure PCIe claim eligibility helper verifying `aux_flags` gating and the hard USB xHCI
+/// (`0x0C/0x03`) exclusion invariant across all Driver-Domain subsystems.
+pub const fn aux_may_claim_pci(
+    aux_flags: u64,
+    vendor_id: u16,
+    device_id: u16,
+    class: u8,
+    subclass: u8,
+) -> bool {
+    if class == PCI_CLASS_SERIAL_BUS && subclass == PCI_SUBCLASS_USB {
+        return false;
+    }
+    match (class, subclass) {
+        (PCI_CLASS_NETWORK, PCI_SUBCLASS_OTHER_NET) => aux_allows_net_passthrough(aux_flags),
+        (PCI_CLASS_NETWORK, PCI_SUBCLASS_ETHERNET) => {
+            aux_allows_net_passthrough(aux_flags) && !is_native_ethernet_pci(vendor_id, device_id)
+        }
+        (PCI_CLASS_STORAGE, PCI_SUBCLASS_RAID | PCI_SUBCLASS_SAS) => {
+            aux_allows_storage_passthrough(aux_flags)
+                && is_vmd_or_raid_storage_pci(vendor_id, device_id, class, subclass)
+        }
+        (PCI_CLASS_MULTIMEDIA, PCI_SUBCLASS_AUDIO_LEGACY | PCI_SUBCLASS_HDA) => {
+            aux_allows_audio_passthrough(aux_flags)
+                && is_audio_domain_pci(vendor_id, device_id, class, subclass)
+        }
+        (PCI_CLASS_SERIAL_BUS, PCI_SUBCLASS_SERIAL_OTHER) => {
+            aux_allows_input_passthrough(aux_flags)
+                && is_lpss_i2c_input_pci(vendor_id, device_id, class, subclass)
+        }
+        _ => false,
+    }
+}
 
 /// Packs up to three 16-bit bootstrap IPC endpoint tokens (`ctrl_ep`, `net_ep`, `rpc_ep`)
 /// into the single `u64` third `START` argument passed to `driver-vm-srv`.
@@ -716,7 +778,130 @@ mod tests {
             0x80
         ));
         assert_eq!(DRV_VM_OP_ATTACH_AUX, 3);
-        assert_eq!(AUX_FLAG_CLAIM_AUDIO, 1);
-        assert_eq!(AUX_FLAG_CLAIM_I2C_INPUT, 2);
+        assert_eq!(AUX_FLAG_CLAIM_AUDIO, 1 << 0);
+        assert_eq!(AUX_FLAG_CLAIM_I2C_INPUT, 1 << 1);
+        assert_eq!(AUX_FLAG_DISABLE_NET, 1 << 2);
+        assert_eq!(AUX_FLAG_DISABLE_STORAGE, 1 << 3);
+        assert_eq!(AUX_FLAG_STRICT_ISOLATION, 1 << 4);
+    }
+
+    #[test]
+    fn aux_policy_flags_gate_net_storage_audio_input_and_never_allow_usb_xhci() {
+        // Default flags (0): net + storage allowed, audio + input disabled, strict off.
+        assert!(aux_allows_net_passthrough(0));
+        assert!(aux_allows_storage_passthrough(0));
+        assert!(!aux_allows_audio_passthrough(0));
+        assert!(!aux_allows_input_passthrough(0));
+        assert!(!aux_strict_isolation_enabled(0));
+
+        assert!(aux_may_claim_pci(
+            0,
+            0x8086,
+            0x51F0,
+            PCI_CLASS_NETWORK,
+            PCI_SUBCLASS_OTHER_NET
+        ));
+        assert!(aux_may_claim_pci(
+            0,
+            0x8086,
+            0x467F,
+            PCI_CLASS_STORAGE,
+            PCI_SUBCLASS_RAID
+        ));
+        assert!(!aux_may_claim_pci(
+            0,
+            0x8086,
+            0x51C8,
+            PCI_CLASS_MULTIMEDIA,
+            PCI_SUBCLASS_AUDIO_LEGACY
+        ));
+        assert!(!aux_may_claim_pci(
+            0,
+            0x8086,
+            0x51E8,
+            PCI_CLASS_SERIAL_BUS,
+            PCI_SUBCLASS_SERIAL_OTHER
+        ));
+
+        // AUX_FLAG_DISABLE_NET blocks Wi-Fi and exotic Ethernet without disabling storage.
+        let no_net = AUX_FLAG_DISABLE_NET;
+        assert!(!aux_may_claim_pci(
+            no_net,
+            0x8086,
+            0x51F0,
+            PCI_CLASS_NETWORK,
+            PCI_SUBCLASS_OTHER_NET
+        ));
+        assert!(!aux_may_claim_pci(
+            no_net,
+            0x1D6A,
+            0x07B1,
+            PCI_CLASS_NETWORK,
+            PCI_SUBCLASS_ETHERNET
+        ));
+        assert!(aux_may_claim_pci(
+            no_net,
+            0x8086,
+            0x467F,
+            PCI_CLASS_STORAGE,
+            PCI_SUBCLASS_RAID
+        ));
+
+        // AUX_FLAG_DISABLE_STORAGE blocks VMD/RAID/SAS without disabling net.
+        let no_storage = AUX_FLAG_DISABLE_STORAGE;
+        assert!(!aux_may_claim_pci(
+            no_storage,
+            0x8086,
+            0x467F,
+            PCI_CLASS_STORAGE,
+            PCI_SUBCLASS_RAID
+        ));
+        assert!(!aux_may_claim_pci(
+            no_storage,
+            0x9005,
+            0x028F,
+            PCI_CLASS_STORAGE,
+            PCI_SUBCLASS_SAS
+        ));
+        assert!(aux_may_claim_pci(
+            no_storage,
+            0x8086,
+            0x51F0,
+            PCI_CLASS_NETWORK,
+            PCI_SUBCLASS_OTHER_NET
+        ));
+
+        // Enabling audio, input, and strict flags works cleanly, while USB xHCI stays forbidden even for u64::MAX!
+        let all_allowed =
+            AUX_FLAG_CLAIM_AUDIO | AUX_FLAG_CLAIM_I2C_INPUT | AUX_FLAG_STRICT_ISOLATION;
+        assert!(aux_strict_isolation_enabled(all_allowed));
+        assert!(aux_may_claim_pci(
+            all_allowed,
+            0x8086,
+            0x51C8,
+            PCI_CLASS_MULTIMEDIA,
+            PCI_SUBCLASS_AUDIO_LEGACY
+        ));
+        assert!(aux_may_claim_pci(
+            all_allowed,
+            0x8086,
+            0x51E8,
+            PCI_CLASS_SERIAL_BUS,
+            PCI_SUBCLASS_SERIAL_OTHER
+        ));
+        assert!(!aux_may_claim_pci(
+            u64::MAX,
+            0x8086,
+            0x51ED,
+            PCI_CLASS_SERIAL_BUS,
+            PCI_SUBCLASS_USB
+        ));
+        assert!(!aux_may_claim_pci(
+            all_allowed,
+            0x1B36,
+            0x000D,
+            PCI_CLASS_SERIAL_BUS,
+            PCI_SUBCLASS_USB
+        ));
     }
 }

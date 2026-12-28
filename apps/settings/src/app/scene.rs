@@ -12,6 +12,7 @@ use rustic_sdk::{
 };
 
 use super::scene_appearance::build_appearance_scene;
+use super::scene_hardware::build_hardware_scene;
 use super::scene_tabs::{build_network_scene, build_users_scene};
 use super::scene_wifi::build_wifi_scene;
 use super::*;
@@ -151,7 +152,7 @@ pub(super) fn begin_settings_shell(
     // Translucent sidebar navigation with vector icons.
     let item_x = 10u64;
     let item_w = lay.sidebar_w.saturating_sub(20);
-    let nav_items: [(u64, &str, u16, &str, SettingsTab); 5] = [
+    let nav_items: [(u64, &str, u16, &str, SettingsTab); 6] = [
         (
             NODE_TAB_APPEARANCE,
             "TabAppearance",
@@ -190,6 +191,17 @@ pub(super) fn begin_settings_shell(
             icon::WIFI,
             "Wi-Fi",
             SettingsTab::Wifi,
+        ),
+        (
+            NODE_TAB_HARDWARE,
+            "TabHardware",
+            icon::HWDIAG,
+            if lay.sidebar_w >= 160 {
+                "Hardware"
+            } else {
+                "HW"
+            },
+            SettingsTab::Hardware,
         ),
     ];
     for (idx, (id, name, ico, label, tab)) in nav_items.into_iter().enumerate() {
@@ -309,6 +321,7 @@ pub fn build_scene(state: &SettingsState, w: u64, h: u64) -> (Vec<Value>, Vec<Va
         SettingsTab::Users => build_users_scene(state, w, h),
         SettingsTab::Network => build_network_scene(state, w, h),
         SettingsTab::Wifi => build_wifi_scene(state, w, h),
+        SettingsTab::Hardware => build_hardware_scene(state, w, h),
     }
 }
 

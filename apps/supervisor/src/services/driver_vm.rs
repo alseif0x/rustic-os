@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Ring-3 VT-x / VT-d Driver Domain VM lifecycle manager (`M72`/`M95`).
 
-use alloc::{format, string::String, vec};
+use alloc::{format, string::String, vec, vec::Vec};
 use rustic_sdk::{
     Error,
     abi::{ipc, runtime as abi},
@@ -28,6 +28,254 @@ const DRV_VM_OP_EXIT: u64 = 2;
 const DRV_VM_OP_ATTACH_AUX: u64 = 3;
 const AUX_FLAG_CLAIM_AUDIO: u64 = 1 << 0;
 const AUX_FLAG_CLAIM_I2C_INPUT: u64 = 1 << 1;
+const AUX_FLAG_DISABLE_NET: u64 = 1 << 2;
+const AUX_FLAG_DISABLE_STORAGE: u64 = 1 << 3;
+const AUX_FLAG_STRICT_ISOLATION: u64 = 1 << 4;
+
+/// Persisted Driver-Domain policy path on `RusticFS` (matching `rbus-broker` byte-for-byte).
+const DRIVER_DOMAINS_CONFIG_PATH: &str = "/etc/sys/driver-domains.cfg";
+const STRICT_MODE_MIN_RAM_MIB: u64 = 8192;
+const MAX_DEVICE_OVERRIDES: usize = 16;
+
+/// Driver-Domain VM isolation mode parsed from `/etc/sys/driver-domains.cfg`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum DriverDomainMode {
+    #[default]
+    Consolidated,
+    Strict,
+}
+
+impl DriverDomainMode {
+    fn parse(raw: &str) -> Option<Self> {
+        match raw.trim() {
+            "consolidated" => Some(Self::Consolidated),
+            "strict" => Some(Self::Strict),
+            _ => None,
+        }
+    }
+}
+
+/// Per-subsystem Driver-Domain fallback policy parsed from `/etc/sys/driver-domains.cfg`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum SubsystemFallbackPolicy {
+    #[default]
+    Auto,
+    Always,
+    Off,
+}
+
+impl SubsystemFallbackPolicy {
+    fn parse(raw: &str) -> Option<Self> {
+        match raw.trim() {
+            "auto" => Some(Self::Auto),
+            "always" => Some(Self::Always),
+            "off" => Some(Self::Off),
+            _ => None,
+        }
+    }
+}
+
+/// Explicit per-device PCIe ownership override parsed from `/etc/sys/driver-domains.cfg`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code)]
+pub(super) enum DeviceOverrideOwner {
+    Native,
+    Domain,
+}
+
+impl DeviceOverrideOwner {
+    fn parse(raw: &str) -> Option<Self> {
+        match raw.trim() {
+            "native" => Some(Self::Native),
+            "domain" => Some(Self::Domain),
+            _ => None,
+        }
+    }
+}
+
+/// Single persisted `override=BB:DD.F=(native|domain)` entry.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[allow(dead_code)]
+pub(super) struct PciDeviceOverride {
+    pub(super) bdf: String,
+    pub(super) owner: DeviceOverrideOwner,
+}
+
+/// Pure `#![no_std]` Driver-Domain boot policy parsed from `/etc/sys/driver-domains.cfg`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct DriverDomainPolicy {
+    pub(super) mode: DriverDomainMode,
+    pub(super) net_fallback: SubsystemFallbackPolicy,
+    pub(super) storage_fallback: SubsystemFallbackPolicy,
+    pub(super) audio_fallback: SubsystemFallbackPolicy,
+    pub(super) input_fallback: SubsystemFallbackPolicy,
+    #[allow(dead_code)]
+    pub(super) overrides: Vec<PciDeviceOverride>,
+}
+
+fn normalize_pci_bdf(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let b = trimmed.as_bytes();
+    if b.len() != 7 {
+        return None;
+    }
+    if !b[0].is_ascii_hexdigit()
+        || !b[1].is_ascii_hexdigit()
+        || b[2] != b':'
+        || !b[3].is_ascii_hexdigit()
+        || !b[4].is_ascii_hexdigit()
+        || b[5] != b'.'
+        || !matches!(b[6], b'0'..=b'7')
+    {
+        return None;
+    }
+    let mut out = String::with_capacity(7);
+    for &ch in b {
+        out.push((ch as char).to_ascii_lowercase());
+    }
+    Some(out)
+}
+
+impl DriverDomainPolicy {
+    /// Parses plain-text UTF-8 `key=value` lines matching `rbus-broker`'s codec byte-for-byte.
+    pub(super) fn parse(text: &str) -> Self {
+        let mut policy = Self::default();
+        for raw_line in text.lines() {
+            let line = raw_line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let Some((raw_key, raw_val)) = line.split_once('=') else {
+                continue;
+            };
+            let key = raw_key.trim();
+            let val = raw_val.trim();
+            match key {
+                "version" => {}
+                "mode" => {
+                    if let Some(mode) = DriverDomainMode::parse(val) {
+                        policy.mode = mode;
+                    }
+                }
+                "net_fallback" => {
+                    if let Some(fb) = SubsystemFallbackPolicy::parse(val) {
+                        policy.net_fallback = fb;
+                    }
+                }
+                "storage_fallback" => {
+                    if let Some(fb) = SubsystemFallbackPolicy::parse(val) {
+                        policy.storage_fallback = fb;
+                    }
+                }
+                "audio_fallback" => {
+                    if let Some(fb) = SubsystemFallbackPolicy::parse(val) {
+                        policy.audio_fallback = fb;
+                    }
+                }
+                "input_fallback" => {
+                    if let Some(fb) = SubsystemFallbackPolicy::parse(val) {
+                        policy.input_fallback = fb;
+                    }
+                }
+                "override" => {
+                    if let Some((raw_bdf, raw_owner)) = val.split_once('=')
+                        && let Some(bdf) = normalize_pci_bdf(raw_bdf)
+                        && let Some(owner) = DeviceOverrideOwner::parse(raw_owner)
+                    {
+                        if let Some(existing) = policy.overrides.iter_mut().find(|o| o.bdf == bdf) {
+                            existing.owner = owner;
+                        } else if policy.overrides.len() < MAX_DEVICE_OVERRIDES {
+                            policy.overrides.push(PciDeviceOverride { bdf, owner });
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        policy
+    }
+
+    pub(super) fn parse_bytes(bytes: &[u8]) -> Self {
+        match core::str::from_utf8(bytes) {
+            Ok(text) => Self::parse(text),
+            Err(_) => Self::default(),
+        }
+    }
+
+    pub(super) const fn allows_net_fallback(&self) -> bool {
+        !matches!(self.net_fallback, SubsystemFallbackPolicy::Off)
+    }
+
+    pub(super) const fn allows_storage_fallback(&self) -> bool {
+        !matches!(self.storage_fallback, SubsystemFallbackPolicy::Off)
+    }
+
+    pub(super) const fn allows_audio_fallback(&self) -> bool {
+        !matches!(self.audio_fallback, SubsystemFallbackPolicy::Off)
+    }
+
+    pub(super) const fn should_take_input_fallback(&self, touchpad_exit: Option<u64>) -> bool {
+        match self.input_fallback {
+            SubsystemFallbackPolicy::Always => true,
+            SubsystemFallbackPolicy::Auto => should_claim_i2c_input(touchpad_exit),
+            SubsystemFallbackPolicy::Off => false,
+        }
+    }
+}
+
+/// Loads `/etc/sys/driver-domains.cfg` from VFS when available, cleanly falling back to defaults
+/// if VFS is offline, the file is missing, or its contents are corrupt.
+pub(super) fn load_driver_domain_policy(vfs: Option<&mut VfsStack>) -> DriverDomainPolicy {
+    let Some(vfs_stack) = vfs else {
+        return DriverDomainPolicy::default();
+    };
+    match vfs_stack.client.read_to_vec(DRIVER_DOMAINS_CONFIG_PATH) {
+        Ok(bytes) => DriverDomainPolicy::parse_bytes(&bytes),
+        Err(_) => DriverDomainPolicy::default(),
+    }
+}
+
+/// Estimates total host physical RAM in MiB from kernel `abi::INFO` for Strict-mode gating.
+pub(super) fn estimate_total_ram_mib() -> u64 {
+    runtime::control([abi::INFO, 0, 0, 0, 0, 0, 0, 0]).map_or(0, |info| {
+        info[2]
+            .saturating_add(info[7])
+            .saturating_add(4096)
+            .saturating_mul(4)
+            / 1024
+    })
+}
+
+/// Resolves the `DRV_VM_OP_ATTACH_AUX` policy bitmask passed to `driver-vm-srv` at boot.
+pub(super) fn compute_driver_vm_aux_flags(
+    policy: &DriverDomainPolicy,
+    native_audio_present: bool,
+    touchpad_exit: Option<u64>,
+    total_ram_mib: u64,
+) -> u64 {
+    let mut flags = 0u64;
+    let claim_audio = match policy.audio_fallback {
+        SubsystemFallbackPolicy::Always => true,
+        SubsystemFallbackPolicy::Auto => !native_audio_present,
+        SubsystemFallbackPolicy::Off => false,
+    };
+    if claim_audio {
+        flags |= AUX_FLAG_CLAIM_AUDIO;
+    }
+    if policy.should_take_input_fallback(touchpad_exit) {
+        flags |= AUX_FLAG_CLAIM_I2C_INPUT;
+    }
+    if !policy.allows_net_fallback() {
+        flags |= AUX_FLAG_DISABLE_NET;
+    }
+    if !policy.allows_storage_fallback() {
+        flags |= AUX_FLAG_DISABLE_STORAGE;
+    }
+    if policy.mode == DriverDomainMode::Strict && total_ram_mib >= STRICT_MODE_MIN_RAM_MIB {
+        flags |= AUX_FLAG_STRICT_ISOLATION;
+    }
+    flags
+}
 
 /// Live handle to a persistent external-Linux Driver Domain VM managed by `supervisor`.
 pub(crate) struct DriverVmHandle {
@@ -124,8 +372,7 @@ pub(super) fn start_driver_vm(
     me: u64,
     vfs: Option<&mut VfsStack>,
     rbus: &mut RBusStack,
-    claim_audio: bool,
-    claim_i2c_input: bool,
+    aux_flags: u64,
 ) -> Option<DriverVmHandle> {
     let spawned = runtime::control([abi::SPAWN, abi::DRIVER_VM_SRV, 0, 0, 0, 0, 0, 0]).ok()?;
     let child_pid = spawned[0];
@@ -259,13 +506,6 @@ pub(super) fn start_driver_vm(
     // Enqueue `DRV_VM_OP_ATTACH_AUX` on `ctrl_ep` right before `START` so `driver-vm-srv`
     // deterministically reads `aux_flags` and `(drv_snd_ep, drv_input_ep)` on its first
     // non-blocking poll before `probe_hardware()` without any SMP startup race.
-    let mut aux_flags = 0u64;
-    if claim_audio {
-        aux_flags |= AUX_FLAG_CLAIM_AUDIO;
-    }
-    if claim_i2c_input {
-        aux_flags |= AUX_FLAG_CLAIM_I2C_INPUT;
-    }
     let aux_req = abi::encode([
         DRV_VM_OP_ATTACH_AUX,
         drv_snd_ep,
@@ -440,6 +680,17 @@ pub(super) fn take_driver_vm_blk(
     } else {
         vm.blk_ep = Some(sup_blk_ep);
         None
+    }
+}
+
+/// Detaches and closes an unused `driver-vm-srv` block endpoint when storage fallback is `off`.
+pub(super) fn close_unused_driver_vm_blk(driver_vm: &mut Option<DriverVmHandle>) {
+    if let Some(vm) = driver_vm.as_mut()
+        && let Some(bep) = vm.blk_ep.take()
+    {
+        let ep = Endpoint::from_bootstrap(bep);
+        send_driver_exit(&ep, BLK_OP_EXIT);
+        let _ = ep.close();
     }
 }
 

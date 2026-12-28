@@ -406,13 +406,14 @@ pub(crate) mod guest_hw {
         linux_boot::{DEFAULT_CMDLINE, build_bzimage_virtio_microguest, load_linux_bzimage_chunks},
         pci_bus::{VirtualPciBar, VirtualPciBus, VirtualPciDevice},
         protocol::{
-            AUX_FLAG_CLAIM_AUDIO, AUX_FLAG_CLAIM_I2C_INPUT, PCI_CLASS_MULTIMEDIA,
-            PCI_CLASS_NETWORK, PCI_CLASS_SERIAL_BUS, PCI_CLASS_STORAGE, PCI_SUBCLASS_AUDIO_LEGACY,
-            PCI_SUBCLASS_ETHERNET, PCI_SUBCLASS_HDA, PCI_SUBCLASS_OTHER_NET, PCI_SUBCLASS_RAID,
-            PCI_SUBCLASS_SAS, PCI_SUBCLASS_SERIAL_OTHER, build_embedded_driver_guest_code,
-            identify_audio_pci, identify_exotic_ethernet_pci, identify_input_pci,
-            identify_storage_pci, identify_wifi_pci, is_audio_domain_pci, is_lpss_i2c_input_pci,
-            is_native_ethernet_pci, is_vmd_or_raid_storage_pci,
+            PCI_CLASS_MULTIMEDIA, PCI_CLASS_NETWORK, PCI_CLASS_SERIAL_BUS, PCI_CLASS_STORAGE,
+            PCI_SUBCLASS_AUDIO_LEGACY, PCI_SUBCLASS_ETHERNET, PCI_SUBCLASS_HDA,
+            PCI_SUBCLASS_OTHER_NET, PCI_SUBCLASS_RAID, PCI_SUBCLASS_SAS, PCI_SUBCLASS_SERIAL_OTHER,
+            PCI_SUBCLASS_USB, aux_allows_audio_passthrough, aux_allows_input_passthrough,
+            aux_allows_net_passthrough, aux_allows_storage_passthrough,
+            build_embedded_driver_guest_code, identify_audio_pci, identify_exotic_ethernet_pci,
+            identify_input_pci, identify_storage_pci, identify_wifi_pci, is_audio_domain_pci,
+            is_lpss_i2c_input_pci, is_native_ethernet_pci, is_vmd_or_raid_storage_pci,
         },
     };
     use alloc::format;
@@ -576,6 +577,10 @@ pub(crate) mod guest_hw {
         identify: fn(u16, u16) -> (&'static str, &'static str),
     ) -> Option<(ClaimedPci, String)> {
         for &subclass in subclasses {
+            // HARD SAFETY INVARIANT: Never claim any USB controller (xHCI/EHCI/OHCI/UHCI).
+            if class == PCI_CLASS_SERIAL_BUS && subclass == PCI_SUBCLASS_USB {
+                continue;
+            }
             let class_subclass = (u16::from(class) << 8) | u16::from(subclass);
             for idx in 0..PCI_CLASS_SCAN_LIMIT {
                 let dev = match PciDevice::find(hw_abi::PCI_MATCH_CLASS, class_subclass, idx) {
@@ -634,19 +639,24 @@ pub(crate) mod guest_hw {
         let caps = Vm::caps().unwrap_or(0);
         apply_caps(&mut report, caps);
 
-        // 1. Prefer PCIe Wireless (`0x02/0x80`), then exotic Ethernet (`0x02/0x00`).
-        let mut net_pci = scan_pci_subclasses(
-            PCI_CLASS_NETWORK,
-            &[PCI_SUBCLASS_OTHER_NET],
-            |_, _, _, _| true,
-            identify_wifi_pci,
-        )
-        .map(|(claimed, desc)| {
-            report.pci_device = desc;
-            report.net_kind = String::from("wifi");
-            claimed
-        });
-        if net_pci.is_none() {
+        // 1. Prefer PCIe Wireless (`0x02/0x80`), then exotic Ethernet (`0x02/0x00`),
+        //    unless `AUX_FLAG_DISABLE_NET` is set by `/etc/sys/driver-domains.cfg`.
+        let mut net_pci = if aux_allows_net_passthrough(aux_flags) {
+            scan_pci_subclasses(
+                PCI_CLASS_NETWORK,
+                &[PCI_SUBCLASS_OTHER_NET],
+                |_, _, _, _| true,
+                identify_wifi_pci,
+            )
+            .map(|(claimed, desc)| {
+                report.pci_device = desc;
+                report.net_kind = String::from("wifi");
+                claimed
+            })
+        } else {
+            None
+        };
+        if net_pci.is_none() && aux_allows_net_passthrough(aux_flags) {
             net_pci = scan_pci_subclasses(
                 PCI_CLASS_NETWORK,
                 &[PCI_SUBCLASS_ETHERNET],
@@ -659,24 +669,33 @@ pub(crate) mod guest_hw {
                 claimed
             });
         }
-        if net_pci.is_none() && report.vtx_supported && report.ept_supported {
+        if net_pci.is_none()
+            && aux_allows_net_passthrough(aux_flags)
+            && report.vtx_supported
+            && report.ept_supported
+        {
             report.net_kind = String::from("virtual");
         }
 
-        // 2. Independently probe Intel VMD (`0x01/0x04`) and exotic RAID/SAS (`0x01/0x07`).
-        let storage_pci = scan_pci_subclasses(
-            PCI_CLASS_STORAGE,
-            &[PCI_SUBCLASS_RAID, PCI_SUBCLASS_SAS],
-            is_vmd_or_raid_storage_pci,
-            identify_storage_pci,
-        )
-        .map(|(claimed, desc)| {
-            report.storage_pci = desc;
-            claimed
-        });
+        // 2. Independently probe Intel VMD (`0x01/0x04`) and exotic RAID/SAS (`0x01/0x07`),
+        //    unless `AUX_FLAG_DISABLE_STORAGE` is set by `/etc/sys/driver-domains.cfg`.
+        let storage_pci = if aux_allows_storage_passthrough(aux_flags) {
+            scan_pci_subclasses(
+                PCI_CLASS_STORAGE,
+                &[PCI_SUBCLASS_RAID, PCI_SUBCLASS_SAS],
+                is_vmd_or_raid_storage_pci,
+                identify_storage_pci,
+            )
+            .map(|(claimed, desc)| {
+                report.storage_pci = desc;
+                claimed
+            })
+        } else {
+            None
+        };
 
         // 3. Gated Audio passthrough (`0x04/0x01`, `0x04/0x03`, skipping VirtIO) on slot `00:04.0`.
-        let audio_pci = if (aux_flags & AUX_FLAG_CLAIM_AUDIO) != 0 {
+        let audio_pci = if aux_allows_audio_passthrough(aux_flags) {
             scan_pci_subclasses(
                 PCI_CLASS_MULTIMEDIA,
                 &[PCI_SUBCLASS_AUDIO_LEGACY, PCI_SUBCLASS_HDA],
@@ -693,7 +712,7 @@ pub(crate) mod guest_hw {
 
         // 4. Gated Intel LPSS I2C HID passthrough (`0x0C/0x80` ONLY — NEVER USB xHCI `0x0C/0x03`!)
         //    on slot `00:05.0`.
-        let input_pci = if (aux_flags & AUX_FLAG_CLAIM_I2C_INPUT) != 0 {
+        let input_pci = if aux_allows_input_passthrough(aux_flags) {
             scan_pci_subclasses(
                 PCI_CLASS_SERIAL_BUS,
                 &[PCI_SUBCLASS_SERIAL_OTHER],
