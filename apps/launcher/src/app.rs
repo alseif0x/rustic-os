@@ -157,6 +157,7 @@ pub enum ResultTarget {
     App(String),
     File(String),
     LinuxApp(String),
+    WindowsApp(String),
     OpenUrl(String),
 }
 
@@ -181,6 +182,7 @@ pub struct LinuxDesktopApp {
     pub id: String,
     pub name: String,
     pub exec: String,
+    pub domain: String,
     pub icon: String,
     pub categories: String,
 }
@@ -415,9 +417,9 @@ fn discover_installed_apps(bus: &mut impl LauncherBus, state: &mut LauncherState
     state.installed_apps = discovered;
 }
 
-/// Parses `apps.list` TSV (`id\tname\texec\tdomain\ticon\tcategories`) into discovered Linux
-/// `.desktop` applications, skipping non-Linux domains and duplicate `"firefox"`.
-pub fn parse_linux_apps_tsv(tsv: &str) -> Vec<LinuxDesktopApp> {
+/// Parses `apps.list` TSV (`id\tname\texec\tdomain\ticon\tcategories`) into discovered Linux and
+/// Windows App-Domain applications, skipping unsupported domains and duplicate Linux `"firefox"`.
+pub fn parse_guest_apps_tsv(tsv: &str) -> Vec<LinuxDesktopApp> {
     let mut apps: Vec<LinuxDesktopApp> = Vec::new();
     for line in tsv.lines() {
         let trimmed = line.trim();
@@ -431,12 +433,20 @@ pub fn parse_linux_apps_tsv(tsv: &str) -> Vec<LinuxDesktopApp> {
         let id = cols[0].trim();
         let name = cols[1].trim();
         let exec = cols[2].trim();
-        let domain = cols[3].trim();
+        let raw_domain = cols[3].trim();
+        let domain = if raw_domain.eq_ignore_ascii_case("linux") {
+            "linux"
+        } else if raw_domain.eq_ignore_ascii_case("windows") {
+            "windows"
+        } else {
+            continue;
+        };
         if id.is_empty()
             || name.is_empty()
-            || !domain.eq_ignore_ascii_case("linux")
-            || id.eq_ignore_ascii_case("firefox")
-            || apps.iter().any(|a| a.id.eq_ignore_ascii_case(id))
+            || (domain == "linux" && id.eq_ignore_ascii_case("firefox"))
+            || apps
+                .iter()
+                .any(|a| a.domain == domain && a.id.eq_ignore_ascii_case(id))
         {
             continue;
         }
@@ -446,6 +456,7 @@ pub fn parse_linux_apps_tsv(tsv: &str) -> Vec<LinuxDesktopApp> {
             id: String::from(id),
             name: String::from(name),
             exec: String::from(exec),
+            domain: String::from(domain),
             icon: String::from(icon),
             categories: String::from(categories),
         });
@@ -454,15 +465,28 @@ pub fn parse_linux_apps_tsv(tsv: &str) -> Vec<LinuxDesktopApp> {
     apps
 }
 
+/// Parses `apps.list` TSV returning only discovered Linux `.desktop` applications.
+pub fn parse_linux_apps_tsv(tsv: &str) -> Vec<LinuxDesktopApp> {
+    parse_guest_apps_tsv(tsv)
+        .into_iter()
+        .filter(|a| a.domain == "linux")
+        .collect()
+}
+
 fn discover_linux_apps(bus: &mut impl LauncherBus, state: &mut LauncherState) {
-    let Ok(resp) = bus.call(&rbus_req("apps", "list", "service:apps", Vec::new())) else {
+    let Ok(resp) = bus.call(&rbus_req(
+        "apps",
+        "list",
+        "service:apps",
+        vec![(String::from("domain"), Value::Str(String::from("all")))],
+    )) else {
         return;
     };
     if resp.status.is_err() {
         return;
     }
     if let Some(tsv) = resp.payload.get("apps").and_then(Value::as_str) {
-        state.linux_apps = parse_linux_apps_tsv(tsv);
+        state.linux_apps = parse_guest_apps_tsv(tsv);
     }
 }
 
@@ -596,25 +620,40 @@ fn rebuild_results(bus: &mut impl LauncherBus, state: &mut LauncherState) {
         }
     }
 
-    // 3. Discovered Linux App-Domain `.desktop` applications (`apps.list`).
+    // 3. Discovered Linux & Windows App-Domain applications (`apps.list`).
     for app in &state.linux_apps {
+        let is_win = app.domain.eq_ignore_ascii_case("windows");
         let primary_match =
             q.is_empty() || contains_ascii_ci(&app.name, q) || contains_ascii_ci(&app.id, q);
+        let domain_kw_match = if is_win {
+            contains_ascii_ci("windows", q) || contains_ascii_ci("wine", q)
+        } else {
+            contains_ascii_ci("linux", q)
+        };
         let secondary_match = !primary_match
             && (contains_ascii_ci(&app.categories, q)
                 || contains_ascii_ci(&app.exec, q)
-                || contains_ascii_ci("linux", q));
+                || domain_kw_match);
         if primary_match || secondary_match {
             let detail = if app.categories.is_empty() {
-                format!("Linux App ({})", app.id)
+                if is_win {
+                    format!("Windows App ({})", app.id)
+                } else {
+                    format!("Linux App ({})", app.id)
+                }
             } else {
                 format!("{} ({})", app.categories, app.id)
             };
+            let (badge, target) = if is_win {
+                ("WIN", ResultTarget::WindowsApp(app.id.clone()))
+            } else {
+                ("LINUX", ResultTarget::LinuxApp(app.id.clone()))
+            };
             let item = SearchResult {
-                badge: "LINUX",
+                badge,
                 label: app.name.clone(),
                 detail,
-                target: ResultTarget::LinuxApp(app.id.clone()),
+                target,
             };
             if primary_match {
                 primary.push(item);
@@ -726,6 +765,18 @@ fn activate_result(bus: &mut impl LauncherBus, target: &ResultTarget) -> bool {
                 vec![
                     (String::from("app_id"), Value::Str(app_id.clone())),
                     (String::from("domain"), Value::Str(String::from("linux"))),
+                ],
+            );
+            matches!(bus.call(&req), Ok(resp) if resp.status.is_ok())
+        }
+        ResultTarget::WindowsApp(app_id) => {
+            let req = rbus_req(
+                "apps",
+                "launch",
+                "service:apps",
+                vec![
+                    (String::from("app_id"), Value::Str(app_id.clone())),
+                    (String::from("domain"), Value::Str(String::from("windows"))),
                 ],
             );
             matches!(bus.call(&req), Ok(resp) if resp.status.is_ok())
@@ -1337,5 +1388,57 @@ mod tests {
         execute(&mut fb_bus, &LauncherConfig::default()).unwrap();
         assert!(fb_bus.launched_linux_apps.is_empty());
         assert_eq!(fb_bus.launched_apps, vec![String::from("browser")]);
+    }
+
+    #[test]
+    fn spotlight_discovers_windows_apps_renders_win_badge_and_launches() {
+        let tsv = "firefox\tFirefox Web Browser\t/usr/bin/firefox\tlinux\tfirefox\tNetwork\n\
+                   gimp\tGNU Image Manipulation\t/usr/bin/gimp\tlinux\tgimp\tGraphics\n\
+                   notepadpp\tNotepad++\tnotepad++.exe\twindows\tnotepadpp\tEditor\n\
+                   putty\tPuTTY SSH\tputty.exe\twindows\tputty\tNetwork\n\
+                   other\tOther OS\t/bin/other\tmacos\tother\tUtility\n";
+        let parsed = parse_guest_apps_tsv(tsv);
+        assert_eq!(parsed.len(), 3);
+        assert!(parsed.iter().any(|a| a.id == "gimp" && a.domain == "linux"));
+        assert!(
+            parsed
+                .iter()
+                .any(|a| a.id == "notepadpp" && a.domain == "windows")
+        );
+        assert!(
+            parsed
+                .iter()
+                .any(|a| a.id == "putty" && a.domain == "windows")
+        );
+
+        let mut bus = MockLauncherBus::with_events([
+            ("set_value", NODE_QUERY, "notepadpp"),
+            ("submit", NODE_QUERY, "notepadpp"),
+        ]);
+        bus.linux_apps_tsv = String::from(tsv);
+        execute(&mut bus, &LauncherConfig::default()).unwrap();
+        assert_eq!(
+            bus.launched_linux_apps,
+            vec![(
+                String::from("notepadpp"),
+                String::new(),
+                String::from("windows"),
+            )]
+        );
+        assert!(bus.last_cmds.iter().any(|c| {
+            c.get("text")
+                .and_then(Value::as_str)
+                .is_some_and(|t| t == "[Win]")
+        }));
+
+        // Searching "wine" discovers Windows apps via domain keyword and dispatches domain="windows".
+        let mut wine_bus = MockLauncherBus::with_events([
+            ("set_value", NODE_QUERY, "wine"),
+            ("submit", NODE_QUERY, "wine"),
+        ]);
+        wine_bus.linux_apps_tsv = String::from(tsv);
+        execute(&mut wine_bus, &LauncherConfig::default()).unwrap();
+        assert_eq!(wine_bus.launched_linux_apps.len(), 1);
+        assert_eq!(wine_bus.launched_linux_apps[0].2, "windows");
     }
 }

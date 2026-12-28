@@ -30,6 +30,7 @@ struct MockFilesBus {
     steps: VecDeque<MockStep>,
     scenes: Vec<(Vec<Value>, Vec<Value>)>,
     closed_windows: Vec<u64>,
+    opened_files: Vec<String>,
     clipboard: String,
     poll_not_found_after_empty: bool,
     shell_config: Option<Value>,
@@ -64,6 +65,7 @@ impl MockFilesBus {
             steps: VecDeque::new(),
             scenes: Vec::new(),
             closed_windows: Vec::new(),
+            opened_files: Vec::new(),
             clipboard: String::new(),
             poll_not_found_after_empty: false,
             shell_config: None,
@@ -439,6 +441,19 @@ impl FilesBus for MockFilesBus {
                     })
                 }
             }
+            ("sys", "open_file") => {
+                let path = req.arg("path").and_then(Value::as_str).unwrap_or("");
+                self.opened_files.push(String::from(path));
+                Ok(CallResponse {
+                    status: Ok(()),
+                    new_version: None,
+                    payload: Value::Map(vec![
+                        (String::from("queued"), Value::Bool(true)),
+                        (String::from("path"), Value::Str(String::from(path))),
+                    ]),
+                    audit_seq: 10,
+                })
+            }
             _ => Err(RBusError::NotFound),
         }
     }
@@ -732,4 +747,201 @@ fn syncs_aurora_forge_light_theme_places_sidebar_and_stays_under_cmd_budget() {
     );
     assert!(MockFilesBus::find_node_by_name(nodes, "place_work").is_some());
     assert!(MockFilesBus::find_node_by_name(nodes, "place_snapshots").is_some());
+}
+
+#[test]
+fn compat_file_badge_classifies_windows_and_linux_launchers() {
+    assert_eq!(
+        paths::compat_file_badge("notepad.exe"),
+        Some(("[Win]", "Windows App (Wine/Proton)"))
+    );
+    assert_eq!(
+        paths::compat_file_badge("/home/alice/Downloads/SETUP.EXE"),
+        Some(("[Win]", "Windows App (Wine/Proton)"))
+    );
+    assert_eq!(
+        paths::compat_file_badge("installer.msi"),
+        Some(("[MSI]", "Windows Installer (Wine)"))
+    );
+    assert_eq!(
+        paths::compat_file_badge("/work/Package.Msi"),
+        Some(("[MSI]", "Windows Installer (Wine)"))
+    );
+    assert_eq!(
+        paths::compat_file_badge("firefox.desktop"),
+        Some(("[Linux]", "Linux Desktop App"))
+    );
+    assert_eq!(
+        paths::compat_file_badge("/home/alice/Desktop/Gimp.Desktop"),
+        Some(("[Linux]", "Linux Desktop App"))
+    );
+    for plain in [
+        "",
+        "readme.txt",
+        "photo.png",
+        "doc.pdf",
+        "files.elf",
+        "setup.exe.txt",
+        "installer.msi.bak",
+        "firefox.desktop.old",
+        ".exe",
+        ".msi",
+        ".desktop",
+        "exe",
+    ] {
+        assert_eq!(
+            paths::compat_file_badge(plain),
+            None,
+            "unexpected compat badge for {plain}"
+        );
+        assert_eq!(
+            paths::compat_launch_hint(plain),
+            None,
+            "unexpected compat hint for {plain}"
+        );
+    }
+    assert_eq!(
+        paths::compat_launch_hint("app.exe"),
+        Some("Launch in isolated Wine/Proton prefix")
+    );
+    assert_eq!(
+        paths::compat_launch_hint("setup.MSI"),
+        Some("Launch in isolated Wine/Proton prefix")
+    );
+    assert_eq!(
+        paths::compat_launch_hint("firefox.desktop"),
+        Some("Launch in Linux App-Domain")
+    );
+}
+
+#[test]
+fn compat_files_render_badges_hints_and_dispatch_sys_open_file() {
+    let mut bus = MockFilesBus::new();
+    bus.fs.files.insert(
+        String::from("/work/firefox.desktop"),
+        b"[Desktop Entry]\nName=Firefox\nExec=firefox\n".to_vec(),
+    );
+    bus.fs.files.insert(
+        String::from("/work/installer.msi"),
+        vec![0xD0, 0xCF, 0x11, 0xE0, 0x00, 0x01],
+    );
+    bus.fs.files.insert(
+        String::from("/work/notepad.exe"),
+        vec![b'M', b'Z', 0x90, 0x00, 0x03, 0x00, 0x00, 0x00],
+    );
+
+    // Enter `/work`. Sorted files:
+    // 0: firefox.desktop, 1: installer.msi, 2: notepad.exe, 3: welcome.txt.
+    bus.push_click(NODE_ENTRY_BASE + 1);
+    // Select `notepad.exe` (preview), then double-click to dispatch `sys.open_file`.
+    bus.push_click(NODE_ENTRY_BASE + 2);
+    bus.push_click(NODE_ENTRY_BASE + 2);
+    // Select `installer.msi` (preview), then click `[Open]` button.
+    bus.push_click(NODE_ENTRY_BASE + 1);
+    bus.push_click(NODE_OPEN_FILE);
+    // Select `firefox.desktop` (preview), then right-click -> Open.
+    bus.push_click(NODE_ENTRY_BASE);
+    bus.steps.push_back(MockStep::Event {
+        node_id: NODE_ENTRY_BASE,
+        action: "context_menu",
+        arg: String::from("40,70"),
+    });
+    bus.push_click(NODE_CTX_OPEN);
+    bus.push_close();
+
+    let report = execute(&FilesConfig::default(), &mut bus).unwrap();
+    assert_eq!(report.cwd, "/work");
+    assert_eq!(
+        bus.opened_files,
+        vec![
+            String::from("/work/notepad.exe"),
+            String::from("/work/installer.msi"),
+            String::from("/work/firefox.desktop"),
+        ]
+    );
+
+    // Scene 1: `/work` listing contains `[Linux]`, `[MSI]`, `[Win]` badges and plain `welcome.txt`.
+    let (list_nodes, list_cmds) = &bus.scenes[1];
+    assert_eq!(
+        MockFilesBus::find_node_by_name(list_nodes, "firefox.desktop")
+            .and_then(|n| n.get("text").and_then(Value::as_str)),
+        Some("[Linux] firefox.desktop (42 B)")
+    );
+    assert_eq!(
+        MockFilesBus::find_node_by_name(list_nodes, "installer.msi")
+            .and_then(|n| n.get("text").and_then(Value::as_str)),
+        Some("[MSI] installer.msi (6 B)")
+    );
+    assert_eq!(
+        MockFilesBus::find_node_by_name(list_nodes, "notepad.exe")
+            .and_then(|n| n.get("text").and_then(Value::as_str)),
+        Some("[Win] notepad.exe (8 B)")
+    );
+    assert_eq!(
+        MockFilesBus::find_node_by_name(list_nodes, "welcome.txt")
+            .and_then(|n| n.get("text").and_then(Value::as_str)),
+        Some("welcome.txt (42 B)")
+    );
+    for badge in ["[Win]", "[MSI]", "[Linux]"] {
+        assert!(
+            list_cmds
+                .iter()
+                .any(|c| c.get("text").and_then(Value::as_str) == Some(badge)),
+            "expected badge draw command `{badge}`"
+        );
+    }
+
+    // Scene 2: `notepad.exe` preview shows `[Win]` header, label, and Wine/Proton hint.
+    let exe_nodes = &bus.scenes[2].0;
+    assert_eq!(
+        MockFilesBus::find_node_by_name(exe_nodes, "preview_title")
+            .and_then(|n| n.get("text").and_then(Value::as_str)),
+        Some("Preview: [Win] /work/notepad.exe")
+    );
+    assert_eq!(
+        MockFilesBus::find_node_by_name(exe_nodes, "compat_badge")
+            .and_then(|n| n.get("text").and_then(Value::as_str)),
+        Some("[Win] Windows App (Wine/Proton)")
+    );
+    assert_eq!(
+        MockFilesBus::find_node_by_name(exe_nodes, "compat_hint")
+            .and_then(|n| n.get("text").and_then(Value::as_str)),
+        Some("Launch in isolated Wine/Proton prefix")
+    );
+
+    // Scene 4: `installer.msi` preview shows `[MSI]` header, label, and Wine/Proton hint.
+    let msi_nodes = &bus.scenes[4].0;
+    assert_eq!(
+        MockFilesBus::find_node_by_name(msi_nodes, "preview_title")
+            .and_then(|n| n.get("text").and_then(Value::as_str)),
+        Some("Preview: [MSI] /work/installer.msi")
+    );
+    assert_eq!(
+        MockFilesBus::find_node_by_name(msi_nodes, "compat_badge")
+            .and_then(|n| n.get("text").and_then(Value::as_str)),
+        Some("[MSI] Windows Installer (Wine)")
+    );
+    assert_eq!(
+        MockFilesBus::find_node_by_name(msi_nodes, "compat_hint")
+            .and_then(|n| n.get("text").and_then(Value::as_str)),
+        Some("Launch in isolated Wine/Proton prefix")
+    );
+
+    // Scene 6: `firefox.desktop` preview shows `[Linux]` header, label, and Linux App-Domain hint.
+    let desktop_nodes = &bus.scenes[6].0;
+    assert_eq!(
+        MockFilesBus::find_node_by_name(desktop_nodes, "preview_title")
+            .and_then(|n| n.get("text").and_then(Value::as_str)),
+        Some("Preview: [Linux] /work/firefox.desktop")
+    );
+    assert_eq!(
+        MockFilesBus::find_node_by_name(desktop_nodes, "compat_badge")
+            .and_then(|n| n.get("text").and_then(Value::as_str)),
+        Some("[Linux] Linux Desktop App")
+    );
+    assert_eq!(
+        MockFilesBus::find_node_by_name(desktop_nodes, "compat_hint")
+            .and_then(|n| n.get("text").and_then(Value::as_str)),
+        Some("Launch in Linux App-Domain")
+    );
 }

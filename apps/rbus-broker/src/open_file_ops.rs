@@ -14,8 +14,9 @@ use crate::engine::{
 };
 use crate::launch_args::launch_path;
 
-/// Extensions the desktop launches as programs or packages instead of showing as documents.
-const LAUNCHABLE_EXTENSIONS: [&str; 3] = [".elf", ".wasm", ".rpkg"];
+/// Extensions the desktop launches as programs, installers, or desktop entries instead of
+/// showing as documents. Opening any of these requires `ActionMask::EXEC` on `service:sys`.
+const LAUNCHABLE_EXTENSIONS: [&str; 6] = [".elf", ".wasm", ".rpkg", ".exe", ".msi", ".desktop"];
 
 /// Queued open request, drained by `supervisor` through `sys.poll_control`.
 #[derive(Clone, Debug)]
@@ -64,5 +65,186 @@ impl<F: BrokerFs> BrokerEngine<F> {
             path,
         });
         Ok((None, payload, label))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::engine::{BOOT_GEN, CallerContext, mock_fs::MockFs};
+    use rustic_rbus::{
+        ActionMask, AutonomyMode, ConfirmationPolicy, GrantIssuePayload, ResourceScope,
+    };
+
+    const ADMIN: CallerContext = CallerContext {
+        subject: SubjectId::new(BOOT_GEN, 1),
+        is_admin: true,
+    };
+    const AGENT: CallerContext = CallerContext {
+        subject: SubjectId::new(BOOT_GEN, 42),
+        is_admin: false,
+    };
+
+    fn open_req(path: &str) -> CallRequest {
+        CallRequest {
+            service: String::from("sys"),
+            action: String::from("open_file"),
+            resource: String::from("service:sys"),
+            args: vec![(String::from("path"), Value::Str(String::from(path)))],
+            expected_version: None,
+            idempotency_key: None,
+            confirmed: false,
+        }
+    }
+
+    fn poll_control_open_path(engine: &mut BrokerEngine<MockFs>) -> String {
+        let req = CallRequest {
+            service: String::from("sys"),
+            action: String::from("poll_control"),
+            resource: String::from("service:sys"),
+            args: vec![],
+            expected_version: None,
+            idempotency_key: None,
+            confirmed: false,
+        };
+        let resp = engine.handle_call(ADMIN, &req, 900);
+        String::from(
+            resp.payload
+                .get("open_path")
+                .and_then(Value::as_str)
+                .unwrap_or(""),
+        )
+    }
+
+    fn grant_scope(
+        engine: &mut BrokerEngine<MockFs>,
+        scope: ResourceScope,
+        actions: ActionMask,
+        tick: u64,
+    ) {
+        engine
+            .handle_grant_issue(
+                ADMIN,
+                GrantIssuePayload {
+                    subject: AGENT.subject,
+                    scope,
+                    actions,
+                    autonomy: AutonomyMode::Delegated,
+                    confirmation: ConfirmationPolicy::None,
+                    expires_tick: None,
+                    snapshot_name: None,
+                },
+                tick,
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn is_launchable_matches_all_six_extensions_case_insensitively_and_rejects_documents() {
+        for launchable in [
+            "/work/app.elf",
+            "/work/APP.ELF",
+            "/work/game.wasm",
+            "/work/Game.Wasm",
+            "/work/pkg.rpkg",
+            "/work/Pkg.RPKG",
+            "/home/alice/notepad.exe",
+            "/home/alice/SETUP.EXE",
+            "/home/alice/installer.msi",
+            "/home/alice/Setup.Msi",
+            "/home/alice/Desktop/firefox.desktop",
+            "/home/alice/Desktop/Gimp.Desktop",
+        ] {
+            assert!(
+                is_launchable(launchable),
+                "expected launchable: {launchable}"
+            );
+        }
+
+        for non_launchable in [
+            "",
+            "/work/readme.txt",
+            "/work/photo.png",
+            "/work/manual.pdf",
+            "/work/setup.exe.txt",
+            "/work/installer.msi.bak",
+            "/work/app.desktop.old",
+            "/work/exe",
+            "/work/msi",
+            "/work/desktop",
+        ] {
+            assert!(
+                !is_launchable(non_launchable),
+                "expected non-launchable: {non_launchable}"
+            );
+        }
+    }
+
+    #[test]
+    fn sys_open_file_requires_exec_capability_for_exe_msi_and_desktop() {
+        let mut engine = BrokerEngine::new(MockFs::new());
+        grant_scope(
+            &mut engine,
+            ResourceScope::Service(String::from("sys")),
+            ActionMask::WRITE,
+            1,
+        );
+        grant_scope(
+            &mut engine,
+            ResourceScope::Workspace(String::from("/work")),
+            ActionMask::READ,
+            2,
+        );
+
+        // Without EXEC on service:sys, all Windows/Linux launchers (including canonicalized tricks)
+        // must be denied while plain documents remain allowed.
+        for path in [
+            "/work/app.exe",
+            "/work/SETUP.EXE",
+            "/work/installer.Msi",
+            "/work/firefox.Desktop",
+            "/work/app.exe/.",
+            "/work/setup.msi/.",
+            "/work/app.desktop/.",
+        ] {
+            assert_eq!(
+                engine.handle_call(AGENT, &open_req(path), 10).status,
+                Err(RBusError::Denied),
+                "expected EXEC denial for {path}"
+            );
+        }
+        assert_eq!(poll_control_open_path(&mut engine), "");
+
+        assert_eq!(
+            engine
+                .handle_call(AGENT, &open_req("/work/setup.exe.txt"), 11)
+                .status,
+            Ok(())
+        );
+        assert_eq!(poll_control_open_path(&mut engine), "/work/setup.exe.txt");
+
+        // Grant EXEC on service:sys: now .exe/.msi/.desktop under granted /work succeed,
+        // while paths outside the caller's READ scope remain denied.
+        grant_scope(
+            &mut engine,
+            ResourceScope::Service(String::from("sys")),
+            ActionMask::WRITE | ActionMask::EXEC,
+            12,
+        );
+        for path in ["/work/app.exe", "/work/Setup.Msi", "/work/firefox.Desktop"] {
+            assert_eq!(
+                engine.handle_call(AGENT, &open_req(path), 13).status,
+                Ok(()),
+                "expected allowed launch with EXEC for {path}"
+            );
+            assert_eq!(poll_control_open_path(&mut engine), path);
+        }
+
+        assert_eq!(
+            engine
+                .handle_call(AGENT, &open_req("/etc/secret.exe"), 14)
+                .status,
+            Err(RBusError::Denied)
+        );
     }
 }

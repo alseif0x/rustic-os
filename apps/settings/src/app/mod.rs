@@ -117,6 +117,7 @@ pub enum SettingsTab {
     Network,
     Wifi,
     Hardware,
+    Compat,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -147,6 +148,7 @@ pub struct UserAccount {
 mod actions;
 mod scene;
 mod scene_appearance;
+mod scene_compat;
 mod scene_hardware;
 mod scene_tabs;
 mod scene_wifi;
@@ -165,6 +167,7 @@ use actions::{
 pub use scene::{
     NODE_BTN_BROWSER_AUTO, NODE_BTN_BROWSER_FIREFOX, NODE_BTN_BROWSER_LITE, build_scene,
 };
+pub use scene_compat::*;
 pub use scene_hardware::*;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -307,6 +310,7 @@ pub struct SettingsState {
     pub bt_devices: Vec<BtDeviceRow>,
     pub bt_selected_addr: String,
     pub hardware: HardwareDomainState,
+    pub compat: CompatState,
     pub default_browser: String,
     pub effective_browser: String,
     pub firefox_available: bool,
@@ -408,6 +412,7 @@ impl Default for SettingsState {
             bt_devices: Vec::new(),
             bt_selected_addr: String::new(),
             hardware: HardwareDomainState::default(),
+            compat: CompatState::default(),
             default_browser: String::from("auto"),
             effective_browser: String::from("browser-tab"),
             firefox_available: false,
@@ -520,7 +525,7 @@ pub fn refresh_state(bus: &mut impl SettingsBus, state: &mut SettingsState) {
     refresh_network(bus, state);
     refresh_wifi(bus, state);
     refresh_hardware(bus, state);
-    refresh_apps_status(bus, state);
+    refresh_compat(bus, state);
 }
 
 pub fn refresh_wifi(bus: &mut impl SettingsBus, state: &mut SettingsState) {
@@ -1209,8 +1214,13 @@ pub fn execute(bus: &mut impl SettingsBus, cfg: &SettingsConfig) -> Result<(), &
                     state.active_tab = SettingsTab::Hardware;
                     refresh_hardware(bus, &mut state);
                 }
+                (NODE_TAB_COMPAT, "click") => {
+                    state.active_tab = SettingsTab::Compat;
+                    refresh_compat(bus, &mut state);
+                }
                 (id, "click") if handle_browser_click(id, bus, &mut state) => {}
                 (id, "click") if handle_hardware_click(id, bus, &mut state) => {}
+                (id, "click") if handle_compat_click(id, bus, &mut state) => {}
                 (NODE_BTN_WIFI_SCAN, "click") => wifi_scan(bus, &mut state),
                 (NODE_BTN_WIFI_DISCONNECT, "click") => wifi_disconnect(bus, &mut state),
                 (NODE_BTN_WIFI_RESTART, "click") => wifi_restart(bus, &mut state),

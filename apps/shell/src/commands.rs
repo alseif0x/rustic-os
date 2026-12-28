@@ -797,6 +797,7 @@ fn execute_stage(
         "drivers" => crate::diag_cmds::cmd_drivers(args, rbus, out).map(|()| false),
         "firefox" => crate::diag_cmds::cmd_firefox(args, rbus, out).map(|()| false),
         "apps" => crate::diag_cmds::cmd_apps(args, rbus, out).map(|()| false),
+        "wine" => crate::compat_cmds::cmd_wine(args, rbus, out).map(|()| false),
         "wifi" => crate::m58_cmds::cmd_wifi(args, rbus, out).map(|()| false),
         "bt" => crate::bt_cmds::cmd_bt(args, rbus, out).map(|()| false),
         "sshd" => crate::ssh_cmds::cmd_sshd(args, rbus, out).map(|()| false),
@@ -822,6 +823,7 @@ fn write_help(out: &mut Vec<u8>) {
     crate::run_cmds::write_help_line(out);
     crate::diag_cmds::write_drivers_help_line(out);
     crate::diag_cmds::write_apps_help_lines(out);
+    crate::compat_cmds::write_wine_help_line(out);
 }
 
 fn cmd_ps(sup: &mut impl SupervisorClient, out: &mut Vec<u8>) -> Result<(), String> {
