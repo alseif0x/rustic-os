@@ -49,10 +49,14 @@ enum app_opcode {
     APP_OP_LIST_PROCS_RESP = 0x0015u,
     APP_OP_KILL_REQ        = 0x0016u,
     APP_OP_KILL_RESP       = 0x0017u,
-    APP_OP_CLIPBOARD_SYNC  = 0x0020u,
-    APP_OP_PING            = 0x00FEu,
-    APP_OP_PONG            = 0x00FFu,
-    APP_OP_SHUTDOWN_REQ    = 0x0100u
+    APP_OP_CLIPBOARD_SYNC        = 0x0020u,
+    APP_OP_WINE_PREFIX_LIST_REQ  = 0x0030u,
+    APP_OP_WINE_PREFIX_LIST_RESP = 0x0031u,
+    APP_OP_WINE_PREFIX_RESET_REQ = 0x0032u,
+    APP_OP_WINE_PREFIX_RESET_RESP = 0x0033u,
+    APP_OP_PING                  = 0x00FEu,
+    APP_OP_PONG                  = 0x00FFu,
+    APP_OP_SHUTDOWN_REQ          = 0x0100u
 };
 
 /* Codec error codes */
@@ -104,6 +108,19 @@ void app_stream_push(app_stream_t *s, const uint8_t *data, size_t len);
 /* Returns 1 if a complete validated frame was popped into *out_frame, 0 otherwise. */
 int app_stream_pop(app_stream_t *s, app_frame_t *out_frame);
 
+bool app_opcode_is_known(uint16_t opcode);
+
+int app_ctrl_parse_wine_prefix_reset_req(const char *payload,
+                                         size_t len,
+                                         char *out_prefix,
+                                         size_t out_cap);
+
+size_t app_ctrl_format_wine_prefix_reset_resp(bool ok,
+                                              const char *prefix,
+                                              const char *error,
+                                              char *out,
+                                              size_t cap);
+
 /* =========================================================================
  * XDG `.desktop` Scanner (`desktop_scan.c`)
  * ========================================================================= */
@@ -149,11 +166,14 @@ typedef struct proc_entry {
     bool used;
 } proc_entry_t;
 
+typedef struct wine_mgr wine_mgr_t;
+
 typedef struct proc_mgr {
     proc_entry_t entries[APP_MAX_PROCS];
     size_t count;
     char home_dir[256];
     char wayland_display[64];
+    wine_mgr_t *wine;
 } proc_mgr_t;
 
 typedef struct app_launch_req {
@@ -166,6 +186,8 @@ typedef struct app_launch_req {
 } app_launch_req_t;
 
 void proc_mgr_init(proc_mgr_t *pm, const char *home_dir);
+
+void proc_mgr_set_wine(proc_mgr_t *pm, wine_mgr_t *wm);
 
 int proc_mgr_parse_launch_req(const char *payload, size_t len, app_launch_req_t *out);
 
@@ -183,5 +205,98 @@ size_t proc_mgr_format_tsv(const proc_mgr_t *pm, char *out, size_t cap);
 int proc_mgr_kill(proc_mgr_t *pm, pid_t pid, int sig, char *err_buf, size_t err_cap);
 
 void proc_mgr_terminate_all(proc_mgr_t *pm);
+
+/* =========================================================================
+ * Isolated Wine64/WoW64 + DXVK/Proton Prefix Manager (`wine_mgr.c`)
+ * ========================================================================= */
+#define WINE_MAX_PREFIXES    64u
+#define WINE_PREFIX_NAME_MAX 48u
+#define WINE_DEFAULT_ROOT    "/var/apps/wine"
+
+typedef struct wine_runtime_info {
+    bool available;
+    char runtime[32];      /* "wine-wow64", "proton-ge", or "none" */
+    bool dxvk_available;
+    char wine_bin[512];    /* resolved wine64/wine/proton executable */
+    char msiexec_bin[512]; /* resolved msiexec executable */
+} wine_runtime_info_t;
+
+typedef struct wine_prefix_entry {
+    char prefix[WINE_PREFIX_NAME_MAX + 1u];
+    char runtime[32];
+    bool dxvk;
+    uint32_t exe_count;
+    char status[16];
+} wine_prefix_entry_t;
+
+typedef struct wine_prefix_list {
+    size_t count;
+    wine_prefix_entry_t entries[WINE_MAX_PREFIXES];
+} wine_prefix_list_t;
+
+struct wine_mgr {
+    char sysroot[512];
+    char wine_root[512];
+    char home_dir[512];
+    wine_runtime_info_t info;
+};
+
+typedef struct wine_launch_plan {
+    char prefix_name[WINE_PREFIX_NAME_MAX + 1u];
+    char prefix_path[768];
+    char dxvk_cache_path[800];
+    char bin_path[512];
+    bool is_msi;
+} wine_launch_plan_t;
+
+bool wine_prefix_name_valid(const char *name);
+
+void wine_derive_prefix_name(const char *app_id,
+                             const char *exec_path,
+                             char *out,
+                             size_t cap);
+
+void wine_detect_runtime(const char *sysroot,
+                         const char *path_override,
+                         wine_runtime_info_t *out);
+
+void wine_mgr_init(wine_mgr_t *wm,
+                   const char *sysroot,
+                   const char *wine_root,
+                   const char *home_dir);
+
+void wine_mgr_refresh(wine_mgr_t *wm);
+
+int wine_prefix_ensure(wine_mgr_t *wm,
+                       const char *prefix_name,
+                       char *out_prefix_path,
+                       size_t prefix_cap,
+                       char *out_dxvk_path,
+                       size_t dxvk_cap,
+                       char *err_buf,
+                       size_t err_cap);
+
+int wine_prefix_list(const wine_mgr_t *wm, wine_prefix_list_t *out);
+
+size_t wine_prefix_list_format_tsv(const wine_prefix_list_t *list, char *out, size_t cap);
+
+int wine_prefix_reset(const wine_mgr_t *wm,
+                      const char *prefix_name,
+                      char *err_buf,
+                      size_t err_cap);
+
+int wine_prepare_launch(wine_mgr_t *wm,
+                        const app_launch_req_t *req,
+                        const char *exec_cmd,
+                        wine_launch_plan_t *out_plan,
+                        char *storage,
+                        size_t storage_cap,
+                        char **argv,
+                        size_t max_argv,
+                        size_t *out_argc,
+                        char *err_buf,
+                        size_t err_cap);
+
+size_t wine_scan_desktop_apps(const wine_mgr_t *wm, desktop_catalog_t *cat);
 
 #endif /* RUSTIC_APP_PROTOCOL_H */

@@ -6,13 +6,12 @@
 //! bridges `APP-CTRL v1` (vsock port `5100`) to `RBus` `apps.set_state`, and bridges
 //! `WL-BRIDGE v1` (vsock port `5102`) to native Aurora Forge windows via [`WaylandHostState`].
 
-use alloc::{collections::VecDeque, string::String, vec, vec::Vec};
+use alloc::{collections::VecDeque, string::String, vec::Vec};
 
 use rustic_driver_vm_srv::{
     app_ctrl::{
         AppCtrlMsg, AppCtrlStream, ClipboardSync, DesktopAppEntry, GuestProcEntry, KillRequest,
-        LaunchRequest, ReadyInfo, encode_frame as encode_app_ctrl, format_desktop_apps,
-        format_proc_list,
+        LaunchRequest, ReadyInfo, encode_frame as encode_app_ctrl,
     },
     devices::PlatformDevices,
     guest_mem::GuestMem,
@@ -36,6 +35,7 @@ use rustic_sdk::{
 
 use crate::{
     vfs_fs_backend::{gpr_mut, handle_fs_mmio_exit, validate_home_root},
+    wine_domain,
     wl_bridge::{HostUiBus, WaylandHostState, WlBridgeMsg, WlBridgeStream, encode_frame},
 };
 
@@ -135,17 +135,17 @@ pub const fn caps_support_app_vm(caps: u64) -> bool {
         && (caps & CAP_UNRESTRICTED_GUEST) != 0
 }
 
-fn ks(k: &str, v: &str) -> (String, Value) {
+pub(crate) fn ks(k: &str, v: &str) -> (String, Value) {
     (String::from(k), Value::Str(String::from(v)))
 }
-fn kb(k: &str, v: bool) -> (String, Value) {
+pub(crate) fn kb(k: &str, v: bool) -> (String, Value) {
     (String::from(k), Value::Bool(v))
 }
-fn ku(k: &str, v: u64) -> (String, Value) {
+pub(crate) fn ku(k: &str, v: u64) -> (String, Value) {
     (String::from(k), Value::U64(v))
 }
 
-fn apps_state_call(args: Vec<(String, Value)>) -> CallRequest {
+pub(crate) fn apps_state_call(args: Vec<(String, Value)>) -> CallRequest {
     CallRequest {
         service: String::from("apps"),
         action: String::from("set_state"),
@@ -162,23 +162,7 @@ pub fn build_standby_state_request(
     bundle_present: bool,
     domain: AppDomainKind,
 ) -> CallRequest {
-    let distro = if domain == AppDomainKind::Windows {
-        "windows-standby"
-    } else {
-        "standby"
-    };
-    apps_state_call(vec![
-        kb("linux_running", false),
-        kb("windows_running", false),
-        ku("vm_pid", vm_pid),
-        ks("distro", distro),
-        ks("kernel_ver", ""),
-        kb("wayland_ready", false),
-        kb("firefox_available", false),
-        kb("wine_available", false),
-        kb("home_mounted", false),
-        kb("bundle_present", bundle_present),
-    ])
+    wine_domain::build_standby_state_request(vm_pid, bundle_present, domain)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -188,6 +172,7 @@ pub enum HostAppCommand {
         url: String,
         args: String,
         domain: String,
+        prefix: String,
     },
     Stop {
         pid: u32,
@@ -197,6 +182,10 @@ pub enum HostAppCommand {
         direction: String,
         text: String,
     },
+    ResetPrefix {
+        request_id: u64,
+        prefix: String,
+    },
 }
 
 pub fn parse_pending_commands(payload: &Value) -> Vec<HostAppCommand> {
@@ -205,6 +194,10 @@ pub fn parse_pending_commands(payload: &Value) -> Vec<HostAppCommand> {
     };
     let mut out = Vec::with_capacity(items.len());
     for item in items {
+        if let Some(cmd) = wine_domain::parse_pending_reset_item(item) {
+            out.push(cmd);
+            continue;
+        }
         let Some(Value::Str(kind)) = item.get("kind") else {
             continue;
         };
@@ -221,6 +214,7 @@ pub fn parse_pending_commands(payload: &Value) -> Vec<HostAppCommand> {
                         url: gs("url"),
                         args: gs("args"),
                         domain: gs("domain"),
+                        prefix: gs("prefix"),
                     });
                 }
             }
@@ -273,13 +267,14 @@ pub struct AppDomainVm<B: VirtioFsBackend> {
     pub wayland_stream: Option<u32>,
     app_ctrl_rx: AppCtrlStream,
     wl_rx: WlBridgeStream,
-    app_ctrl_tx: VecDeque<u8>,
+    pub(crate) app_ctrl_tx: VecDeque<u8>,
     wl_tx: VecDeque<u8>,
     pub ready_info: ReadyInfo,
     pub agent_ready: bool,
     pub apps: Vec<DesktopAppEntry>,
     pub procs: Vec<GuestProcEntry>,
-    pending_guest_clipboard: Option<String>,
+    pub wine: wine_domain::WineVmState,
+    pub(crate) pending_guest_clipboard: Option<String>,
     next_ctrl_seq: u32,
     pub halted: bool,
     pub state_dirty: bool,
@@ -314,6 +309,7 @@ impl<B: VirtioFsBackend> AppDomainVm<B> {
             agent_ready: false,
             apps: Vec::new(),
             procs: Vec::new(),
+            wine: wine_domain::WineVmState::default(),
             pending_guest_clipboard: None,
             next_ctrl_seq: 1,
             halted: false,
@@ -342,6 +338,7 @@ impl<B: VirtioFsBackend> AppDomainVm<B> {
                     url,
                     args,
                     domain,
+                    prefix,
                 } => {
                     self.queue_app_ctrl(&AppCtrlMsg::LaunchReq(LaunchRequest {
                         app_id: app_id.clone(),
@@ -353,8 +350,17 @@ impl<B: VirtioFsBackend> AppDomainVm<B> {
                         } else {
                             domain.clone()
                         },
-                        prefix: String::new(),
+                        prefix: wine_domain::resolve_launch_prefix(
+                            domain,
+                            self.domain,
+                            app_id,
+                            url,
+                            prefix,
+                        ),
                     }));
+                }
+                HostAppCommand::ResetPrefix { prefix, .. } => {
+                    self.queue_app_ctrl(&AppCtrlMsg::WinePrefixResetReq(prefix.clone()));
                 }
                 HostAppCommand::Stop { pid, force } => {
                     self.queue_app_ctrl(&AppCtrlMsg::KillReq(KillRequest {
@@ -383,42 +389,7 @@ impl<B: VirtioFsBackend> AppDomainVm<B> {
         running: bool,
         bundle_present: bool,
     ) -> CallRequest {
-        let distro = if self.ready_info.distro.is_empty() {
-            self.domain.as_str()
-        } else {
-            self.ready_info.distro.as_str()
-        };
-        let mut args = vec![
-            kb(
-                "linux_running",
-                running && self.domain == AppDomainKind::Linux,
-            ),
-            kb(
-                "windows_running",
-                running && self.domain == AppDomainKind::Windows,
-            ),
-            ku("vm_pid", vm_pid),
-            ks("distro", distro),
-            ks("kernel_ver", &self.ready_info.kernel),
-            kb(
-                "wayland_ready",
-                running && (self.ready_info.wayland || self.wl_state.wayland_ready),
-            ),
-            kb("firefox_available", running && self.ready_info.firefox),
-            kb("wine_available", running && self.ready_info.wine),
-            kb(
-                "home_mounted",
-                running && (self.ready_info.home_mounted || self.fs.stats().fuse_initialized),
-            ),
-            kb("bundle_present", bundle_present),
-            ks("apps_tsv", &format_desktop_apps(&self.apps)),
-            ks("procs_tsv", &format_proc_list(&self.procs)),
-        ];
-        if let Some(clip) = self.pending_guest_clipboard.take() {
-            args.push((String::from("clipboard_text"), Value::Str(clip)));
-        }
-        self.state_dirty = false;
-        apps_state_call(args)
+        wine_domain::build_set_state_request(self, vm_pid, running, bundle_present)
     }
 
     pub fn tick_timers(&mut self, delta_ns: u64, tsc_now: u64) {
@@ -493,6 +464,9 @@ impl<B: VirtioFsBackend> AppDomainVm<B> {
                     self.state_dirty = true;
                     self.queue_app_ctrl(&AppCtrlMsg::ListAppsReq);
                     self.queue_app_ctrl(&AppCtrlMsg::ListProcsReq);
+                    if self.ready_info.wine || self.domain == AppDomainKind::Windows {
+                        self.queue_app_ctrl(&AppCtrlMsg::WinePrefixListReq);
+                    }
                 }
                 AppCtrlMsg::ListAppsResp(apps) => {
                     self.apps = apps;
@@ -517,7 +491,13 @@ impl<B: VirtioFsBackend> AppDomainVm<B> {
                         &encode_app_ctrl(frame.seq, &AppCtrlMsg::Pong),
                     );
                 }
-                _ => {}
+                other => {
+                    if let Some(m) =
+                        wine_domain::handle_ctrl_msg(&mut self.wine, other, &mut self.state_dirty)
+                    {
+                        self.queue_app_ctrl(&m);
+                    }
+                }
             }
         }
 
@@ -761,7 +741,7 @@ mod guest {
         vfs_fs_backend::{GuestVfsClient, VfsFsBackend},
         wl_bridge::RBusHostUiBus,
     };
-    use alloc::format;
+    use alloc::{format, vec};
     use rustic_driver_vm_srv::{
         guest_mem::ChunkedGuestMem,
         linux_boot::{
@@ -1101,6 +1081,7 @@ mod tests {
         WlConfigure, WlSurfaceCreate, WlSurfaceTile, decode_frame as decode_wl,
         encode_frame as encode_wl,
     };
+    use alloc::vec;
     use rustic_driver_vm_srv::{
         app_ctrl::decode_frame as decode_app_ctrl,
         guest_mem::SliceGuestMem,
@@ -1347,6 +1328,7 @@ mod tests {
                 wine: false,
                 home_mounted: true,
                 app_count: 1,
+                ..ReadyInfo::default()
             }),
         );
         send_vsock(

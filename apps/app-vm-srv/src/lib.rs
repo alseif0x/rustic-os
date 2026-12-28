@@ -12,6 +12,7 @@ extern crate alloc;
 
 pub mod vfs_fs_backend;
 pub mod vm_runner;
+pub mod wine_domain;
 pub mod wl_bridge;
 
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]

@@ -267,6 +267,23 @@ fn default_schema_exposes_all_first_party_services_and_actions() {
             "poll_control",
         ]
     );
+
+    let apps = reg.describe("apps").unwrap();
+    let apps_actions: Vec<&str> = apps.actions.iter().map(|a| a.name.as_str()).collect();
+    assert_eq!(
+        apps_actions,
+        vec![
+            "status",
+            "list",
+            "launch",
+            "stop",
+            "clipboard",
+            "set_config",
+            "set_state",
+            "wine_prefixes",
+            "wine_reset_prefix",
+        ]
+    );
 }
 
 #[test]
