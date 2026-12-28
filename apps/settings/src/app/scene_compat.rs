@@ -17,6 +17,7 @@ use rustic_sdk::{
 
 use super::actions::set_default_browser;
 use super::scene::{begin_settings_shell, choice_style, finish_settings_shell, fit_line};
+use super::scene_compat_ios as ios;
 use super::scene_compat_mac as mac;
 use super::scene_compat_mobile as mobile;
 use super::{SettingsBus, SettingsState, SettingsTab, rbus_req};
@@ -89,6 +90,7 @@ pub struct CompatState {
     pub app_page: usize,
     pub mac: mac::MacCompatState,
     pub android: mobile::AndroidCompatState,
+    pub ios: ios::IosCompatState,
 }
 
 impl Default for CompatState {
@@ -121,6 +123,7 @@ impl Default for CompatState {
             app_page: 0,
             mac: mac::MacCompatState::default(),
             android: mobile::AndroidCompatState::default(),
+            ios: ios::IosCompatState::default(),
         }
     }
 }
@@ -144,6 +147,7 @@ impl CompatState {
         self.app_page = self.app_page.min(self.app_total_pages().saturating_sub(1));
         self.mac.clamp_pages();
         self.android.clamp_pages();
+        self.ios.clamp_pages();
     }
 
     pub fn step_prefix_page(&mut self, forward: bool) {
@@ -219,12 +223,7 @@ pub fn parse_compat_apps_tsv(tsv: &str) -> Vec<CompatAppRow> {
         if id.is_empty() || name.is_empty() {
             continue;
         }
-        let domain = match cols.get(3).map(|d| d.trim()) {
-            Some(d) if d.eq_ignore_ascii_case("windows") => "windows",
-            Some(d) if d.eq_ignore_ascii_case("macos") => "macos",
-            Some(d) if d.eq_ignore_ascii_case("android") => "android",
-            _ => "linux",
-        };
+        let domain = mac::normalize_compat_domain(cols.get(3).copied());
         rows.push(CompatAppRow {
             id: String::from(id),
             name: String::from(name),
@@ -473,12 +472,7 @@ fn launch_compat_app(bus: &mut impl SettingsBus, state: &mut SettingsState, visi
                 .get("request_id")
                 .and_then(Value::as_u64)
                 .unwrap_or(0);
-            let dom = match app.domain.as_str() {
-                "windows" => "Win",
-                "macos" => "Mac",
-                "android" => "And",
-                _ => "Linux",
-            };
+            let dom = mac::compat_domain_short(&app.domain);
             state.status_line = format!("Launched {} [{dom}] (req #{req_id})", app.name);
         }
         Ok(resp) => {
@@ -517,7 +511,7 @@ pub(super) fn handle_compat_click(
         NODE_BTN_COMPAT_BROWSER_LITE => set_default_browser(bus, state, "browser-tab"),
         NODE_BTN_COMPAT_REFRESH => {
             refresh_compat(bus, state);
-            state.status_line = String::from("Refreshed App-Domains (Linux/Win/macOS/Android)");
+            state.status_line = String::from("Refreshed App-Domains (Linux/Win/macOS/Android/iOS)");
         }
         NODE_BTN_COMPAT_PFX_PREV | NODE_BTN_COMPAT_PFX_NEXT => {
             state
@@ -1025,7 +1019,7 @@ fn draw_apps_card(
             FAMILY_SANS,
             pal.text_muted,
             &fit_line(
-                "No Linux, Windows, macOS, or Android apps discovered yet (click Refresh).",
+                "No Linux, Windows, macOS, Android, or iOS apps discovered yet (click Refresh).",
                 inner_w,
             ),
         );
@@ -1047,12 +1041,7 @@ fn draw_apps_card(
             pal.bg_elevated
         };
         sb.rounded_rect(inner_x, row_y, info_w, 22, 6, bg);
-        let (dom_lbl, dom_tone) = match app.domain.as_str() {
-            "windows" => ("[Win]", BadgeTone::Warning),
-            "macos" => ("[MAC]", BadgeTone::Accent),
-            "android" => ("[AND]", BadgeTone::Success),
-            _ => ("[Linux]", BadgeTone::Info),
-        };
+        let (dom_lbl, dom_tone) = mac::compat_domain_badge(&app.domain);
         sb.badge(dom_lbl, dom_tone, inner_x + 4, row_y + 2, badge_w, 18, pal);
         let label = if app.categories.is_empty() {
             format!("{} ({})", app.name, app.id)
@@ -1087,7 +1076,8 @@ pub(super) fn build_compat_scene(
     w: u64,
     h: u64,
 ) -> (Vec<Value>, Vec<Value>) {
-    let (mut sb, pal, lay) = begin_settings_shell(state, w, h, "Compat (Linux/Win/macOS/Android)");
+    let (mut sb, pal, lay) =
+        begin_settings_shell(state, w, h, "Compat (Linux/Win/macOS/Android/iOS)");
     draw_linux_card(&mut sb, &pal, state, lay.main_x, lay.main_w, 32);
     mac::draw_compat_domain_card(&mut sb, &pal, &state.compat, lay.main_x, lay.main_w, 148);
     draw_apps_card(&mut sb, &pal, &state.compat, lay.main_x, lay.main_w, 292);

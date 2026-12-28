@@ -149,6 +149,7 @@ mod actions;
 mod scene;
 mod scene_appearance;
 mod scene_compat;
+mod scene_compat_ios;
 mod scene_compat_mac;
 mod scene_compat_mobile;
 mod scene_hardware;
@@ -170,6 +171,7 @@ pub use scene::{
     NODE_BTN_BROWSER_AUTO, NODE_BTN_BROWSER_FIREFOX, NODE_BTN_BROWSER_LITE, build_scene,
 };
 pub use scene_compat::*;
+pub use scene_compat_ios::*;
 pub use scene_compat_mac::*;
 pub use scene_compat_mobile::*;
 pub use scene_hardware::*;

@@ -26,7 +26,7 @@ pub(super) fn compat_badge_tone(badge: &str) -> BadgeTone {
         "[Win]" | "[DMG]" | "[XAPK]" => BadgeTone::Info,
         "[MSI]" | "[PKG]" | "[AAB]" => BadgeTone::Warning,
         "[Linux]" | "[APK]" => BadgeTone::Success,
-        "[macOS]" => BadgeTone::Accent,
+        "[macOS]" | "[IPA]" => BadgeTone::Accent,
         _ => BadgeTone::Neutral,
     }
 }

@@ -177,6 +177,7 @@ pub(crate) fn format_app_vm_args(
         "windows" => "windows",
         "macos" => "macos",
         "android" => "android",
+        "ios" => "ios",
         _ => "linux",
     };
     let clamped_ram = ram_mib.clamp(MIN_APP_VM_RAM_MIB, MAX_APP_VM_RAM_MIB);
@@ -376,11 +377,13 @@ pub(crate) struct AppsStatusSnapshot {
     pub(crate) windows_running: bool,
     pub(crate) macos_running: bool,
     pub(crate) android_running: bool,
+    pub(crate) ios_running: bool,
     pub(crate) firefox_available: bool,
     pub(crate) bundle_present: bool,
     pub(crate) linux_enabled: bool,
     pub(crate) macos_enabled: bool,
     pub(crate) android_enabled: bool,
+    pub(crate) ios_enabled: bool,
     pub(crate) ram_mib: u64,
     pub(crate) pending_count: u64,
 }
@@ -393,11 +396,13 @@ impl Default for AppsStatusSnapshot {
             windows_running: false,
             macos_running: false,
             android_running: false,
+            ios_running: false,
             firefox_available: false,
             bundle_present: false,
             linux_enabled: true,
             macos_enabled: false,
             android_enabled: false,
+            ios_enabled: false,
             ram_mib: DEFAULT_APP_VM_RAM_MIB,
             pending_count: 0,
         }
@@ -427,11 +432,13 @@ impl AppsStatusSnapshot {
             windows_running: flag("windows_running", false),
             macos_running: flag("macos_running", false),
             android_running: flag("android_running", false),
+            ios_running: flag("ios_running", false),
             firefox_available: flag("firefox_available", false),
             bundle_present: flag("bundle_present", false),
             linux_enabled: flag("linux_enabled", true),
             macos_enabled: flag("macos_enabled", false),
             android_enabled: flag("android_enabled", false),
+            ios_enabled: flag("ios_enabled", false),
             ram_mib,
             pending_count,
         }
@@ -517,10 +524,6 @@ mod guest {
         share_arg_vmo, try_reap,
     };
 
-    /// Minimum tick interval between background checks for queued `apps.launch` commands
-    /// when the Linux App-Domain bundle exists on disk but `app-vm-srv` is not running yet.
-    const APP_DOMAIN_PENDING_POLL_TICKS: u64 = 100;
-
     pub(in super::super) fn is_named_job_live(
         jobs: &mut Vec<TrackedJob>,
         rbus: &mut RBusStack,
@@ -547,7 +550,7 @@ mod guest {
         is_named_job_live(jobs, rbus, APP_VM_JOB_NAME)
     }
 
-    fn has_linux_app_bundle(vfs: &mut VfsStack) -> bool {
+    pub(in super::super) fn has_linux_app_bundle(vfs: &mut VfsStack) -> bool {
         vfs.client.stat(APP_VM_SRV_ELF_PATH).is_ok()
             && vfs.client.stat(LINUX_APP_BUNDLE_BZIMAGE).is_ok()
     }
@@ -648,6 +651,7 @@ mod guest {
             "windows" => win_app_vm_srv_grants(&user_home),
             "macos" => super::super::mac_app_domain::mac_app_vm_srv_grants(&user_home),
             "android" => super::super::android_app_domain::android_app_vm_srv_grants(&user_home),
+            "ios" => super::super::ios_app_domain::ios_app_vm_srv_grants(&user_home),
             _ => app_vm_srv_grants(&user_home),
         };
         for (scope, actions, confirmation) in grants {
@@ -961,11 +965,7 @@ mod guest {
         let _ = ensure_linux_app_domain_running(me, vfs, rbus, jobs, pending_rbus);
     }
 
-    /// Lazily starts `/bin/app-vm-srv.elf` when another client (e.g., Spotlight or `shell`)
-    /// queues an `apps.launch` command while the Linux App-Domain bundle is installed.
-    ///
-    /// Zero RBus calls or audit entries occur when the bundle is absent or `app-vm-srv` is
-    /// already running.
+    /// Lazily starts installed App-Domain VMM instances when pending `apps.*` commands are queued.
     pub(in super::super) fn poll_pending(
         me: u64,
         vfs: &mut VfsStack,
@@ -974,54 +974,22 @@ mod guest {
         pending_rbus: &[PendingRBusChild],
         desktop_session: &mut DesktopSessionState,
     ) {
-        use super::super::android_app_domain::{
-            ANDROID_APP_VM_JOB_NAME, ensure_android_app_domain_running, has_android_app_bundle,
-        };
-        use super::super::mac_app_domain::{
-            MAC_APP_VM_JOB_NAME, ensure_macos_app_domain_running, has_macos_app_bundle,
-        };
-        if desktop_session.login_gate_active {
-            return;
-        }
-        let linux_live = is_app_vm_job_live(jobs, rbus);
-        let mac_live = is_named_job_live(jobs, rbus, MAC_APP_VM_JOB_NAME);
-        let android_live = is_named_job_live(jobs, rbus, ANDROID_APP_VM_JOB_NAME);
-        if linux_live && mac_live && android_live {
-            return;
-        }
-        let now = runtime::clock();
-        if desktop_session.last_app_domain_poll_tick != 0
-            && now.saturating_sub(desktop_session.last_app_domain_poll_tick)
-                < APP_DOMAIN_PENDING_POLL_TICKS
-        {
-            return;
-        }
-        desktop_session.last_app_domain_poll_tick = now;
-        let has_linux = !linux_live && has_linux_app_bundle(vfs);
-        let has_mac = !mac_live && has_macos_app_bundle(vfs);
-        let has_android = !android_live && has_android_app_bundle(vfs);
-        if !has_linux && !has_mac && !has_android {
-            return;
-        }
-        let status = query_apps_status(rbus);
-        if status.pending_count > 0 {
-            if has_linux && status.linux_enabled {
-                let _ = ensure_linux_app_domain_running(me, vfs, rbus, jobs, pending_rbus);
-            }
-            if has_mac && (status.macos_enabled || !has_linux) {
-                let _ = ensure_macos_app_domain_running(me, vfs, rbus, jobs, pending_rbus);
-            }
-            if has_android && (status.android_enabled || !has_linux) {
-                let _ = ensure_android_app_domain_running(me, vfs, rbus, jobs, pending_rbus);
-            }
-        }
+        super::super::ios_app_domain::poll_pending_domains(
+            me,
+            vfs,
+            rbus,
+            jobs,
+            pending_rbus,
+            desktop_session,
+        );
     }
 }
 
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
 pub(super) use guest::{
-    autostart_linux, is_named_job_live, launch_default_browser_app, launch_linux_desktop_file,
-    launch_windows_executable, poll_pending, query_apps_status, spawn_app_domain_vm,
+    autostart_linux, ensure_linux_app_domain_running, has_linux_app_bundle, is_named_job_live,
+    launch_default_browser_app, launch_linux_desktop_file, launch_windows_executable, poll_pending,
+    query_apps_status, spawn_app_domain_vm,
 };
 
 #[cfg(test)]

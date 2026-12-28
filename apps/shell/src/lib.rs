@@ -15,6 +15,7 @@ pub mod compat_cmds;
 pub mod diag_cmds;
 pub mod fs_cmds;
 pub mod io;
+pub mod ios_cmds;
 pub mod jobs;
 pub mod linux_cmds;
 pub mod m19_cmds;
