@@ -176,6 +176,7 @@ pub(crate) fn format_app_vm_args(
     let dom = match domain.trim() {
         "windows" => "windows",
         "macos" => "macos",
+        "android" => "android",
         _ => "linux",
     };
     let clamped_ram = ram_mib.clamp(MIN_APP_VM_RAM_MIB, MAX_APP_VM_RAM_MIB);
@@ -374,10 +375,12 @@ pub(crate) struct AppsStatusSnapshot {
     pub(crate) linux_running: bool,
     pub(crate) windows_running: bool,
     pub(crate) macos_running: bool,
+    pub(crate) android_running: bool,
     pub(crate) firefox_available: bool,
     pub(crate) bundle_present: bool,
     pub(crate) linux_enabled: bool,
     pub(crate) macos_enabled: bool,
+    pub(crate) android_enabled: bool,
     pub(crate) ram_mib: u64,
     pub(crate) pending_count: u64,
 }
@@ -389,10 +392,12 @@ impl Default for AppsStatusSnapshot {
             linux_running: false,
             windows_running: false,
             macos_running: false,
+            android_running: false,
             firefox_available: false,
             bundle_present: false,
             linux_enabled: true,
             macos_enabled: false,
+            android_enabled: false,
             ram_mib: DEFAULT_APP_VM_RAM_MIB,
             pending_count: 0,
         }
@@ -421,10 +426,12 @@ impl AppsStatusSnapshot {
             linux_running: flag("linux_running", false),
             windows_running: flag("windows_running", false),
             macos_running: flag("macos_running", false),
+            android_running: flag("android_running", false),
             firefox_available: flag("firefox_available", false),
             bundle_present: flag("bundle_present", false),
             linux_enabled: flag("linux_enabled", true),
             macos_enabled: flag("macos_enabled", false),
+            android_enabled: flag("android_enabled", false),
             ram_mib,
             pending_count,
         }
@@ -640,6 +647,7 @@ mod guest {
         let grants = match domain {
             "windows" => win_app_vm_srv_grants(&user_home),
             "macos" => super::super::mac_app_domain::mac_app_vm_srv_grants(&user_home),
+            "android" => super::super::android_app_domain::android_app_vm_srv_grants(&user_home),
             _ => app_vm_srv_grants(&user_home),
         };
         for (scope, actions, confirmation) in grants {
@@ -966,6 +974,9 @@ mod guest {
         pending_rbus: &[PendingRBusChild],
         desktop_session: &mut DesktopSessionState,
     ) {
+        use super::super::android_app_domain::{
+            ANDROID_APP_VM_JOB_NAME, ensure_android_app_domain_running, has_android_app_bundle,
+        };
         use super::super::mac_app_domain::{
             MAC_APP_VM_JOB_NAME, ensure_macos_app_domain_running, has_macos_app_bundle,
         };
@@ -974,7 +985,8 @@ mod guest {
         }
         let linux_live = is_app_vm_job_live(jobs, rbus);
         let mac_live = is_named_job_live(jobs, rbus, MAC_APP_VM_JOB_NAME);
-        if linux_live && mac_live {
+        let android_live = is_named_job_live(jobs, rbus, ANDROID_APP_VM_JOB_NAME);
+        if linux_live && mac_live && android_live {
             return;
         }
         let now = runtime::clock();
@@ -987,7 +999,8 @@ mod guest {
         desktop_session.last_app_domain_poll_tick = now;
         let has_linux = !linux_live && has_linux_app_bundle(vfs);
         let has_mac = !mac_live && has_macos_app_bundle(vfs);
-        if !has_linux && !has_mac {
+        let has_android = !android_live && has_android_app_bundle(vfs);
+        if !has_linux && !has_mac && !has_android {
             return;
         }
         let status = query_apps_status(rbus);
@@ -997,6 +1010,9 @@ mod guest {
             }
             if has_mac && (status.macos_enabled || !has_linux) {
                 let _ = ensure_macos_app_domain_running(me, vfs, rbus, jobs, pending_rbus);
+            }
+            if has_android && (status.android_enabled || !has_linux) {
+                let _ = ensure_android_app_domain_running(me, vfs, rbus, jobs, pending_rbus);
             }
         }
     }

@@ -3,6 +3,7 @@
 //! networking, desktop compositor, and shell; serves control requests;
 //! and tears down in clean reverse dependency order.
 
+mod android_app_domain;
 mod app_domain;
 mod assistant_launch;
 mod assistant_policy;

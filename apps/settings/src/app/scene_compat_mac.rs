@@ -16,6 +16,7 @@ use super::scene_compat::{
     CompatState, draw_pager, draw_windows_card, read_bool, read_str, read_u64, refresh_compat,
     resp_err_detail,
 };
+use super::scene_compat_mobile as mobile;
 use super::{SettingsBus, SettingsState, rbus_req};
 
 pub const NODE_BTN_COMPAT_VIEW_WIN: u64 = 180;
@@ -33,6 +34,7 @@ pub enum CompatPrefixDomain {
     #[default]
     Windows,
     MacOs,
+    Android,
 }
 
 /// Isolated macOS/Darling prefix (`DPREFIX`) row parsed from `apps.mac_prefixes`.
@@ -135,6 +137,16 @@ pub(super) fn apply_mac_status_payload(mac: &mut MacCompatState, payload: &Value
         &mut mac.mac_prefix_count,
         false,
     );
+}
+
+pub(super) fn apply_ext_status_payload(c: &mut CompatState, payload: &Value) {
+    apply_mac_status_payload(&mut c.mac, payload);
+    mobile::apply_android_status_payload(&mut c.android, payload);
+}
+
+pub(super) fn refresh_ext_domains(bus: &mut impl SettingsBus, c: &mut CompatState) {
+    refresh_mac_prefixes(bus, &mut c.mac);
+    mobile::refresh_android_profiles(bus, &mut c.android);
 }
 
 pub(super) fn refresh_mac_prefixes(bus: &mut impl SettingsBus, mac: &mut MacCompatState) {
@@ -257,16 +269,16 @@ pub(super) fn handle_mac_click(
                 (id - NODE_BTN_COMPAT_MAC_PFX_RESET_BASE) as usize,
             );
         }
-        _ => return false,
+        _ => return mobile::handle_android_click(node_id, bus, state),
     }
     true
 }
 
 pub(super) const fn domain_header_width(inner_w: u64, show_pager: bool) -> u64 {
     if show_pager {
-        inner_w.saturating_sub(234)
+        inner_w.saturating_sub(286)
     } else {
-        inner_w.saturating_sub(110)
+        inner_w.saturating_sub(164)
     }
 }
 
@@ -279,11 +291,11 @@ pub(super) fn draw_domain_switcher(
     y: u64,
     show_pager: bool,
 ) {
-    let right_pad = if show_pager { 124u64 } else { 0u64 };
-    let mac_w = 54u64;
-    let win_w = 46u64;
-    let mac_x = inner_x + inner_w.saturating_sub(right_pad + mac_w);
-    let win_x = mac_x.saturating_sub(win_w + 4);
+    let right_pad = if show_pager { 122u64 } else { 0u64 };
+    let (win_w, mac_w, and_w) = (42u64, 50u64, 58u64);
+    let and_x = inner_x + inner_w.saturating_sub(right_pad + and_w);
+    let mac_x = and_x.saturating_sub(mac_w + 3);
+    let win_x = mac_x.saturating_sub(win_w + 3);
     sb.button(
         NODE_BTN_COMPAT_VIEW_WIN,
         "CompatViewWin",
@@ -306,6 +318,17 @@ pub(super) fn draw_domain_switcher(
         20,
         pal,
     );
+    sb.button(
+        mobile::NODE_BTN_COMPAT_VIEW_ANDROID,
+        "CompatViewAndroid",
+        "Android",
+        choice_style(active == CompatPrefixDomain::Android),
+        and_x,
+        y,
+        and_w,
+        20,
+        pal,
+    );
 }
 
 pub(super) fn draw_compat_domain_card(
@@ -319,6 +342,7 @@ pub(super) fn draw_compat_domain_card(
     match c.mac.active_domain {
         CompatPrefixDomain::Windows => draw_windows_card(sb, pal, c, x, cw, card_y),
         CompatPrefixDomain::MacOs => draw_macos_card(sb, pal, &c.mac, x, cw, card_y),
+        CompatPrefixDomain::Android => mobile::draw_android_card(sb, pal, c, x, cw, card_y),
     }
 }
 
