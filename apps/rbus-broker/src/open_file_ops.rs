@@ -14,9 +14,11 @@ use crate::engine::{
 };
 use crate::launch_args::launch_path;
 
-/// Extensions the desktop launches as programs, installers, or desktop entries instead of
+/// Extensions the desktop launches as programs, installers, bundles, or desktop entries instead of
 /// showing as documents. Opening any of these requires `ActionMask::EXEC` on `service:sys`.
-const LAUNCHABLE_EXTENSIONS: [&str; 6] = [".elf", ".wasm", ".rpkg", ".exe", ".msi", ".desktop"];
+const LAUNCHABLE_EXTENSIONS: [&str; 9] = [
+    ".elf", ".wasm", ".rpkg", ".exe", ".msi", ".desktop", ".app", ".dmg", ".pkg",
+];
 
 /// Queued open request, drained by `supervisor` through `sys.poll_control`.
 #[derive(Clone, Debug)]
@@ -32,10 +34,12 @@ pub(crate) fn open_path_arg(req: &CallRequest) -> Result<String, ExecFailure> {
 
 /// `true` when opening `path` runs or installs its content.
 pub(crate) fn is_launchable(path: &str) -> bool {
+    let trimmed = path.trim_end_matches('/');
     LAUNCHABLE_EXTENSIONS.iter().any(|ext| {
-        path.len()
+        trimmed
+            .len()
             .checked_sub(ext.len())
-            .and_then(|start| path.get(start..))
+            .and_then(|start| trimmed.get(start..))
             .is_some_and(|tail| tail.eq_ignore_ascii_case(ext))
     })
 }
@@ -140,7 +144,7 @@ mod tests {
     }
 
     #[test]
-    fn is_launchable_matches_all_six_extensions_case_insensitively_and_rejects_documents() {
+    fn is_launchable_matches_all_nine_extensions_case_insensitively_and_rejects_documents() {
         for launchable in [
             "/work/app.elf",
             "/work/APP.ELF",
@@ -154,6 +158,12 @@ mod tests {
             "/home/alice/Setup.Msi",
             "/home/alice/Desktop/firefox.desktop",
             "/home/alice/Desktop/Gimp.Desktop",
+            "/home/alice/Applications/Demo.app",
+            "/home/alice/Applications/DEMO.APP/",
+            "/home/alice/Downloads/App.dmg",
+            "/home/alice/Downloads/DISK.DMG",
+            "/home/alice/Downloads/Setup.pkg",
+            "/home/alice/Downloads/Installer.Pkg",
         ] {
             assert!(
                 is_launchable(launchable),
@@ -169,9 +179,16 @@ mod tests {
             "/work/setup.exe.txt",
             "/work/installer.msi.bak",
             "/work/app.desktop.old",
+            "/work/foo.app.txt",
+            "/work/disk.dmg.bak",
+            "/work/setup.pkg.old",
+            "/work/Demo.app/Contents/Info.plist",
             "/work/exe",
             "/work/msi",
             "/work/desktop",
+            "/work/app",
+            "/work/dmg",
+            "/work/pkg",
         ] {
             assert!(
                 !is_launchable(non_launchable),
@@ -246,5 +263,86 @@ mod tests {
                 .status,
             Err(RBusError::Denied)
         );
+    }
+
+    #[test]
+    fn sys_open_file_requires_exec_capability_for_macos_app_dmg_and_pkg() {
+        let mut engine = BrokerEngine::new(MockFs::new());
+        grant_scope(
+            &mut engine,
+            ResourceScope::Service(String::from("sys")),
+            ActionMask::WRITE,
+            1,
+        );
+        grant_scope(
+            &mut engine,
+            ResourceScope::Workspace(String::from("/work")),
+            ActionMask::READ,
+            2,
+        );
+
+        // Without EXEC on service:sys, all macOS bundles/images/installers (including
+        // canonicalized `/.` and trailing `/` variants) must be denied.
+        for path in [
+            "/work/Foo.app",
+            "/work/FOO.APP",
+            "/work/Foo.app/.",
+            "/work/Foo.app/",
+            "/work/App.dmg",
+            "/work/App.DMG/.",
+            "/work/Setup.pkg",
+            "/work/Setup.Pkg/.",
+        ] {
+            assert_eq!(
+                engine.handle_call(AGENT, &open_req(path), 20).status,
+                Err(RBusError::Denied),
+                "expected EXEC denial for {path}"
+            );
+        }
+        assert_eq!(poll_control_open_path(&mut engine), "");
+
+        // Non-launchable files whose stem merely contains `.app`/`.dmg`/`.pkg` remain allowed.
+        for plain in [
+            "/work/foo.app.txt",
+            "/work/disk.dmg.bak",
+            "/work/setup.pkg.old",
+        ] {
+            assert_eq!(
+                engine.handle_call(AGENT, &open_req(plain), 21).status,
+                Ok(()),
+                "expected plain document allowed without EXEC: {plain}"
+            );
+            assert_eq!(poll_control_open_path(&mut engine), plain);
+        }
+
+        // Grant EXEC on service:sys: macOS bundles/images/installers inside /work succeed,
+        // canonicalizing `/.` cleanly, while paths outside READ scope stay denied.
+        grant_scope(
+            &mut engine,
+            ResourceScope::Service(String::from("sys")),
+            ActionMask::WRITE | ActionMask::EXEC,
+            22,
+        );
+        for (raw, canonical) in [
+            ("/work/Foo.app", "/work/Foo.app"),
+            ("/work/Foo.app/.", "/work/Foo.app"),
+            ("/work/App.DMG/.", "/work/App.DMG"),
+            ("/work/Setup.Pkg/.", "/work/Setup.Pkg"),
+        ] {
+            assert_eq!(
+                engine.handle_call(AGENT, &open_req(raw), 23).status,
+                Ok(()),
+                "expected allowed launch with EXEC for {raw}"
+            );
+            assert_eq!(poll_control_open_path(&mut engine), canonical);
+        }
+
+        for outside in ["/etc/secret.app", "/etc/secret.dmg", "/etc/secret.pkg"] {
+            assert_eq!(
+                engine.handle_call(AGENT, &open_req(outside), 24).status,
+                Err(RBusError::Denied),
+                "expected READ scope denial for {outside}"
+            );
+        }
     }
 }

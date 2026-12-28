@@ -164,7 +164,10 @@ mod scene;
 #[cfg(test)]
 mod tests;
 
-use paths::{is_tar_gz_path, sanitize_display_line, tokenize_kv_args};
+use paths::{
+    compat_file_badge, compat_launch_hint, is_macos_app_bundle, is_tar_gz_path,
+    sanitize_display_line, tokenize_kv_args,
+};
 pub use paths::{join_path, media_file_label, normalize_dir_path, parent_path, parse_size_arg};
 use scene::push_files_scene;
 
@@ -462,6 +465,58 @@ impl FilesState {
     }
 
     fn load_preview(&mut self, full_path: &str, bus: &mut impl FilesBus) {
+        if let Some((badge, kind_label)) = compat_file_badge(full_path)
+            && matches!(badge, "[macOS]" | "[DMG]" | "[PKG]")
+        {
+            let hint = compat_launch_hint(full_path).unwrap_or("Launch in isolated Darling prefix");
+            let entry_info = self
+                .entries
+                .iter()
+                .find(|e| join_path(&self.cwd, &e.name) == full_path)
+                .map(|e| (e.is_dir, e.size));
+            self.preview_path = Some(String::from(full_path));
+            if badge == "[macOS]" && entry_info.is_some_and(|(is_dir, _)| is_dir) {
+                self.preview_lines = vec![
+                    format!("[{kind_label}: bundle directory]"),
+                    format!("Click [Open] to {hint}"),
+                ];
+                self.status = format!("Selected {kind_label}");
+                return;
+            }
+            let stat_req = CallRequest {
+                service: String::from("vfs"),
+                action: String::from("stat"),
+                resource: String::from(full_path),
+                args: vec![(String::from("path"), Value::Str(String::from(full_path)))],
+                expected_version: None,
+                idempotency_key: None,
+                confirmed: false,
+            };
+            let stat_resp = bus.call(&stat_req).ok().filter(|r| r.status.is_ok());
+            let stat_is_dir = stat_resp
+                .as_ref()
+                .and_then(|r| r.payload.get("kind").and_then(Value::as_str))
+                .is_some_and(|k| k == "dir");
+            if badge == "[macOS]" && stat_is_dir {
+                self.preview_lines = vec![
+                    format!("[{kind_label}: bundle directory]"),
+                    format!("Click [Open] to {hint}"),
+                ];
+                self.status = format!("Selected {kind_label}");
+            } else {
+                let size = stat_resp
+                    .as_ref()
+                    .and_then(|r| r.payload.get("size").and_then(Value::as_u64))
+                    .or_else(|| entry_info.map(|(_, s)| s))
+                    .unwrap_or(0);
+                self.preview_lines = vec![
+                    format!("[{kind_label}: {size} bytes]"),
+                    format!("Click [Open] to {hint}"),
+                ];
+                self.status = format!("Selected {kind_label} ({size} bytes)");
+            }
+            return;
+        }
         let lower = full_path.to_ascii_lowercase();
         let is_user_elf = lower.ends_with(".elf")
             && (full_path.starts_with("/apps/")
@@ -1075,7 +1130,7 @@ impl FilesState {
             let full_path = join_path(&self.cwd, &entry.name);
             match node_id {
                 NODE_CTX_OPEN => {
-                    if entry.is_dir {
+                    if entry.is_dir && !is_macos_app_bundle(&entry.name) {
                         self.cwd = full_path;
                         self.preview_path = None;
                         self.preview_lines.clear();
@@ -1167,14 +1222,14 @@ impl FilesState {
                     return false;
                 };
                 let full_path = join_path(&self.cwd, &entry.name);
-                if entry.is_dir {
+                if entry.is_dir && !is_macos_app_bundle(&entry.name) {
                     self.cwd = full_path;
                     self.preview_path = None;
                     self.preview_lines.clear();
                     self.refresh_dir(bus);
                     self.status = format!("Opened {}", self.cwd);
                 } else if self.preview_path.as_deref() == Some(full_path.as_str()) {
-                    // Second click (double-click) on selected file opens it in associated app!
+                    // Second click (double-click) on selected file or .app bundle opens it in associated app!
                     self.open_file_in_app(&full_path, bus);
                 } else {
                     self.load_preview(&full_path, bus);

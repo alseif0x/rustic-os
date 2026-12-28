@@ -13,6 +13,7 @@ mod driver_vm;
 mod drivers;
 mod dyn_elf;
 mod launchers;
+mod mac_app_domain;
 mod runs;
 mod ssh_ctl;
 mod telemetry;

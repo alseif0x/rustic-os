@@ -158,6 +158,7 @@ pub enum ResultTarget {
     File(String),
     LinuxApp(String),
     WindowsApp(String),
+    MacOsApp(String),
     OpenUrl(String),
 }
 
@@ -417,8 +418,9 @@ fn discover_installed_apps(bus: &mut impl LauncherBus, state: &mut LauncherState
     state.installed_apps = discovered;
 }
 
-/// Parses `apps.list` TSV (`id\tname\texec\tdomain\ticon\tcategories`) into discovered Linux and
-/// Windows App-Domain applications, skipping unsupported domains and duplicate Linux `"firefox"`.
+/// Parses `apps.list` TSV (`id\tname\texec\tdomain\ticon\tcategories`) into discovered Linux,
+/// Windows, and macOS App-Domain applications, skipping unsupported domains and duplicate Linux
+/// `"firefox"`.
 pub fn parse_guest_apps_tsv(tsv: &str) -> Vec<LinuxDesktopApp> {
     let mut apps: Vec<LinuxDesktopApp> = Vec::new();
     for line in tsv.lines() {
@@ -438,6 +440,8 @@ pub fn parse_guest_apps_tsv(tsv: &str) -> Vec<LinuxDesktopApp> {
             "linux"
         } else if raw_domain.eq_ignore_ascii_case("windows") {
             "windows"
+        } else if raw_domain.eq_ignore_ascii_case("macos") {
+            "macos"
         } else {
             continue;
         };
@@ -620,13 +624,19 @@ fn rebuild_results(bus: &mut impl LauncherBus, state: &mut LauncherState) {
         }
     }
 
-    // 3. Discovered Linux & Windows App-Domain applications (`apps.list`).
+    // 3. Discovered Linux, Windows & macOS App-Domain applications (`apps.list`).
     for app in &state.linux_apps {
         let is_win = app.domain.eq_ignore_ascii_case("windows");
+        let is_mac = app.domain.eq_ignore_ascii_case("macos");
         let primary_match =
             q.is_empty() || contains_ascii_ci(&app.name, q) || contains_ascii_ci(&app.id, q);
         let domain_kw_match = if is_win {
             contains_ascii_ci("windows", q) || contains_ascii_ci("wine", q)
+        } else if is_mac {
+            contains_ascii_ci("macos", q)
+                || contains_ascii_ci("mac", q)
+                || contains_ascii_ci("darling", q)
+                || contains_ascii_ci("darwin", q)
         } else {
             contains_ascii_ci("linux", q)
         };
@@ -638,6 +648,8 @@ fn rebuild_results(bus: &mut impl LauncherBus, state: &mut LauncherState) {
             let detail = if app.categories.is_empty() {
                 if is_win {
                     format!("Windows App ({})", app.id)
+                } else if is_mac {
+                    format!("macOS App ({})", app.id)
                 } else {
                     format!("Linux App ({})", app.id)
                 }
@@ -646,6 +658,8 @@ fn rebuild_results(bus: &mut impl LauncherBus, state: &mut LauncherState) {
             };
             let (badge, target) = if is_win {
                 ("WIN", ResultTarget::WindowsApp(app.id.clone()))
+            } else if is_mac {
+                ("MAC", ResultTarget::MacOsApp(app.id.clone()))
             } else {
                 ("LINUX", ResultTarget::LinuxApp(app.id.clone()))
             };
@@ -757,26 +771,21 @@ fn activate_result(bus: &mut impl LauncherBus, target: &ResultTarget) -> bool {
             );
             matches!(bus.call(&req), Ok(resp) if resp.status.is_ok())
         }
-        ResultTarget::LinuxApp(app_id) => {
+        ResultTarget::LinuxApp(app_id)
+        | ResultTarget::WindowsApp(app_id)
+        | ResultTarget::MacOsApp(app_id) => {
+            let domain = match target {
+                ResultTarget::WindowsApp(_) => "windows",
+                ResultTarget::MacOsApp(_) => "macos",
+                _ => "linux",
+            };
             let req = rbus_req(
                 "apps",
                 "launch",
                 "service:apps",
                 vec![
                     (String::from("app_id"), Value::Str(app_id.clone())),
-                    (String::from("domain"), Value::Str(String::from("linux"))),
-                ],
-            );
-            matches!(bus.call(&req), Ok(resp) if resp.status.is_ok())
-        }
-        ResultTarget::WindowsApp(app_id) => {
-            let req = rbus_req(
-                "apps",
-                "launch",
-                "service:apps",
-                vec![
-                    (String::from("app_id"), Value::Str(app_id.clone())),
-                    (String::from("domain"), Value::Str(String::from("windows"))),
+                    (String::from("domain"), Value::Str(String::from(domain))),
                 ],
             );
             matches!(bus.call(&req), Ok(resp) if resp.status.is_ok())
@@ -1396,7 +1405,7 @@ mod tests {
                    gimp\tGNU Image Manipulation\t/usr/bin/gimp\tlinux\tgimp\tGraphics\n\
                    notepadpp\tNotepad++\tnotepad++.exe\twindows\tnotepadpp\tEditor\n\
                    putty\tPuTTY SSH\tputty.exe\twindows\tputty\tNetwork\n\
-                   other\tOther OS\t/bin/other\tmacos\tother\tUtility\n";
+                   other\tOther OS\t/bin/other\tplan9\tother\tUtility\n";
         let parsed = parse_guest_apps_tsv(tsv);
         assert_eq!(parsed.len(), 3);
         assert!(parsed.iter().any(|a| a.id == "gimp" && a.domain == "linux"));

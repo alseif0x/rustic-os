@@ -13,8 +13,8 @@ use rustic_sdk::ui_kit::{
 };
 
 use super::paths::{
-    compat_file_badge, compat_launch_hint, file_badge_color, file_icon_id, is_tar_gz_path,
-    truncate_chars,
+    compat_file_badge, compat_launch_hint, file_badge_color, file_icon_id, is_macos_app_bundle,
+    is_tar_gz_path, truncate_chars,
 };
 use super::*;
 
@@ -23,15 +23,20 @@ const NODE_COMPAT_HINT: u64 = 251;
 
 fn compat_badge_tone(badge: &str) -> BadgeTone {
     match badge {
-        "[Win]" => BadgeTone::Info,
-        "[MSI]" => BadgeTone::Warning,
+        "[Win]" | "[DMG]" => BadgeTone::Info,
+        "[MSI]" | "[PKG]" => BadgeTone::Warning,
         "[Linux]" => BadgeTone::Success,
+        "[macOS]" => BadgeTone::Accent,
         _ => BadgeTone::Neutral,
     }
 }
 
 fn compat_badge_width(badge: &str) -> u64 {
-    if badge == "[Linux]" { 52 } else { 44 }
+    match badge {
+        "[macOS]" => 54,
+        "[Linux]" => 52,
+        _ => 44,
+    }
 }
 
 impl FilesState {
@@ -389,13 +394,20 @@ impl FilesState {
                 if row_y + row_h > y + h.saturating_sub(4) {
                     break;
                 }
-                let compat = if entry.is_dir {
+                let is_plain_dir = entry.is_dir && !is_macos_app_bundle(&entry.name);
+                let compat = if is_plain_dir {
                     None
                 } else {
                     compat_file_badge(&entry.name)
                 };
-                let label = if entry.is_dir {
+                let label = if is_plain_dir {
                     format!("[DIR] {}", entry.name)
+                } else if entry.is_dir {
+                    if let Some((badge, _)) = compat {
+                        format!("{badge} {}", entry.name)
+                    } else {
+                        format!("[DIR] {}", entry.name)
+                    }
                 } else if let Some((badge, _)) = compat {
                     format!("{badge} {} ({} B)", entry.name, entry.size)
                 } else {
@@ -415,7 +427,7 @@ impl FilesState {
                 sb.icon(row_x + 8, row_y + 5, 14, file_icon_id(entry), icon_color);
                 let fg = if selected {
                     pal.text_primary
-                } else if entry.is_dir {
+                } else if is_plain_dir {
                     pal.accent
                 } else {
                     pal.text_primary
@@ -429,8 +441,16 @@ impl FilesState {
                 } else {
                     row_max_chars
                 };
-                let display_name = if entry.is_dir {
+                let display_name = if is_plain_dir {
                     format!("{}/", entry.name)
+                } else if entry.is_dir {
+                    if pill_badge.is_some() {
+                        entry.name.clone()
+                    } else if let Some((badge, _)) = compat {
+                        format!("{badge} {}", entry.name)
+                    } else {
+                        format!("{}/", entry.name)
+                    }
                 } else if pill_badge.is_some() {
                     format!("{} ({} B)", entry.name, entry.size)
                 } else if let Some((badge, _)) = compat {
@@ -838,7 +858,7 @@ impl FilesState {
 }
 
 fn icon_tint(entry: &DirRow, pal: &ThemePalette) -> u32 {
-    if entry.is_dir {
+    if entry.is_dir && !is_macos_app_bundle(&entry.name) {
         pal.accent
     } else if pal.dark {
         file_badge_color(entry)

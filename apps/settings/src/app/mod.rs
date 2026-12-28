@@ -149,6 +149,7 @@ mod actions;
 mod scene;
 mod scene_appearance;
 mod scene_compat;
+mod scene_compat_mac;
 mod scene_hardware;
 mod scene_tabs;
 mod scene_wifi;
@@ -168,6 +169,7 @@ pub use scene::{
     NODE_BTN_BROWSER_AUTO, NODE_BTN_BROWSER_FIREFOX, NODE_BTN_BROWSER_LITE, build_scene,
 };
 pub use scene_compat::*;
+pub use scene_compat_mac::*;
 pub use scene_hardware::*;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
