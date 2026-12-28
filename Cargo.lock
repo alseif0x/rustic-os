@@ -152,6 +152,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "rustic-context-srv"
+version = "5.0.0"
+dependencies = [
+ "rustic-agent",
+ "rustic-rbus",
+ "rustic-rbus-broker",
+ "rustic-sdk",
+]
+
+[[package]]
 name = "rustic-crypto"
 version = "5.0.0"
 dependencies = [

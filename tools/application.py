@@ -66,6 +66,7 @@ STANDALONE_APPS = (
     "demo3d",
     "sshd",
     "app-vm-srv",
+    "context-srv",
     "redteam-probe",
 )
 MAX_ELF_BYTES = 16 * 1024 * 1024

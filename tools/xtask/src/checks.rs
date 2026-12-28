@@ -194,6 +194,8 @@ pub(super) fn run() -> Result<(), String> {
             "-p",
             "rustic-app-vm-srv",
             "-p",
+            "rustic-context-srv",
+            "-p",
             "rustic-redteam-probe",
             "--features",
             "native",
