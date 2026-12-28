@@ -1530,7 +1530,7 @@ fn parse_ipv4_literal(s: &str) -> Option<[u8; 4]> {
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
 mod guest {
     use super::*;
-    use crate::drivers::{GuestClock, VirtioNetClient, VirtioRngClient};
+    use crate::drivers::{CpuHwRng, GuestClock, GuestRngClient, VirtioNetClient, VirtioRngClient};
     use rustic_sdk::{
         abi::ipc as ipc_abi,
         ipc::{Endpoint, Message},
@@ -1618,11 +1618,11 @@ mod guest {
     /// Ring-3 entry point for `net-srv`.
     ///
     /// Bootstrap arguments:
-    /// - `net_drv_ep`: IPC endpoint connected to `virtio-net-drv`
-    /// - `rng_drv_ep`: IPC endpoint connected to `virtio-rng-drv`
+    /// - `net_drv_ep`: IPC endpoint connected to `virtio-net-drv` / NIC driver / `driver-vm-srv`
+    /// - `rng_drv_ep`: optional IPC endpoint connected to `virtio-rng-drv` (`0` uses CPU `RDSEED`/`RDRAND`)
     /// - `client_ep`: IPC endpoint connected to `rbus-broker`
     pub fn run(net_drv_ep: u64, rng_drv_ep: u64, client_ep: u64) -> u64 {
-        if net_drv_ep == 0 || rng_drv_ep == 0 || client_ep == 0 {
+        if net_drv_ep == 0 || client_ep == 0 {
             if net_drv_ep != 0 {
                 let _ = Endpoint::from_bootstrap(net_drv_ep).close();
             }
@@ -1637,22 +1637,31 @@ mod guest {
 
         let client = Endpoint::from_bootstrap(client_ep);
         let Ok(net_client) = VirtioNetClient::connect(net_drv_ep) else {
-            let _ = Endpoint::from_bootstrap(rng_drv_ep).close();
+            if rng_drv_ep != 0 {
+                let _ = Endpoint::from_bootstrap(rng_drv_ep).close();
+            }
             let _ = client.close();
             return 2;
         };
-        let Ok(rng_client) = VirtioRngClient::connect(rng_drv_ep) else {
-            let mut nc = net_client;
-            nc.shutdown();
-            let _ = client.close();
-            return 3;
+        let rng_client = if rng_drv_ep == 0 {
+            GuestRngClient::CpuHw(CpuHwRng)
+        } else {
+            match VirtioRngClient::connect(rng_drv_ep) {
+                Ok(virtio_rng) => GuestRngClient::Virtio(virtio_rng),
+                Err(_) => {
+                    let mut nc = net_client;
+                    nc.shutdown();
+                    let _ = client.close();
+                    return 3;
+                }
+            }
         };
 
         let mut service = NetService::new(net_client, rng_client, GuestClock);
-        // Attempt RFC 2131 DHCPv4 lease discovery on startup; falls back cleanly to static
-        // 10.0.2.15/24 gw 10.0.2.2 if no DHCP server responds.
-        let _ = service.acquire_dhcp_lease();
-        let _ = service.acquire_ipv6_slaac();
+        // Defer initial RFC 2131 DHCPv4 / IPv6 SLAAC discovery until after `rbus-broker`
+        // completes its `OP_ATTACH_VMO` + `OP_INFO` handshake so unconnected Wi-Fi or
+        // unplugged bare-metal NICs never starve `NetSrvClient::connect`'s attach timeout.
+        let mut initial_discovery_pending = true;
         let mut vmo_state: Option<AttachedVmo> = None;
 
         loop {
@@ -1661,6 +1670,12 @@ mod guest {
             let msg = match client.receive() {
                 Ok(message) => message,
                 Err(rustic_sdk::Error::Ipc(ipc_abi::Error::WouldBlock)) => {
+                    if initial_discovery_pending && vmo_state.is_some() {
+                        initial_discovery_pending = false;
+                        let _ = service.acquire_dhcp_lease();
+                        let _ = service.acquire_ipv6_slaac();
+                        continue;
+                    }
                     let wait_ticks = if service.has_passive_tcp_activity() {
                         crate::tcp_server::TCP_LISTEN_WAIT_TICKS
                     } else {

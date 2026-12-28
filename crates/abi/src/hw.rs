@@ -2,10 +2,10 @@
 //! Ring-3 hardware-capability extension 1: PCIe discovery, BAR MMIO mapping, user DMA,
 //! and UEFI GOP framebuffer discovery/mapping.
 //!
-//! Call numbers live in `36..=43`, `48..=51`, and `61..=62`, disjoint from
+//! Call numbers live in `36..=43`, `48..=51`, `61..=62`, and `64`, disjoint from
 //! process (`0..=3`, `60`), IPC (`4..=8`), block (`9..=14`), runtime (`15..=20`),
 //! heap (`21..=23`, `58`), VMO (`24..=29`), thread (`30..=35`, `46..=47`),
-//! time (`44..=45`), and VM (`52..=57`, `59`).
+//! time (`44..=45`), and VM (`52..=57`, `59`, `63`).
 //! Errors reuse the [`crate::runtime::Error`] encoding.
 //!
 //! | RAX | Name | RDI | RSI | RDX | Result |
@@ -24,6 +24,7 @@
 //! | 51 | [`PORT_OUT8`] | `port` (`0x60`/`0x64`) | `value` | 0 | 0 |
 //! | 61 | [`KLOG_READ`] | `out_buf_va` | `out_len` | `flags` (0) | Bytes copied of klog tail |
 //! | 62 | [`PCI_LIST`] | `out_buf_va` | `out_len` | `start_index` | Bytes copied of [`PciListEntry`] records |
+//! | 64 | [`PCI_RESET`] | `dev_handle` | 0 | 0 | `1` if FLR ran, `0` if unsupported |
 
 pub use crate::runtime::Error;
 
@@ -50,6 +51,9 @@ pub const KLOG_READ: u64 = 61;
 /// Capability-gated enumeration of all discovered PCIe devices (`lspci`).
 /// `RDI = out_buf_va`, `RSI = out_len`, `RDX = start_index` -> bytes copied of packed [`PciListEntry`] records.
 pub const PCI_LIST: u64 = 62;
+/// Capability-gated PCIe Function Level Reset (FLR) on an exclusively claimed PCIe device.
+/// `RDI = dev_handle`, `RSI = 0`, `RDX = 0` -> `1` if FLR executed, `0` if device lacks FLR capability.
+pub const PCI_RESET: u64 = 64;
 
 /// IBM PC / i8042 PS/2 data port (`0x60`).
 pub const PS2_DATA_PORT: u16 = 0x60;
@@ -599,9 +603,28 @@ mod tests {
     use super::*;
 
     #[test]
-    fn klog_and_pci_list_syscall_numbers_are_61_and_62() {
+    fn klog_pci_list_and_pci_reset_syscall_numbers_are_61_62_and_64() {
         assert_eq!(KLOG_READ, 61);
         assert_eq!(PCI_LIST, 62);
+        assert_eq!(PCI_RESET, 64);
+        for existing in [
+            PCI_FIND,
+            PCI_INFO,
+            PCI_ENABLE,
+            MMIO_MAP,
+            DMA_ALLOC,
+            DEVICE_RELEASE,
+            FB_INFO,
+            FB_MAP,
+            IRQ_BIND,
+            IRQ_ACK,
+            PORT_IN8,
+            PORT_OUT8,
+            KLOG_READ,
+            PCI_LIST,
+        ] {
+            assert_ne!(PCI_RESET, existing);
+        }
     }
 
     #[test]

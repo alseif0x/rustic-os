@@ -7,8 +7,12 @@ extern crate alloc;
 
 use alloc::{string::String, vec};
 use rustic_driver_vm_srv::{
-    protocol::{DriverDomainReport, normalize_ap_lines_for_rbus, normalize_bt_lines_for_rbus},
-    vmm::{VfsGuestImages, probe_and_boot_driver_domain, run_persistent_driver_domain_from_vfs},
+    persistent::{DriverVmEndpoints, VfsGuestImages, run_persistent_driver_domain_from_vfs},
+    protocol::{
+        DriverDomainReport, normalize_ap_lines_for_rbus, normalize_bt_lines_for_rbus,
+        unpack_driver_vm_endpoints,
+    },
+    vmm::probe_and_boot_driver_domain,
 };
 use rustic_sdk::{
     ipc::Endpoint,
@@ -24,9 +28,11 @@ rustic_sdk::entry!(run);
 /// Bootstrap arguments provided by `supervisor`:
 /// - `rbus_ep`: scoped RBus endpoint granted `service:net` (`READ | WRITE | ADMIN`)
 /// - `vfs_ep`: optional read-only VFS endpoint scoped strictly to `/var/pkg`
-/// - `ctrl_ep`: optional supervisor control channel for persistent Linux Driver-Domain mode
-fn run(rbus_ep: u64, vfs_ep: u64, ctrl_ep: u64) -> u64 {
+/// - `packed_ctrl`: packed `(ctrl_ep, net_ep, rpc_ep)` tokens (backwards-compatible with raw `ctrl_ep`)
+fn run(rbus_ep: u64, vfs_ep: u64, packed_ctrl: u64) -> u64 {
+    let (ctrl_ep, net_ep, rpc_ep) = unpack_driver_vm_endpoints(packed_ctrl);
     if rbus_ep == 0 {
+        close_raw_endpoints(ctrl_ep, net_ep, rpc_ep);
         return 1;
     }
 
@@ -53,9 +59,7 @@ fn run(rbus_ep: u64, vfs_ep: u64, ctrl_ep: u64) -> u64 {
     }
 
     let Ok(mut rbus) = RBusClient::connect(rbus_ep) else {
-        if ctrl_ep != 0 {
-            let _ = Endpoint::from_bootstrap(ctrl_ep).close();
-        }
+        close_raw_endpoints(ctrl_ep, net_ep, rpc_ep);
         return 2;
     };
 
@@ -63,6 +67,11 @@ fn run(rbus_ep: u64, vfs_ep: u64, ctrl_ep: u64) -> u64 {
         && ctrl_ep != 0
         && let Some(vfs) = vfs_client.as_mut()
     {
+        let endpoints = DriverVmEndpoints {
+            ctrl_ep: Endpoint::from_bootstrap(ctrl_ep),
+            net_ep: (net_ep != 0).then(|| Endpoint::from_bootstrap(net_ep)),
+            rpc_ep: (rpc_ep != 0).then(|| Endpoint::from_bootstrap(rpc_ep)),
+        };
         run_persistent_driver_domain_from_vfs(
             vfs,
             VfsGuestImages {
@@ -72,7 +81,7 @@ fn run(rbus_ep: u64, vfs_ep: u64, ctrl_ep: u64) -> u64 {
                 initrd_len,
             },
             driver_domain_pkg,
-            Endpoint::from_bootstrap(ctrl_ep),
+            endpoints,
             |report| publish_reports(&mut rbus, report),
         );
         return 0;
@@ -81,10 +90,16 @@ fn run(rbus_ep: u64, vfs_ep: u64, ctrl_ep: u64) -> u64 {
     let report = probe_and_boot_driver_domain(None, driver_domain_pkg);
     publish_reports(&mut rbus, &report);
 
-    if ctrl_ep != 0 {
-        let _ = Endpoint::from_bootstrap(ctrl_ep).close();
-    }
+    close_raw_endpoints(ctrl_ep, net_ep, rpc_ep);
     0
+}
+
+fn close_raw_endpoints(ctrl_ep: u64, net_ep: u64, rpc_ep: u64) {
+    for raw in [ctrl_ep, net_ep, rpc_ep] {
+        if raw != 0 {
+            let _ = Endpoint::from_bootstrap(raw).close();
+        }
+    }
 }
 
 fn publish_reports(rbus: &mut RBusClient, report: &DriverDomainReport) {
@@ -140,6 +155,34 @@ fn publish_reports(rbus: &mut RBusClient, report: &DriverDomainReport) {
                 String::from("virtio_mac"),
                 Value::Str(report.virtio_mac.clone()),
             ),
+            (
+                String::from("dd_agent_ready"),
+                Value::Bool(report.dd_agent_ready),
+            ),
+            (
+                String::from("dd_kernel_ver"),
+                Value::Str(head_utf8(&report.dd_kernel_ver, 64)),
+            ),
+            (
+                String::from("l2_bridged_tx"),
+                Value::U64(report.l2_bridged_tx),
+            ),
+            (
+                String::from("l2_bridged_rx"),
+                Value::U64(report.l2_bridged_rx),
+            ),
+            (
+                String::from("restart_count"),
+                Value::U64(report.restart_count),
+            ),
+            (
+                String::from("net_kind"),
+                Value::Str(if report.net_kind.is_empty() {
+                    String::from("none")
+                } else {
+                    head_utf8(&report.net_kind, 32)
+                }),
+            ),
         ],
         expected_version: None,
         idempotency_key: None,
@@ -173,6 +216,17 @@ fn publish_reports(rbus: &mut RBusClient, report: &DriverDomainReport) {
         confirmed: false,
     };
     let _ = rbus.call(&bt_req);
+}
+
+fn head_utf8(s: &str, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return String::from(s);
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    String::from(&s[..end])
 }
 
 fn tail_utf8(s: &str, max_bytes: usize) -> String {

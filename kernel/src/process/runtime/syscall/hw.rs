@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Ring-3 hardware-capability syscalls (`36..=43`, `48..=51`, `61..=62`).
+//! Ring-3 hardware-capability syscalls (`36..=43`, `48..=51`, `61..=62`, `64`).
 //!
 //! Pure PCIe claim and MMIO/DMA window policy lives in `rustic_kernel::hw`;
 //! this layer enforces the process's `allow_device` capability gate (and permits
@@ -61,6 +61,7 @@ pub(in super::super) fn dispatch(
         abi::PORT_OUT8 => port_out8(args),
         abi::KLOG_READ => klog_read(args, space, memory),
         abi::PCI_LIST => pci_list(args, space, hw, memory),
+        abi::PCI_RESET => pci_reset(args, owner, hw, mcfg, memory),
         _ => Err(Error::Invalid),
     };
     result.unwrap_or_else(Error::code)
@@ -457,4 +458,20 @@ fn pci_list(
     }
     copy_to_user_chunked(memory, space, out_buf_va, &encoded)?;
     Ok(encoded.len() as u64)
+}
+
+fn pci_reset(
+    args: [u64; 3],
+    owner: u64,
+    hw: &HwTable,
+    mcfg: &[McfgEntry],
+    memory: &mut Memory,
+) -> Result<u64, Error> {
+    let [handle, reserved1, reserved2] = args;
+    if reserved1 != 0 || reserved2 != 0 {
+        return Err(Error::Invalid);
+    }
+    let bdf = hw.resolve_bdf(owner, handle).map_err(Error::from)?;
+    let ran = pcie::function_level_reset(memory, mcfg, bdf);
+    Ok(u64::from(ran))
 }

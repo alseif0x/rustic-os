@@ -188,6 +188,7 @@ pub fn dispatch_request<F: BrokerFs>(
 mod guest {
     use super::*;
     use crate::audio_client::AudioDriverClient;
+    use crate::driver_vm_client::DriverVmClient;
     use crate::engine::BOOT_GEN;
     use crate::llm_client::VsockLlmClient;
     use crate::net_client::NetSrvClient;
@@ -671,6 +672,8 @@ mod guest {
             handle_attach_audio(engine, caller, &call_req, tick)
         } else if call_req.service == "broker" && call_req.action == "attach_llm" {
             handle_attach_llm(engine, caller, &call_req, tick)
+        } else if call_req.service == "broker" && call_req.action == "attach_driver_vm" {
+            handle_attach_driver_vm(engine, caller, &call_req, tick)
         } else {
             engine.handle_call(caller, &call_req, tick)
         };
@@ -936,6 +939,81 @@ mod guest {
             }
             Err(err) => {
                 let audit_seq = engine.record_llm_attach(
+                    caller,
+                    AuditOutcome::from_error(err.rbus_error),
+                    err.detail,
+                    tick,
+                );
+                CallResponse {
+                    status: Err(err.rbus_error),
+                    new_version: None,
+                    payload: Value::Map(vec![(
+                        String::from("error"),
+                        Value::Str(String::from(err.detail)),
+                    )]),
+                    audit_seq,
+                }
+            }
+        }
+    }
+
+    fn handle_attach_driver_vm<F: BrokerFs>(
+        engine: &mut BrokerEngine<F>,
+        caller: CallerContext,
+        req: &CallRequest,
+        tick: u64,
+    ) -> CallResponse {
+        if !caller.is_admin {
+            let audit_seq = engine.record_driver_vm_attach(
+                caller,
+                AuditOutcome::Denied,
+                "admin_required",
+                tick,
+            );
+            return CallResponse {
+                status: Err(RBusError::Denied),
+                new_version: None,
+                payload: Value::Map(vec![(
+                    String::from("error"),
+                    Value::Str(String::from("admin_required")),
+                )]),
+                audit_seq,
+            };
+        }
+
+        let Some(endpoint_token) = req.arg("endpoint").and_then(Value::as_u64) else {
+            let audit_seq = engine.record_driver_vm_attach(
+                caller,
+                AuditOutcome::Error,
+                "missing_endpoint",
+                tick,
+            );
+            return CallResponse {
+                status: Err(RBusError::Invalid),
+                new_version: None,
+                payload: Value::Map(vec![(
+                    String::from("error"),
+                    Value::Str(String::from("missing_endpoint")),
+                )]),
+                audit_seq,
+            };
+        };
+        let expected_pid = req.arg("pid").and_then(Value::as_u64).unwrap_or(0);
+
+        match DriverVmClient::connect(endpoint_token, expected_pid) {
+            Ok(client) => {
+                engine.attach_driver_vm(Box::new(client));
+                let audit_seq =
+                    engine.record_driver_vm_attach(caller, AuditOutcome::Allowed, "attached", tick);
+                CallResponse {
+                    status: Ok(()),
+                    new_version: None,
+                    payload: Value::Map(vec![(String::from("attached"), Value::Bool(true))]),
+                    audit_seq,
+                }
+            }
+            Err(err) => {
+                let audit_seq = engine.record_driver_vm_attach(
                     caller,
                     AuditOutcome::from_error(err.rbus_error),
                     err.detail,

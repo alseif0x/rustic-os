@@ -9,8 +9,8 @@
 pub use rustic_abi::hw::{
     BAR_IO, BAR_MEM32, BAR_MEM64, BAR_NONE, DISABLE_INTX, ENABLE_ALL, ENABLE_BUS_MASTER,
     ENABLE_MEM, FB_INFO, FB_MAP, FramebufferInfo, IRQ_ACK, IRQ_BIND, IRQ_HANDLE_DOMAIN, KLOG_READ,
-    MAX_BARS, MAX_DMA_PAGES, MAX_MSIX_VECTORS, MAX_VIRTIO_CAPS, PAGE_SIZE, PCI_LIST, PORT_IN8,
-    PORT_OUT8, PS2_DATA_PORT, PS2_STATUS_PORT, PciBarInfo, PciDeviceInfo, PciListEntry,
+    MAX_BARS, MAX_DMA_PAGES, MAX_MSIX_VECTORS, MAX_VIRTIO_CAPS, PAGE_SIZE, PCI_LIST, PCI_RESET,
+    PORT_IN8, PORT_OUT8, PS2_DATA_PORT, PS2_STATUS_PORT, PciBarInfo, PciDeviceInfo, PciListEntry,
     VIRTIO_PCI_CAP_COMMON_CFG, VIRTIO_PCI_CAP_DEVICE_CFG, VIRTIO_PCI_CAP_ISR_CFG,
     VIRTIO_PCI_CAP_NOTIFY_CFG, VIRTIO_PCI_CAP_PCI_CFG, VirtioCapInfo, is_allowed_io_port,
     pci_class_name,
@@ -133,6 +133,22 @@ mod guest {
                 return Err(Error::Protocol);
             }
             Ok(IrqHandle { handle: irq_handle })
+        }
+
+        /// Requests a PCIe Function Level Reset (FLR) on this exclusively claimed device.
+        ///
+        /// Returns `Ok(true)` if the device advertised PCIe FLR capability and the kernel
+        /// completed the 100 ms FLR sequence (restoring BARs and leaving Bus Master cleared),
+        /// or `Ok(false)` if the device does not advertise PCIe FLR support.
+        pub fn reset_flr(&self) -> Result<bool, Error> {
+            let handle = self.handle.ok_or(Error::NotFound)?;
+            // SAFETY: PCI_RESET passes only an integer device capability handle; no pointer crosses the call.
+            let ran = Error::decode(unsafe { arch::call(abi::PCI_RESET, handle, 0, 0) })?;
+            match ran {
+                0 => Ok(false),
+                1 => Ok(true),
+                _ => Err(Error::Protocol),
+            }
         }
 
         /// Explicitly disables Bus Master, unmaps all BARs for this device, and
@@ -658,9 +674,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn sdk_hw_reexports_klog_and_pci_list_contracts() {
+    fn sdk_hw_reexports_klog_pci_list_and_pci_reset_contracts() {
         assert_eq!(KLOG_READ, 61);
         assert_eq!(PCI_LIST, 62);
+        assert_eq!(PCI_RESET, 64);
         assert_eq!(PciListEntry::ENCODED_LEN, 32);
         assert_eq!(pci_class_name(0x01, 0x08), "NVMe Controller");
         let entry = PciListEntry {

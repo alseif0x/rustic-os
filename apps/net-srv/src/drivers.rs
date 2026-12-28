@@ -408,6 +408,41 @@ mod guest {
         }
     }
 
+    /// Bare-metal CPU hardware entropy fallback (`RDSEED`/`RDRAND` + SHA-256 whitening via
+    /// `rustic_sdk::runtime::getrandom`) used when no `virtio-rng` PCIe device is attached.
+    pub struct CpuHwRng;
+
+    impl RngTransport for CpuHwRng {
+        fn fill(&mut self, out: &mut [u8]) -> Result<(), u64> {
+            runtime::getrandom(out);
+            Ok(())
+        }
+
+        fn shutdown(&mut self) {}
+    }
+
+    /// Guest entropy transport dispatching either to `virtio-rng-drv` or CPU `RDSEED`/`RDRAND`.
+    pub enum GuestRngClient {
+        Virtio(VirtioRngClient),
+        CpuHw(CpuHwRng),
+    }
+
+    impl RngTransport for GuestRngClient {
+        fn fill(&mut self, out: &mut [u8]) -> Result<(), u64> {
+            match self {
+                Self::Virtio(client) => client.fill(out),
+                Self::CpuHw(cpu) => cpu.fill(out),
+            }
+        }
+
+        fn shutdown(&mut self) {
+            match self {
+                Self::Virtio(client) => client.shutdown(),
+                Self::CpuHw(cpu) => cpu.shutdown(),
+            }
+        }
+    }
+
     /// Guest clock backed by monotonic `runtime::clock()` and hardware CMOS/RTC `WALL_NS`.
     pub struct GuestClock;
 
@@ -423,4 +458,4 @@ mod guest {
 }
 
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
-pub use guest::{GuestClock, VirtioNetClient, VirtioRngClient};
+pub use guest::{CpuHwRng, GuestClock, GuestRngClient, VirtioNetClient, VirtioRngClient};

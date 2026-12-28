@@ -200,7 +200,15 @@ impl<F: BrokerFs> BrokerEngine<F> {
         ok_net(self.bt.status_payload())
     }
 
-    pub(super) fn exec_net_bt_scan(&self) -> Result<ExecSuccess, ExecFailure> {
+    pub(super) fn exec_net_bt_scan(&mut self) -> Result<ExecSuccess, ExecFailure> {
+        if let Some(vm) = self.driver_vm.as_mut()
+            && let Ok(raw) = vm.bt_scan()
+        {
+            let parsed = parse_bt_device_lines(&raw, &self.bt.paired_addr);
+            if !parsed.is_empty() {
+                self.bt.devices = parsed;
+            }
+        }
         ok_net(Value::Map(vec![
             kv("enabled", Value::Bool(self.bt.enabled)),
             kvs("backend", &self.bt.backend),
@@ -222,8 +230,12 @@ impl<F: BrokerFs> BrokerEngine<F> {
         if name_opt.is_some_and(|s| s.len() > 64 || s.bytes().any(|b| b < 0x20 || b == 0x7F)) {
             return Err(fail(RBusError::Invalid, "invalid_bt_name"));
         }
-        if !self.bt.enabled && self.bt.devices.is_empty() {
+        if !self.bt.enabled && self.bt.devices.is_empty() && self.driver_vm.is_none() {
             return Err(fail(RBusError::Unsupported, "bt_controller_inactive"));
+        }
+        if let Some(vm) = self.driver_vm.as_mut() {
+            vm.bt_pair(&addr)
+                .map_err(|e| fail(e.rbus_error, e.detail))?;
         }
 
         let (mut resolved, mut class) = (
@@ -260,6 +272,10 @@ impl<F: BrokerFs> BrokerEngine<F> {
             Some(s) if !s.is_empty() => Some(validate_bd_addr(s)?),
             _ => None,
         };
+        if let Some(vm) = self.driver_vm.as_mut() {
+            vm.bt_disconnect(target.as_deref())
+                .map_err(|e| fail(e.rbus_error, e.detail))?;
+        }
         for dev in &mut self.bt.devices {
             if target.as_ref().is_none_or(|t| t == &dev.addr) {
                 dev.paired = false;

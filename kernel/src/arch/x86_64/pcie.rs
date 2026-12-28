@@ -22,7 +22,15 @@ const ECAM_BUS_PAGES: u64 = 256;
 const CONFIG_ADDRESS_PORT: u16 = 0x0cf8;
 const CONFIG_DATA_PORT: u16 = 0x0cfc;
 const PCI_CMD_MEMORY_SPACE: u16 = 1 << 1;
+const PCI_CMD_BUS_MASTER: u16 = 1 << 2;
 const PCI_CMD_INTX_DISABLE: u16 = 1 << 10;
+const CAP_ID_PCIE: u8 = 0x10;
+const PCIE_DEVCAP_FLR: u32 = 1 << 28;
+const PCIE_DEVCTL_INITIATE_FLR: u16 = 1 << 15;
+const PCIE_DEVSTA_TRANS_PENDING: u16 = 1 << 5;
+const FLR_TIMEOUT_MS: u64 = 100;
+const FLR_RECOVERY_MS: u64 = 100;
+const FLR_FALLBACK_SPINS: usize = 5_000_000;
 const PMCSR_STATE_MASK: u16 = 0b11;
 /// Write-1-to-clear: must be written as zero to leave a pending wake event alone.
 const PMCSR_PME_STATUS: u16 = 1 << 15;
@@ -333,6 +341,122 @@ pub(crate) fn power_up(bdf: Bdf) {
         access.write_u32(device, function, 0x10 + i as u16 * 4, bar);
     }
     access.write_u16(device, function, 0x04, command);
+}
+
+/// Performs a PCIe Function Level Reset (FLR) per PCIe Base Spec §6.6.2 on `bdf`.
+///
+/// Returns `true` if the function advertises PCIe FLR capability (`CAP_ID_PCIE = 0x10`,
+/// `Device Capabilities` bit 28) and the reset + 100 ms recovery sequence ran (restoring
+/// BARs, CacheLine/Latency, Interrupt Line, and Command with Bus Master cleared), or
+/// `false` if the function does not advertise PCIe FLR support.
+pub(crate) fn function_level_reset(memory: &mut Memory, mcfg: &[McfgEntry], bdf: Bdf) -> bool {
+    if bdf.device >= 32 || bdf.function >= 8 {
+        return false;
+    }
+    let Some(cap_off) = find_capability_for_bdf(memory, mcfg, bdf, CAP_ID_PCIE) else {
+        return false;
+    };
+    let cap = u16::from(cap_off);
+    if cap < 0x40 || !cap_off.is_multiple_of(4) || cap + 0x0c > 256 {
+        return false;
+    }
+
+    let dev_cap = read_config_u32(memory, mcfg, bdf, cap + 0x04);
+    if dev_cap == u32::MAX || (dev_cap & PCIE_DEVCAP_FLR) == 0 {
+        return false;
+    }
+
+    // Save BARs 0x10..=0x24, Command 0x04, CacheLine/Latency 0x0C, Interrupt Line 0x3C.
+    let saved_cmd = read_config_u16(memory, mcfg, bdf, 0x04);
+    let saved_cache_lat = read_config_u16(memory, mcfg, bdf, 0x0c);
+    let saved_intr = read_config_u16(memory, mcfg, bdf, 0x3c);
+    let saved_bars: [u32; 6] =
+        core::array::from_fn(|i| read_config_u32(memory, mcfg, bdf, 0x10 + (i as u16) * 4));
+
+    // Disable Bus Master DMA before polling Transactions Pending (Device Status bit 5).
+    set_command_bits(memory, mcfg, bdf, 0, PCI_CMD_BUS_MASTER);
+
+    let dev_sta_off = cap + 0x0a;
+    let tsc_khz = apic::tsc_khz();
+    if tsc_khz != 0 {
+        let start = apic::read_tsc();
+        let wait = tsc_khz.saturating_mul(FLR_TIMEOUT_MS);
+        while apic::read_tsc().wrapping_sub(start) < wait {
+            let sta = read_config_u16(memory, mcfg, bdf, dev_sta_off);
+            if sta == u16::MAX || (sta & PCIE_DEVSTA_TRANS_PENDING) == 0 {
+                break;
+            }
+            core::hint::spin_loop();
+        }
+    } else {
+        for _ in 0..FLR_FALLBACK_SPINS {
+            let sta = read_config_u16(memory, mcfg, bdf, dev_sta_off);
+            if sta == u16::MAX || (sta & PCIE_DEVSTA_TRANS_PENDING) == 0 {
+                break;
+            }
+            core::hint::spin_loop();
+        }
+    }
+
+    // Assert Initiate Function Level Reset (Device Control bit 15) and wait 100 ms.
+    set_config_u16_bits(memory, mcfg, bdf, cap + 0x08, PCIE_DEVCTL_INITIATE_FLR, 0);
+    if tsc_khz != 0 {
+        let start = apic::read_tsc();
+        let wait = tsc_khz.saturating_mul(FLR_RECOVERY_MS);
+        while apic::read_tsc().wrapping_sub(start) < wait {
+            core::hint::spin_loop();
+        }
+    } else {
+        for _ in 0..FLR_FALLBACK_SPINS {
+            core::hint::spin_loop();
+        }
+    }
+
+    // Restore BARs while decode is off, then CacheLine/Latency, Interrupt Line, and
+    // Command (keeping Bus Master cleared until re-enabled by driver/guest).
+    for (i, bar) in saved_bars.into_iter().enumerate() {
+        write_config_u32(memory, mcfg, bdf, 0x10 + (i as u16) * 4, bar);
+    }
+    write_config_u16(memory, mcfg, bdf, 0x0c, saved_cache_lat);
+    write_config_u16(memory, mcfg, bdf, 0x3c, saved_intr);
+    write_config_u16(memory, mcfg, bdf, 0x04, saved_cmd & !PCI_CMD_BUS_MASTER);
+    true
+}
+
+fn find_capability_for_bdf(
+    memory: &mut Memory,
+    mcfg: &[McfgEntry],
+    bdf: Bdf,
+    cap_id: u8,
+) -> Option<u8> {
+    if let Some(func_phys) = ecam_func_phys(mcfg, bdf) {
+        let mut found = None;
+        if memory
+            .with_mmio_page(func_phys, |func_va| {
+                let _mask = Mask::acquire();
+                let read = |offset: u16| {
+                    if !offset.is_multiple_of(4) || offset >= 256 {
+                        return u32::MAX;
+                    }
+                    let ptr = (func_va + u64::from(offset)) as *const u32;
+                    // SAFETY: `func_va` is a 4 KiB uncached ECAM mapping for this function
+                    // and `offset` is 4-byte aligned inside `[0, 256)`. Volatile load creates no refs.
+                    unsafe { ptr.read_volatile() }
+                };
+                let status = (read(0x04) >> 16) as u16;
+                let cap_ptr = (read(0x34) & 0xff) as u8;
+                found = find_capability(read, status, cap_ptr, cap_id);
+            })
+            .is_ok()
+        {
+            return found;
+        }
+    }
+    let access = BusAccess::Legacy { bus: bdf.bus };
+    let read = |offset: u16| access.read_u32(bdf.device, bdf.function, offset);
+    let status = (read(0x04) >> 16) as u16;
+    let cap_ptr = (read(0x34) & 0xff) as u8;
+    find_capability(read, status, cap_ptr, cap_id)
 }
 
 /// Performs an atomic 16-bit read-modify-write on a PCIe function's Command
