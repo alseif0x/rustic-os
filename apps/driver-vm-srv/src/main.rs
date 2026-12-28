@@ -7,7 +7,7 @@ extern crate alloc;
 
 use alloc::{string::String, vec};
 use rustic_driver_vm_srv::{
-    protocol::DriverDomainReport,
+    protocol::{DriverDomainReport, normalize_ap_lines_for_rbus, normalize_bt_lines_for_rbus},
     vmm::{VfsGuestImages, probe_and_boot_driver_domain, run_persistent_driver_domain_from_vfs},
 };
 use rustic_sdk::{
@@ -120,7 +120,7 @@ fn publish_reports(rbus: &mut RBusClient, report: &DriverDomainReport) {
             ),
             (
                 String::from("networks"),
-                Value::Str(report.networks_encoded.clone()),
+                Value::Str(normalize_ap_lines_for_rbus(&report.networks_encoded)),
             ),
             (
                 String::from("guest_kind"),
@@ -165,7 +165,7 @@ fn publish_reports(rbus: &mut RBusClient, report: &DriverDomainReport) {
             (String::from("hci_events"), Value::U64(report.bt_hci_events)),
             (
                 String::from("devices"),
-                Value::Str(report.bt_devices_encoded.clone()),
+                Value::Str(normalize_bt_lines_for_rbus(&report.bt_devices_encoded)),
             ),
         ],
         expected_version: None,

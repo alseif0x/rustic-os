@@ -13,6 +13,7 @@ pub mod acpi_tables;
 pub mod apic;
 pub mod bt_hci;
 pub mod dataplane;
+pub mod dd_ctrl;
 pub mod devices;
 pub mod guest_mem;
 pub mod linux_boot;

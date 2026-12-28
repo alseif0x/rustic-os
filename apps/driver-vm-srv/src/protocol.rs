@@ -77,6 +77,8 @@ pub struct DriverDomainReport {
     pub bt_devices_encoded: String,
     pub l2_bridged_tx: u64,
     pub l2_bridged_rx: u64,
+    pub dd_agent_ready: bool,
+    pub dd_kernel_ver: String,
 }
 
 /// Encodes one AP row in the line-delimited wire format parsed by `rbus-broker`.
@@ -88,6 +90,39 @@ pub fn format_ap_line(
     security: &str,
 ) -> String {
     format!("{ssid}|{bssid}|{channel}|{rssi_dbm}|{security}")
+}
+
+/// Normalizes either pipe-delimited (`|`) or `DD-CTRL v1` tab-delimited (`\t`) Wi-Fi AP
+/// scan lines into the `|`-delimited format expected by `rbus-broker`.
+pub fn normalize_ap_lines_for_rbus(raw: &str) -> String {
+    let mut rows = Vec::new();
+    for line in raw.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        if line.contains('\t') {
+            rows.push(line.replace('\t', "|"));
+        } else {
+            rows.push(String::from(line));
+        }
+    }
+    rows.join("\n")
+}
+
+/// Normalizes either pipe-delimited (`addr|name|rssi|class`) or `DD-CTRL v1` tab-delimited
+/// (`addr\tname\trssi`) Bluetooth scan lines into the 4-column `|` format expected by `rbus-broker`.
+pub fn normalize_bt_lines_for_rbus(raw: &str) -> String {
+    let mut rows = Vec::new();
+    for line in raw.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        if line.contains('\t') {
+            let cols: Vec<&str> = line.split('\t').collect();
+            if cols.len() == 3 {
+                rows.push(format!("{}|{}|{}|Peripheral", cols[0], cols[1], cols[2]));
+            } else {
+                rows.push(cols.join("|"));
+            }
+        } else {
+            rows.push(String::from(line));
+        }
+    }
+    rows.join("\n")
 }
 
 /// Builds a compact 64-bit guest machine-code payload that runs inside hardware Intel VT-x + EPT:
@@ -191,6 +226,18 @@ mod tests {
         assert_eq!(
             format_ap_line("Home5G", "aa:bb:cc:dd:ee:ff", 36, -48, "WPA3-SAE"),
             "Home5G|aa:bb:cc:dd:ee:ff|36|-48|WPA3-SAE"
+        );
+        assert_eq!(
+            normalize_ap_lines_for_rbus("Home5G\taa:bb:cc:dd:ee:ff\t36\t-48\tWPA3-SAE"),
+            "Home5G|aa:bb:cc:dd:ee:ff|36|-48|WPA3-SAE"
+        );
+        assert_eq!(
+            normalize_ap_lines_for_rbus("Home5G|aa:bb:cc:dd:ee:ff|36|-48|WPA3-SAE"),
+            "Home5G|aa:bb:cc:dd:ee:ff|36|-48|WPA3-SAE"
+        );
+        assert_eq!(
+            normalize_bt_lines_for_rbus("AA:BB:CC:DD:EE:FF\tHeadset\t-52"),
+            "AA:BB:CC:DD:EE:FF|Headset|-52|Peripheral"
         );
     }
 }
