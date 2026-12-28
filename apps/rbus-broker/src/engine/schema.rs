@@ -1343,6 +1343,7 @@ pub fn default_schema_registry() -> SchemaRegistry {
     let mut apps_desc = super::app_domain_ops::apps_service_desc();
     super::app_domain_wine::extend_apps_service_desc(&mut apps_desc);
     super::app_domain_mac::extend_apps_service_desc(&mut apps_desc);
+    super::app_domain_android::extend_apps_service_desc(&mut apps_desc);
     registry.register(apps_desc);
 
     registry

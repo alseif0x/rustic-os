@@ -196,6 +196,10 @@ pub enum PendingAppCommand {
         request_id: u64,
         prefix: String,
     },
+    ResetAndroidProfile {
+        request_id: u64,
+        profile: String,
+    },
 }
 
 impl PendingAppCommand {
@@ -243,6 +247,10 @@ impl PendingAppCommand {
             Self::ResetMacPrefix { request_id, prefix } => {
                 super::app_domain_mac::reset_mac_prefix_cmd_value(*request_id, prefix)
             }
+            Self::ResetAndroidProfile {
+                request_id,
+                profile,
+            } => super::app_domain_android::reset_android_profile_cmd_value(*request_id, profile),
         }
     }
 }
@@ -270,6 +278,7 @@ pub(crate) struct AppDomainState {
     pub next_request_id: u64,
     pub wine: super::app_domain_wine::WineDomainMeta,
     pub mac: super::app_domain_mac::MacDomainMeta,
+    pub android: super::app_domain_android::AndroidDomainMeta,
 }
 
 impl AppDomainState {
@@ -295,6 +304,7 @@ impl AppDomainState {
             next_request_id: 1,
             wine: super::app_domain_wine::WineDomainMeta::default(),
             mac: super::app_domain_mac::MacDomainMeta::default(),
+            android: super::app_domain_android::AndroidDomainMeta::default(),
         }
     }
 
@@ -601,12 +611,13 @@ fn parse_procs_tsv(tsv: &str) -> Vec<GuestProcEntry> {
         if pid <= 1 || !validate_app_id(&app_id) {
             continue;
         }
-        let (domain, raw_state) =
-            if cols.len() >= 4 && matches!(cols[2].trim(), "linux" | "windows" | "macos") {
-                (cols[2].trim(), cols[3].trim())
-            } else {
-                ("linux", cols[2].trim())
-            };
+        let (domain, raw_state) = if cols.len() >= 4
+            && matches!(cols[2].trim(), "linux" | "windows" | "macos" | "android")
+        {
+            (cols[2].trim(), cols[3].trim())
+        } else {
+            ("linux", cols[2].trim())
+        };
         let state = if raw_state == "exited" {
             "exited"
         } else {
@@ -643,7 +654,7 @@ impl<F: BrokerFs> BrokerEngine<F> {
     fn load_app_domain_config(&mut self) {
         if let Ok(bytes) = self.fs.read_file(APP_DOMAINS_CONFIG_PATH) {
             self.app_domain.config = AppDomainConfig::parse_bytes(&bytes);
-            super::app_domain_mac::load_config_mac(&mut self.app_domain.mac, &bytes);
+            super::app_domain_android::load_config_ext(&mut self.app_domain, &bytes);
         }
     }
 
@@ -683,19 +694,12 @@ impl<F: BrokerFs> BrokerEngine<F> {
             ku("ram_mib", st.config.ram_mib),
             ku("pending_count", st.pending.len() as u64),
         ];
-        super::app_domain_wine::append_status_fields(&mut fields, &st.wine);
-        super::app_domain_mac::append_status_fields(&mut fields, &st.mac);
+        super::app_domain_android::append_all_ext_status(&mut fields, st);
         ok_apps(Value::Map(fields))
     }
 
     fn exec_apps_list(&self, req: &CallRequest) -> Result<ExecSuccess, ExecFailure> {
-        let domain = match opt_str(req, "domain")? {
-            None | Some("") | Some("all") => "all",
-            Some("linux") => "linux",
-            Some("windows") => "windows",
-            Some("macos") => "macos",
-            Some(_) => return Err(invalid("invalid_domain")),
-        };
+        let domain = super::app_domain_android::parse_list_domain(opt_str(req, "domain")?)?;
 
         let mut apps_tsv = String::new();
         let mut app_count = 0u64;
@@ -735,12 +739,7 @@ impl<F: BrokerFs> BrokerEngine<F> {
         if !validate_app_id(app_id) {
             return Err(invalid("invalid_app_id"));
         }
-        let domain = match opt_str(req, "domain")? {
-            None | Some("") | Some("linux") => "linux",
-            Some("windows") => "windows",
-            Some("macos") => "macos",
-            Some(_) => return Err(invalid("invalid_domain")),
-        };
+        let domain = super::app_domain_android::parse_launch_domain(opt_str(req, "domain")?)?;
         let url = opt_str(req, "url")?.unwrap_or("");
         if !validate_launch_url(url) {
             return Err(invalid("invalid_url"));
@@ -749,7 +748,7 @@ impl<F: BrokerFs> BrokerEngine<F> {
         if !validate_launch_args(args) {
             return Err(invalid("invalid_args"));
         }
-        let prefix = super::app_domain_mac::parse_opt_launch_prefix(domain, req)?;
+        let prefix = super::app_domain_android::parse_opt_launch_prefix(domain, req)?;
         if self.app_domain.pending.len() >= MAX_PENDING_COMMANDS {
             return Err(full("launch_queue_full"));
         }
@@ -880,15 +879,18 @@ impl<F: BrokerFs> BrokerEngine<F> {
             next.ram_mib = ram.clamp(MIN_RAM_MIB, MAX_RAM_MIB);
         }
 
-        let mac_en = super::app_domain_mac::next_macos_enabled(&self.app_domain.mac, req)?;
+        let (mac_en, android_en) =
+            super::app_domain_android::next_ext_enabled(&self.app_domain, req)?;
 
         self.ensure_sys_config_dir()?;
-        let serialized = super::app_domain_mac::append_serialized_mac(next.serialize(), mac_en);
+        let serialized =
+            super::app_domain_android::append_serialized_ext(next.serialize(), mac_en, android_en);
         self.fs
             .write_file(APP_DOMAINS_CONFIG_PATH, serialized.as_bytes(), false)
             .map_err(ExecFailure::from_vfs)?;
         self.app_domain.config = next.clone();
         self.app_domain.mac.macos_enabled = mac_en;
+        self.app_domain.android.android_enabled = android_en;
 
         ok_apps(Value::Map(vec![
             kb("ok", true),
@@ -897,6 +899,7 @@ impl<F: BrokerFs> BrokerEngine<F> {
             kb("linux_enabled", next.linux_enabled),
             kb("windows_enabled", next.windows_enabled),
             kb("macos_enabled", mac_en),
+            kb("android_enabled", android_en),
             ku("ram_mib", next.ram_mib),
         ]))
     }
@@ -946,8 +949,7 @@ impl<F: BrokerFs> BrokerEngine<F> {
             self.app_domain.clipboard_direction = String::from("guest_to_host");
             self.app_domain.clipboard_seq = self.app_domain.clipboard_seq.saturating_add(1);
         }
-        super::app_domain_wine::apply_set_state_wine(&mut self.app_domain.wine, req)?;
-        super::app_domain_mac::apply_set_state_mac(&mut self.app_domain.mac, req)?;
+        super::app_domain_android::apply_set_state_ext(&mut self.app_domain, req)?;
 
         let drained: Vec<Value> = self
             .app_domain

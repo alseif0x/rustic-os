@@ -139,12 +139,15 @@ static bool mount_pid1_filesystems(void) {
     (void)mkdir("/var/apps", 0755);
     (void)mkdir("/var/apps/wine", 0700);
     (void)mkdir("/var/apps/mac", 0700);
+    (void)mkdir("/var/apps/android", 0700);
 
     (void)mount("proc", "/proc", "proc", 0, NULL);
     (void)mount("sysfs", "/sys", "sysfs", 0, NULL);
     (void)mount("devtmpfs", "/dev", "devtmpfs", 0, NULL);
     (void)mount("tmpfs", "/tmp", "tmpfs", 0, NULL);
     (void)mount("tmpfs", "/run", "tmpfs", 0, NULL);
+    (void)mkdir("/dev/binderfs", 0755);
+    (void)mount("binder", "/dev/binderfs", "binder", 0, NULL);
 
     return mount("rustic_home", "/home", "virtiofs", 0, NULL) == 0;
 }
@@ -343,6 +346,7 @@ typedef struct app_agent_state {
     desktop_catalog_t catalog;
     wine_mgr_t wine;
     mac_mgr_t mac;
+    android_mgr_t android;
     proc_mgr_t procs;
     app_stream_t rx_stream;
     tx_ring_t tx;
@@ -359,15 +363,19 @@ static void send_ready_frame(app_agent_state_t *st, uint32_t seq) {
     (void)wine_scan_desktop_apps(&st->wine, &st->catalog);
     mac_mgr_refresh(&st->mac);
     (void)mac_scan_desktop_apps(&st->mac, &st->catalog);
+    android_mgr_refresh(&st->android);
+    (void)android_scan_desktop_apps(&st->android, &st->catalog);
 
     wine_prefix_list_t wlist;
     (void)wine_prefix_list(&st->wine, &wlist);
     mac_prefix_list_t mlist;
     (void)mac_prefix_list(&st->mac, &mlist);
+    android_profile_list_t alist;
+    (void)android_profile_list(&st->android, &alist);
 
     st->wayland_ready = wayland_socket_exists(st->sysroot);
     const bool wine_avail = st->catalog.wine_available || st->wine.info.available;
-    char payload[1024];
+    char payload[1536];
     int n = snprintf(payload, sizeof(payload),
                      "kernel=%s\n"
                      "distro=%s\n"
@@ -381,6 +389,11 @@ static void send_ready_frame(app_agent_state_t *st, uint32_t seq) {
                      "mac_runtime=%s\n"
                      "mac_gui=%d\n"
                      "mac_prefixes=%zu\n"
+                     "android=%d\n"
+                     "android_runtime=%s\n"
+                     "android_abi=%s\n"
+                     "android_binder=%d\n"
+                     "android_profiles=%zu\n"
                      "home_mounted=%d\n"
                      "app_count=%zu\n",
                      st->kernel_ver,
@@ -395,6 +408,11 @@ static void send_ready_frame(app_agent_state_t *st, uint32_t seq) {
                      st->mac.info.runtime,
                      st->mac.info.gui_available ? 1 : 0,
                      mlist.count,
+                     st->android.info.available ? 1 : 0,
+                     st->android.info.runtime,
+                     st->android.info.abi,
+                     st->android.info.binder_available ? 1 : 0,
+                     alist.count,
                      st->home_mounted ? 1 : 0,
                      st->catalog.count);
     if (n > 0 && (size_t)n < sizeof(payload)) {
@@ -537,25 +555,35 @@ static void handle_app_frame(app_agent_state_t *st, const app_frame_t *f) {
             bool want_linux = true;
             bool want_windows = true;
             bool want_macos = true;
+            bool want_android = true;
             if (f->payload_len > 0u) {
                 const char *p = (const char *)f->payload;
-                if (strstr(p, "domain=macos") != NULL) {
+                if (strstr(p, "domain=android") != NULL) {
+                    want_linux = false;
+                    want_windows = false;
+                    want_macos = false;
+                    want_android = true;
+                } else if (strstr(p, "domain=macos") != NULL) {
                     want_linux = false;
                     want_windows = false;
                     want_macos = true;
+                    want_android = false;
                 } else if (strstr(p, "domain=windows") != NULL) {
                     want_linux = false;
                     want_windows = true;
                     want_macos = false;
+                    want_android = false;
                 } else if (strstr(p, "domain=linux") != NULL) {
                     want_linux = true;
                     want_windows = false;
                     want_macos = false;
+                    want_android = false;
                 }
             }
             desktop_scan_all(&st->catalog, st->sysroot, st->home_dir, NULL);
             wine_mgr_refresh(&st->wine);
             mac_mgr_refresh(&st->mac);
+            android_mgr_refresh(&st->android);
             if (!want_linux) {
                 st->catalog.count = 0u;
             }
@@ -564,6 +592,9 @@ static void handle_app_frame(app_agent_state_t *st, const app_frame_t *f) {
             }
             if (want_macos) {
                 (void)mac_scan_desktop_apps(&st->mac, &st->catalog);
+            }
+            if (want_android) {
+                (void)android_scan_desktop_apps(&st->android, &st->catalog);
             }
             size_t n = desktop_catalog_format_tsv(&st->catalog, out, APP_CTRL_MAX_PAYLOAD);
             send_app_frame(&st->tx, st->ctrl_fd, APP_OP_LIST_APPS_RESP, f->seq,
@@ -685,6 +716,35 @@ static void handle_app_frame(app_agent_state_t *st, const app_frame_t *f) {
             break;
         }
 
+        case APP_OP_ANDROID_PROFILE_LIST_REQ: {
+            android_mgr_refresh(&st->android);
+            android_profile_list_t alist;
+            (void)android_profile_list(&st->android, &alist);
+            size_t n = android_profile_list_format_tsv(&alist, out, APP_CTRL_MAX_PAYLOAD);
+            send_app_frame(&st->tx, st->ctrl_fd, APP_OP_ANDROID_PROFILE_LIST_RESP, f->seq,
+                           (const uint8_t *)out, (uint32_t)n);
+            break;
+        }
+
+        case APP_OP_ANDROID_PROFILE_RESET_REQ: {
+            char profile_name[128] = "";
+            char err_msg[64] = "";
+            int rc = -1;
+            if (app_ctrl_parse_android_profile_reset_req((const char *)f->payload, f->payload_len,
+                                                         profile_name, sizeof(profile_name)) == APP_OK) {
+                rc = android_profile_reset(&st->android, profile_name, err_msg, sizeof(err_msg));
+            } else {
+                copy_cstr(err_msg, sizeof(err_msg), "malformed_reset_req");
+            }
+            size_t n = app_ctrl_format_android_profile_reset_resp(
+                rc == 0, profile_name, (rc == 0) ? "" : err_msg, out, APP_CTRL_MAX_PAYLOAD);
+            if (n > 0u) {
+                send_app_frame(&st->tx, st->ctrl_fd, APP_OP_ANDROID_PROFILE_RESET_RESP, f->seq,
+                               (const uint8_t *)out, (uint32_t)n);
+            }
+            break;
+        }
+
         case APP_OP_SHUTDOWN_REQ:
             g_shutdown = 1;
             break;
@@ -702,6 +762,7 @@ int main(int argc, char **argv) {
     const char *distro_arg = NULL;
     const char *wine_root_arg = NULL;
     const char *mac_root_arg = NULL;
+    const char *android_root_arg = NULL;
 
     if (!is_pid1) {
         for (int i = 1; i < argc; i++) {
@@ -717,6 +778,8 @@ int main(int argc, char **argv) {
                 wine_root_arg = argv[++i];
             } else if (strcmp(argv[i], "--mac-root") == 0 && i + 1 < argc) {
                 mac_root_arg = argv[++i];
+            } else if (strcmp(argv[i], "--android-root") == 0 && i + 1 < argc) {
+                android_root_arg = argv[++i];
             }
         }
     }
@@ -744,9 +807,11 @@ int main(int argc, char **argv) {
     app_stream_init(&st.rx_stream);
     wine_mgr_init(&st.wine, st.sysroot, wine_root_arg, st.home_dir);
     mac_mgr_init(&st.mac, st.sysroot, mac_root_arg, st.home_dir);
+    android_mgr_init(&st.android, st.sysroot, android_root_arg, st.home_dir);
     proc_mgr_init(&st.procs, st.home_dir);
     proc_mgr_set_wine(&st.procs, &st.wine);
     proc_mgr_set_mac(&st.procs, &st.mac);
+    proc_mgr_set_android(&st.procs, &st.android);
 
     if (is_pid1) {
         st.home_mounted = mount_pid1_filesystems();

@@ -26,6 +26,7 @@
 static int g_tests_run = 0;
 static int g_wine_tests_run = 0;
 static int g_mac_tests_run = 0;
+static int g_android_tests_run = 0;
 
 #define RUN_TEST(fn)                                    \
     do {                                                \
@@ -45,6 +46,13 @@ static int g_mac_tests_run = 0;
     do {                                                \
         fn();                                           \
         g_mac_tests_run++;                              \
+        printf("[PASS] %s\n", #fn);                     \
+    } while (0)
+
+#define RUN_ANDROID_TEST(fn)                            \
+    do {                                                \
+        fn();                                           \
+        g_android_tests_run++;                          \
         printf("[PASS] %s\n", #fn);                     \
     } while (0)
 
@@ -99,6 +107,8 @@ static void test_app_ctrl_roundtrip_all_opcodes(void) {
         APP_OP_WINE_PREFIX_RESET_REQ, APP_OP_WINE_PREFIX_RESET_RESP,
         APP_OP_MAC_PREFIX_LIST_REQ, APP_OP_MAC_PREFIX_LIST_RESP,
         APP_OP_MAC_PREFIX_RESET_REQ, APP_OP_MAC_PREFIX_RESET_RESP,
+        APP_OP_ANDROID_PROFILE_LIST_REQ, APP_OP_ANDROID_PROFILE_LIST_RESP,
+        APP_OP_ANDROID_PROFILE_RESET_REQ, APP_OP_ANDROID_PROFILE_RESET_RESP,
         APP_OP_PING, APP_OP_PONG,
         APP_OP_SHUTDOWN_REQ
     };
@@ -1303,6 +1313,616 @@ static void test_mac_app_dmg_pkg_launch_translation(void) {
     rmdir(root);
 }
 
+/* =========================================================================
+ * Android/Waydroid Manager (`android_mgr.c`) C11 Unit Tests
+ * ========================================================================= */
+typedef struct test_zip_item {
+    const char *name;
+    const uint8_t *data;
+    size_t len;
+} test_zip_item_t;
+
+static void put_u16_le(uint8_t *p, uint16_t v) {
+    p[0] = (uint8_t)(v & 0xFFu);
+    p[1] = (uint8_t)((v >> 8u) & 0xFFu);
+}
+
+static void put_u32_le(uint8_t *p, uint32_t v) {
+    p[0] = (uint8_t)(v & 0xFFu);
+    p[1] = (uint8_t)((v >> 8u) & 0xFFu);
+    p[2] = (uint8_t)((v >> 16u) & 0xFFu);
+    p[3] = (uint8_t)((v >> 24u) & 0xFFu);
+}
+
+static size_t build_test_zip(const test_zip_item_t *items,
+                             size_t nitems,
+                             uint8_t *out,
+                             size_t cap) {
+    size_t pos = 0u;
+    uint32_t lfh_offsets[16];
+    uint32_t crcs[16];
+    assert(nitems <= 16u);
+
+    for (size_t i = 0u; i < nitems; i++) {
+        size_t nlen = strlen(items[i].name);
+        uint32_t crc = app_crc32(items[i].data, items[i].len);
+        lfh_offsets[i] = (uint32_t)pos;
+        crcs[i] = crc;
+        assert(pos + 30u + nlen + items[i].len <= cap);
+        memset(out + pos, 0, 30u);
+        put_u32_le(out + pos + 0u, 0x04034B50u);
+        put_u16_le(out + pos + 4u, 20u);
+        put_u16_le(out + pos + 8u, 0u); /* STORED */
+        put_u32_le(out + pos + 14u, crc);
+        put_u32_le(out + pos + 18u, (uint32_t)items[i].len);
+        put_u32_le(out + pos + 22u, (uint32_t)items[i].len);
+        put_u16_le(out + pos + 26u, (uint16_t)nlen);
+        pos += 30u;
+        memcpy(out + pos, items[i].name, nlen);
+        pos += nlen;
+        if (items[i].len > 0u) {
+            memcpy(out + pos, items[i].data, items[i].len);
+            pos += items[i].len;
+        }
+    }
+
+    uint32_t cd_off = (uint32_t)pos;
+    for (size_t i = 0u; i < nitems; i++) {
+        size_t nlen = strlen(items[i].name);
+        assert(pos + 46u + nlen <= cap);
+        memset(out + pos, 0, 46u);
+        put_u32_le(out + pos + 0u, 0x02014B50u);
+        put_u16_le(out + pos + 4u, 20u);
+        put_u16_le(out + pos + 6u, 20u);
+        put_u16_le(out + pos + 10u, 0u); /* STORED */
+        put_u32_le(out + pos + 16u, crcs[i]);
+        put_u32_le(out + pos + 20u, (uint32_t)items[i].len);
+        put_u32_le(out + pos + 24u, (uint32_t)items[i].len);
+        put_u16_le(out + pos + 28u, (uint16_t)nlen);
+        put_u32_le(out + pos + 42u, lfh_offsets[i]);
+        pos += 46u;
+        memcpy(out + pos, items[i].name, nlen);
+        pos += nlen;
+    }
+    uint32_t cd_size = (uint32_t)pos - cd_off;
+
+    assert(pos + 22u <= cap);
+    memset(out + pos, 0, 22u);
+    put_u32_le(out + pos + 0u, 0x06054B50u);
+    put_u16_le(out + pos + 8u, (uint16_t)nitems);
+    put_u16_le(out + pos + 10u, (uint16_t)nitems);
+    put_u32_le(out + pos + 12u, cd_size);
+    put_u32_le(out + pos + 16u, cd_off);
+    pos += 22u;
+    return pos;
+}
+
+static void test_android_codec_and_profile_validation(void) {
+    assert(APP_CAP_WAYDROID_ANDROID == 0x40u);
+    assert(app_opcode_is_known(APP_OP_ANDROID_PROFILE_LIST_REQ));
+    assert(app_opcode_is_known(APP_OP_ANDROID_PROFILE_LIST_RESP));
+    assert(app_opcode_is_known(APP_OP_ANDROID_PROFILE_RESET_REQ));
+    assert(app_opcode_is_known(APP_OP_ANDROID_PROFILE_RESET_RESP));
+
+    static uint8_t wire[APP_CTRL_MAX_FRAME];
+    static app_frame_t frame;
+    size_t wlen = 0u;
+
+    /* 1. Reset req accepts `profile=<name>` and also tolerates `prefix=<name>`. */
+    const char *req_profile = "profile=fdroid\n";
+    assert(app_ctrl_encode(APP_OP_ANDROID_PROFILE_RESET_REQ, 901u,
+                           (const uint8_t *)req_profile, (uint32_t)strlen(req_profile),
+                           wire, sizeof(wire), &wlen) == APP_OK);
+    assert(app_ctrl_decode(wire, wlen, &frame) == APP_OK);
+    assert(frame.opcode == APP_OP_ANDROID_PROFILE_RESET_REQ);
+
+    char parsed[64];
+    assert(app_ctrl_parse_android_profile_reset_req((const char *)frame.payload,
+                                                    frame.payload_len,
+                                                    parsed, sizeof(parsed)) == APP_OK);
+    assert(strcmp(parsed, "fdroid") == 0);
+
+    const char *req_prefix = "prefix=aurora-store\n";
+    assert(app_ctrl_parse_android_profile_reset_req(req_prefix, strlen(req_prefix),
+                                                    parsed, sizeof(parsed)) == APP_OK);
+    assert(strcmp(parsed, "aurora-store") == 0);
+
+    /* 2. Reset resp locked wire format: `ok=<0|1>\nprofile=<name>\n[error=<reason>\n]`. */
+    char resp_buf[256];
+    size_t rlen = app_ctrl_format_android_profile_reset_resp(true, "fdroid", "ignored",
+                                                             resp_buf, sizeof(resp_buf));
+    assert(rlen > 0u);
+    assert(strcmp(resp_buf, "ok=1\nprofile=fdroid\n") == 0);
+
+    rlen = app_ctrl_format_android_profile_reset_resp(false, "../home", "invalid_profile",
+                                                      resp_buf, sizeof(resp_buf));
+    assert(strcmp(resp_buf, "ok=0\nprofile=../home\nerror=invalid_profile\n") == 0);
+    assert(app_ctrl_encode(APP_OP_ANDROID_PROFILE_RESET_RESP, 902u,
+                           (const uint8_t *)resp_buf, (uint32_t)rlen,
+                           wire, sizeof(wire), &wlen) == APP_OK);
+    assert(app_ctrl_decode(wire, wlen, &frame) == APP_OK);
+    assert(frame.opcode == APP_OP_ANDROID_PROFILE_RESET_RESP);
+
+    /* 3. Strict profile name validation & derivation. */
+    assert(android_profile_name_valid("default"));
+    assert(android_profile_name_valid("fdroid-main_1.0"));
+    assert(!android_profile_name_valid(""));
+    assert(!android_profile_name_valid("."));
+    assert(!android_profile_name_valid(".."));
+    assert(!android_profile_name_valid("../home"));
+    assert(!android_profile_name_valid("a/b"));
+    assert(!android_profile_name_valid(".hidden"));
+    assert(!android_profile_name_valid("has space"));
+    assert(!android_profile_name_valid("0123456789012345678901234567890123456789012345678")); /* 49 */
+    assert(android_profile_name_valid("012345678901234567890123456789012345678901234567"));   /* 48 */
+
+    char derived[64];
+    android_derive_profile_name("", "/home/alice/Downloads/F-Droid Client.apk", derived, sizeof(derived));
+    assert(strcmp(derived, "f-droid-client") == 0);
+    android_derive_profile_name("waydroid", "/home/alice/Downloads/GameSplit.XAPK", derived, sizeof(derived));
+    assert(strcmp(derived, "gamesplit") == 0);
+    android_derive_profile_name("..", "...", derived, sizeof(derived));
+    assert(strcmp(derived, "default") == 0);
+}
+
+static void test_android_apk_xapk_aab_zip_inspector(void) {
+    static const uint8_t axml_hdr[8] = { 0x03u, 0x00u, 0x08u, 0x00u, 0x08u, 0x00u, 0x00u, 0x00u };
+    static const uint8_t dex_hdr[8] = { 'd', 'e', 'x', '\n', '0', '3', '5', '\0' };
+    static const uint8_t elf_so[4] = { 0x7Fu, 'E', 'L', 'F' };
+    static const uint8_t json_manifest[] = "{\"package_name\":\"org.demo.split\"}";
+    static const uint8_t fake_apk[] = "PK-nested-apk";
+
+    uint8_t zip_buf[4096];
+    android_apk_info_t info;
+    char err[64];
+
+    android_runtime_info_t rt_no_tr;
+    memset(&rt_no_tr, 0, sizeof(rt_no_tr));
+    rt_no_tr.available = true;
+    rt_no_tr.translator_available = false;
+
+    android_runtime_info_t rt_with_tr = rt_no_tr;
+    rt_with_tr.translator_available = true;
+
+    /* 1. noarch APK -> runs directly on x86-64 ART without translator. */
+    const test_zip_item_t noarch_items[] = {
+        { "AndroidManifest.xml", axml_hdr, sizeof(axml_hdr) },
+        { "classes.dex", dex_hdr, sizeof(dex_hdr) },
+    };
+    size_t zlen = build_test_zip(noarch_items, 2u, zip_buf, sizeof(zip_buf));
+    assert(android_inspect_apk_buf(zip_buf, zlen, ANDROID_PKG_APK, &info, err, sizeof(err)) == 0);
+    assert(info.valid_zip && info.pkg_kind == ANDROID_PKG_APK);
+    assert(info.has_manifest && info.manifest_axml_ok && info.has_dex);
+    assert(info.is_noarch);
+    assert(strcmp(info.primary_abi, "noarch") == 0);
+    assert(android_check_apk_abi(&info, &rt_no_tr, err, sizeof(err)) == 0);
+
+    /* 2. x86_64 APK -> passes without translator. */
+    const test_zip_item_t x64_items[] = {
+        { "AndroidManifest.xml", axml_hdr, sizeof(axml_hdr) },
+        { "classes.dex", dex_hdr, sizeof(dex_hdr) },
+        { "lib/x86_64/libdemo.so", elf_so, sizeof(elf_so) },
+    };
+    zlen = build_test_zip(x64_items, 3u, zip_buf, sizeof(zip_buf));
+    assert(android_inspect_apk_buf(zip_buf, zlen, ANDROID_PKG_APK, &info, err, sizeof(err)) == 0);
+    assert(info.has_x86_64 && !info.is_noarch);
+    assert(strcmp(info.primary_abi, "x86_64") == 0);
+    assert(android_check_apk_abi(&info, &rt_no_tr, err, sizeof(err)) == 0);
+
+    /* 3. ARM64-only APK -> rejected without translator, accepted with translator! */
+    const test_zip_item_t arm_items[] = {
+        { "AndroidManifest.xml", axml_hdr, sizeof(axml_hdr) },
+        { "classes.dex", dex_hdr, sizeof(dex_hdr) },
+        { "lib/arm64-v8a/libarm.so", elf_so, sizeof(elf_so) },
+    };
+    zlen = build_test_zip(arm_items, 3u, zip_buf, sizeof(zip_buf));
+    assert(android_inspect_apk_buf(zip_buf, zlen, ANDROID_PKG_APK, &info, err, sizeof(err)) == 0);
+    assert(info.has_arm64_v8a && !info.has_x86_64 && !info.has_x86 && !info.is_noarch);
+    assert(android_check_apk_abi(&info, &rt_no_tr, err, sizeof(err)) != 0);
+    assert(strcmp(err, "apk_arm_abi_no_translator") == 0);
+    assert(android_check_apk_abi(&info, &rt_with_tr, err, sizeof(err)) == 0);
+
+    /* 4. Valid .xapk split bundle (`manifest.json` + `*.apk`). */
+    const test_zip_item_t xapk_items[] = {
+        { "manifest.json", json_manifest, sizeof(json_manifest) - 1u },
+        { "base.apk", fake_apk, sizeof(fake_apk) - 1u },
+    };
+    zlen = build_test_zip(xapk_items, 2u, zip_buf, sizeof(zip_buf));
+    assert(android_inspect_apk_buf(zip_buf, zlen, ANDROID_PKG_XAPK, &info, err, sizeof(err)) == 0);
+    assert(info.valid_zip && info.pkg_kind == ANDROID_PKG_XAPK);
+    assert(info.has_xapk_manifest && info.has_xapk_apk);
+
+    /* 5. .aab rejected cleanly (hint and BundleConfig.pb). */
+    assert(android_inspect_apk_buf(zip_buf, zlen, ANDROID_PKG_AAB, &info, err, sizeof(err)) != 0);
+    assert(strcmp(err, "apk_aab_requires_bundletool") == 0);
+
+    const test_zip_item_t aab_items[] = {
+        { "BundleConfig.pb", elf_so, sizeof(elf_so) },
+        { "base/manifest/AndroidManifest.xml", axml_hdr, sizeof(axml_hdr) },
+    };
+    zlen = build_test_zip(aab_items, 2u, zip_buf, sizeof(zip_buf));
+    assert(android_inspect_apk_buf(zip_buf, zlen, ANDROID_PKG_UNKNOWN, &info, err, sizeof(err)) != 0);
+    assert(strcmp(err, "apk_aab_requires_bundletool") == 0);
+
+    /* 6. ZIP path traversal rejected (`..` and leading `/`). */
+    const test_zip_item_t trav_items[] = {
+        { "AndroidManifest.xml", axml_hdr, sizeof(axml_hdr) },
+        { "../evil.so", elf_so, sizeof(elf_so) },
+    };
+    zlen = build_test_zip(trav_items, 2u, zip_buf, sizeof(zip_buf));
+    assert(android_inspect_apk_buf(zip_buf, zlen, ANDROID_PKG_APK, &info, err, sizeof(err)) != 0);
+    assert(info.path_traversal);
+    assert(strcmp(err, "apk_zip_path_traversal") == 0);
+
+    const test_zip_item_t abs_items[] = {
+        { "/etc/passwd", elf_so, sizeof(elf_so) },
+    };
+    zlen = build_test_zip(abs_items, 1u, zip_buf, sizeof(zip_buf));
+    assert(android_inspect_apk_buf(zip_buf, zlen, ANDROID_PKG_APK, &info, err, sizeof(err)) != 0);
+    assert(info.path_traversal);
+    assert(strcmp(err, "apk_zip_path_traversal") == 0);
+
+    /* 7. Bad AXML magic rejected cleanly when stored uncompressed. */
+    static const uint8_t bad_axml[8] = { 'B', 'A', 'D', '!', 0, 0, 0, 0 };
+    const test_zip_item_t bad_manifest_items[] = {
+        { "AndroidManifest.xml", bad_axml, sizeof(bad_axml) },
+    };
+    zlen = build_test_zip(bad_manifest_items, 1u, zip_buf, sizeof(zip_buf));
+    assert(android_inspect_apk_buf(zip_buf, zlen, ANDROID_PKG_APK, &info, err, sizeof(err)) != 0);
+    assert(strcmp(err, "apk_invalid_manifest_magic") == 0);
+}
+
+static void test_android_runtime_profile_list_and_safe_reset(void) {
+    char tmp_tmpl[] = "/tmp/rustic-android-pfx-XXXXXX";
+    char *root = mkdtemp(tmp_tmpl);
+    assert(root != NULL);
+
+    unsetenv("RUSTIC_ANDROID_PATH");
+    unsetenv("RUSTIC_ANDROID_ROOT");
+    unsetenv("RUSTIC_ANDROID_BINDER");
+    unsetenv("RUSTIC_ANDROID_ARM_TRANSLATOR");
+
+    char sysroot[256];
+    char android_root[256];
+    char home_dir[256];
+    char path[PATH_MAX];
+    snprintf(sysroot, sizeof(sysroot), "%s/sysroot", root);
+    snprintf(android_root, sizeof(android_root), "%s/android", root);
+    snprintf(home_dir, sizeof(home_dir), "%s/home", root);
+    mkdir_p(sysroot);
+    mkdir_p(android_root);
+    mkdir_p(home_dir);
+
+    /* 1. Empty sysroot -> android unavailable, runtime=none, abi=none, binder=0. */
+    android_runtime_info_t rt;
+    android_detect_runtime(sysroot, NULL, &rt);
+    assert(!rt.available);
+    assert(strcmp(rt.runtime, "none") == 0);
+    assert(strcmp(rt.abi, "none") == 0);
+    assert(!rt.binder_available);
+    assert(!rt.translator_available);
+
+    /* 2. Add waydroid + binderfs -> runtime=waydroid, abi=x86_64, binder=1. */
+    snprintf(path, sizeof(path), "%s/usr/bin", sysroot);
+    mkdir_p(path);
+    snprintf(path, sizeof(path), "%s/usr/bin/waydroid", sysroot);
+    write_file_mode(path, "#!/bin/sh\nexit 0\n", 0755);
+    snprintf(path, sizeof(path), "%s/dev/binderfs", sysroot);
+    mkdir_p(path);
+    snprintf(path, sizeof(path), "%s/dev/binderfs/binder-control", sysroot);
+    write_file_mode(path, "", 0600);
+
+    android_detect_runtime(sysroot, NULL, &rt);
+    assert(rt.available);
+    assert(strcmp(rt.runtime, "waydroid") == 0);
+    assert(strcmp(rt.abi, "x86_64") == 0);
+    assert(rt.binder_available);
+    assert(!rt.translator_available);
+
+    /* 3. Add libndk_translation.so -> abi=x86_64+arm64. */
+    snprintf(path, sizeof(path), "%s/usr/lib/waydroid", sysroot);
+    mkdir_p(path);
+    snprintf(path, sizeof(path), "%s/usr/lib/waydroid/libndk_translation.so", sysroot);
+    write_file_mode(path, "mock-ndk", 0644);
+    android_detect_runtime(sysroot, NULL, &rt);
+    assert(rt.translator_available);
+    assert(strcmp(rt.abi, "x86_64+arm64") == 0);
+
+    /* Precious file in /home that MUST survive every reset / symlink attack. */
+    char home_secret[PATH_MAX];
+    snprintf(home_secret, sizeof(home_secret), "%s/important.txt", home_dir);
+    write_file_mode(home_secret, "do-not-delete-android\n", 0644);
+
+    android_mgr_t am;
+    android_mgr_init(&am, sysroot, android_root, home_dir);
+
+    char prof_path[768];
+    char err[64];
+    assert(android_profile_ensure(&am, "default", prof_path, sizeof(prof_path), err, sizeof(err)) == 0);
+    assert(android_profile_ensure(&am, "games", prof_path, sizeof(prof_path), err, sizeof(err)) == 0);
+
+    /* Verify 0700 isolation + data/apps/cache + meta. */
+    struct stat st;
+    snprintf(path, sizeof(path), "%s/default", android_root);
+    assert(lstat(path, &st) == 0 && S_ISDIR(st.st_mode));
+    assert((st.st_mode & 0777) == 0700);
+    snprintf(path, sizeof(path), "%s/default/data", android_root);
+    assert(lstat(path, &st) == 0 && S_ISDIR(st.st_mode));
+    snprintf(path, sizeof(path), "%s/default/apps", android_root);
+    assert(lstat(path, &st) == 0 && S_ISDIR(st.st_mode));
+
+    /* Populate `<profile>/apps/fdroid.desktop` + hidden desktop + internal symlink to /home. */
+    snprintf(path, sizeof(path), "%s/default/apps/fdroid.desktop", android_root);
+    write_file_mode(path,
+                    "[Desktop Entry]\n"
+                    "Type=Application\n"
+                    "Name=F-Droid\n"
+                    "Exec=/usr/bin/waydroid app launch org.fdroid.fdroid %u\n"
+                    "Icon=fdroid\n"
+                    "Categories=Android;System;\n",
+                    0644);
+    snprintf(path, sizeof(path), "%s/default/apps/hidden.desktop", android_root);
+    write_file_mode(path,
+                    "[Desktop Entry]\n"
+                    "Type=Application\n"
+                    "Name=Hidden\n"
+                    "Exec=/usr/bin/waydroid app launch org.hidden\n"
+                    "NoDisplay=true\n",
+                    0644);
+    snprintf(path, sizeof(path), "%s/default/data/home-link", android_root);
+    assert(symlink(home_dir, path) == 0);
+
+    char evil_link[PATH_MAX];
+    snprintf(evil_link, sizeof(evil_link), "%s/evil-link", android_root);
+    assert(symlink(home_dir, evil_link) == 0);
+
+    /* List profiles: skips evil-link, reports default (1 app) and games (0 apps). */
+    android_profile_list_t list;
+    assert(android_profile_list(&am, &list) == 0);
+    assert(list.count == 2u);
+    assert(strcmp(list.entries[0].profile, "default") == 0);
+    assert(strcmp(list.entries[0].runtime, "waydroid") == 0);
+    assert(strcmp(list.entries[0].abi, "x86_64+arm64") == 0);
+    assert(list.entries[0].app_count == 1u);
+    assert(strcmp(list.entries[0].status, "ready") == 0);
+    assert(strcmp(list.entries[1].profile, "games") == 0);
+    assert(list.entries[1].app_count == 0u);
+
+    char tsv[1024];
+    size_t tlen = android_profile_list_format_tsv(&list, tsv, sizeof(tsv));
+    assert(tlen > 0u);
+    assert(strstr(tsv, "default\twaydroid\tx86_64+arm64\t1\tready\n") != NULL);
+    assert(strstr(tsv, "games\twaydroid\tx86_64+arm64\t0\tready\n") != NULL);
+
+    /* Desktop app discovery tags `domain == "android"`. */
+    desktop_catalog_t cat;
+    memset(&cat, 0, sizeof(cat));
+    assert(android_scan_desktop_apps(&am, &cat) == 1u);
+    assert(strcmp(cat.apps[0].id, "fdroid") == 0);
+    assert(strcmp(cat.apps[0].name, "F-Droid") == 0);
+    assert(strcmp(cat.apps[0].domain, "android") == 0);
+
+    /* Reject traversal, symlink escape, and missing profile. */
+    assert(android_profile_reset(&am, "../home", err, sizeof(err)) != 0);
+    assert(strcmp(err, "invalid_profile") == 0);
+    assert(android_profile_reset(&am, "evil-link", err, sizeof(err)) != 0);
+    assert(strcmp(err, "symlink_rejected") == 0);
+    assert(android_profile_reset(&am, "missing-prof", err, sizeof(err)) != 0);
+    assert(strcmp(err, "profile_not_found") == 0);
+
+    /* Safe reset removes default (and internal symlink) without touching /home or games. */
+    assert(android_profile_reset(&am, "default", err, sizeof(err)) == 0);
+    snprintf(path, sizeof(path), "%s/default", android_root);
+    assert(lstat(path, &st) != 0 && errno == ENOENT);
+    assert(stat(home_secret, &st) == 0 && S_ISREG(st.st_mode));
+    assert(android_profile_list(&am, &list) == 0);
+    assert(list.count == 1u);
+    assert(strcmp(list.entries[0].profile, "games") == 0);
+
+    /* Cleanup temp tree. */
+    assert(android_profile_reset(&am, "games", err, sizeof(err)) == 0);
+    unlink(evil_link);
+    rmdir(android_root);
+    unlink(home_secret);
+    rmdir(home_dir);
+    snprintf(path, sizeof(path), "%s/usr/lib/waydroid/libndk_translation.so", sysroot);
+    unlink(path);
+    snprintf(path, sizeof(path), "%s/usr/lib/waydroid", sysroot);
+    rmdir(path);
+    snprintf(path, sizeof(path), "%s/usr/lib", sysroot);
+    rmdir(path);
+    snprintf(path, sizeof(path), "%s/usr/bin/waydroid", sysroot);
+    unlink(path);
+    snprintf(path, sizeof(path), "%s/usr/bin", sysroot);
+    rmdir(path);
+    snprintf(path, sizeof(path), "%s/usr", sysroot);
+    rmdir(path);
+    snprintf(path, sizeof(path), "%s/dev/binderfs/binder-control", sysroot);
+    unlink(path);
+    snprintf(path, sizeof(path), "%s/dev/binderfs", sysroot);
+    rmdir(path);
+    snprintf(path, sizeof(path), "%s/dev", sysroot);
+    rmdir(path);
+    rmdir(sysroot);
+    rmdir(root);
+}
+
+static void test_android_apk_xapk_pkg_launch_translation(void) {
+    char tmp_tmpl[] = "/tmp/rustic-android-launch-XXXXXX";
+    char *root = mkdtemp(tmp_tmpl);
+    assert(root != NULL);
+
+    unsetenv("RUSTIC_ANDROID_PATH");
+    unsetenv("RUSTIC_ANDROID_ROOT");
+    unsetenv("RUSTIC_ANDROID_BINDER");
+    unsetenv("RUSTIC_ANDROID_ARM_TRANSLATOR");
+
+    char sysroot[256];
+    char android_root[256];
+    char home_dir[256];
+    char path[PATH_MAX];
+    snprintf(sysroot, sizeof(sysroot), "%s/sysroot", root);
+    snprintf(android_root, sizeof(android_root), "%s/android", root);
+    snprintf(home_dir, sizeof(home_dir), "%s/home", root);
+    snprintf(path, sizeof(path), "%s/usr/bin", sysroot);
+    mkdir_p(path);
+    mkdir_p(home_dir);
+
+    snprintf(path, sizeof(path), "%s/usr/bin/waydroid", sysroot);
+    write_file_mode(path, "#!/bin/sh\nexit 0\n", 0755);
+
+    static const uint8_t axml_hdr[8] = { 0x03u, 0x00u, 0x08u, 0x00u, 0x08u, 0x00u, 0x00u, 0x00u };
+    static const uint8_t dex_hdr[8] = { 'd', 'e', 'x', '\n', '0', '3', '5', '\0' };
+    static const uint8_t elf_so[4] = { 0x7Fu, 'E', 'L', 'F' };
+    static const uint8_t json_manifest[] = "{\"package_name\":\"org.demo.split\"}";
+    static const uint8_t fake_apk[] = "PK-nested-apk";
+    uint8_t zip_buf[4096];
+
+    /* Write synthetic real ZIP .apk (noarch), arm64-only .apk, .xapk, and .aab. */
+    char noarch_apk[512];
+    char arm_apk[512];
+    char split_xapk[512];
+    char app_aab[512];
+    snprintf(noarch_apk, sizeof(noarch_apk), "%s/fdroid.apk", home_dir);
+    snprintf(arm_apk, sizeof(arm_apk), "%s/arm-only.apk", home_dir);
+    snprintf(split_xapk, sizeof(split_xapk), "%s/split.xapk", home_dir);
+    snprintf(app_aab, sizeof(app_aab), "%s/release.aab", home_dir);
+
+    const test_zip_item_t noarch_items[] = {
+        { "AndroidManifest.xml", axml_hdr, sizeof(axml_hdr) },
+        { "classes.dex", dex_hdr, sizeof(dex_hdr) },
+    };
+    size_t zlen = build_test_zip(noarch_items, 2u, zip_buf, sizeof(zip_buf));
+    write_bytes_mode(noarch_apk, zip_buf, zlen, 0644);
+
+    const test_zip_item_t arm_items[] = {
+        { "AndroidManifest.xml", axml_hdr, sizeof(axml_hdr) },
+        { "classes.dex", dex_hdr, sizeof(dex_hdr) },
+        { "lib/arm64-v8a/libarm.so", elf_so, sizeof(elf_so) },
+    };
+    zlen = build_test_zip(arm_items, 3u, zip_buf, sizeof(zip_buf));
+    write_bytes_mode(arm_apk, zip_buf, zlen, 0644);
+
+    const test_zip_item_t xapk_items[] = {
+        { "manifest.json", json_manifest, sizeof(json_manifest) - 1u },
+        { "base.apk", fake_apk, sizeof(fake_apk) - 1u },
+    };
+    zlen = build_test_zip(xapk_items, 2u, zip_buf, sizeof(zip_buf));
+    write_bytes_mode(split_xapk, zip_buf, zlen, 0644);
+
+    write_file_mode(app_aab, "PK-aab", 0644);
+
+    android_mgr_t am;
+    android_mgr_init(&am, sysroot, android_root, home_dir);
+
+    char storage[2048];
+    char *argv[APP_MAX_LAUNCH_ARGV];
+    size_t argc = 0u;
+    android_launch_plan_t plan;
+    char err[64];
+    char payload[1024];
+
+    /* 1. noarch .apk -> `waydroid app install <apk>` */
+    app_launch_req_t req;
+    snprintf(payload, sizeof(payload),
+             "app_id=fdroid\nexec=%s\ndomain=android\nprefix=fdroid\n", noarch_apk);
+    assert(proc_mgr_parse_launch_req(payload, strlen(payload), &req) == 0);
+    assert(android_prepare_launch(&am, &req, req.exec, &plan,
+                                  storage, sizeof(storage), argv, APP_MAX_LAUNCH_ARGV,
+                                  &argc, err, sizeof(err)) == 0);
+    assert(plan.kind == ANDROID_LAUNCH_APK);
+    assert(argc == 4u);
+    assert(strstr(argv[0], "/usr/bin/waydroid") != NULL);
+    assert(strcmp(argv[1], "app") == 0);
+    assert(strcmp(argv[2], "install") == 0);
+    assert(strcmp(argv[3], noarch_apk) == 0);
+    assert(argv[4] == NULL);
+
+    /* 2. .xapk -> `waydroid app install <xapk>` */
+    snprintf(payload, sizeof(payload),
+             "app_id=split\nexec=%s\ndomain=android\nprefix=split\n", split_xapk);
+    assert(proc_mgr_parse_launch_req(payload, strlen(payload), &req) == 0);
+    assert(android_prepare_launch(&am, &req, req.exec, &plan,
+                                  storage, sizeof(storage), argv, APP_MAX_LAUNCH_ARGV,
+                                  &argc, err, sizeof(err)) == 0);
+    assert(plan.kind == ANDROID_LAUNCH_XAPK);
+    assert(argc == 4u);
+    assert(strcmp(argv[2], "install") == 0);
+    assert(strcmp(argv[3], split_xapk) == 0);
+
+    /* 3. Package ID -> `waydroid app launch org.fdroid.fdroid` */
+    const char *pkg_payload = "app_id=org.fdroid.fdroid\nexec=org.fdroid.fdroid\ndomain=android\nprefix=fdroid\n";
+    assert(proc_mgr_parse_launch_req(pkg_payload, strlen(pkg_payload), &req) == 0);
+    assert(android_prepare_launch(&am, &req, req.exec, &plan,
+                                  storage, sizeof(storage), argv, APP_MAX_LAUNCH_ARGV,
+                                  &argc, err, sizeof(err)) == 0);
+    assert(plan.kind == ANDROID_LAUNCH_PACKAGE);
+    assert(argc == 4u);
+    assert(strcmp(argv[1], "app") == 0);
+    assert(strcmp(argv[2], "launch") == 0);
+    assert(strcmp(argv[3], "org.fdroid.fdroid") == 0);
+
+    /* 4. ARM64-only APK rejected without translator (and creates NO orphan profile!). */
+    snprintf(payload, sizeof(payload),
+             "app_id=armgame\nexec=%s\ndomain=android\nprefix=armgame\n", arm_apk);
+    assert(proc_mgr_parse_launch_req(payload, strlen(payload), &req) == 0);
+    assert(android_prepare_launch(&am, &req, req.exec, &plan,
+                                  storage, sizeof(storage), argv, APP_MAX_LAUNCH_ARGV,
+                                  &argc, err, sizeof(err)) != 0);
+    assert(strcmp(err, "apk_arm_abi_no_translator") == 0);
+    struct stat st;
+    snprintf(path, sizeof(path), "%s/armgame", android_root);
+    assert(lstat(path, &st) != 0 && errno == ENOENT);
+
+    /* 5. Same ARM64-only APK accepted when RUSTIC_ANDROID_ARM_TRANSLATOR=1. */
+    setenv("RUSTIC_ANDROID_ARM_TRANSLATOR", "1", 1);
+    assert(android_prepare_launch(&am, &req, req.exec, &plan,
+                                  storage, sizeof(storage), argv, APP_MAX_LAUNCH_ARGV,
+                                  &argc, err, sizeof(err)) == 0);
+    assert(strcmp(argv[2], "install") == 0);
+    assert(strcmp(argv[3], arm_apk) == 0);
+    unsetenv("RUSTIC_ANDROID_ARM_TRANSLATOR");
+
+    /* 6. .aab rejected cleanly with `apk_aab_requires_bundletool`. */
+    snprintf(payload, sizeof(payload),
+             "app_id=aabtest\nexec=%s\ndomain=android\nprefix=aabtest\n", app_aab);
+    assert(proc_mgr_parse_launch_req(payload, strlen(payload), &req) == 0);
+    assert(android_prepare_launch(&am, &req, req.exec, &plan,
+                                  storage, sizeof(storage), argv, APP_MAX_LAUNCH_ARGV,
+                                  &argc, err, sizeof(err)) != 0);
+    assert(strcmp(err, "apk_aab_requires_bundletool") == 0);
+    snprintf(path, sizeof(path), "%s/aabtest", android_root);
+    assert(lstat(path, &st) != 0 && errno == ENOENT);
+
+    /* 7. Traversal prefix rejected. */
+    snprintf(payload, sizeof(payload),
+             "app_id=evil\nexec=%s\ndomain=android\nprefix=../home\n", noarch_apk);
+    assert(proc_mgr_parse_launch_req(payload, strlen(payload), &req) == 0);
+    assert(android_prepare_launch(&am, &req, req.exec, &plan,
+                                  storage, sizeof(storage), argv, APP_MAX_LAUNCH_ARGV,
+                                  &argc, err, sizeof(err)) != 0);
+    assert(strcmp(err, "invalid_profile") == 0);
+
+    /* Cleanup. */
+    assert(android_profile_reset(&am, "fdroid", err, sizeof(err)) == 0);
+    assert(android_profile_reset(&am, "split", err, sizeof(err)) == 0);
+    assert(android_profile_reset(&am, "armgame", err, sizeof(err)) == 0);
+    rmdir(android_root);
+    unlink(noarch_apk);
+    unlink(arm_apk);
+    unlink(split_xapk);
+    unlink(app_aab);
+    rmdir(home_dir);
+    snprintf(path, sizeof(path), "%s/usr/bin/waydroid", sysroot);
+    unlink(path);
+    snprintf(path, sizeof(path), "%s/usr/bin", sysroot);
+    rmdir(path);
+    snprintf(path, sizeof(path), "%s/usr", sysroot);
+    rmdir(path);
+    rmdir(sysroot);
+    rmdir(root);
+}
+
 static int verify_app_ctrl_stdin(void) {
     static app_stream_t s;
     static app_frame_t f;
@@ -1355,5 +1975,14 @@ int main(int argc, char **argv) {
 
     printf("ALL %d C MAC-MGR UNIT TESTS PASSED (TOTAL %d)\n",
            g_mac_tests_run, g_tests_run + g_wine_tests_run + g_mac_tests_run);
+
+    RUN_ANDROID_TEST(test_android_codec_and_profile_validation);
+    RUN_ANDROID_TEST(test_android_apk_xapk_aab_zip_inspector);
+    RUN_ANDROID_TEST(test_android_runtime_profile_list_and_safe_reset);
+    RUN_ANDROID_TEST(test_android_apk_xapk_pkg_launch_translation);
+
+    printf("ALL %d C ANDROID-MGR UNIT TESTS PASSED (TOTAL %d)\n",
+           g_android_tests_run,
+           g_tests_run + g_wine_tests_run + g_mac_tests_run + g_android_tests_run);
     return 0;
 }

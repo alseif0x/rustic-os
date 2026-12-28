@@ -37,6 +37,9 @@
 #define VSOCK_PORT_CLIPBOARD  5101u
 #define VSOCK_PORT_WAYLAND    5102u
 
+/* App-Domain capability bitflags */
+#define APP_CAP_WAYDROID_ANDROID (1u << 6) /* 0x40 */
+
 /* Opcodes (u16 LE) */
 enum app_opcode {
     APP_OP_HELLO           = 0x0001u,
@@ -58,6 +61,10 @@ enum app_opcode {
     APP_OP_MAC_PREFIX_LIST_RESP  = 0x0041u,
     APP_OP_MAC_PREFIX_RESET_REQ  = 0x0042u,
     APP_OP_MAC_PREFIX_RESET_RESP = 0x0043u,
+    APP_OP_ANDROID_PROFILE_LIST_REQ   = 0x0050u,
+    APP_OP_ANDROID_PROFILE_LIST_RESP  = 0x0051u,
+    APP_OP_ANDROID_PROFILE_RESET_REQ  = 0x0052u,
+    APP_OP_ANDROID_PROFILE_RESET_RESP = 0x0053u,
     APP_OP_PING                  = 0x00FEu,
     APP_OP_PONG                  = 0x00FFu,
     APP_OP_SHUTDOWN_REQ          = 0x0100u
@@ -136,6 +143,17 @@ size_t app_ctrl_format_mac_prefix_reset_resp(bool ok,
                                              char *out,
                                              size_t cap);
 
+int app_ctrl_parse_android_profile_reset_req(const char *payload,
+                                             size_t len,
+                                             char *out_profile,
+                                             size_t out_cap);
+
+size_t app_ctrl_format_android_profile_reset_resp(bool ok,
+                                                  const char *profile,
+                                                  const char *error,
+                                                  char *out,
+                                                  size_t cap);
+
 /* =========================================================================
  * XDG `.desktop` Scanner (`desktop_scan.c`)
  * ========================================================================= */
@@ -147,6 +165,7 @@ typedef struct desktop_app {
     char exec[256];
     char icon[128];
     char categories[128];
+    char domain[16];
 } desktop_app_t;
 
 typedef struct desktop_catalog {
@@ -183,6 +202,7 @@ typedef struct proc_entry {
 
 typedef struct wine_mgr wine_mgr_t;
 typedef struct mac_mgr mac_mgr_t;
+typedef struct android_mgr android_mgr_t;
 
 typedef struct proc_mgr {
     proc_entry_t entries[APP_MAX_PROCS];
@@ -191,6 +211,7 @@ typedef struct proc_mgr {
     char wayland_display[64];
     wine_mgr_t *wine;
     mac_mgr_t *mac;
+    android_mgr_t *android;
 } proc_mgr_t;
 
 typedef struct app_launch_req {
@@ -207,6 +228,8 @@ void proc_mgr_init(proc_mgr_t *pm, const char *home_dir);
 void proc_mgr_set_wine(proc_mgr_t *pm, wine_mgr_t *wm);
 
 void proc_mgr_set_mac(proc_mgr_t *pm, mac_mgr_t *mm);
+
+void proc_mgr_set_android(proc_mgr_t *pm, android_mgr_t *am);
 
 int proc_mgr_parse_launch_req(const char *payload, size_t len, app_launch_req_t *out);
 
@@ -448,5 +471,152 @@ int mac_prepare_launch(mac_mgr_t *mm,
                        size_t err_cap);
 
 size_t mac_scan_desktop_apps(const mac_mgr_t *mm, desktop_catalog_t *cat);
+
+/* =========================================================================
+ * Isolated Waydroid/Android Profile, APK/XAPK/AAB Inspector (`android_mgr.c`)
+ * ========================================================================= */
+#define ANDROID_MAX_PROFILES     64u
+#define ANDROID_PROFILE_NAME_MAX 48u
+#define ANDROID_DEFAULT_ROOT     "/var/apps/android"
+
+typedef enum android_pkg_kind {
+    ANDROID_PKG_UNKNOWN = 0,
+    ANDROID_PKG_APK     = 1,
+    ANDROID_PKG_XAPK    = 2,
+    ANDROID_PKG_AAB     = 3
+} android_pkg_kind_t;
+
+typedef enum android_launch_kind {
+    ANDROID_LAUNCH_APK     = 0,
+    ANDROID_LAUNCH_XAPK    = 1,
+    ANDROID_LAUNCH_PACKAGE = 2,
+    ANDROID_LAUNCH_DIRECT  = 3
+} android_launch_kind_t;
+
+typedef struct android_apk_info {
+    bool valid_zip;
+    android_pkg_kind_t pkg_kind;
+    bool has_manifest;
+    bool manifest_axml_ok;
+    bool has_dex;
+    bool has_xapk_manifest;
+    bool has_xapk_apk;
+    bool has_x86_64;
+    bool has_x86;
+    bool has_arm64_v8a;
+    bool has_armeabi_v7a;
+    bool is_noarch;
+    bool path_traversal;
+    uint32_t entry_count;
+    char primary_abi[32];
+} android_apk_info_t;
+
+typedef struct android_runtime_info {
+    bool available;
+    char runtime[32];          /* "waydroid" or "none" */
+    char abi[32];              /* "x86_64+arm64", "x86_64", or "none" */
+    bool binder_available;     /* /dev/binderfs or /dev/binder */
+    bool translator_available; /* libndk_translation / libhoudini / env */
+    char translator_name[32];  /* "libndk_translation", "libhoudini", "none" */
+    char waydroid_bin[512];    /* resolved waydroid executable */
+} android_runtime_info_t;
+
+typedef struct android_profile_entry {
+    char profile[ANDROID_PROFILE_NAME_MAX + 1u];
+    char runtime[32];
+    char abi[32];
+    uint32_t app_count;
+    char status[16];
+} android_profile_entry_t;
+
+typedef struct android_profile_list {
+    size_t count;
+    android_profile_entry_t entries[ANDROID_MAX_PROFILES];
+} android_profile_list_t;
+
+struct android_mgr {
+    char sysroot[512];
+    char android_root[512];
+    char home_dir[512];
+    android_runtime_info_t info;
+};
+
+typedef struct android_launch_plan {
+    char profile_name[ANDROID_PROFILE_NAME_MAX + 1u];
+    char profile_path[768];
+    char bin_path[512];
+    char target_path[1024];
+    android_launch_kind_t kind;
+    android_apk_info_t apk_info;
+} android_launch_plan_t;
+
+bool android_profile_name_valid(const char *name);
+
+void android_derive_profile_name(const char *app_id,
+                                 const char *target_path,
+                                 char *out,
+                                 size_t cap);
+
+bool android_is_package_path(const char *path);
+
+int android_inspect_apk_buf(const uint8_t *buf,
+                            size_t len,
+                            android_pkg_kind_t kind_hint,
+                            android_apk_info_t *out,
+                            char *err_buf,
+                            size_t err_cap);
+
+int android_inspect_apk_file(const char *path,
+                             android_apk_info_t *out,
+                             char *err_buf,
+                             size_t err_cap);
+
+int android_check_apk_abi(const android_apk_info_t *info,
+                          const android_runtime_info_t *rt,
+                          char *err_buf,
+                          size_t err_cap);
+
+void android_detect_runtime(const char *sysroot,
+                            const char *path_override,
+                            android_runtime_info_t *out);
+
+void android_mgr_init(android_mgr_t *am,
+                      const char *sysroot,
+                      const char *android_root,
+                      const char *home_dir);
+
+void android_mgr_refresh(android_mgr_t *am);
+
+int android_profile_ensure(android_mgr_t *am,
+                           const char *profile_name,
+                           char *out_profile_path,
+                           size_t profile_cap,
+                           char *err_buf,
+                           size_t err_cap);
+
+int android_profile_list(const android_mgr_t *am, android_profile_list_t *out);
+
+size_t android_profile_list_format_tsv(const android_profile_list_t *list,
+                                       char *out,
+                                       size_t cap);
+
+int android_profile_reset(const android_mgr_t *am,
+                          const char *profile_name,
+                          char *err_buf,
+                          size_t err_cap);
+
+int android_prepare_launch(android_mgr_t *am,
+                           const app_launch_req_t *req,
+                           const char *exec_cmd,
+                           android_launch_plan_t *out_plan,
+                           char *storage,
+                           size_t storage_cap,
+                           char **argv,
+                           size_t max_argv,
+                           size_t *out_argc,
+                           char *err_buf,
+                           size_t err_cap);
+
+size_t android_scan_desktop_apps(const android_mgr_t *am, desktop_catalog_t *cat);
 
 #endif /* RUSTIC_APP_PROTOCOL_H */
