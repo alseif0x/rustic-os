@@ -784,6 +784,30 @@ impl<F: BrokerFs> BrokerEngine<F> {
                     .unwrap_or("available");
                 Ok(base.labelled(format!("agent:focus_set:{mode}")))
             }
+            ("agent", "space_list") => Ok(base.labelled(String::from("agent:space_list"))),
+            ("agent", "space_create") => {
+                let name = req.arg("name").and_then(Value::as_str).unwrap_or("space");
+                Ok(base.labelled(format!("agent:space_create:{name}")))
+            }
+            ("agent", "space_switch" | "space_lock" | "space_delete") => {
+                let sid = req.arg("space_id").and_then(Value::as_u64).unwrap_or(0);
+                Ok(base.labelled(format!("agent:{}:{sid}", req.action)))
+            }
+            ("agent", "space_transfer") => {
+                for key in ["source_ref", "destination_ref"] {
+                    if let Some(raw) = req.arg(key).and_then(Value::as_str)
+                        && raw.starts_with('/')
+                        && rustic_agent::continuum_privacy::is_hard_excluded_path(raw).is_some()
+                    {
+                        return Err(denied("vault_scope_forbidden"));
+                    }
+                }
+                let act = req
+                    .arg("action")
+                    .and_then(Value::as_str)
+                    .unwrap_or("propose");
+                Ok(base.labelled(format!("agent:space_transfer:{act}")))
+            }
             _ => Ok(base),
         }
     }
