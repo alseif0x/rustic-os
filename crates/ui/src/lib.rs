@@ -8,6 +8,7 @@
 extern crate alloc;
 
 pub mod anim;
+pub mod attention_ui;
 pub mod blur;
 pub mod color;
 pub mod compositor;
@@ -30,6 +31,15 @@ pub mod universal_clipboard;
 pub use anim::{
     DEFAULT_SPRING_OMEGA_Q16, Q16_ONE, Spring1D, Tween, ease_in_out_cubic, ease_out_cubic,
     ease_out_quad, lerp_q16,
+};
+pub use attention_ui::{
+    ATTENTION_UI_SCHEMA, AttentionUiError, DecisionInboxUi, FocusPanelUi, FocusProfileMode,
+    LockScreenRedactedView, LockScreenSafetyNotice, LockScreenSafetyNoticeKind,
+    MAX_ANNOUNCEMENT_LOG, MAX_DECISION_GROUPS, MAX_FOCUS_QUEUE, MAX_INBOX_CARDS,
+    MAX_OPTIONS_PER_CARD, MAX_URGENT_ALERTS, UiAnnouncement, UiAnnouncementKind, UiBypassReason,
+    UiCardState, UiDecisionCard, UiDecisionGroup, UiDecisionOption, UiDecisionRoute,
+    UiDeliveryDisposition, UiGroupReviewStatus, UiHandoffSummary, UiInboxAction, UiNotice,
+    UiNoticeKind, UiRiskLevel, redact_for_lock_screen,
 };
 pub use blur::{
     CachedBlurWallpaper, adaptive_blur_scale, box_blur_rgba_2pass, frosted_glass_panel,

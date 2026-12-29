@@ -762,6 +762,28 @@ impl<F: BrokerFs> BrokerEngine<F> {
                 }
                 Ok(base)
             }
+            ("agent", "decision_submit") => {
+                for raw in crate::contract_schema::parse_string_list(req, "affected_resources")? {
+                    if raw.starts_with('/') {
+                        let norm = normalize_workspace_path(&raw).map_err(ExecFailure::from_err)?;
+                        if rustic_agent::continuum_privacy::is_hard_excluded_path(&norm).is_some() {
+                            return Err(denied("vault_scope_forbidden"));
+                        }
+                    }
+                }
+                Ok(base.labelled(String::from("agent:decision_submit")))
+            }
+            ("agent", "decision_resolve") => {
+                let rid = req.arg("request_id").and_then(Value::as_u64).unwrap_or(0);
+                Ok(base.labelled(format!("agent:decision_resolve:{rid}")))
+            }
+            ("agent", "focus_set") => {
+                let mode = req
+                    .arg("mode")
+                    .and_then(Value::as_str)
+                    .unwrap_or("available");
+                Ok(base.labelled(format!("agent:focus_set:{mode}")))
+            }
             _ => Ok(base),
         }
     }

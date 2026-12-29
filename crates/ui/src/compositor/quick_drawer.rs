@@ -19,6 +19,25 @@ use super::shell_bar_draw::{draw_centered_icon, draw_glass_surface};
 use super::shell_theme::{ShellPalette, dp};
 use super::{Desktop, DesktopOutcome, DragMode, PowerProfile, QuickDrawerTab, ShellOverlayKind};
 
+/// Typed focus profile modes alongside the Quick Drawer Do Not Disturb toggle (`M127`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum FocusProfileMode {
+    #[default]
+    Available = 0,
+    Focus = 1,
+    Meeting = 2,
+    Rest = 3,
+    Overnight = 4,
+}
+
+impl FocusProfileMode {
+    /// Critical warnings, `ADR-0007` Trusted Prompts, and a11y signals bypass unconditionally.
+    pub const fn should_bypass_focus(self, is_critical_or_trusted_or_a11y: bool) -> bool {
+        is_critical_or_trusted_or_a11y || matches!(self, Self::Available)
+    }
+}
+
 pub const QUICK_DRAWER_WIDTH_DP: u32 = 340;
 const RAIL_WIDTH_DP: u32 = 48;
 
@@ -1016,6 +1035,36 @@ impl Desktop {
             }
         }
         true
+    }
+
+    /// Applies a typed [`FocusProfileMode`] alongside the Quick Drawer Do Not Disturb toggle.
+    pub fn set_focus_profile_mode(&mut self, mode: FocusProfileMode) {
+        self.set_do_not_disturb(!matches!(mode, FocusProfileMode::Available));
+    }
+
+    /// Returns `true` unconditionally for critical warnings, `ADR-0007` Trusted System Prompts,
+    /// and accessibility signals; routine notices bypass only when Do Not Disturb is off.
+    pub const fn should_bypass_focus(&self, is_critical_or_trusted_or_a11y: bool) -> bool {
+        is_critical_or_trusted_or_a11y || !self.m92.do_not_disturb
+    }
+
+    /// Wipes private notification previews from toasts and the Quick Drawer inbox on lock.
+    pub fn clear_private_previews_on_lock(&mut self) {
+        let had = !self.notifications.is_empty() || !self.m92.notification_inbox.is_empty();
+        for mut n in self
+            .notifications
+            .drain(..)
+            .chain(self.m92.notification_inbox.drain(..))
+        {
+            crate::universal_clipboard::wipe_string_buffer(&mut n.title);
+            crate::universal_clipboard::wipe_string_buffer(&mut n.body);
+        }
+        if self.m92.active_overlay == ShellOverlayKind::QuickAccessDrawer {
+            self.set_shell_overlay(ShellOverlayKind::None);
+        }
+        if had {
+            self.mark_full_dirty();
+        }
     }
 }
 

@@ -427,6 +427,11 @@ impl<F: BrokerFs> BrokerEngine<F> {
             ("agent", "object_offer_revoke") => {
                 self.exec_agent_object_offer_revoke(caller, req, tick)
             }
+            ("agent", "decision_submit") => self.exec_agent_decision_submit(caller, req, tick),
+            ("agent", "decision_list") => self.exec_agent_decision_list(caller, req, tick),
+            ("agent", "decision_resolve") => self.exec_agent_decision_resolve(caller, req, tick),
+            ("agent", "focus_set") => self.exec_agent_focus_set(caller, req, tick),
+            ("agent", "focus_summary") => self.exec_agent_focus_summary(caller, req, tick),
             ("run", _) => self.exec_run_action(caller, req, tick),
             ("apps", "wine_prefixes") => self.exec_apps_wine_prefixes(),
             ("apps", "wine_reset_prefix") => self.exec_apps_wine_reset_prefix(req),

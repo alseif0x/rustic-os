@@ -23,6 +23,7 @@ mod context_schema;
 pub mod contract_ops;
 mod contract_schema;
 pub mod credential_inject;
+pub mod decision_ops;
 pub mod driver_vm_client;
 pub mod dynamic_services;
 pub mod edition;
