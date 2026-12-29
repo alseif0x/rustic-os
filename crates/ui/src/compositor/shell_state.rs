@@ -295,6 +295,7 @@ pub struct OverviewDragState {
 #[derive(Clone, Debug)]
 pub struct ShellOverlayState {
     pub active_overlay: ShellOverlayKind,
+    pub overlay_focus_idx: Option<usize>,
     pub drawer_tab: QuickDrawerTab,
     pub drawer_progress: Tween,
     pub anim_clock_ms: u64,
@@ -320,6 +321,7 @@ impl Default for ShellOverlayState {
     fn default() -> Self {
         Self {
             active_overlay: ShellOverlayKind::None,
+            overlay_focus_idx: None,
             drawer_tab: QuickDrawerTab::Performance,
             drawer_progress: Tween::new(0),
             anim_clock_ms: 0,
@@ -405,6 +407,7 @@ impl Desktop {
     pub fn set_drawer_tab(&mut self, tab: QuickDrawerTab) {
         if self.m92.drawer_tab != tab {
             self.m92.drawer_tab = tab;
+            self.m92.overlay_focus_idx = None;
             self.mark_full_dirty();
         }
     }
@@ -518,6 +521,7 @@ impl Desktop {
         self.m92.overview_hover_win = None;
         let prev = self.m92.active_overlay;
         self.m92.active_overlay = kind;
+        self.m92.overlay_focus_idx = None;
         if kind == ShellOverlayKind::QuickAccessDrawer {
             let from = self.m92.drawer_slide_q16();
             let now = self.m92.anim_clock_ms;

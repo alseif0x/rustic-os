@@ -4,6 +4,7 @@
 
 use alloc::{format, string::String, vec, vec::Vec};
 
+use crate::a11y_boot::{ColorFilter, is_private_semantic_node, sanitize_screen_reader_fields};
 use crate::color::Color;
 use crate::glyph_atlas::DEFAULT_UI_FONT_PX;
 use crate::semantic::{NodeId, WindowId};
@@ -13,6 +14,9 @@ use super::{Desktop, ThemeMode, UiError};
 
 /// Maximum entries retained in the bounded screen-reader announcement ring buffer.
 pub const MAX_SCREEN_READER_LOG: usize = 64;
+
+/// Zero-bright-flash dark startup surface color used when light-sensitive mode is active (`#284`).
+pub const DARK_BOOT_SAFE_BG: Color = Color::rgb(0x0A, 0x0C, 0x10);
 
 /// WCAG AAA high-contrast palette constants.
 pub const HC_DESKTOP_BG: Color = Color::rgb(0x00, 0x00, 0x00);
@@ -42,6 +46,8 @@ pub struct A11yConfig {
     pub magnifier_pct: u16,
     pub screen_reader: bool,
     pub focus_ring: bool,
+    pub light_sensitive_mode: bool,
+    pub color_filter: ColorFilter,
 }
 
 impl Default for A11yConfig {
@@ -51,16 +57,28 @@ impl Default for A11yConfig {
             magnifier_pct: 100,
             screen_reader: false,
             focus_ring: true,
+            light_sensitive_mode: false,
+            color_filter: ColorFilter::None,
         }
     }
 }
 
 impl A11yConfig {
     pub fn clamp_magnifier(pct: u16) -> u16 {
-        pct.clamp(100, 200)
+        pct.clamp(100, 300)
+    }
+    /// Returns the early dark-startup safe backdrop color for OS-handoff and recovery surfaces.
+    pub const fn dark_boot_safe_bg(self) -> Color {
+        pick(self.high_contrast, HC_DESKTOP_BG, DARK_BOOT_SAFE_BG)
     }
     pub const fn desktop_bg(self, theme: ThemeMode) -> Color {
-        pick(self.high_contrast, HC_DESKTOP_BG, theme.desktop_bg())
+        if self.high_contrast {
+            HC_DESKTOP_BG
+        } else if self.light_sensitive_mode {
+            DARK_BOOT_SAFE_BG
+        } else {
+            theme.desktop_bg()
+        }
     }
     pub const fn status_bg(self, theme: ThemeMode) -> Color {
         pick(self.high_contrast, HC_STATUS_BG, theme.status_bg())
@@ -226,6 +244,21 @@ impl Desktop {
         self.mark_full_dirty();
     }
 
+    /// Toggles persistent light-sensitive dark mode, pinning the active theme to dark when enabled.
+    pub fn set_light_sensitive_mode(&mut self, enabled: bool) {
+        self.a11y.light_sensitive_mode = enabled;
+        if enabled {
+            self.set_theme(ThemeMode::Dark);
+        }
+        self.mark_full_dirty();
+    }
+
+    /// Sets the active software color-vision filter stored on [`A11yConfig`].
+    pub fn set_color_filter(&mut self, filter: ColorFilter) {
+        self.a11y.color_filter = filter;
+        self.mark_full_dirty();
+    }
+
     pub fn set_scale_pct(&mut self, scale_pct: u16) -> Result<u16, UiError> {
         let valid = normalize_scale_pct(scale_pct).ok_or(UiError::InvalidGeometry)?;
         self.scale_pct = valid;
@@ -289,32 +322,49 @@ impl Desktop {
         Ok(focused)
     }
 
-    pub(super) fn record_screen_reader_focus(
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn push_screen_reader_entry(
         &mut self,
         window_id: WindowId,
         node_id: NodeId,
-    ) -> Option<ScreenReaderEntry> {
-        let node = self.window(window_id)?.tree.get(node_id)?;
-        let role = String::from(node.role.as_str());
-        let (name, text, value) = (node.name.clone(), node.text.clone(), node.value.clone());
-        let announcement = format_announcement(&role, &name, &text, &value);
+        role: &str,
+        name: &str,
+        text: &str,
+        value: &str,
+        is_private: bool,
+    ) -> ScreenReaderEntry {
+        let (safe_name, safe_text, safe_value, _) =
+            sanitize_screen_reader_fields(role, name, text, value, is_private);
+        let announcement = format_announcement(role, &safe_name, &safe_text, &safe_value);
         let seq = self.next_sr_seq;
         self.next_sr_seq = seq.saturating_add(1);
         let entry = ScreenReaderEntry {
             seq,
             window_id,
             node_id,
-            role,
-            name,
-            text,
-            value,
+            role: String::from(role),
+            name: safe_name,
+            text: safe_text,
+            value: safe_value,
             announcement,
         };
         if self.sr_log.len() >= MAX_SCREEN_READER_LOG {
             self.sr_log.remove(0);
         }
         self.sr_log.push(entry.clone());
-        Some(entry)
+        entry
+    }
+
+    pub(super) fn record_screen_reader_focus(
+        &mut self,
+        window_id: WindowId,
+        node_id: NodeId,
+    ) -> Option<ScreenReaderEntry> {
+        let node = self.window(window_id)?.tree.get(node_id)?;
+        let role = node.role.as_str();
+        let private = is_private_semantic_node(node);
+        let (name, text, value) = (node.name.clone(), node.text.clone(), node.value.clone());
+        Some(self.push_screen_reader_entry(window_id, node_id, role, &name, &text, &value, private))
     }
 
     pub fn focus_cycle(
@@ -349,6 +399,18 @@ impl Desktop {
         if let Some(rect) = self.magnifier_lens_rect() {
             self.mark_clamped_dirty(rect);
         }
+    }
+
+    pub(crate) const fn overlay_focus_idx(&self) -> Option<usize> {
+        self.m92.overlay_focus_idx
+    }
+
+    pub(crate) fn set_overlay_focus_idx(&mut self, idx: Option<usize>, focus_visible: bool) {
+        self.m92.overlay_focus_idx = idx;
+        if focus_visible {
+            self.focus_visible = true;
+        }
+        self.mark_full_dirty();
     }
 }
 
@@ -400,6 +462,7 @@ mod tests {
             magnifier_pct: 200,
             screen_reader: true,
             focus_ring: true,
+            ..A11yConfig::default()
         };
         d.set_a11y_config(cfg);
         let top_bar = d.top_bar_rect().expect("top bar visible");

@@ -127,3 +127,48 @@ pub use universal_clipboard::{
     UNIVERSAL_CLIPBOARD_SCHEMA, UniversalClipboard, classify_sensitivity, convert_representation,
     is_excluded_secret_text,
 };
+
+pub mod a11y_boot;
+pub use a11y_boot::{
+    A11Y_BOOT_SCHEMA, A11yBootError, A11ySurfaceKind, AssistiveActionRequest, AssistiveAdapterKind,
+    AssistiveDispatchOutcome, AssistiveInputAdapter, AuditIssue, AuditIssueKind,
+    BootToRescueAuditSummary, CONTROL_CENTER_FOCUS_IDS, ColorFilter,
+    DEFAULT_LIGHT_SENSITIVE_LUMINANCE_CEILING_X1000, DisplayBoundaryEntry, DisplayControlBoundary,
+    FocusAuditReport, FrameLuminanceGuard, FrameLuminanceSample, FrameTransitionStage,
+    LIGHT_SENSITIVE_PROFILE_SCHEMA, LightSensitiveProfile, LocalScreenReader, LuminanceAuditReport,
+    MASKED_INPUT_LABEL, MAX_CAPTION_LOG, MAX_DOCUMENT_DIMMING_PCT, MAX_LUMINANCE_SAMPLES,
+    MAX_MAGNIFIER_PCT, MAX_SPOKEN_LOG, MAX_TEXT_SCALE_PCT, MEDICAL_GUARANTEE_CLAIMED,
+    MIN_MAGNIFIER_PCT, MIN_TEXT_SCALE_PCT, OfflineCaptionLine, OverlayKeyAction,
+    REDACTED_SECRET_LABEL, SpokenCue, SpokenPriority, apply_color_filter,
+    audit_boot_to_rescue_surfaces, audit_surface_accessibility, build_trusted_prompt_semantic_tree,
+    contains_secret_or_vault_marker, control_center_item_sr_meta, cycle_overlay_index,
+    display_control_boundaries, is_error_semantic_node, is_private_semantic_node,
+    mask_private_text, plan_overlay_key_step, quick_drawer_focus_ids_for_tab,
+    quick_drawer_item_sr_meta, relative_luminance_x1000, sanitize_screen_reader_fields,
+    wcag_contrast_ratio_x100,
+};
+
+pub mod experience_profiles;
+pub use experience_profiles::{
+    AuthorityInvarianceReport, BindingReviewItem, BindingReviewReason, ComplexityOverride,
+    ComplexityPreset, DisclosureTier, EXPERIENCE_SCHEMA, EXPERIENCE_SCHEMA_VERSION,
+    EffectiveAuthorityGrant, EssentialControlKind, ExperienceError, FamiliarLayout,
+    FamiliarLayoutPreview, FamiliarLayoutSpec, FirstSessionFixtureReport, GRANT_ADMIN,
+    GRANT_CREATE, GRANT_DELETE, GRANT_EXEC, GRANT_READ, GRANT_ROLLBACK, GRANT_SNAPSHOT,
+    GRANT_WRITE, INSTANT_RESET_SHORTCUT, KeyboardLayout, KeyboardWorkflowResult,
+    MAX_COMPLEXITY_OVERRIDES, MAX_CUSTOM_BINDINGS, NoviceVsExpertComparison, OnboardingKeyAction,
+    OnboardingStep, OnboardingStepKind, OnboardingTutorial, PresetControlEntry, PresetSurfaceModel,
+    ProtectedOperation, ProtectedOperationResult, ReachabilityReport, ReachabilitySurface,
+    ResetFamiliarReport, SearchableSettingRoute, ShortcutBindingOutcome, ShortcutCatalogEntry,
+    ShortcutConflictKind, ShortcutTranslation, UpgradeDefaultChange, UpgradeMergeReport,
+    UserExperienceState, UserShortcutBinding, UserUnrelatedPreferences, apply_complexity_preset,
+    apply_familiar_layout, assign_custom_binding, build_surface_model, canonicalize_shortcut,
+    compare_novice_and_expert_tasks, complete_files_task_keyboard, complete_recovery_flow_keyboard,
+    detect_shortcut_conflict, evaluate_protected_operation, instant_reset_experience,
+    merge_preferences_on_upgrade, preset_grants_privilege, preview_familiar_layout,
+    reset_complexity_preset, reset_familiar_defaults, resolve_canonical_action,
+    revert_last_familiar_layout, run_first_session_fixture, screen_reader_shortcut_label,
+    search_settings_route, set_per_user_override, shortcut_catalog, suggest_safe_alternatives,
+    translate_shortcut_or_query, verify_guaranteed_reachability,
+    verify_preset_authority_invariance,
+};

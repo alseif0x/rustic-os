@@ -10,7 +10,7 @@ use crate::color::Color;
 use crate::draw::{fill_circle, fill_rounded_rect_clipped, stroke_rounded_rect};
 use crate::glyph_atlas::{FontFamily, FontWeight};
 use crate::icons::IconId;
-use crate::input::Keymap;
+use crate::input::{KeyKind, Keymap};
 use crate::shadow::ShadowElevation;
 use crate::surface::Rect;
 
@@ -23,6 +23,7 @@ use super::{
 
 pub const CONTROL_CENTER_WIDTH_DP: u32 = 320;
 pub const CLIPBOARD_POPUP_WIDTH_DP: u32 = 320;
+pub use crate::a11y_boot::CONTROL_CENTER_FOCUS_IDS;
 
 struct ControlCenterLayout {
     card: Rect,
@@ -326,6 +327,19 @@ impl Desktop {
             l.power.contains_point(px, py),
             &pal,
         );
+        if (self.focus_visible || self.a11y.high_contrast)
+            && let Some(r) = self
+                .control_center_focused_item()
+                .and_then(|id| self.control_center_item_rect(id))
+        {
+            super::a11y::draw_focus_ring(
+                &mut self.surface,
+                r,
+                pal.accent,
+                self.a11y,
+                self.scale_pct,
+            );
+        }
         let _ = clip;
     }
 
@@ -562,7 +576,36 @@ impl Desktop {
         outcomes.push(DesktopOutcome::LaunchRequested(String::from("vol_mute")));
     }
 
-    pub(super) fn handle_control_center_click(
+    pub(crate) fn step_volume_keyboard(&mut self, delta: i16, outcomes: &mut Vec<DesktopOutcome>) {
+        let next = (i16::from(self.volume_pct) + delta).clamp(0, 100) as u8;
+        self.volume_pct = next;
+        if next > 0 {
+            self.last_unmuted_volume = next;
+        }
+        self.mark_full_dirty();
+        outcomes.push(DesktopOutcome::LaunchRequested(format!("vol_set:{next}")));
+    }
+
+    /// Returns the currently keyboard-focused Control Center control identifier, if any.
+    pub fn control_center_focused_item(&self) -> Option<&'static str> {
+        (self.m92.active_overlay == ShellOverlayKind::ControlCenter)
+            .then(|| {
+                self.m92
+                    .overlay_focus_idx
+                    .and_then(|i| CONTROL_CENTER_FOCUS_IDS.get(i).copied())
+            })
+            .flatten()
+    }
+
+    pub(super) fn handle_control_center_key(
+        &mut self,
+        kind: KeyKind,
+        outcomes: &mut Vec<DesktopOutcome>,
+    ) -> bool {
+        crate::a11y_boot::step_overlay_key(self, kind, false, &CONTROL_CENTER_FOCUS_IDS, outcomes)
+    }
+
+    pub(crate) fn handle_control_center_click(
         &mut self,
         px: i32,
         py: i32,
