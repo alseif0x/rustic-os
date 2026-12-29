@@ -279,6 +279,7 @@ typedef struct net_bridge {
 
 void net_bridge_discover(net_bridge_t *net, const sys_paths_t *paths);
 void net_bridge_init(net_bridge_t *net, const sys_paths_t *paths, bool open_sockets);
+void net_bridge_refresh_nic(net_bridge_t *net, const sys_paths_t *paths, bool open_socket);
 void net_bridge_close(net_bridge_t *net);
 
 void net_bridge_handle_virtio_rx(net_bridge_t *net, bt_bridge_t *bt);

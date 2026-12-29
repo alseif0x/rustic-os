@@ -33,12 +33,34 @@ const MSR_IA32_EFER: u32 = 0xC000_0080;
 const MAX_STORED_MSRS: usize = 48;
 
 // CPUID leaf 1 feature bits:
-// Hypervisor Present (31) | TSC-Deadline (24) | x2APIC (21) | SSE4.2 (20) | SSE4.1 (19) | SSE3 (0).
-const CPUID_1_ECX: u32 = (1 << 31) | (1 << 24) | (1 << 21) | (1 << 20) | (1 << 19) | (1 << 0);
-// FPU, TSC, MSR, PAE, CX8, APIC, SEP, PGE, CMOV, CLFSH, MMX, FXSR, SSE, SSE2.
-const CPUID_1_EDX: u32 = 0x0788_A971;
+// Hypervisor Present (31) | TSC-Deadline (24) | x2APIC (21) | SSE4.2 (20) | SSE4.1 (19) |
+// CMPXCHG16B (13) | SSE3 (0).
+const CPUID_1_ECX: u32 =
+    (1 << 31) | (1 << 24) | (1 << 21) | (1 << 20) | (1 << 19) | (1 << 13) | (1 << 0);
+// FPU (0), TSC (4), MSR (5), PAE (6), CX8 (8), APIC (9), SEP (11), MTRR (12), PGE (13),
+// CMOV (15), PAT (16), CLFSH (19), MMX (23), FXSR (24), SSE (25), SSE2 (26).
+const CPUID_1_EDX: u32 = (1 << 0)
+    | (1 << 4)
+    | (1 << 5)
+    | (1 << 6)
+    | (1 << 8)
+    | (1 << 9)
+    | (1 << 11)
+    | (1 << 12)
+    | (1 << 13)
+    | (1 << 15)
+    | (1 << 16)
+    | (1 << 19)
+    | (1 << 23)
+    | (1 << 24)
+    | (1 << 25)
+    | (1 << 26);
 // Extended leaf 0x8000_0001 EDX: SYSCALL (11) | NX (20) | PDPE1GB (26) | LM (29).
 const CPUID_EXT1_EDX: u32 = (1 << 11) | (1 << 20) | (1 << 26) | (1 << 29);
+// Extended leaf 0x8000_0007 EDX: Invariant TSC (8).
+const CPUID_EXT7_EDX: u32 = 1 << 8;
+const DEFAULT_GUEST_TSC_KHZ: u32 = 2_000_000;
+const GUEST_CRYSTAL_HZ: u32 = 25_000_000;
 
 /// Passthrough PCIe Wi-Fi device descriptor exposed on virtual bus `00:02.0`
 /// via both Type-1 PCI config space (`0xCF8`/`0xCFC`) and ECAM (`0xB000_0000`).
@@ -169,16 +191,29 @@ impl PlatformDevices {
         advance_rip(vcpu, 1);
     }
 
-    /// Services a single `EXIT_CPUID` exit, advertising `"RusticOSVMM\0"` on leaf `0x4000_0000`.
+    /// Services a single `EXIT_CPUID` exit, advertising `"RusticOSVMM\0"` on leaf `0x4000_0000`,
+    /// hardware APIC/x2APIC/TSC-Deadline on leaf `0x1`, and calibrated TSC frequency on `0x15`/`0x16`.
     pub fn handle_cpuid(&mut self, vcpu: &mut VmVcpuState) {
+        let host_tsc_khz = if vcpu.guest_phys_addr != 0 {
+            u32::try_from(vcpu.guest_phys_addr)
+                .unwrap_or(DEFAULT_GUEST_TSC_KHZ)
+                .max(100_000)
+        } else {
+            DEFAULT_GUEST_TSC_KHZ
+        };
         let (eax, ebx, ecx, edx) = match vcpu.rax as u32 {
             0x0000_0000 => (
-                0x0000_000D,
+                0x0000_0016,
                 u32::from_le_bytes(*b"Genu"),
                 u32::from_le_bytes(*b"ntel"),
                 u32::from_le_bytes(*b"ineI"),
             ),
             0x0000_0001 => (0x0000_06F1, 0x0001_0800, CPUID_1_ECX, CPUID_1_EDX),
+            0x0000_0015 => (GUEST_CRYSTAL_HZ / 1_000, host_tsc_khz, GUEST_CRYSTAL_HZ, 0),
+            0x0000_0016 => {
+                let mhz = (host_tsc_khz / 1_000).max(1_000);
+                (mhz, mhz, 100, 0)
+            }
             CPUID_LEAF_HYPERVISOR => (
                 CPUID_LEAF_HYPERVISOR + 1,
                 u32::from_le_bytes(*b"Rust"),
@@ -187,6 +222,7 @@ impl PlatformDevices {
             ),
             0x8000_0000 => (0x8000_0008, 0, 0, 0),
             0x8000_0001 => (0, 0, 1, CPUID_EXT1_EDX),
+            0x8000_0007 => (0, 0, 0, CPUID_EXT7_EDX),
             0x8000_0008 => (0x0000_3027, 0, 0, 0),
             _ => (0, 0, 0, 0),
         };
@@ -202,7 +238,14 @@ impl PlatformDevices {
     pub fn handle_msr(&mut self, vcpu: &mut VmVcpuState, is_write: bool) {
         let msr = vcpu.rcx as u32;
         if is_write {
-            let val = (vcpu.rdx << 32) | (vcpu.rax & 0xFFFF_FFFF);
+            let raw_val = (vcpu.rdx << 32) | (vcpu.rax & 0xFFFF_FFFF);
+            // Ring-0 VT-x translates guest hardware-TSC `IA32_TSC_DEADLINE` (`0x6E0`) into
+            // host monotonic nanoseconds via `guest_phys_addr` without clobbering `RAX`/`RDX`.
+            let val = if msr == 0x0000_06E0 && raw_val != 0 && vcpu.guest_phys_addr != 0 {
+                vcpu.guest_phys_addr
+            } else {
+                raw_val
+            };
             if msr == MSR_IA32_EFER {
                 vcpu.efer = val;
             } else if self.lapic.msr_write(msr, val) {
@@ -240,7 +283,7 @@ impl PlatformDevices {
             0x3FD => u32::from(UART_LSR_EMPTY),
             0x3FE => 0xB0,
             0x3FF => u32::from(self.uart_scr),
-            0x020 | 0x0A0 | 0x040..=0x043 | 0x060 | 0x064 => 0,
+            0x020 | 0x0A0 | 0x040..=0x043 | 0x060 | 0x064 | 0x4D0 | 0x4D1 | 0x600..=0x60B => 0,
             0x021 => u32::from(self.pic_imr[0]),
             0x0A1 => u32::from(self.pic_imr[1]),
             0x061 => {
@@ -387,6 +430,20 @@ mod tests {
         assert_ne!(vcpu.rcx & (1 << 31), 0);
         assert_ne!(vcpu.rcx & (1 << 21), 0); // x2APIC
         assert_ne!(vcpu.rcx & (1 << 24), 0); // TSC-Deadline
+        assert_ne!(vcpu.rdx & (1 << 9), 0); // Local APIC
+
+        // Leaf 0x15 exposes exact host TSC frequency calibrated via crystal clock.
+        vcpu.rax = 0x15;
+        vcpu.guest_phys_addr = 3_200_000;
+        dev.handle_cpuid(&mut vcpu);
+        assert_eq!(vcpu.rax, 25_000);
+        assert_eq!(vcpu.rbx, 3_200_000);
+        assert_eq!(vcpu.rcx, 25_000_000);
+
+        // Leaf 0x8000_0007 advertises Invariant TSC.
+        vcpu.rax = 0x8000_0007;
+        dev.handle_cpuid(&mut vcpu);
+        assert_ne!(vcpu.rdx & (1 << 8), 0);
     }
 
     #[test]
@@ -412,11 +469,26 @@ mod tests {
         vcpu.rcx = u64::from(IA32_TSC_DEADLINE_MSR);
         vcpu.rax = 0x1234_5678;
         vcpu.rdx = 0x0000_0001;
+        vcpu.guest_phys_addr = 0;
         dev.handle_msr(&mut vcpu, true);
+        assert_eq!((vcpu.rdx << 32) | vcpu.rax, 0x0000_0001_1234_5678);
         vcpu.rax = 0;
         vcpu.rdx = 0;
         dev.handle_msr(&mut vcpu, false);
         assert_eq!((vcpu.rdx << 32) | vcpu.rax, 0x0000_0001_1234_5678);
+
+        // Ring-0 translated monotonic-ns deadline in guest_phys_addr must NOT clobber RAX/RDX.
+        vcpu.rcx = u64::from(IA32_TSC_DEADLINE_MSR);
+        vcpu.rax = 0xAABB_CCDD;
+        vcpu.rdx = 0x0000_0055;
+        vcpu.guest_phys_addr = 987_654_321;
+        dev.handle_msr(&mut vcpu, true);
+        assert_eq!(vcpu.rax, 0xAABB_CCDD);
+        assert_eq!(vcpu.rdx, 0x0000_0055);
+        vcpu.rax = 0;
+        vcpu.rdx = 0;
+        dev.handle_msr(&mut vcpu, false);
+        assert_eq!((vcpu.rdx << 32) | vcpu.rax, 987_654_321);
 
         vcpu.rcx = 0xC000_0082; // IA32_LSTAR
         vcpu.rax = 0x8100_1234;

@@ -19,18 +19,30 @@ const XSDT_OFFSET: u64 = 0x0040;
 const FADT_OFFSET: u64 = 0x0080;
 const MADT_OFFSET: u64 = 0x01A0;
 const MCFG_OFFSET: u64 = 0x0200;
+const DSDT_OFFSET: u64 = 0x0240;
+const FACS_OFFSET: u64 = 0x0280;
 
 const RSDP_LEN: usize = 36;
 const XSDT_LEN: usize = 36 + 3 * 8;
 const FADT_LEN: usize = 276;
 const MADT_LEN: usize = 44 + 8 + 12 + 10;
 const MCFG_LEN: usize = 44 + 16;
+const DSDT_LEN: usize = 36;
+const FACS_LEN: usize = 64;
+
+const PM1A_EVT_PORT: u32 = 0x0600;
+const PM1A_CNT_PORT: u32 = 0x0604;
+const PM_TMR_PORT: u32 = 0x0608;
+const ACPI_SCI_INT: u16 = 9;
 
 const OEM_ID: &[u8; 6] = b"RUSTIC";
 const CREATOR_ID: &[u8; 4] = b"RVMM";
 
-// FADT flags: TMR_VAL_EXT (bit 8) | HW_REDUCED_ACPI (bit 20).
-const FADT_FLAG_HW_REDUCED_ACPI: u32 = (1 << 20) | (1 << 8);
+// FADT flags: TMR_VAL_EXT (bit 8). Deliberately keep HW_REDUCED_ACPI (bit 20) clear so
+// Linux retains `nr_legacy_irqs() == 16` and maps VirtIO-MMIO IOAPIC GSIs 5..=11 cleanly.
+const FADT_FLAGS_DEFAULT: u32 = 1 << 8;
+// MADT flags: PCAT_COMPAT (bit 0) indicates standard PC/AT ISA IRQ 0..15 IOAPIC routing.
+const MADT_FLAG_PCAT_COMPAT: u32 = 1 << 0;
 
 /// Guest physical addresses of the materialized ACPI 2.0 tables.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -40,6 +52,7 @@ pub struct AcpiTableLayout {
     pub fadt_gpa: u64,
     pub madt_gpa: u64,
     pub mcfg_gpa: u64,
+    pub dsdt_gpa: u64,
     pub total_bytes: usize,
 }
 
@@ -95,14 +108,61 @@ fn build_xsdt(entries: [u64; 3]) -> [u8; XSDT_LEN] {
     buf
 }
 
-fn build_fadt() -> [u8; FADT_LEN] {
+fn build_dsdt() -> [u8; DSDT_LEN] {
+    let mut buf = [0u8; DSDT_LEN];
+    write_sdt_header(&mut buf, b"DSDT", 2, b"RVMMDSDT");
+    finalize_checksum(&mut buf, 9);
+    buf
+}
+
+fn build_facs() -> [u8; FACS_LEN] {
+    let mut buf = [0u8; FACS_LEN];
+    buf[0..4].copy_from_slice(b"FACS");
+    buf[4..8].copy_from_slice(&(FACS_LEN as u32).to_le_bytes());
+    buf[32] = 2; // FACS Version 2
+    buf
+}
+
+fn write_gas_io(dst: &mut [u8], bit_width: u8, port: u32) {
+    dst[0] = 1; // SystemIO
+    dst[1] = bit_width;
+    dst[2] = 0; // bit offset
+    dst[3] = match bit_width {
+        16 => 2, // Word access
+        32 => 3, // Dword access
+        _ => 1,
+    };
+    dst[4..12].copy_from_slice(&u64::from(port).to_le_bytes());
+}
+
+fn build_fadt(facs_gpa: u64, dsdt_gpa: u64) -> [u8; FADT_LEN] {
     let mut buf = [0u8; FADT_LEN];
     write_sdt_header(&mut buf, b"FACP", 5, b"RVMMFADT");
-    // Preferred PM Profile (offset 45) = 0 (Unspecified)
-    // IAPC_BOOT_ARCH (offset 109) = 0
-    buf[112..116].copy_from_slice(&FADT_FLAG_HW_REDUCED_ACPI.to_le_bytes());
-    // FADT Minor Version (offset 131) = 1 (ACPI 5.1)
+    // FIRMWARE_CTRL (offset 36..40) & DSDT (offset 40..44) 32-bit pointers.
+    buf[36..40].copy_from_slice(&(facs_gpa as u32).to_le_bytes());
+    buf[40..44].copy_from_slice(&(dsdt_gpa as u32).to_le_bytes());
+    // SCI_INT (offset 46..48) = IRQ 9.
+    buf[46..48].copy_from_slice(&ACPI_SCI_INT.to_le_bytes());
+    // Legacy PM1a / PM_TMR PIO register blocks + lengths so non-reduced ACPI boots cleanly.
+    buf[56..60].copy_from_slice(&PM1A_EVT_PORT.to_le_bytes());
+    buf[64..68].copy_from_slice(&PM1A_CNT_PORT.to_le_bytes());
+    buf[76..80].copy_from_slice(&PM_TMR_PORT.to_le_bytes());
+    buf[88] = 4; // PM1_EVT_LEN
+    buf[89] = 2; // PM1_CNT_LEN
+    buf[91] = 4; // PM_TMR_LEN
+    // Disable ACPI C2/C3 latency probing (>100 / >1000).
+    buf[96..98].copy_from_slice(&101u16.to_le_bytes());
+    buf[98..100].copy_from_slice(&1001u16.to_le_bytes());
+    // Flags (offset 112..116): TMR_VAL_EXT, HW_REDUCED_ACPI clear for IOAPIC GSI 0..15.
+    buf[112..116].copy_from_slice(&FADT_FLAGS_DEFAULT.to_le_bytes());
+    // FADT Minor Version (offset 131) = 1 (ACPI 5.1).
     buf[131] = 1;
+    // 64-bit X_FIRMWARE_CTRL (132..140), X_DSDT (140..148), and GAS PM blocks.
+    buf[132..140].copy_from_slice(&facs_gpa.to_le_bytes());
+    buf[140..148].copy_from_slice(&dsdt_gpa.to_le_bytes());
+    write_gas_io(&mut buf[148..160], 32, PM1A_EVT_PORT);
+    write_gas_io(&mut buf[172..184], 16, PM1A_CNT_PORT);
+    write_gas_io(&mut buf[208..220], 32, PM_TMR_PORT);
     finalize_checksum(&mut buf, 9);
     buf
 }
@@ -111,7 +171,7 @@ fn build_madt() -> [u8; MADT_LEN] {
     let mut buf = [0u8; MADT_LEN];
     write_sdt_header(&mut buf, b"APIC", 3, b"RVMMMADT");
     buf[36..40].copy_from_slice(&(LAPIC_BASE as u32).to_le_bytes());
-    buf[40..44].copy_from_slice(&0u32.to_le_bytes()); // Flags = 0
+    buf[40..44].copy_from_slice(&MADT_FLAG_PCAT_COMPAT.to_le_bytes());
 
     // Entry 0 (offset 44, len 8): Processor Local APIC (BSP UID=0, APIC ID=0, Enabled=1)
     buf[44..52].copy_from_slice(&[0x00, 0x08, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00]);
@@ -151,15 +211,19 @@ pub fn write_acpi_tables(mem: &mut dyn GuestMem) -> Option<AcpiTableLayout> {
     let fadt_gpa = ACPI_BASE_GPA + FADT_OFFSET;
     let madt_gpa = ACPI_BASE_GPA + MADT_OFFSET;
     let mcfg_gpa = ACPI_BASE_GPA + MCFG_OFFSET;
+    let dsdt_gpa = ACPI_BASE_GPA + DSDT_OFFSET;
+    let facs_gpa = ACPI_BASE_GPA + FACS_OFFSET;
 
-    let total_bytes = (MCFG_OFFSET as usize) + MCFG_LEN;
+    let total_bytes = (FACS_OFFSET as usize) + FACS_LEN;
     if !mem.fill_zero(ACPI_BASE_GPA, total_bytes) {
         return None;
     }
 
     let rsdp = build_rsdp_v2(xsdt_gpa);
     let xsdt = build_xsdt([fadt_gpa, madt_gpa, mcfg_gpa]);
-    let fadt = build_fadt();
+    let dsdt = build_dsdt();
+    let facs = build_facs();
+    let fadt = build_fadt(facs_gpa, dsdt_gpa);
     let madt = build_madt();
     let mcfg = build_mcfg();
 
@@ -168,6 +232,8 @@ pub fn write_acpi_tables(mem: &mut dyn GuestMem) -> Option<AcpiTableLayout> {
         || !mem.write_bytes(fadt_gpa, &fadt)
         || !mem.write_bytes(madt_gpa, &madt)
         || !mem.write_bytes(mcfg_gpa, &mcfg)
+        || !mem.write_bytes(dsdt_gpa, &dsdt)
+        || !mem.write_bytes(facs_gpa, &facs)
     {
         return None;
     }
@@ -178,6 +244,7 @@ pub fn write_acpi_tables(mem: &mut dyn GuestMem) -> Option<AcpiTableLayout> {
         fadt_gpa,
         madt_gpa,
         mcfg_gpa,
+        dsdt_gpa,
         total_bytes,
     })
 }
@@ -225,13 +292,28 @@ mod tests {
             layout.mcfg_gpa
         );
 
-        // Verify FADT (FACP) signature, HW-reduced flag, and checksum.
+        // Verify FADT (FACP) signature, DSDT/X_DSDT pointers, HW-reduced flag, and checksum.
         let mut fadt = [0u8; FADT_LEN];
         assert!(mem.read_bytes(layout.fadt_gpa, &mut fadt));
         assert_eq!(&fadt[0..4], b"FACP");
         assert_eq!(acpi_checksum(&fadt), 0);
+        assert_eq!(
+            u32::from_le_bytes(fadt[40..44].try_into().unwrap()),
+            layout.dsdt_gpa as u32
+        );
+        assert_eq!(
+            u64::from_le_bytes(fadt[140..148].try_into().unwrap()),
+            layout.dsdt_gpa
+        );
         let flags = u32::from_le_bytes(fadt[112..116].try_into().unwrap());
-        assert_ne!(flags & (1 << 20), 0);
+        assert_eq!(flags & (1 << 20), 0); // HW_REDUCED_ACPI clear for IOAPIC GSI 5..=11
+        assert_ne!(flags & (1 << 8), 0); // TMR_VAL_EXT
+
+        // Verify minimal DSDT header and checksum.
+        let mut dsdt = [0u8; DSDT_LEN];
+        assert!(mem.read_bytes(layout.dsdt_gpa, &mut dsdt));
+        assert_eq!(&dsdt[0..4], b"DSDT");
+        assert_eq!(acpi_checksum(&dsdt), 0);
 
         // Verify MADT (APIC) signature, LAPIC, IOAPIC, IRQ0->GSI2 ISO, and checksum.
         let mut madt = [0u8; MADT_LEN];

@@ -261,10 +261,10 @@ impl Desktop {
             self.cursor_only_dirty = true;
         }
         if let Some(menu) = self.context_menu {
-            self.mark_clamped_dirty(menu.rect);
+            self.mark_shadowed_dirty(menu.rect, crate::shadow::ShadowElevation::Floating);
         }
         if let Some(popup_rect) = self.active_tray_popup_rect() {
-            self.mark_clamped_dirty(popup_rect);
+            self.mark_shadowed_dirty(popup_rect, crate::shadow::ShadowElevation::Floating);
         }
         if self.a11y.magnifier_pct > 100 {
             self.mark_magnifier_dirty();

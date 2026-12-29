@@ -169,9 +169,11 @@ pub struct VmRecord {
     pub bound_irqs: Vec<VmBoundIrq>,
     irq_rr_cursor: usize,
     pub mapped_guest_pages: u64,
+    pub vmcs_initialized: bool,
     pub vmcs_launched: bool,
     pub vmcs_cpu: Option<usize>,
     pub ept_dirty: bool,
+    pub in_flight: bool,
     pub vmresume_count: u32,
     pub guest_msrs: GuestSyscallMsrs,
     pub is_svm: bool,
@@ -363,9 +365,11 @@ impl VmTable {
             bound_irqs: Vec::new(),
             irq_rr_cursor: 0,
             mapped_guest_pages: 0,
+            vmcs_initialized: false,
             vmcs_launched: false,
             vmcs_cpu: None,
             ept_dirty: true,
+            in_flight: false,
             vmresume_count: 0,
             guest_msrs: GuestSyscallMsrs::default(),
             is_svm,
@@ -402,6 +406,10 @@ impl VmTable {
 
     /// Destroys a single VM owned by `owner`, returning all physical frames and pinned VMO IDs.
     pub fn destroy(&mut self, owner: u64, handle: u64) -> Result<VmTeardown, VmError> {
+        let id = self.handles.resolve(owner, handle, RIGHT_VM)?;
+        if self.vms.iter().flatten().any(|v| v.id == id && v.in_flight) {
+            return Err(VmError::Denied);
+        }
         let id = self.handles.remove(owner, handle)?;
         let mut teardown = VmTeardown::default();
         if let Some(slot) = self
@@ -433,7 +441,7 @@ impl VmTable {
     }
 
     fn collect_teardown(vm: VmRecord, out: &mut VmTeardown) {
-        if !vm.is_svm && vm.vmcs_launched {
+        if !vm.is_svm && (vm.vmcs_launched || vm.vmcs_initialized) {
             out.launched_vmcs.push((vm.vmcs_phys, vm.vmcs_cpu));
         }
         out.detached_pci_bdfs.extend(vm.attached_pci_bdfs);
@@ -660,6 +668,25 @@ mod tests {
         }
         let td_owner = table.close_owner(1);
         assert_eq!(td_owner.launched_vmcs, alloc::vec![(0xB000, Some(0))]);
+        assert_eq!(table.live_count(), 0);
+    }
+
+    #[test]
+    fn vm_in_flight_blocks_destroy_and_initialized_vmcs_is_torn_down() {
+        let mut table = VmTable::new();
+        let h = table.register(5, 0x1000, 0x2000, 0x3000).unwrap();
+        {
+            let vm = table.get_mut(5, h).unwrap();
+            vm.vmcs_initialized = true;
+            vm.vmcs_cpu = Some(1);
+            vm.in_flight = true;
+        }
+        assert_eq!(table.destroy(5, h), Err(VmError::Denied));
+        assert_eq!(table.live_count(), 1);
+
+        table.get_mut(5, h).unwrap().in_flight = false;
+        let td = table.destroy(5, h).unwrap();
+        assert_eq!(td.launched_vmcs, alloc::vec![(0x2000, Some(1))]);
         assert_eq!(table.live_count(), 0);
     }
 }

@@ -12,6 +12,7 @@ use rustic_sdk::vm::{VCPU_FLAG_SYNC_SREGS, VCPU_FLAG_UNRESTRICTED_GUEST, VmVcpuS
 use crate::{
     acpi_tables::{ACPI_BASE_GPA, ACPI_REGION_LEN, write_acpi_tables},
     guest_mem::{ChunkedGuestMem, GuestMem},
+    pci_bus::{PCI_ECAM_BASE, PCI_ECAM_SIZE},
 };
 
 /// Guest physical address of the flat 32-bit/64-bit GDT (`4 * 8` bytes).
@@ -40,11 +41,11 @@ pub const E820_RAM: u32 = 1;
 pub const E820_RESERVED: u32 = 2;
 
 /// Default kernel command line advertising COM1 UART and all five VirtIO-MMIO slots.
-pub const DEFAULT_CMDLINE: &str = "console=ttyS0 earlycon=uart,io,0x3f8 virtio_mmio.device=4K@0xd0000000:5 virtio_mmio.device=4K@0xd0001000:6 virtio_mmio.device=4K@0xd0002000:7 virtio_mmio.device=4K@0xd0003000:8 virtio_mmio.device=4K@0xd0004000:9 panic=-1";
+pub const DEFAULT_CMDLINE: &str = "console=ttyS0 earlycon=uart,io,0x3f8 no_timer_check tsc=reliable virtio_mmio.device=4K@0xd0000000:5 virtio_mmio.device=4K@0xd0001000:6 virtio_mmio.device=4K@0xd0002000:7 virtio_mmio.device=4K@0xd0003000:14 virtio_mmio.device=4K@0xd0004000:15 panic=0";
 
 /// App-Domain kernel command line extending [`DEFAULT_CMDLINE`] with `virtio-fs`
 /// (`0xD000_5000`, GSI 10) and `virtio-vsock` (`0xD000_6000`, GSI 11).
-pub const APP_DOMAIN_CMDLINE: &str = "console=ttyS0 earlycon=uart,io,0x3f8 virtio_mmio.device=4K@0xd0000000:5 virtio_mmio.device=4K@0xd0001000:6 virtio_mmio.device=4K@0xd0002000:7 virtio_mmio.device=4K@0xd0003000:8 virtio_mmio.device=4K@0xd0004000:9 virtio_mmio.device=4K@0xd0005000:10 virtio_mmio.device=4K@0xd0006000:11 panic=-1";
+pub const APP_DOMAIN_CMDLINE: &str = "console=ttyS0 earlycon=uart,io,0x3f8 no_timer_check tsc=reliable virtio_mmio.device=4K@0xd0000000:5 virtio_mmio.device=4K@0xd0001000:6 virtio_mmio.device=4K@0xd0002000:7 virtio_mmio.device=4K@0xd0003000:14 virtio_mmio.device=4K@0xd0004000:15 virtio_mmio.device=4K@0xd0005000:10 virtio_mmio.device=4K@0xd0006000:11 panic=0";
 
 const BOOT_SECTOR_SIG: u16 = 0xAA55;
 const MIN_PROTOCOL_VERSION: u16 = 0x0206;
@@ -264,8 +265,9 @@ where
     let _ = ram.write_bytes(CMDLINE_GPA, cmdline.as_bytes());
     let _ = ram.write_u8(CMDLINE_GPA + cmdline.len() as u64, 0);
 
-    // 3. Populate 4-entry E820 memory map with explicit reserved ACPI window (0xE0000..0x100000).
-    let _ = ram.write_u8(zp + OFF_E820_ENTRIES as u64, 4);
+    // 3. Populate 5-entry E820 memory map with explicit reserved ACPI window (0xE0000..0x100000)
+    //    and PCIe ECAM window (0xB000_0000..0xB010_0000) so Linux accepts MCFG ECAM.
+    let _ = ram.write_u8(zp + OFF_E820_ENTRIES as u64, 5);
     write_e820(ram, zp + OFF_E820_TABLE as u64, 0, LOW_RAM_END, E820_RAM);
     write_e820(
         ram,
@@ -287,6 +289,13 @@ where
         KERNEL_LOAD_GPA,
         (total_ram as u64) - KERNEL_LOAD_GPA,
         E820_RAM,
+    );
+    write_e820(
+        ram,
+        zp + OFF_E820_TABLE as u64 + 80,
+        PCI_ECAM_BASE,
+        PCI_ECAM_SIZE,
+        E820_RESERVED,
     );
 
     // 4. Stream protected-mode kernel payload and optional page-aligned initramfs.
@@ -702,7 +711,7 @@ mod tests {
             b"RSD PTR "
         );
 
-        assert_eq!(ram[zp + OFF_E820_ENTRIES], 4);
+        assert_eq!(ram[zp + OFF_E820_ENTRIES], 5);
         let e_acpi = zp + OFF_E820_TABLE + 40;
         assert_eq!(
             u64::from_le_bytes(ram[e_acpi..e_acpi + 8].try_into().unwrap()),

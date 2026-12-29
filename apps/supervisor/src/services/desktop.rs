@@ -1010,6 +1010,9 @@ pub(super) fn poll_and_launch_gui_app(
 
     match app {
         "keymap" => {
+            // Control Center toggles `Desktop::keymap` in-place before emitting `"keymap"`;
+            // read the active compositor keymap and persist it via `ui.keymap(layout=...)`
+            // without toggling it back to the previous layout.
             let cur_req = CallRequest {
                 service: String::from("ui"),
                 action: String::from("keymap"),
@@ -1019,7 +1022,7 @@ pub(super) fn poll_and_launch_gui_app(
                 idempotency_key: None,
                 confirmed: false,
             };
-            let cur = rbus
+            let active = rbus
                 .client
                 .call(&cur_req)
                 .ok()
@@ -1030,12 +1033,11 @@ pub(super) fn poll_and_launch_gui_app(
                         .map(String::from)
                 })
                 .unwrap_or_else(|| String::from("us"));
-            let next = if cur == "es" { "us" } else { "es" };
             let set_req = CallRequest {
                 service: String::from("ui"),
                 action: String::from("keymap"),
                 resource: String::from("service:ui"),
-                args: vec![(String::from("layout"), Value::Str(String::from(next)))],
+                args: vec![(String::from("layout"), Value::Str(active))],
                 expected_version: None,
                 idempotency_key: None,
                 confirmed: false,

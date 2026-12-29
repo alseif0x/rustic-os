@@ -83,6 +83,8 @@ pub const KEY_SLASH: u16 = 53;
 pub const KEY_RIGHTSHIFT: u16 = 54;
 pub const KEY_LEFTALT: u16 = 56;
 pub const KEY_SPACE: u16 = 57;
+pub const KEY_CAPSLOCK: u16 = 58;
+pub const KEY_102ND: u16 = 86;
 pub const KEY_KPENTER: u16 = 96;
 pub const KEY_RIGHTCTRL: u16 = 97;
 pub const KEY_SYSRQ: u16 = 99;
@@ -170,17 +172,29 @@ impl DeadKey {
             (Self::Grave, 'i') => Some('ì'),
             (Self::Grave, 'o') => Some('ò'),
             (Self::Grave, 'u') => Some('ù'),
+            (Self::Grave, 'A') => Some('À'),
+            (Self::Grave, 'E') => Some('È'),
+            (Self::Grave, 'I') => Some('Ì'),
+            (Self::Grave, 'O') => Some('Ò'),
+            (Self::Grave, 'U') => Some('Ù'),
             (Self::Grave, ' ') => Some('`'),
             (Self::Diaeresis, 'u') => Some('ü'),
             (Self::Diaeresis, 'U') => Some('Ü'),
             (Self::Diaeresis, 'e') => Some('ë'),
+            (Self::Diaeresis, 'E') => Some('Ë'),
             (Self::Diaeresis, 'i') => Some('ï'),
+            (Self::Diaeresis, 'I') => Some('Ï'),
             (Self::Diaeresis, ' ') => Some('¨'),
             (Self::Circumflex, 'a') => Some('â'),
             (Self::Circumflex, 'e') => Some('ê'),
             (Self::Circumflex, 'i') => Some('î'),
             (Self::Circumflex, 'o') => Some('ô'),
             (Self::Circumflex, 'u') => Some('û'),
+            (Self::Circumflex, 'A') => Some('Â'),
+            (Self::Circumflex, 'E') => Some('Ê'),
+            (Self::Circumflex, 'I') => Some('Î'),
+            (Self::Circumflex, 'O') => Some('Ô'),
+            (Self::Circumflex, 'U') => Some('Û'),
             (Self::Circumflex, ' ') => Some('^'),
             _ => None,
         }
@@ -195,6 +209,7 @@ pub struct Modifiers {
     pub alt: bool,
     pub altgr: bool,
     pub meta: bool,
+    pub caps_lock: bool,
 }
 
 /// Decoded logical key action produced by [`evdev_key_to_kind`].
@@ -396,6 +411,7 @@ pub const fn evdev_key_to_kind(code: u16, shift: bool) -> Option<KeyKind> {
         KEY_COMMA => Some(KeyKind::Char(if shift { '<' } else { ',' })),
         KEY_DOT => Some(KeyKind::Char(if shift { '>' } else { '.' })),
         KEY_SLASH => Some(KeyKind::Char(if shift { '?' } else { '/' })),
+        KEY_102ND => Some(KeyKind::Char(if shift { '>' } else { '<' })),
         KEY_Q => Some(KeyKind::Char(if shift { 'Q' } else { 'q' })),
         KEY_W => Some(KeyKind::Char(if shift { 'W' } else { 'w' })),
         KEY_E => Some(KeyKind::Char(if shift { 'E' } else { 'e' })),
@@ -437,9 +453,20 @@ pub fn translate_key(
     mods: Modifiers,
     dead: &mut Option<DeadKey>,
 ) -> Option<KeyKind> {
+    let alpha_upper = mods.shift ^ mods.caps_lock;
     if keymap == Keymap::Us {
         *dead = None;
-        return evdev_key_to_kind(code, mods.shift);
+        let kind = evdev_key_to_kind(code, mods.shift);
+        return match kind {
+            Some(KeyKind::Char(c)) if c.is_ascii_alphabetic() => {
+                Some(KeyKind::Char(if alpha_upper {
+                    c.to_ascii_uppercase()
+                } else {
+                    c.to_ascii_lowercase()
+                }))
+            }
+            other => other,
+        };
     }
 
     // Spanish ISO-ES AltGr layer (`KEY_RIGHTALT`).
@@ -452,11 +479,13 @@ pub fn translate_key(
             KEY_3 => Some('#'),
             KEY_4 => Some('~'),
             KEY_5 => Some('€'),
+            KEY_6 => Some('¬'),
             KEY_E => Some('€'),
             KEY_LEFTBRACE => Some('['),
             KEY_RIGHTBRACE => Some(']'),
             KEY_APOSTROPHE => Some('{'),
             KEY_BACKSLASH => Some('}'),
+            KEY_102ND => Some('|'),
             _ => None,
         };
         if let Some(c) = ch {
@@ -465,20 +494,31 @@ pub fn translate_key(
     }
 
     // Spanish ISO-ES dead keys (`KEY_APOSTROPHE` -> ´ / ¨, `KEY_LEFTBRACE` -> ` / ^).
+    // Pressing the same dead key twice emits the standalone spacing accent character.
     if code == KEY_APOSTROPHE {
-        *dead = Some(if mods.shift {
+        let next = if mods.shift {
             DeadKey::Diaeresis
         } else {
             DeadKey::Acute
-        });
+        };
+        if *dead == Some(next) {
+            *dead = None;
+            return next.combine(' ').map(KeyKind::Char);
+        }
+        *dead = Some(next);
         return None;
     }
     if code == KEY_LEFTBRACE {
-        *dead = Some(if mods.shift {
+        let next = if mods.shift {
             DeadKey::Circumflex
         } else {
             DeadKey::Grave
-        });
+        };
+        if *dead == Some(next) {
+            *dead = None;
+            return next.combine(' ').map(KeyKind::Char);
+        }
+        *dead = Some(next);
         return None;
     }
 
@@ -497,12 +537,22 @@ pub fn translate_key(
         KEY_MINUS => Some(KeyKind::Char(if mods.shift { '?' } else { '\'' })),
         KEY_EQUAL => Some(KeyKind::Char(if mods.shift { '¿' } else { '¡' })),
         KEY_RIGHTBRACE => Some(KeyKind::Char(if mods.shift { '*' } else { '+' })),
-        KEY_SEMICOLON => Some(KeyKind::Char(if mods.shift { 'Ñ' } else { 'ñ' })),
-        KEY_BACKSLASH => Some(KeyKind::Char(if mods.shift { 'Ç' } else { 'ç' })),
+        KEY_SEMICOLON => Some(KeyKind::Char(if alpha_upper { 'Ñ' } else { 'ñ' })),
+        KEY_BACKSLASH => Some(KeyKind::Char(if alpha_upper { 'Ç' } else { 'ç' })),
+        KEY_102ND => Some(KeyKind::Char(if mods.shift { '>' } else { '<' })),
         KEY_COMMA => Some(KeyKind::Char(if mods.shift { ';' } else { ',' })),
         KEY_DOT => Some(KeyKind::Char(if mods.shift { ':' } else { '.' })),
         KEY_SLASH => Some(KeyKind::Char(if mods.shift { '_' } else { '-' })),
-        _ => evdev_key_to_kind(code, mods.shift),
+        _ => match evdev_key_to_kind(code, mods.shift) {
+            Some(KeyKind::Char(c)) if c.is_ascii_alphabetic() => {
+                Some(KeyKind::Char(if alpha_upper {
+                    c.to_ascii_uppercase()
+                } else {
+                    c.to_ascii_lowercase()
+                }))
+            }
+            other => other,
+        },
     };
 
     if let Some(KeyKind::Char(ch)) = mapped

@@ -210,6 +210,55 @@ pub fn build_status_reply(rt: &DriverDomainRuntime, flags: RpcRuntimeFlags) -> [
     ]
 }
 
+fn build_extended_status_reply(
+    rt: &mut DriverDomainRuntime,
+    flags: RpcRuntimeFlags,
+    words: [u64; 8],
+    vmo: Option<&mut [u8]>,
+) -> [u64; 8] {
+    rt.sync_report_snapshot();
+    let mut reply = build_status_reply(rt, flags);
+    if words[2] == 0 && words[4] == 0 {
+        return reply;
+    }
+    reply[6] = rt.report.guest_exits;
+    reply[7] = rt.report.virtio_mmio_exits;
+    if let Some(buf) = vmo {
+        if let Ok((start, cap)) = validate_out_range(words[1], words[2], buf.len())
+            && cap > 0
+        {
+            let log = rt.report.guest_log.as_str();
+            let max_cap = cap.min(0xFFFF);
+            let tail = if log.len() <= max_cap {
+                log
+            } else {
+                let mut cut = log.len() - max_cap;
+                while cut < log.len() && !log.is_char_boundary(cut) {
+                    cut += 1;
+                }
+                &log[cut..]
+            };
+            let bytes = tail.as_bytes();
+            buf[start..start + bytes.len()].copy_from_slice(bytes);
+            reply[1] |= (bytes.len() as u64) << 32;
+        }
+        if words[4] > 0
+            && !rt.report.dd_kernel_ver.is_empty()
+            && let Ok((kstart, kcap)) = validate_out_range(words[3], words[4], buf.len())
+            && kcap > 0
+        {
+            let kver = rt.report.dd_kernel_ver.as_str();
+            let mut end = kver.len().min(kcap).min(255);
+            while end > 0 && !kver.is_char_boundary(end) {
+                end -= 1;
+            }
+            buf[kstart..kstart + end].copy_from_slice(&kver.as_bytes()[..end]);
+            reply[1] |= (end as u64) << 48;
+        }
+    }
+    reply
+}
+
 /// Pure host-testable dispatcher for `DRV_RPC_OP_*` control-plane RPC requests.
 ///
 /// `DRV_RPC_OP_ATTACH_VMO` is handled by the Ring-3 VMO session wrapper;
@@ -329,7 +378,9 @@ pub fn dispatch_rpc_request(
             RpcDispatchOutcome::Reply(status_reply(DRV_RPC_STATUS_OK))
         }
         DRV_RPC_OP_RESTART_DOMAIN => RpcDispatchOutcome::RestartDomain,
-        DRV_RPC_OP_STATUS => RpcDispatchOutcome::Reply(build_status_reply(rt, flags)),
+        DRV_RPC_OP_STATUS => {
+            RpcDispatchOutcome::Reply(build_extended_status_reply(rt, flags, words, vmo))
+        }
         DRV_RPC_OP_EXIT => RpcDispatchOutcome::DetachAndReply(status_reply(DRV_RPC_STATUS_OK)),
         _ => RpcDispatchOutcome::Reply(status_reply(DRV_RPC_STATUS_INVALID)),
     }
@@ -903,6 +954,32 @@ mod tests {
                 0,
             ])
         );
+
+        // STATUS with out_cap > 0 also returns live guest_exits, virtio_mmio_exits, guest_log tail, and dd_kernel_ver.
+        rt.report.guest_exits = 12_345;
+        rt.report.dd_kernel_ver = String::from("7.0.0-48-generic");
+        rt.devices
+            .serial_out
+            .extend_from_slice(b"LINUX-LIVE:READY\n");
+        let mut status_vmo = [0u8; 256];
+        match dispatch_rpc_request(
+            [DRV_RPC_OP_STATUS, 0, 128, 128, 64, 0, 0, 0],
+            &mut rt,
+            &mut mem,
+            Some(&mut status_vmo),
+            flags,
+        ) {
+            RpcDispatchOutcome::Reply(words) => {
+                assert_eq!(words[0], DRV_RPC_STATUS_OK);
+                let log_len = ((words[1] >> 32) & 0xFFFF) as usize;
+                let kver_len = ((words[1] >> 48) & 0xFF) as usize;
+                assert_eq!(&status_vmo[..log_len], b"LINUX-LIVE:READY\n");
+                assert_eq!(&status_vmo[128..128 + kver_len], b"7.0.0-48-generic");
+                assert_eq!(words[6], 12_345);
+                assert_eq!(words[7], rt.report.virtio_mmio_exits);
+            }
+            other => panic!("unexpected extended status outcome: {other:?}"),
+        }
 
         // RESTART_DOMAIN returns RestartDomain outcome for persistent supervisor loop.
         assert_eq!(

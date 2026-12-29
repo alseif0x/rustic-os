@@ -17,7 +17,8 @@ pub const VIRTIO_MMIO_SND_BASE: u64 = 0xD000_3000;
 /// VirtIO device ID for sound devices (`OASIS VirtIO 1.2 §5.14`).
 pub const VIRTIO_DEV_SND: u32 = 25;
 /// I/O APIC GSI wired to `virtio-snd` (`0xD000_3000`), matching `DEFAULT_CMDLINE`.
-pub const VIRTIO_SND_GSI: u8 = 8;
+/// Uses free legacy IOAPIC GSI 14 (`< 16`) to avoid colliding with CMOS RTC IRQ 8.
+pub const VIRTIO_SND_GSI: u8 = 14;
 
 /// VirtIO Sound virtqueue indices (`OASIS VirtIO 1.2 §5.14.2`).
 pub const VIRTIO_SND_VQ_CONTROL: u32 = 0;

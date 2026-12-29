@@ -542,7 +542,11 @@ pub(super) fn launch_install_gui_app(
     let grants = [
         (
             ResourceScope::Service(String::from("ui")),
-            ActionMask::READ | ActionMask::WRITE | ActionMask::CREATE | ActionMask::DELETE,
+            ActionMask::READ
+                | ActionMask::WRITE
+                | ActionMask::CREATE
+                | ActionMask::DELETE
+                | ActionMask::ADMIN,
             ConfirmationPolicy::None,
         ),
         (

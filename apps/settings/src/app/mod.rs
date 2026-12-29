@@ -1430,6 +1430,14 @@ pub fn execute(bus: &mut impl SettingsBus, cfg: &SettingsConfig) -> Result<(), &
         }
 
         idle_polls += 1;
+        if cfg.max_idle_polls == 0
+            && state.active_tab == SettingsTab::Wifi
+            && (!state.wifi_dd_agent_ready || (state.wifi_aps.is_empty() && idle_polls <= 360))
+            && idle_polls.is_multiple_of(60)
+        {
+            refresh_wifi(bus, &mut state);
+            push_scene(bus, window_id, &state, w, h)?;
+        }
         if cfg.max_idle_polls > 0 && idle_polls >= cfg.max_idle_polls {
             let _ = bus.call(&rbus_req(
                 "ui",

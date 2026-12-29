@@ -589,7 +589,7 @@ fn needs_self_quiesce(vector: u64, sysno: u64) -> bool {
         32..=47 | 64..=95 | 251 | 252 => false,
         128 => matches!(
             sysno,
-            2 | 21..=23 | 24..=29 | 30..=32 | 36..=43 | 48..=49 | 52..=58
+            2 | 21..=23 | 24..=29 | 30..=32 | 36..=43 | 48..=49 | 52..=54 | 56..=58
         ),
         _ => true,
     }
@@ -750,9 +750,93 @@ fn complete_slice(ctx: &SharedContext, cpu_id: usize, slice: CheckedOutSlice, ev
         }
     }
 
+    // 2b. Fast lock-free checkout path for `VM_RUN` (`55`) so hardware VT-x / AMD-V
+    // execution never holds `SCHED_LOCK`/`VMO_LOCK`/`HW_LOCK`/`MEM_LOCK` (`IF = 0`)
+    // across multi-millisecond guest slices or remote `VMCLEAR` IPIs.
+    let vm_run_result = {
+        let checkout = {
+            // SAFETY: `SCHED_LOCK (1)` held; `table` and `processes` exclusively owned.
+            let (table, processes) =
+                unsafe { (&(*ctx.manager).table, &mut (*ctx.manager).processes) };
+            if matches!(table.state(slice.pid), Ok(State::Exited(_)) | Err(_)) {
+                return;
+            }
+            let Some(process) = processes[slice.slot].as_mut() else {
+                return;
+            };
+            let Some(thread_idx) = process.find_thread_by_tid(slice.tid) else {
+                return;
+            };
+            process.switch_thread(thread_idx);
+            if event.vector == 128
+                && process.syscall_trap.is_none()
+                && process.frame.call().0 == rustic_abi::vm::VM_RUN
+            {
+                let _hw = HW_LOCK.lock();
+                let _mem = MEM_LOCK.lock();
+                // SAFETY: Locks `1, 4, 5` held in strict ascending order (`process`, `hw`, `vms`, `memory`).
+                let (hw, vms, memory) =
+                    unsafe { (&(*ctx.manager).hw, &mut (*ctx.manager).vms, &(*ctx.memory)) };
+                match syscall::vm::begin_vm_run(process, slice.pid.0, hw, vms, memory) {
+                    Ok(run) => {
+                        process.threads[thread_idx].running_on = Some(cpu_id);
+                        process.running_threads += 1;
+                        Some(Ok((run, interrupts::ticks())))
+                    }
+                    Err(code) => Some(Err(code)),
+                }
+            } else {
+                None
+            }
+        };
+
+        match checkout {
+            Some(Ok((mut run, vm_start_tick))) => {
+                // Release `SCHED_LOCK` (`IF = 1`) while executing the guest vCPU slice so
+                // sibling CPUs schedule/serve IPC unhindered and remote `VMCLEAR` IPIs run freely.
+                drop(sched_guard);
+                let exit_reason = syscall::vm::execute_vm_run(&mut run);
+                sched_guard = SCHED_LOCK.lock();
+
+                let _hw = HW_LOCK.lock();
+                let _mem = MEM_LOCK.lock();
+                // SAFETY: Locks `1, 4, 5` held in strict ascending order (`processes`, `vms`, `memory`).
+                let (processes, vms, memory) = unsafe {
+                    (
+                        &mut (*ctx.manager).processes,
+                        &mut (*ctx.manager).vms,
+                        &mut *ctx.memory,
+                    )
+                };
+                let Some(process) = processes[slice.slot].as_mut() else {
+                    return;
+                };
+                let Some(thread_idx) = process.find_thread_by_tid(slice.tid) else {
+                    return;
+                };
+                process.switch_thread(thread_idx);
+                process.threads[thread_idx].running_on = None;
+                process.running_threads = process.running_threads.saturating_sub(1);
+                let vm_elapsed = interrupts::ticks().saturating_sub(vm_start_tick);
+                if vm_elapsed > 0 {
+                    process.cpu_ticks = process.cpu_ticks.saturating_add(vm_elapsed);
+                    PER_CPU_BUSY_TICKS[cpu_id.min(MAX_TRACKED_CPUS - 1)]
+                        .fetch_add(vm_elapsed, Ordering::Relaxed);
+                }
+                let ret =
+                    syscall::vm::finish_vm_run(run, exit_reason, process, slice.pid.0, vms, memory);
+                Some((rustic_abi::vm::VM_RUN, Action::Return(ret)))
+            }
+            Some(Err(code)) => Some((rustic_abi::vm::VM_RUN, Action::Return(code))),
+            None => None,
+        }
+    };
+
     // 3. Dispatch event acquiring ONLY the subsystem locks required by this vector/syscall
     // strictly in ascending LockLevel order (`1 -> 2 -> 3 -> 4 -> 5`).
-    let (sysno, action) = {
+    let (sysno, action) = if let Some(pair) = vm_run_result {
+        pair
+    } else {
         // SAFETY: `SCHED_LOCK (1)` held; `table`, `processes`, and `session` exclusively owned.
         let (table, processes, session) = unsafe {
             (

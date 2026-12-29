@@ -16,9 +16,9 @@ use crate::{
     virtio_mmio::VirtioMmioBus,
 };
 
-/// Maximum guest RAM allocated for an external Linux `bzImage` Driver Domain (`128 MiB`,
-/// 32 x 4 MiB VMO chunks).
-pub const MAX_EXTERNAL_GUEST_RAM_BYTES: usize = 128 * 1024 * 1024;
+/// Maximum guest RAM allocated for an external Linux `bzImage` Driver Domain (`256 MiB`,
+/// 64 x 4 MiB VMO chunks).
+pub const MAX_EXTERNAL_GUEST_RAM_BYTES: usize = 256 * 1024 * 1024;
 /// Default `drive_bzimage_guest` step ceiling (used for compact embedded microguests).
 pub const DEFAULT_BZIMAGE_MAX_STEPS: u32 = 2_048;
 /// Default `drive_bzimage_guest` external-interrupt exit ceiling.
@@ -128,9 +128,13 @@ pub fn guest_ram_candidates(
         .next_multiple_of(4096)
         .min(MAX_EXTERNAL_GUEST_RAM_BYTES);
 
-    let mut out = Vec::with_capacity(9);
+    let mut out = Vec::with_capacity(13);
     for candidate in [
         MAX_EXTERNAL_GUEST_RAM_BYTES,
+        224 * 1024 * 1024,
+        192 * 1024 * 1024,
+        160 * 1024 * 1024,
+        128 * 1024 * 1024,
         120 * 1024 * 1024,
         112 * 1024 * 1024,
         96 * 1024 * 1024,
@@ -813,13 +817,23 @@ pub(crate) mod guest_hw {
             return false;
         }
         let _ = dev.enable(hw_abi::ENABLE_MEM | hw_abi::ENABLE_BUS_MASTER);
-        if let Ok(irq) = dev.bind_irq(0) {
+        if let Ok(irq) = dev.bind_irq_msi() {
             slot_irqs.push((slot, irq));
         }
         if let Some(info) = info_opt {
+            let subsys_vid = if info.subsys_vendor_id != 0 {
+                info.subsys_vendor_id
+            } else {
+                info.vendor_id
+            };
+            let subsys_did = if info.subsys_vendor_id != 0 {
+                info.subsys_device_id
+            } else {
+                info.device_id
+            };
             let mut vdev = VirtualPciDevice::new(slot, info.vendor_id, info.device_id)
-                .with_subsys(info.vendor_id, info.device_id)
-                .with_class(class, subclass, 0, 0)
+                .with_subsys(subsys_vid, subsys_did)
+                .with_class(class, subclass, info.prog_if, info.revision)
                 .with_irq(irq_line, irq_pin);
             let mut idx = 0usize;
             let mut mapped_any = false;
@@ -1328,13 +1342,17 @@ mod tests {
     }
 
     #[test]
-    fn guest_ram_candidates_keep_microguest_lean_and_target_128mib_with_fallback_for_linux() {
+    fn guest_ram_candidates_keep_microguest_lean_and_target_256mib_with_fallback_for_linux() {
         assert_eq!(guest_ram_candidates(false, 4096, 0), [MIN_GUEST_RAM_BYTES]);
 
         let small_linux = guest_ram_candidates(true, 100 * 1024, 64 * 1024);
         assert_eq!(
             small_linux,
             [
+                256 * 1024 * 1024,
+                224 * 1024 * 1024,
+                192 * 1024 * 1024,
+                160 * 1024 * 1024,
                 128 * 1024 * 1024,
                 120 * 1024 * 1024,
                 112 * 1024 * 1024,
@@ -1349,9 +1367,10 @@ mod tests {
 
         let ax211_linux = guest_ram_candidates(true, 14 * 1024 * 1024, 9 * 1024 * 1024);
         assert_eq!(ax211_linux[0], MAX_EXTERNAL_GUEST_RAM_BYTES);
-        assert_eq!(ax211_linux[1], 120 * 1024 * 1024);
-        assert_eq!(ax211_linux[5], 64 * 1024 * 1024);
-        assert_eq!(ax211_linux[6], 32 * 1024 * 1024);
+        assert_eq!(ax211_linux[1], 224 * 1024 * 1024);
+        assert_eq!(ax211_linux[4], 128 * 1024 * 1024);
+        assert_eq!(ax211_linux[9], 64 * 1024 * 1024);
+        assert_eq!(ax211_linux[10], 32 * 1024 * 1024);
         let last = *ax211_linux.last().unwrap();
         assert!(last > 24 * 1024 * 1024 && last < 32 * 1024 * 1024);
         assert_eq!(last % 4096, 0);

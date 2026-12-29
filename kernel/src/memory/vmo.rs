@@ -20,19 +20,19 @@ pub const MAX_VMOS: usize = 512;
 /// Maximum live VMO capability handles across all owners.
 pub const MAX_HANDLES: usize = 512;
 /// Maximum live VMO capability handles per owner.
-pub const HANDLES_PER_OWNER: usize = 64;
+pub const HANDLES_PER_OWNER: usize = 96;
 /// Maximum active VMO mappings across all owners.
 pub const MAX_MAPPINGS: usize = 512;
 /// Maximum active VMO mappings per owner.
-pub const MAX_MAPPINGS_PER_OWNER: usize = 64;
+pub const MAX_MAPPINGS_PER_OWNER: usize = 96;
 /// Maximum total VMO physical pages (8 MiB) owned/created by a single process on <= 1 GiB RAM.
 pub const MAX_VMO_PAGES_PER_OWNER: u64 = 2048;
 /// Maximum combined physical memory pages (heap + created VMOs = 36 MiB) per process on <= 1 GiB RAM.
 pub const MAX_PROC_MEMORY_PAGES: u64 = 9_216;
-/// Ceiling on proportionally scaled per-owner VMO pages on > 1 GiB systems (128 MiB on >= 4 GiB).
-pub const MAX_SCALED_VMO_PAGES_PER_OWNER: u64 = 32_768;
-/// Ceiling on proportionally scaled combined physical pages per process on > 1 GiB systems (256 MiB).
-pub const MAX_SCALED_PROC_MEMORY_PAGES: u64 = 65_536;
+/// Ceiling on proportionally scaled per-owner VMO pages on > 1 GiB systems (256 MiB on >= 2 GiB).
+pub const MAX_SCALED_VMO_PAGES_PER_OWNER: u64 = 65_536;
+/// Ceiling on proportionally scaled combined physical pages per process on > 1 GiB systems (320 MiB).
+pub const MAX_SCALED_PROC_MEMORY_PAGES: u64 = 81_920;
 /// RAM threshold below which legacy small-VM OOM quotas remain active (1 GiB).
 const PROPORTIONAL_QUOTA_RAM_THRESHOLD: u64 = 1 << 30;
 
@@ -57,15 +57,16 @@ impl MemoryQuotas {
     ///
     /// Systems with `<= 1 GiB` keep `MAX_VMO_PAGES_PER_OWNER` (8 MiB) and
     /// `MAX_PROC_MEMORY_PAGES` (36 MiB) to preserve small-VM OOM containment tests.
-    /// Larger machines scale proportionally (`total_pages / 8` clamped to
-    /// `[MAX_PROC_MEMORY_PAGES, 65_536]`, VMO cap `total_pages / 16` clamped to
-    /// `[MAX_VMO_PAGES_PER_OWNER, 32_768]` — giving 96 MiB at 1.5 GiB and 128 MiB at >= 2 GiB).
+    /// Larger machines scale proportionally (`total_pages / 6` clamped to
+    /// `[MAX_PROC_MEMORY_PAGES, 81_920]`, VMO cap `total_pages / 8` clamped to
+    /// `[MAX_VMO_PAGES_PER_OWNER, 65_536]` — giving 192 MiB at 1.5 GiB and 256 MiB at >= 2 GiB
+    /// so full distro Linux Driver-Domain kernels unpack initramfs and load firmware without OOM).
     pub const fn for_ram_bytes(usable_bytes: u64) -> Self {
         if usable_bytes <= PROPORTIONAL_QUOTA_RAM_THRESHOLD {
             return Self::DEFAULT;
         }
         let total_pages = usable_bytes / PAGE_SIZE;
-        let proc_scaled = total_pages / 8;
+        let proc_scaled = total_pages / 6;
         let max_proc_memory_pages = if proc_scaled < MAX_PROC_MEMORY_PAGES {
             MAX_PROC_MEMORY_PAGES
         } else if proc_scaled > MAX_SCALED_PROC_MEMORY_PAGES {
@@ -73,7 +74,7 @@ impl MemoryQuotas {
         } else {
             proc_scaled
         };
-        let vmo_scaled = total_pages / 16;
+        let vmo_scaled = total_pages / 8;
         let max_vmo_pages_per_owner = if vmo_scaled < MAX_VMO_PAGES_PER_OWNER {
             MAX_VMO_PAGES_PER_OWNER
         } else if vmo_scaled > MAX_SCALED_VMO_PAGES_PER_OWNER {
@@ -693,28 +694,28 @@ mod tests {
 
         // Strictly between 1 GiB and 2 GiB scales proportionally below ceilings.
         let q_1536m = MemoryQuotas::for_ram_bytes(1536 << 20);
-        assert_eq!(q_1536m.max_proc_memory_pages, 49_152);
-        assert_eq!(q_1536m.max_vmo_pages_per_owner, 24_576);
+        assert_eq!(q_1536m.max_proc_memory_pages, 65_536);
+        assert_eq!(q_1536m.max_vmo_pages_per_owner, 49_152);
 
-        // 2 GiB, 4 GiB, 8 GiB, 16 GiB, and 64 GiB scale cleanly up to the 256 MiB proc / 128 MiB VMO ceilings.
+        // 2 GiB, 4 GiB, 8 GiB, 16 GiB, and 64 GiB scale cleanly up to the 320 MiB proc / 256 MiB VMO ceilings.
         for gib in [2u64, 4, 8, 16, 64] {
             let q = MemoryQuotas::for_ram_bytes(gib << 30);
-            assert_eq!(q.max_proc_memory_pages, 65_536);
-            assert_eq!(q.max_vmo_pages_per_owner, 32_768);
+            assert_eq!(q.max_proc_memory_pages, 81_920);
+            assert_eq!(q.max_vmo_pages_per_owner, 65_536);
         }
 
-        // Scaled quotas allow creating up to 32_768 VMO pages (128 MiB) per owner on >= 4 GiB RAM,
-        // while still enforcing the 128 MiB ceiling cleanly.
+        // Scaled quotas allow creating up to 65_536 VMO pages (256 MiB) per owner on >= 4 GiB RAM,
+        // while still enforcing the 256 MiB ceiling cleanly.
         let q_4g = MemoryQuotas::for_ram_bytes(4 << 30);
         let mut table = VmoTable::new();
         let mut handles = Vec::new();
-        for i in 0..32u64 {
+        for i in 0..64u64 {
             let h = table
                 .create_or_return_with_quotas(1, vec![0x1000 * (i + 1); 1024], 0, q_4g)
                 .unwrap();
             handles.push(h);
         }
-        assert_eq!(table.owner_vmo_pages(1), 32_768);
+        assert_eq!(table.owner_vmo_pages(1), 65_536);
         assert_eq!(
             table.can_create_with_quotas(1, 1, 0, q_4g),
             Err(VmoError::Full)

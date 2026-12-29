@@ -36,6 +36,9 @@ const AUX_FLAG_STRICT_ISOLATION: u64 = 1 << 4;
 const DRIVER_DOMAINS_CONFIG_PATH: &str = "/etc/sys/driver-domains.cfg";
 const STRICT_MODE_MIN_RAM_MIB: u64 = 8192;
 const MAX_DEVICE_OVERRIDES: usize = 16;
+/// Extended startup deadline (`30s` at 100 Hz) while `driver-vm-srv` streams `bzImage` +
+/// `initramfs` from VFS into guest EPT RAM and completes its initial VT-x entry probe.
+const DRIVER_VM_READY_TIMEOUT_TICKS: u64 = 3_000;
 
 /// Driver-Domain VM isolation mode parsed from `/etc/sys/driver-domains.cfg`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -539,7 +542,8 @@ pub(super) fn start_driver_vm(
         return None;
     }
 
-    let deadline = runtime::clock().saturating_add(PROBE_TIMEOUT_TICKS);
+    let deadline =
+        runtime::clock().saturating_add(DRIVER_VM_READY_TIMEOUT_TICKS.max(PROBE_TIMEOUT_TICKS));
     loop {
         match ctrl_ep.receive() {
             Ok(msg) => {

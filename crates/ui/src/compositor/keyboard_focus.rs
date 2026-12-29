@@ -9,8 +9,8 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use crate::input::{
-    KEY_LEFTALT, KEY_LEFTCTRL, KEY_LEFTMETA, KEY_LEFTSHIFT, KEY_RIGHTALT, KEY_RIGHTCTRL,
-    KEY_RIGHTMETA, KEY_RIGHTSHIFT, KeyKind, translate_key,
+    KEY_CAPSLOCK, KEY_LEFTALT, KEY_LEFTCTRL, KEY_LEFTMETA, KEY_LEFTSHIFT, KEY_RIGHTALT,
+    KEY_RIGHTCTRL, KEY_RIGHTMETA, KEY_RIGHTSHIFT, KeyKind, translate_key,
 };
 use crate::semantic::{Role, SemanticNode, WindowId};
 
@@ -55,6 +55,13 @@ impl Desktop {
                 self.modifiers.altgr = pressed;
                 return;
             }
+            KEY_CAPSLOCK => {
+                if pressed {
+                    self.super_tap_clean = false;
+                    self.modifiers.caps_lock = !self.modifiers.caps_lock;
+                }
+                return;
+            }
             KEY_LEFTMETA | KEY_RIGHTMETA => {
                 if pressed && !self.modifiers.meta {
                     self.super_tap_clean = true;
@@ -82,7 +89,7 @@ impl Desktop {
         };
         if kind == KeyKind::Escape {
             if let Some(menu) = self.context_menu.take() {
-                self.mark_clamped_dirty(menu.rect);
+                self.mark_shadowed_dirty(menu.rect, crate::shadow::ShadowElevation::Floating);
                 return;
             }
             if self.dismiss_tray_popup() {

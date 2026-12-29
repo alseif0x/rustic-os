@@ -352,7 +352,7 @@ impl Desktop {
             changed = true;
         }
         if changed && let Some(rect) = self.active_tray_popup_rect() {
-            self.mark_clamped_dirty(rect);
+            self.mark_shadowed_dirty(rect, ShadowElevation::Floating);
         }
     }
 
@@ -755,10 +755,35 @@ impl Desktop {
         }
     }
 
+    /// Marks `rect` expanded by its rendered [`ShadowElevation`] drop-shadow halo dirty.
+    pub(super) fn mark_shadowed_dirty(&mut self, rect: Rect, elev: ShadowElevation) {
+        self.mark_clamped_dirty(elev.expand_bounds(rect));
+    }
+
+    /// Marks a window's full visual footprint (outer chrome + elevation drop shadow) dirty so
+    /// partial GOP blits cleanly erase and repaint drop shadows during move, resize, focus, and close.
+    pub(super) fn mark_window_dirty(&mut self, bounds: Rect, flags: u8) {
+        let elev = if (flags & WIN_FLAG_OVERLAY) != 0 {
+            ShadowElevation::Floating
+        } else {
+            ShadowElevation::ActiveWindow
+        };
+        self.mark_shadowed_dirty(bounds, elev);
+    }
+
     pub(super) fn mark_shell_bars_dirty(&mut self) {
         let scale = u32::from(self.scale_pct);
-        let top_h = dp(TOP_BAR_HEIGHT_DP + 10, scale).min(self.height());
-        let bot_h = dp(DOCK_HEIGHT_DP + 16, scale).min(self.height());
+        let float_spec = ShadowElevation::Floating.spec();
+        let shadow_pad = float_spec
+            .blur_radius
+            .saturating_add(float_spec.spread.unsigned_abs());
+        let shadow_bot = shadow_pad.saturating_add(float_spec.offset_y.unsigned_abs());
+        let top_h = dp(TOP_BAR_HEIGHT_DP + TOP_BAR_FLOAT_MARGIN_DP, scale)
+            .saturating_add(shadow_bot)
+            .min(self.height());
+        let bot_h = dp(DOCK_HEIGHT_DP + DOCK_BOTTOM_MARGIN_DP, scale)
+            .saturating_add(shadow_pad)
+            .min(self.height());
         self.mark_clamped_dirty(Rect::new(0, 0, self.width(), top_h));
         self.mark_clamped_dirty(Rect::new(
             0,

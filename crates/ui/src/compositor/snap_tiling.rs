@@ -285,8 +285,9 @@ impl Desktop {
             }
         }
 
-        self.mark_clamped_dirty(old_bounds);
-        self.mark_clamped_dirty(new_bounds);
+        let flags = self.window(id).map_or(0, |w| w.flags);
+        self.mark_window_dirty(old_bounds, flags);
+        self.mark_window_dirty(new_bounds, flags);
         self.mark_shell_bars_dirty();
         Ok(new_bounds)
     }

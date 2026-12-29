@@ -87,7 +87,7 @@ impl Desktop {
 
                 // 0. Handle or dismiss active desktop right-click context menu first.
                 if let Some(menu) = self.context_menu.take() {
-                    self.mark_clamped_dirty(menu.rect);
+                    self.mark_shadowed_dirty(menu.rect, crate::shadow::ShadowElevation::Floating);
                     if let Some(action_id) = menu.hit_item(px, py) {
                         outcomes.push(DesktopOutcome::LaunchRequested(String::from(action_id)));
                         return outcomes;
@@ -125,7 +125,10 @@ impl Desktop {
                                             }
                                         }
                                     }
-                                    self.mark_clamped_dirty(popup_rect);
+                                    self.mark_shadowed_dirty(
+                                        popup_rect,
+                                        crate::shadow::ShadowElevation::Floating,
+                                    );
                                     self.mark_shell_bars_dirty();
                                     outcomes.push(DesktopOutcome::LaunchRequested(String::from(
                                         btn_id,
@@ -343,7 +346,7 @@ impl Desktop {
                 let (px, py) = (self.pointer.x, self.pointer.y);
 
                 if let Some(prev) = self.context_menu.take() {
-                    self.mark_clamped_dirty(prev.rect);
+                    self.mark_shadowed_dirty(prev.rect, crate::shadow::ShadowElevation::Floating);
                 }
                 self.dismiss_tray_popup();
                 if self.m92.active_overlay != ShellOverlayKind::None {
@@ -410,7 +413,7 @@ impl Desktop {
                     }
                 } else {
                     let menu = DesktopContextMenu::at(px, py, self.work_area());
-                    self.mark_clamped_dirty(menu.rect);
+                    self.mark_shadowed_dirty(menu.rect, crate::shadow::ShadowElevation::Floating);
                     self.context_menu = Some(menu);
                 }
             }
@@ -435,7 +438,7 @@ impl Desktop {
         self.dismiss_tray_popup();
         self.tray_popup = Some(popup);
         if let Some(pr) = self.active_tray_popup_rect() {
-            self.mark_clamped_dirty(pr);
+            self.mark_shadowed_dirty(pr, crate::shadow::ShadowElevation::Floating);
         }
         self.mark_shell_bars_dirty();
     }

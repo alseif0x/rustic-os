@@ -18,7 +18,8 @@ pub const VIRTIO_MMIO_INPUT_BASE: u64 = 0xD000_4000;
 /// VirtIO device ID for input devices (`OASIS VirtIO 1.2 §5.8`).
 pub const VIRTIO_DEV_INPUT: u32 = 18;
 /// I/O APIC GSI wired to `virtio-input` (`0xD000_4000`), matching `DEFAULT_CMDLINE`.
-pub const VIRTIO_INPUT_GSI: u8 = 9;
+/// Uses free legacy IOAPIC GSI 15 (`< 16`) to avoid colliding with ACPI SCI IRQ 9.
+pub const VIRTIO_INPUT_GSI: u8 = 15;
 
 pub const VIRTIO_INPUT_VQ_EVENT: u32 = 0;
 pub const VIRTIO_INPUT_VQ_STATUS: u32 = 1;

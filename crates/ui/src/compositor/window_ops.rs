@@ -142,15 +142,15 @@ impl Desktop {
             .checked_add(1)
             .ok_or(UiError::TooManyWindows)?;
 
-        let desktop_bounds = self.surface.bounds();
+        let mut deactivated: Vec<(Rect, u8)> = Vec::new();
         for existing in &mut self.windows {
             if existing.active {
                 existing.active = false;
-                if let Some(clamped) = existing.bounds.intersect(desktop_bounds) {
-                    self.full_dirty = true;
-                    self.damage.mark_dirty(clamped);
-                }
+                deactivated.push((existing.bounds, existing.flags));
             }
+        }
+        for (old_b, old_f) in deactivated {
+            self.mark_window_dirty(old_b, old_f);
         }
 
         let client_rect = chrome::v5_client_rect(bounds, flags, 100);
@@ -171,7 +171,7 @@ impl Desktop {
         insert_window_z_order(&mut self.windows, win);
 
         self.maybe_apply_workspace_tiling();
-        self.mark_clamped_dirty(bounds);
+        self.mark_window_dirty(bounds, flags);
         self.mark_shell_bars_dirty();
         Ok(id)
     }
@@ -184,15 +184,15 @@ impl Desktop {
             .position(|w| w.id == id)
             .ok_or(UiError::WindowNotFound)?;
 
-        let desktop_bounds = self.surface.bounds();
+        let mut deactivated: Vec<(Rect, u8)> = Vec::new();
         for existing in &mut self.windows {
             if existing.active {
                 existing.active = false;
-                if let Some(clamped) = existing.bounds.intersect(desktop_bounds) {
-                    self.full_dirty = true;
-                    self.damage.mark_dirty(clamped);
-                }
+                deactivated.push((existing.bounds, existing.flags));
             }
+        }
+        for (old_b, old_f) in deactivated {
+            self.mark_window_dirty(old_b, old_f);
         }
 
         let mut win = self.windows.remove(pos);
@@ -205,6 +205,7 @@ impl Desktop {
         win.visible = true;
         win.active = true;
         let bounds = win.bounds;
+        let flags = win.flags;
         insert_window_z_order(&mut self.windows, win);
         if was_hidden || switched_ws {
             self.maybe_apply_workspace_tiling();
@@ -213,7 +214,7 @@ impl Desktop {
         if switched_ws {
             self.mark_full_dirty();
         } else {
-            self.mark_clamped_dirty(bounds);
+            self.mark_window_dirty(bounds, flags);
             self.mark_shell_bars_dirty();
         }
         Ok(())
@@ -225,12 +226,13 @@ impl Desktop {
             return Err(UiError::WindowNotFound);
         };
         let old_bounds = self.windows[pos].bounds;
+        let old_flags = self.windows[pos].flags;
         self.windows[pos].visible = false;
         self.windows[pos].active = false;
         if self.hovered_chrome_btn.is_some_and(|(wid, _)| wid == id) {
             self.hovered_chrome_btn = None;
         }
-        self.mark_clamped_dirty(old_bounds);
+        self.mark_window_dirty(old_bounds, old_flags);
         if let Some(next) = self
             .windows
             .iter_mut()
@@ -239,7 +241,8 @@ impl Desktop {
         {
             next.active = true;
             let nb = next.bounds;
-            self.mark_clamped_dirty(nb);
+            let nf = next.flags;
+            self.mark_window_dirty(nb, nf);
         }
         self.maybe_apply_workspace_tiling();
         self.mark_shell_bars_dirty();
@@ -252,6 +255,7 @@ impl Desktop {
             return Err(UiError::WindowNotFound);
         };
         let old_bounds = self.windows[pos].bounds;
+        let flags = self.windows[pos].flags;
         let new_bounds = if let Some(saved) = self.windows[pos].restore_bounds.take() {
             saved
         } else {
@@ -265,8 +269,8 @@ impl Desktop {
         if let Some(root_node) = self.windows[pos].tree.get_mut(root_id) {
             root_node.bounds = Rect::new(0, 0, new_client.w, new_client.h);
         }
-        self.mark_clamped_dirty(old_bounds);
-        self.mark_clamped_dirty(new_bounds);
+        self.mark_window_dirty(old_bounds, flags);
+        self.mark_window_dirty(new_bounds, flags);
         self.mark_shell_bars_dirty();
         Ok(new_bounds)
     }
@@ -277,6 +281,7 @@ impl Desktop {
             return Err(UiError::WindowNotFound);
         };
         let old_bounds = self.windows[pos].bounds;
+        let flags = self.windows[pos].flags;
         let new_bounds = match snap {
             WindowSnap::Restore => {
                 if let Some(saved) = self.windows[pos].restore_bounds.take() {
@@ -300,8 +305,8 @@ impl Desktop {
         if let Some(root_node) = self.windows[pos].tree.get_mut(root_id) {
             root_node.bounds = Rect::new(0, 0, new_client.w, new_client.h);
         }
-        self.mark_clamped_dirty(old_bounds);
-        self.mark_clamped_dirty(new_bounds);
+        self.mark_window_dirty(old_bounds, flags);
+        self.mark_window_dirty(new_bounds, flags);
         self.mark_shell_bars_dirty();
         Ok(new_bounds)
     }
@@ -365,22 +370,22 @@ impl Desktop {
                 self.m92.snap_assist = None;
             }
         }
-        self.mark_clamped_dirty(removed.bounds);
+        self.mark_window_dirty(removed.bounds, removed.flags);
 
-        let next_bounds = if removed.active {
+        let next_active_rect = if removed.active {
             self.windows
                 .iter_mut()
                 .rev()
                 .find(|w| w.visible && w.workspace == self.active_workspace)
                 .map(|next_active| {
                     next_active.active = true;
-                    next_active.bounds
+                    (next_active.bounds, next_active.flags)
                 })
         } else {
             None
         };
-        if let Some(bounds) = next_bounds {
-            self.mark_clamped_dirty(bounds);
+        if let Some((bounds, flags)) = next_active_rect {
+            self.mark_window_dirty(bounds, flags);
         }
 
         self.maybe_apply_workspace_tiling();
@@ -399,6 +404,7 @@ impl Desktop {
         let was_dock_hidden = self.dock_is_hidden();
         let work = self.work_area();
         let old_bounds = self.windows[pos].bounds;
+        let flags = self.windows[pos].flags;
         let max_x = self.surface.width().saturating_sub(40) as i32;
         let max_y = work.bottom().saturating_sub(40).max(work.y);
         let min_y = work.y.min(old_bounds.y);
@@ -410,8 +416,8 @@ impl Desktop {
         self.windows[pos].bounds.x = clamped_x;
         self.windows[pos].bounds.y = clamped_y;
         let new_bounds = self.windows[pos].bounds;
-        self.mark_clamped_dirty(old_bounds);
-        self.mark_clamped_dirty(new_bounds);
+        self.mark_window_dirty(old_bounds, flags);
+        self.mark_window_dirty(new_bounds, flags);
         if self.top_bar_is_docked() != was_docked || self.dock_is_hidden() != was_dock_hidden {
             self.mark_shell_bars_dirty();
         }
@@ -460,6 +466,7 @@ impl Desktop {
         let was_docked = self.top_bar_is_docked();
         let was_dock_hidden = self.dock_is_hidden();
         let old_bounds = self.windows[pos].bounds;
+        let flags = self.windows[pos].flags;
         let win = &mut self.windows[pos];
         win.bounds = new_bounds;
         let new_client = win.client_rect();
@@ -468,8 +475,8 @@ impl Desktop {
             root_node.bounds = Rect::new(0, 0, new_client.w, new_client.h);
         }
 
-        self.mark_clamped_dirty(old_bounds);
-        self.mark_clamped_dirty(new_bounds);
+        self.mark_window_dirty(old_bounds, flags);
+        self.mark_window_dirty(new_bounds, flags);
         if self.top_bar_is_docked() != was_docked || self.dock_is_hidden() != was_dock_hidden {
             self.mark_shell_bars_dirty();
         }
@@ -485,29 +492,30 @@ impl Desktop {
             .ok_or(UiError::WindowNotFound)?;
         let was_active = self.windows[pos].active;
         let bounds = self.windows[pos].bounds;
+        let flags = self.windows[pos].flags;
         self.windows[pos].visible = visible;
         if !visible {
             self.windows[pos].active = false;
-            let next_bounds = if was_active {
+            let next_active_rect = if was_active {
                 self.windows
                     .iter_mut()
                     .rev()
                     .find(|w| w.visible && w.workspace == self.active_workspace)
                     .map(|next_active| {
                         next_active.active = true;
-                        next_active.bounds
+                        (next_active.bounds, next_active.flags)
                     })
             } else {
                 None
             };
-            if let Some(next_bounds) = next_bounds {
-                self.mark_clamped_dirty(next_bounds);
+            if let Some((next_bounds, next_flags)) = next_active_rect {
+                self.mark_window_dirty(next_bounds, next_flags);
             }
         } else if self.active_window_id().is_none() {
             self.windows[pos].active = true;
         }
         self.maybe_apply_workspace_tiling();
-        self.mark_clamped_dirty(bounds);
+        self.mark_window_dirty(bounds, flags);
         self.mark_shell_bars_dirty();
         Ok(())
     }

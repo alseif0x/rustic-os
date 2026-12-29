@@ -125,8 +125,14 @@ fn vm_map_ept(
     let (gpa_base, rights) = abi::unpack_ept_gpa(packed_gpa).ok_or(Error::Invalid)?;
     let require_write = (rights & abi::EPT_WRITE) != 0;
 
-    // Verify VM ownership before pinning VMO frames.
-    let _ = vms.get_mut(owner, vm_handle).map_err(Error::from)?;
+    // Verify VM ownership and idle status before pinning VMO frames.
+    if vms
+        .get_mut(owner, vm_handle)
+        .map_err(Error::from)?
+        .in_flight
+    {
+        return Err(Error::Denied);
+    }
 
     let (vmo_id, host_frames) = vmos
         .pin_frames_for_ept(owner, vmo_handle, require_write)
@@ -140,6 +146,9 @@ fn vm_map_ept(
 
     let caps = vmx::regs::probe_caps();
     let vm = vms.get_mut(owner, vm_handle).map_err(Error::from)?;
+    if vm.in_flight {
+        return Err(Error::Denied);
+    }
     let map_res = if vm.is_svm {
         svm::npt::map_npt_pages(
             memory,
@@ -200,6 +209,9 @@ fn vm_map_pci_bar(
     VmTable::validate_guest_range(gpa_base, pages).map_err(Error::from)?;
 
     let vm = vms.get_mut(owner, vm_handle).map_err(Error::from)?;
+    if vm.in_flight {
+        return Err(Error::Denied);
+    }
     let map_res = if vm.is_svm {
         svm::npt::map_npt_mmio_pages(
             memory,
@@ -229,6 +241,123 @@ fn vm_map_pci_bar(
     Ok(pages * 4096)
 }
 
+/// Snapshot of one hardware VM vCPU execution checked out from `VmTable` so `smp_sched`
+/// can execute `VMLAUNCH`/`VMRESUME` (`VMRUN`) with zero kernel spinlocks held (`IF = 1`).
+pub(in super::super) struct CheckedOutVmRun {
+    vm_handle: u64,
+    state_va: u64,
+    hhdm: u64,
+    is_svm: bool,
+    ctx: vmx::VmxRunState,
+    state: abi::VmVcpuState,
+}
+
+/// Validates and checks out one `VM_RUN` slice under `SCHED_LOCK + HW_LOCK + MEM_LOCK`,
+/// marking `vm.in_flight = true` so sibling threads cannot mutate or destroy the VM
+/// while guest execution runs lock-free on this CPU.
+pub(in super::super) fn begin_vm_run(
+    process: &Process,
+    owner: u64,
+    hw: &HwTable,
+    vms: &mut VmTable,
+    memory: &Memory,
+) -> Result<CheckedOutVmRun, u64> {
+    if !(process.allow_device || process.allow_vm) {
+        return Err(Error::Denied.code());
+    }
+    let [vm_handle, state_va, state_len] = process.frame.arguments();
+    if state_len != abi::VmVcpuState::ENCODED_LEN as u64 {
+        return Err(Error::Size.code());
+    }
+    let mut wire = [0u8; abi::VmVcpuState::ENCODED_LEN];
+    memory
+        .copy_from_user(&process.space, state_va, &mut wire)
+        .map_err(|_| Error::Address.code())?;
+    let mut state = abi::VmVcpuState::decode(&wire).map_err(Error::code)?;
+
+    let vm = vms
+        .get_mut(owner, vm_handle)
+        .map_err(|e| Error::from(e).code())?;
+    if vm.in_flight {
+        return Err(Error::Denied.code());
+    }
+    vm.retain_valid_irqs(|entry| {
+        hw.resolve_irq(owner, entry.irq_handle)
+            .is_ok_and(|(slot, _)| slot == entry.vector_slot)
+    });
+    if state.inject_irq_pending == 0
+        && let Some(vec) = vm.take_pending_irq(irq_dispatch::msix_count)
+    {
+        state.inject_irq_pending = 1;
+        state.inject_irq_vector = vec;
+    }
+    vm.in_flight = true;
+
+    Ok(CheckedOutVmRun {
+        vm_handle,
+        state_va,
+        hhdm: memory.hhdm(),
+        is_svm: vm.is_svm,
+        ctx: vmx::VmxRunState {
+            vmxon_phys: vm.vmxon_phys,
+            vmcs_phys: vm.vmcs_phys,
+            ept_root_phys: vm.ept_root_phys,
+            initialized: vm.vmcs_initialized,
+            launched: vm.vmcs_launched,
+            cpu: vm.vmcs_cpu,
+            ept_dirty: vm.ept_dirty,
+            vmresume_count: vm.vmresume_count,
+            guest_msrs: vm.guest_msrs,
+        },
+        state,
+    })
+}
+
+/// Runs the checked-out hardware VM slice with zero kernel spinlocks held (`IF = 1`).
+pub(in super::super) fn execute_vm_run(run: &mut CheckedOutVmRun) -> u32 {
+    if run.is_svm {
+        svm::run_vcpu(
+            run.hhdm,
+            run.ctx.vmxon_phys,
+            run.ctx.vmcs_phys,
+            run.ctx.ept_root_phys,
+            &mut run.ctx.ept_dirty,
+            &mut run.state,
+        )
+    } else {
+        vmx::run_vcpu_state(run.hhdm, &mut run.ctx, &mut run.state)
+    }
+}
+
+/// Commits the completed `VM_RUN` slice back into `VmTable` and copies updated vCPU state
+/// to Ring 3 under `SCHED_LOCK + HW_LOCK + MEM_LOCK`.
+pub(in super::super) fn finish_vm_run(
+    run: CheckedOutVmRun,
+    exit_reason: u32,
+    process: &Process,
+    owner: u64,
+    vms: &mut VmTable,
+    memory: &mut Memory,
+) -> u64 {
+    if let Ok(vm) = vms.get_mut(owner, run.vm_handle) {
+        vm.in_flight = false;
+        vm.vmcs_initialized = run.ctx.initialized;
+        vm.vmcs_launched = run.ctx.launched;
+        vm.vmcs_cpu = run.ctx.cpu;
+        vm.ept_dirty = run.ctx.ept_dirty;
+        vm.vmresume_count = run.ctx.vmresume_count;
+        vm.guest_msrs = run.ctx.guest_msrs;
+    }
+    let updated = run.state.encode();
+    if memory
+        .copy_to_user(&process.space, run.state_va, &updated)
+        .is_err()
+    {
+        return Error::Address.code();
+    }
+    u64::from(exit_reason)
+}
+
 fn vm_run(
     args: [u64; 3],
     owner: u64,
@@ -249,6 +378,9 @@ fn vm_run(
 
     let hhdm = memory.hhdm();
     let vm = vms.get_mut(owner, vm_handle).map_err(Error::from)?;
+    if vm.in_flight {
+        return Err(Error::Denied);
+    }
     vm.retain_valid_irqs(|entry| {
         hw.resolve_irq(owner, entry.irq_handle)
             .is_ok_and(|(slot, _)| slot == entry.vector_slot)
@@ -273,6 +405,7 @@ fn vm_run(
             vmxon_phys: vm.vmxon_phys,
             vmcs_phys: vm.vmcs_phys,
             ept_root_phys: vm.ept_root_phys,
+            initialized: vm.vmcs_initialized,
             launched: vm.vmcs_launched,
             cpu: vm.vmcs_cpu,
             ept_dirty: vm.ept_dirty,
@@ -280,6 +413,7 @@ fn vm_run(
             guest_msrs: vm.guest_msrs,
         };
         let reason = vmx::run_vcpu_state(hhdm, &mut ctx, &mut state);
+        vm.vmcs_initialized = ctx.initialized;
         vm.vmcs_launched = ctx.launched;
         vm.vmcs_cpu = ctx.cpu;
         vm.ept_dirty = ctx.ept_dirty;
@@ -324,6 +458,9 @@ fn vm_attach_pci(
     }
     let bdf = hw.resolve_bdf(owner, pci_dev_handle).map_err(Error::from)?;
     let vm = vms.get_mut(owner, vm_handle).map_err(Error::from)?;
+    if vm.in_flight {
+        return Err(Error::Denied);
+    }
     let tuple = (bdf.bus, bdf.device, bdf.function);
     if vm.attached_pci_bdfs.contains(&tuple) {
         return Ok(0);
@@ -357,6 +494,9 @@ fn vm_bind_pci_irq(
     let [vm_handle, irq_handle, guest_vector_raw] = args;
     let guest_vector = abi::validate_guest_irq_vector(guest_vector_raw).ok_or(Error::Invalid)?;
     let vm = vms.get_mut(owner, vm_handle).map_err(Error::from)?;
+    if vm.in_flight {
+        return Err(Error::Denied);
+    }
     if guest_vector == 0 {
         vm.unbind_irq(irq_handle).map_err(Error::from)?;
         return Ok(0);

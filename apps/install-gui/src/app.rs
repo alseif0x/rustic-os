@@ -314,45 +314,69 @@ fn handle_event(
             state.lang = Lang::Es;
             state.keymap = String::from("es");
             state.tz_index = 1; // Europe/Madrid
-            let _ = bus.call(&rbus_req(
-                "ui",
-                "keymap",
-                "service:ui",
-                vec![(String::from("layout"), Value::Str(String::from("es")))],
-            ));
-            state.status_line = String::from("Idioma: Espanol (teclado ES aplicado)");
+            let ok = bus
+                .call(&rbus_req(
+                    "ui",
+                    "keymap",
+                    "service:ui",
+                    vec![(String::from("layout"), Value::Str(String::from("es")))],
+                ))
+                .is_ok_and(|r| r.status.is_ok());
+            state.status_line = String::from(if ok {
+                "Idioma: Espanol (teclado ES aplicado)"
+            } else {
+                "Idioma: Espanol (pendiente aplicar teclado ES)"
+            });
         }
         (NODE_BTN_LANG_EN, "click") => {
             state.lang = Lang::En;
             state.keymap = String::from("us");
             state.tz_index = 0; // UTC
-            let _ = bus.call(&rbus_req(
-                "ui",
-                "keymap",
-                "service:ui",
-                vec![(String::from("layout"), Value::Str(String::from("us")))],
-            ));
-            state.status_line = String::from("Language: English (US layout applied)");
+            let ok = bus
+                .call(&rbus_req(
+                    "ui",
+                    "keymap",
+                    "service:ui",
+                    vec![(String::from("layout"), Value::Str(String::from("us")))],
+                ))
+                .is_ok_and(|r| r.status.is_ok());
+            state.status_line = String::from(if ok {
+                "Language: English (US layout applied)"
+            } else {
+                "Language: English (US layout pending)"
+            });
         }
         (NODE_BTN_KEYMAP_ES, "click") => {
             state.keymap = String::from("es");
-            let _ = bus.call(&rbus_req(
-                "ui",
-                "keymap",
-                "service:ui",
-                vec![(String::from("layout"), Value::Str(String::from("es")))],
-            ));
-            state.status_line = String::from("Keymap: ES ISO-ES");
+            let ok = bus
+                .call(&rbus_req(
+                    "ui",
+                    "keymap",
+                    "service:ui",
+                    vec![(String::from("layout"), Value::Str(String::from("es")))],
+                ))
+                .is_ok_and(|r| r.status.is_ok());
+            state.status_line = String::from(if ok {
+                "Keymap: ES ISO-ES"
+            } else {
+                "Keymap: ES (error al aplicar)"
+            });
         }
         (NODE_BTN_KEYMAP_US, "click") => {
             state.keymap = String::from("us");
-            let _ = bus.call(&rbus_req(
-                "ui",
-                "keymap",
-                "service:ui",
-                vec![(String::from("layout"), Value::Str(String::from("us")))],
-            ));
-            state.status_line = String::from("Keymap: US ANSI");
+            let ok = bus
+                .call(&rbus_req(
+                    "ui",
+                    "keymap",
+                    "service:ui",
+                    vec![(String::from("layout"), Value::Str(String::from("us")))],
+                ))
+                .is_ok_and(|r| r.status.is_ok());
+            state.status_line = String::from(if ok {
+                "Keymap: US ANSI"
+            } else {
+                "Keymap: US (apply failed)"
+            });
         }
         (NODE_INPUT_KEYTEST, "set_value") => {
             state.key_test = String::from(arg);

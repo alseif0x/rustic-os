@@ -83,7 +83,7 @@ impl Desktop {
     pub(super) fn dismiss_tray_popup(&mut self) -> bool {
         if let Some(rect) = self.active_tray_popup_rect() {
             self.tray_popup = None;
-            self.mark_clamped_dirty(rect);
+            self.mark_shadowed_dirty(rect, ShadowElevation::Floating);
             self.mark_shell_bars_dirty();
             true
         } else {

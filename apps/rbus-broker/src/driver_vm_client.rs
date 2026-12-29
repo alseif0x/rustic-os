@@ -70,7 +70,7 @@ pub const fn map_rpc_status(code: u64) -> Result<(), DriverVmCallError> {
 }
 
 /// Live counters and flags pulled from `driver-vm-srv` via [`DRV_RPC_OP_STATUS`].
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct DriverVmLiveStatus {
     pub vm_running: bool,
     pub dd_agent_ready: bool,
@@ -80,6 +80,10 @@ pub struct DriverVmLiveStatus {
     pub l2_bridged_tx: u64,
     pub l2_bridged_rx: u64,
     pub vmresume_count: u64,
+    pub guest_exits: u64,
+    pub virtio_mmio_exits: u64,
+    pub guest_log: Option<String>,
+    pub dd_kernel_ver: Option<String>,
 }
 
 /// Abstract live `driver-vm-srv` control-plane backend implemented by [`DriverVmClient`]
@@ -260,24 +264,26 @@ mod guest {
         }
 
         fn read_vmo_utf8(&self, len: u64) -> Result<String, DriverVmCallError> {
+            self.read_vmo_utf8_at(0, len)
+        }
+
+        fn read_vmo_utf8_at(&self, offset: usize, len: u64) -> Result<String, DriverVmCallError> {
             let count = usize::try_from(len)
                 .map_err(|_| DriverVmCallError::new(RBusError::TooLarge, "driver_vm_bounds"))?;
             if count == 0 {
                 return Ok(String::new());
             }
-            if count > DRV_RPC_VMO_BYTES {
-                return Err(DriverVmCallError::new(
-                    RBusError::TooLarge,
-                    "driver_vm_bounds",
-                ));
-            }
+            let end = offset
+                .checked_add(count)
+                .filter(|&e| e <= DRV_RPC_VMO_BYTES)
+                .ok_or_else(|| DriverVmCallError::new(RBusError::TooLarge, "driver_vm_bounds"))?;
             let slice = self
                 .mapping
                 .as_ref()
                 .map(VmoMapping::as_slice)
                 .ok_or_else(|| DriverVmCallError::new(RBusError::Io, "driver_vm_vmo_unmapped"))?;
             let bytes = slice
-                .get(..count)
+                .get(offset..end)
                 .ok_or_else(|| DriverVmCallError::new(RBusError::TooLarge, "driver_vm_bounds"))?;
             let text = core::str::from_utf8(bytes).map_err(|_| {
                 DriverVmCallError::new(RBusError::ParseError, "driver_vm_invalid_utf8")
@@ -426,9 +432,24 @@ mod guest {
         }
 
         fn live_status(&mut self) -> Result<DriverVmLiveStatus, DriverVmCallError> {
-            let reply = self.rpc([DRV_RPC_OP_STATUS, 0, 0, 0, 0, 0, 0, 0], RPC_TIMEOUT_TICKS)?;
+            let reply = self.rpc(
+                [DRV_RPC_OP_STATUS, 0, 2048, 2048, 64, 0, 0, 0],
+                RPC_TIMEOUT_TICKS,
+            )?;
             map_rpc_status(reply[0])?;
-            let flags = reply[1];
+            let flags = reply[1] & 0xFFFF_FFFF;
+            let log_len = (reply[1] >> 32) & 0xFFFF;
+            let kver_len = (reply[1] >> 48) & 0xFF;
+            let guest_log = if log_len > 0 {
+                self.read_vmo_utf8_at(0, log_len).ok()
+            } else {
+                None
+            };
+            let dd_kernel_ver = if kver_len > 0 {
+                self.read_vmo_utf8_at(2048, kver_len).ok()
+            } else {
+                None
+            };
             Ok(DriverVmLiveStatus {
                 vm_running: (flags & (1 << 0)) != 0,
                 dd_agent_ready: (flags & (1 << 1)) != 0,
@@ -438,6 +459,10 @@ mod guest {
                 l2_bridged_tx: reply[3],
                 l2_bridged_rx: reply[4],
                 vmresume_count: reply[5],
+                guest_exits: reply[6],
+                virtio_mmio_exits: reply[7],
+                guest_log,
+                dd_kernel_ver,
             })
         }
     }

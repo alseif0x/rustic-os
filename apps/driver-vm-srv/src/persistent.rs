@@ -76,10 +76,10 @@ mod guest {
         vm::{CAP_UNRESTRICTED_GUEST, EPT_RWX, Vm},
     };
 
-    const INITIAL_BOOT_SLICE_STEPS: u32 = 8_192;
-    const INITIAL_BOOT_SLICE_EXT_INTR: u32 = 1_024;
+    const INITIAL_BOOT_SLICE_STEPS: u32 = 256;
+    const INITIAL_BOOT_SLICE_EXT_INTR: u32 = 15;
     const PERSISTENT_SLICE_MAX_STEPS: u32 = 1_024;
-    const PERSISTENT_SLICE_MAX_EXT_INTR: u32 = 256;
+    const PERSISTENT_SLICE_MAX_EXT_INTR: u32 = 2;
     const GRACEFUL_SHUTDOWN_STEPS: u32 = 64;
 
     /// Live bootstrap IPC endpoints owned by persistent `driver-vm-srv`.
@@ -694,6 +694,7 @@ mod guest {
 
         let mut last_ns = time::monotonic_ns();
         let mut wait_tokens = Vec::with_capacity(12);
+        let mut busy_slices = 0u32;
 
         loop {
             if poll_ctrl_runtime(ctrl_ep, snd_server, input_server, rt) {
@@ -810,12 +811,42 @@ mod guest {
                     rt.report.backend = String::from("vtx-exit-error");
                     return EpochExit::Done;
                 }
-                RunSliceResult::Halted { .. } | RunSliceResult::BudgetExhausted => {}
+                RunSliceResult::Halted { .. } => {
+                    busy_slices = 0;
+                }
+                RunSliceResult::BudgetExhausted => {
+                    busy_slices = busy_slices.wrapping_add(1);
+                }
             }
 
             // Deliver any guest L2 frame produced during this vCPU slice without waiting.
             net_server.poll_pending(rt, sdk_runtime::clock());
             rt.sync_report_snapshot();
+
+            // Periodically yield 1 tick when guest runs continuously unhalted so single-core
+            // systems keep supervisor/compositor/IPC crisp while waking immediately on any IPC.
+            if !rt.halted && busy_slices >= 8 {
+                busy_slices = 0;
+                wait_tokens.clear();
+                wait_tokens.push(ctrl_ep.token());
+                if let Some(tok) = net_server.token() {
+                    wait_tokens.push(tok);
+                }
+                if let Some(tok) = rpc_server.token() {
+                    wait_tokens.push(tok);
+                }
+                if let Some(tok) = blk_server.token() {
+                    wait_tokens.push(tok);
+                }
+                if let Some(tok) = snd_server.token() {
+                    wait_tokens.push(tok);
+                }
+                if let Some(tok) = input_server.token() {
+                    wait_tokens.push(tok);
+                }
+                forwarder.append_wait_tokens(&mut wait_tokens);
+                let _ = sdk_runtime::wait_set(&wait_tokens, 1);
+            }
         }
     }
 }

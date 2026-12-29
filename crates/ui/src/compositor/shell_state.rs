@@ -703,25 +703,25 @@ impl Desktop {
             ShellOverlayKind::MissionControl => self.handle_mission_control_move(px, py),
             ShellOverlayKind::ControlCenter => {
                 if let Some(r) = self.control_center_rect() {
-                    self.mark_clamped_dirty(r);
+                    self.mark_shadowed_dirty(r, crate::shadow::ShadowElevation::Floating);
                 }
                 false
             }
             ShellOverlayKind::QuickAccessDrawer => {
                 if let Some(r) = self.quick_drawer_rect() {
-                    self.mark_clamped_dirty(r);
+                    self.mark_shadowed_dirty(r, crate::shadow::ShadowElevation::Floating);
                 }
                 false
             }
             ShellOverlayKind::SnapLayoutsPicker => {
                 if let Some(r) = self.snap_picker_rect() {
-                    self.mark_clamped_dirty(r);
+                    self.mark_shadowed_dirty(r, crate::shadow::ShadowElevation::Floating);
                 }
                 false
             }
             ShellOverlayKind::ClipboardHistory => {
                 if let Some(r) = self.clipboard_popup_rect() {
-                    self.mark_clamped_dirty(r);
+                    self.mark_shadowed_dirty(r, crate::shadow::ShadowElevation::Floating);
                 }
                 false
             }
@@ -729,7 +729,7 @@ impl Desktop {
                 if let Some(r) = self.snap_assist_rect()
                     && r.contains_point(px, py)
                 {
-                    self.mark_clamped_dirty(r);
+                    self.mark_shadowed_dirty(r, crate::shadow::ShadowElevation::Floating);
                 }
                 false
             }

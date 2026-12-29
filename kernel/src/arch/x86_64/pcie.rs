@@ -896,6 +896,12 @@ fn probe_function(
     let class = ((class_rev >> 24) & 0xff) as u8;
     let header_type = ((access.read_u32(device, function, 0x0c) >> 16) & 0xff) as u8;
     let layout = header_type & 0x7f;
+    let (subsys_vendor_id, subsys_device_id) = if layout == 0 {
+        let subsys = access.read_u32(device, function, 0x2c);
+        ((subsys & 0xffff) as u16, (subsys >> 16) as u16)
+    } else {
+        (0, 0)
+    };
     let cap_ptr = (access.read_u32(device, function, 0x34) & 0xff) as u8;
     let intr = access.read_u32(device, function, 0x3c);
     let interrupt_line = (intr & 0xff) as u8;
@@ -937,6 +943,8 @@ fn probe_function(
             },
             vendor_id,
             device_id,
+            subsys_vendor_id,
+            subsys_device_id,
             class,
             subclass,
             prog_if,

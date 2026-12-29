@@ -268,6 +268,26 @@ void net_bridge_init(net_bridge_t *net, const sys_paths_t *paths, bool open_sock
     }
 }
 
+void net_bridge_refresh_nic(net_bridge_t *net, const sys_paths_t *paths, bool open_socket) {
+    if (!net || net->has_nic) {
+        return;
+    }
+    net_bridge_t probe;
+    memset(&probe, 0, sizeof(probe));
+    net_bridge_discover(&probe, paths);
+    if (!probe.has_nic) {
+        return;
+    }
+    net->has_nic = true;
+    net->nic_is_wireless = probe.nic_is_wireless;
+    net_copy_str(net->nic_if, sizeof(net->nic_if), probe.nic_if);
+    net_copy_str(net->nic_mac, sizeof(net->nic_mac), probe.nic_mac);
+    net_copy_str(net->links_csv, sizeof(net->links_csv), probe.links_csv);
+    if (open_socket && net->nic_fd < 0) {
+        net->nic_fd = open_raw_packet_socket(net->nic_if, &net->nic_ifindex);
+    }
+}
+
 void net_bridge_close(net_bridge_t *net) {
     if (!net) {
         return;

@@ -379,7 +379,7 @@ fn build_general_scene(state: &SettingsState, w: u64, h: u64) -> (Vec<Value>, Ve
     sb.button(
         NODE_BTN_US,
         "KeymapUS",
-        "US Layout",
+        "English (US)",
         choice_style(state.keymap == "us"),
         inner_x,
         59,
@@ -390,7 +390,7 @@ fn build_general_scene(state: &SettingsState, w: u64, h: u64) -> (Vec<Value>, Ve
     sb.button(
         NODE_BTN_ES,
         "KeymapES",
-        "ES ISO-ES",
+        "Espanol (ES)",
         choice_style(state.keymap == "es"),
         inner_x + k_bw + 8,
         59,

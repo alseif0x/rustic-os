@@ -8,12 +8,12 @@
 
 pub use rustic_abi::hw::{
     BAR_IO, BAR_MEM32, BAR_MEM64, BAR_NONE, DISABLE_INTX, ENABLE_ALL, ENABLE_BUS_MASTER,
-    ENABLE_MEM, FB_INFO, FB_MAP, FramebufferInfo, IRQ_ACK, IRQ_BIND, IRQ_HANDLE_DOMAIN, KLOG_READ,
-    MAX_BARS, MAX_DMA_PAGES, MAX_MSIX_VECTORS, MAX_VIRTIO_CAPS, PAGE_SIZE, PCI_LIST, PCI_RESET,
-    PORT_IN8, PORT_OUT8, PS2_DATA_PORT, PS2_STATUS_PORT, PciBarInfo, PciDeviceInfo, PciListEntry,
-    VIRTIO_PCI_CAP_COMMON_CFG, VIRTIO_PCI_CAP_DEVICE_CFG, VIRTIO_PCI_CAP_ISR_CFG,
-    VIRTIO_PCI_CAP_NOTIFY_CFG, VIRTIO_PCI_CAP_PCI_CFG, VirtioCapInfo, is_allowed_io_port,
-    pci_class_name,
+    ENABLE_MEM, FB_INFO, FB_MAP, FramebufferInfo, IRQ_ACK, IRQ_BIND, IRQ_BIND_PREFER_MSI,
+    IRQ_HANDLE_DOMAIN, KLOG_READ, MAX_BARS, MAX_DMA_PAGES, MAX_MSIX_VECTORS, MAX_VIRTIO_CAPS,
+    PAGE_SIZE, PCI_LIST, PCI_RESET, PORT_IN8, PORT_OUT8, PS2_DATA_PORT, PS2_STATUS_PORT,
+    PciBarInfo, PciDeviceInfo, PciListEntry, VIRTIO_PCI_CAP_COMMON_CFG, VIRTIO_PCI_CAP_DEVICE_CFG,
+    VIRTIO_PCI_CAP_ISR_CFG, VIRTIO_PCI_CAP_NOTIFY_CFG, VIRTIO_PCI_CAP_PCI_CFG, VirtioCapInfo,
+    is_allowed_io_port, pci_class_name,
 };
 pub use rustic_abi::runtime::Error;
 
@@ -124,10 +124,20 @@ mod guest {
         ///
         /// Returns `Err(Error::NotFound)` if this device does not expose an MSI-X capability.
         pub fn bind_irq(&self, entry_index: u16) -> Result<IrqHandle, Error> {
+            self.bind_irq_with_flags(entry_index, 0)
+        }
+
+        /// Binds single-vector PCI MSI (disabling MSI-X if present) on this claimed device,
+        /// falling back to MSI-X entry 0 only if the device does not advertise PCI MSI.
+        pub fn bind_irq_msi(&self) -> Result<IrqHandle, Error> {
+            self.bind_irq_with_flags(0, abi::IRQ_BIND_PREFER_MSI)
+        }
+
+        fn bind_irq_with_flags(&self, entry_index: u16, flags: u64) -> Result<IrqHandle, Error> {
             let handle = self.handle.ok_or(Error::NotFound)?;
-            // SAFETY: IRQ_BIND passes integer device handle and MSI-X entry index only.
+            // SAFETY: IRQ_BIND passes integer device handle, entry index, and validated flags only.
             let irq_handle = Error::decode(unsafe {
-                arch::call(abi::IRQ_BIND, handle, u64::from(entry_index), 0)
+                arch::call(abi::IRQ_BIND, handle, u64::from(entry_index), flags)
             })?;
             if irq_handle == 0 {
                 return Err(Error::Protocol);

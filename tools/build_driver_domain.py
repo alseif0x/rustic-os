@@ -656,6 +656,52 @@ def encode_cpio_entry(ino: int, mode: int, nlink: int, name: str, data: bytes = 
     return bytes(out)
 
 
+def collect_wifi_userspace_tools() -> list[tuple[str, int, Path]]:
+    """Collect host `iw` and `wpa_supplicant` binaries plus their `ldd` shared libraries
+    so PID-1 `rustic-dd-agent` can run real 802.11 Wi-Fi scans and WPA2/WPA3 association."""
+    tool_bins = ("iw", "wpa_supplicant")
+    search_dirs = (Path("/usr/sbin"), Path("/sbin"), Path("/usr/bin"), Path("/bin"))
+    entries: dict[str, tuple[int, Path]] = {}
+
+    def _add_path(target_rel: str, host_path: Path, mode: int = 0o100755) -> None:
+        rel = target_rel.lstrip("/")
+        resolved = host_path.resolve()
+        if rel and resolved.is_file() and rel not in entries:
+            entries[rel] = (mode, resolved)
+
+    for tool in tool_bins:
+        found: Path | None = None
+        for d in search_dirs:
+            cand = d / tool
+            if cand.is_file() and os.access(cand, os.X_OK):
+                found = cand
+                break
+        if found is None:
+            continue
+        _add_path(f"usr/sbin/{tool}", found, 0o100755)
+        try:
+            res = subprocess.run(
+                ["ldd", str(found)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+        except OSError:
+            continue
+        for line in res.stdout.splitlines():
+            m = re.search(r"=>\s+(/\S+)", line)
+            if m:
+                lib_path = Path(m.group(1))
+                _add_path(m.group(1), lib_path, 0o100755)
+                continue
+            m2 = re.match(r"^\s*(/\S+)", line)
+            if m2:
+                loader_path = Path(m2.group(1))
+                _add_path(m2.group(1), loader_path, 0o100755)
+
+    return [(rel, mode, path) for rel, (mode, path) in sorted(entries.items())]
+
+
 def build_initramfs_cpio_gz(
     *,
     kernel_version: str,
@@ -666,6 +712,7 @@ def build_initramfs_cpio_gz(
     source: str = "host",
     init_kind: str = "rustic-dd-agent-elf",
     conf_path: str = "etc/rustic-dd.conf",
+    extra_files: list[tuple[str, int, Path]] | None = None,
 ) -> bytes:
     """Build a deterministic SVR4 `newc` gzipped `initramfs.cpio.gz` in pure Python."""
     dirs: set[str] = {
@@ -709,6 +756,14 @@ def build_initramfs_cpio_gz(
         target = f"lib/modules/{kernel_version}/{rel.lstrip('/')}"
         _register_parents(target)
         files.append((target, 0o100644, host_path.read_bytes()))
+
+    if extra_files:
+        for rel, mode, host_path in extra_files:
+            target = rel.lstrip("/")
+            if not target or not host_path.is_file():
+                continue
+            _register_parents(target)
+            files.append((target, mode, host_path.read_bytes()))
 
     if module_files:
         order_lines = [rel.lstrip("/") for rel, _ in module_files]
@@ -978,6 +1033,7 @@ def build_driver_domain(
     max_versions_per_family: int = 2,
     all_versions: bool = False,
     embed_agent: bool = True,
+    include_wifi_tools: bool = True,
     agent_dir: Path = AGENT_SRC_DIR,
     kconfig_fragment: Path = DEFAULT_KCONFIG_FRAGMENT,
     lts_version: str = DEFAULT_LTS_VERSION,
@@ -1045,6 +1101,7 @@ def build_driver_domain(
             init_bytes = FALLBACK_INIT_SCRIPT.encode("utf-8")
             init_kind = "fallback-shell-script"
 
+        extra_files = collect_wifi_userspace_tools() if include_wifi_tools else []
         initrd_bytes = build_initramfs_cpio_gz(
             kernel_version=kver,
             profile=profile,
@@ -1054,6 +1111,7 @@ def build_driver_domain(
             source=source,
             init_kind=init_kind,
             conf_path="etc/rustic-dd.conf",
+            extra_files=extra_files,
         )
         initrd_source = "generated-newc-cpio-gz"
 
@@ -1189,6 +1247,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="embed fallback /init shell script instead of compiling static rustic-dd-agent ELF",
     )
     parser.add_argument(
+        "--no-wifi-tools",
+        action="store_true",
+        help="skip bundling host iw/wpa_supplicant userspace binaries and shared libs into initramfs",
+    )
+    parser.add_argument(
         "--kconfig",
         default=str(DEFAULT_KCONFIG_FRAGMENT),
         help="kconfig fragment for --source lts-mini (default: tools/driver_domain/rustic_dd.config)",
@@ -1257,6 +1320,7 @@ def main(argv: list[str] | None = None) -> int:
             max_versions_per_family=args.max_firmware_versions,
             all_versions=args.all_versions,
             embed_agent=not args.no_agent,
+            include_wifi_tools=not args.no_wifi_tools,
             kconfig_fragment=Path(args.kconfig),
             lts_version=args.lts_version,
             lts_sha256=args.lts_sha256,

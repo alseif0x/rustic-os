@@ -198,6 +198,24 @@ pub(super) fn build_wifi_scene(state: &SettingsState, w: u64, h: u64) -> (Vec<Va
                 text_w,
             ),
         );
+        if let Some(last_log) = state
+            .wifi_guest_log
+            .lines()
+            .rev()
+            .map(str::trim)
+            .find(|l| !l.is_empty())
+        {
+            let diag = format!("VM Log: {last_log}");
+            sb.text_px(
+                inner_x,
+                216,
+                10,
+                WEIGHT_REGULAR,
+                FAMILY_SANS,
+                pal.text_secondary,
+                &fit_line(&diag, text_w),
+            );
+        }
     } else {
         for (idx, ap) in state.wifi_aps.iter().take(visible_aps).enumerate() {
             let row_y = 191 + (idx as u64) * 21;

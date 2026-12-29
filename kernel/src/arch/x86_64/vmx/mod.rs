@@ -17,17 +17,17 @@ use core::{
     sync::atomic::{AtomicBool, AtomicU64, Ordering},
 };
 use rustic_abi::vm::{
-    CAP_IRQ_INJECT, CAP_PCI_IRQ_FORWARD, EPT_RWX, EXIT_ENTRY_FAILED, EXIT_EXTERNAL_INTERRUPT,
-    EXIT_HLT, EXIT_INTERRUPT_WINDOW, EXIT_IO, EXIT_MSR_READ, EXIT_MSR_WRITE, EXIT_PREEMPTION_TIMER,
-    EXIT_VMCALL, VCPU_FLAG_IRQ_WINDOW, VCPU_FLAG_RESUMED, VCPU_FLAG_SYNC_SREGS,
-    VCPU_FLAG_UNRESTRICTED_GUEST, VmVcpuState,
+    CAP_IRQ_INJECT, CAP_PCI_IRQ_FORWARD, EPT_RWX, EXIT_CPUID, EXIT_ENTRY_FAILED,
+    EXIT_EXTERNAL_INTERRUPT, EXIT_HLT, EXIT_INTERRUPT_WINDOW, EXIT_IO, EXIT_MSR_READ,
+    EXIT_MSR_WRITE, EXIT_PREEMPTION_TIMER, EXIT_VMCALL, VCPU_FLAG_IRQ_WINDOW, VCPU_FLAG_RESUMED,
+    VCPU_FLAG_SYNC_SREGS, VCPU_FLAG_UNRESTRICTED_GUEST, VmVcpuState,
 };
 use rustic_kernel::{
     memory::PAGE_SIZE,
     vm::{GuestSyscallMsrs, adjust_vmx_cr, adjust_vmx_ctrl, decode_io_qualification, encode_eptp},
 };
 
-use super::{Serial, interrupts::Mask, iommu, memory::Memory, msr, percpu, smp};
+use super::{Serial, apic, interrupts::Mask, iommu, memory::Memory, msr, percpu, smp};
 use regs::*;
 use vmenter::{
     GuestGprs, enter_guest, invept, lgdt, lidt, read_cr0, read_cr3, read_cr4, sgdt, sidt, vmclear,
@@ -68,6 +68,9 @@ pub(crate) struct VmxRunState {
     pub vmxon_phys: u64,
     pub vmcs_phys: u64,
     pub ept_root_phys: u64,
+    /// `true` once `configure_vmcs_full` has populated this VMCS; preserved across SMP
+    /// migrations so `VMCLEAR` + `VMPTRLD` keeps guest `GS_BASE`/`FS_BASE`/`TR`/`LDTR` intact.
+    pub initialized: bool,
     pub launched: bool,
     pub cpu: Option<usize>,
     pub ept_dirty: bool,
@@ -420,31 +423,34 @@ pub(crate) fn run_vcpu_state(hhdm: u64, ctx: &mut VmxRunState, state: &mut VmVcp
     }
     let use_ug = want_ug && caps.unrestricted_guest;
 
-    // Clear a migrated VMCS on remote CPUs BEFORE masking interrupts to avoid IPI lock waits.
-    let pre_cpu = current_cpu_id();
-    if pre_cpu >= MAX_VMX_CPUS {
-        state.exit_reason = EXIT_ENTRY_FAILED;
-        state.vm_instr_error = 0xFFFA;
-        return EXIT_ENTRY_FAILED;
-    }
-    if ctx.launched && ctx.cpu.is_some_and(|prev| prev != pre_cpu) {
-        smp::vmclear_remote_cpus(ctx.vmcs_phys);
-        ctx.launched = false;
-        ctx.cpu = None;
-    }
+    // Clear a migrated VMCS on remote CPUs BEFORE masking interrupts (`IF = 1`) so
+    // `smp::vmclear_remote_cpus` can never deadlock against a peer CPU's TLB shootdown IPI.
+    let (_mask, cur_cpu) = loop {
+        let pre_cpu = current_cpu_id();
+        if pre_cpu >= MAX_VMX_CPUS {
+            state.exit_reason = EXIT_ENTRY_FAILED;
+            state.vm_instr_error = 0xFFFA;
+            return EXIT_ENTRY_FAILED;
+        }
+        if ctx.cpu.is_some_and(|prev| prev != pre_cpu) {
+            smp::vmclear_remote_cpus(ctx.vmcs_phys);
+            ctx.launched = false;
+            ctx.cpu = None;
+        }
 
-    let _mask = Mask::acquire();
-    let cur_cpu = current_cpu_id();
-    if cur_cpu >= MAX_VMX_CPUS {
-        state.exit_reason = EXIT_ENTRY_FAILED;
-        state.vm_instr_error = 0xFFFA;
-        return EXIT_ENTRY_FAILED;
-    }
-    if ctx.launched && ctx.cpu.is_some_and(|prev| prev != cur_cpu) {
-        smp::vmclear_remote_cpus(ctx.vmcs_phys);
-        ctx.launched = false;
-        ctx.cpu = None;
-    }
+        let mask = Mask::acquire();
+        let cur_cpu = current_cpu_id();
+        if cur_cpu >= MAX_VMX_CPUS {
+            state.exit_reason = EXIT_ENTRY_FAILED;
+            state.vm_instr_error = 0xFFFA;
+            return EXIT_ENTRY_FAILED;
+        }
+        if ctx.cpu.is_some_and(|prev| prev != cur_cpu) {
+            drop(mask);
+            continue;
+        }
+        break (mask, cur_cpu);
+    };
 
     // SAFETY: Running at Ring 0 with IF=0, verified `caps.vmx && caps.ept`, and owned 4 KiB
     // `vmcs_phys` and `ept_root_phys` physical frames.
@@ -468,7 +474,7 @@ pub(crate) fn run_vcpu_state(hhdm: u64, ctx: &mut VmxRunState, state: &mut VmVcp
         let cr4_fixed1 = msr::read(IA32_VMX_CR4_FIXED1);
         let eptp = encode_eptp(ctx.ept_root_phys, caps.ept_wb);
 
-        let resume = if !ctx.launched || ctx.cpu != Some(cur_cpu) {
+        let resume = if !ctx.initialized {
             write_vmx_revision_id(hhdm, ctx.vmcs_phys, caps.revision_id);
             if !vmclear(ctx.vmcs_phys) || !vmptrld(ctx.vmcs_phys) {
                 state.exit_reason = EXIT_ENTRY_FAILED;
@@ -476,6 +482,7 @@ pub(crate) fn run_vcpu_state(hhdm: u64, ctx: &mut VmxRunState, state: &mut VmVcp
                 return EXIT_ENTRY_FAILED;
             }
             record_vmcs_loaded(cur_cpu, ctx.vmcs_phys);
+            ctx.cpu = Some(cur_cpu);
             configure_vmcs_full(
                 &caps,
                 &saved_gdtr,
@@ -490,6 +497,34 @@ pub(crate) fn run_vcpu_state(hhdm: u64, ctx: &mut VmxRunState, state: &mut VmVcp
                 cr4_fixed0,
                 cr4_fixed1,
             );
+            ctx.initialized = true;
+            false
+        } else if !ctx.launched || ctx.cpu != Some(cur_cpu) {
+            // Intel SDM Vol 3C §31.3: remote `VMCLEAR` already flushed all guest VMCS fields
+            // (`GS_BASE`, `FS_BASE`, `TR`, `LDTR`, `ES/FS/GS`, `SYSENTER_*`) to `ctx.vmcs_phys`.
+            // Reload via `VMPTRLD`, refresh per-CPU host + dynamic state, flush EPT, and `VMLAUNCH`.
+            if !vmptrld(ctx.vmcs_phys) {
+                state.exit_reason = EXIT_ENTRY_FAILED;
+                state.vm_instr_error = 0xFFFC;
+                return EXIT_ENTRY_FAILED;
+            }
+            record_vmcs_loaded(cur_cpu, ctx.vmcs_phys);
+            ctx.cpu = Some(cur_cpu);
+            update_vmcs_dynamic(
+                &caps,
+                &saved_gdtr,
+                &saved_idtr,
+                host_cr0,
+                host_cr4,
+                eptp,
+                state,
+                use_ug,
+                cr0_fixed0,
+                cr0_fixed1,
+                cr4_fixed0,
+                cr4_fixed1,
+            );
+            ctx.ept_dirty = true;
             false
         } else {
             if LOADED_VMCS[cur_cpu].load(Ordering::Acquire) != ctx.vmcs_phys {
@@ -626,6 +661,38 @@ pub(crate) fn run_vcpu_state(hhdm: u64, ctx: &mut VmxRunState, state: &mut VmVcp
             state.io_is_in = 0;
             state.io_data = 0;
         }
+        if basic_reason == EXIT_CPUID && matches!(state.rax as u32, 0x0000_0015 | 0x0000_0016) {
+            // Expose calibrated host TSC frequency (kHz) via `guest_phys_addr` (unused on
+            // `EXIT_CPUID`) so Ring-3 CPUID leaf `0x15`/`0x16` gives Linux exact TSC calibration.
+            state.guest_phys_addr = apic::tsc_khz();
+        }
+        if basic_reason == EXIT_MSR_WRITE && (state.rcx as u32) == 0x0000_06E0 {
+            // Translate guest hardware-TSC `IA32_TSC_DEADLINE` into kernel monotonic nanoseconds
+            // and deliver it via `guest_phys_addr` (unused on `EXIT_MSR_WRITE`) WITHOUT clobbering
+            // architectural guest `RAX`/`RDX` registers.
+            let guest_deadline = (state.rdx << 32) | (state.rax & 0xFFFF_FFFF);
+            let translated_ns = if guest_deadline == 0 {
+                0
+            } else {
+                let now_tsc = apic::read_tsc();
+                let now_ns = apic::monotonic_ns().max(1);
+                if guest_deadline <= now_tsc {
+                    now_ns
+                } else {
+                    let delta_tsc = guest_deadline - now_tsc;
+                    let hz = apic::tsc_hz();
+                    let delta_ns = if hz > 0 {
+                        let ns =
+                            (u128::from(delta_tsc).saturating_mul(1_000_000_000)) / u128::from(hz);
+                        u64::try_from(ns).unwrap_or(u64::MAX)
+                    } else {
+                        delta_tsc
+                    };
+                    now_ns.saturating_add(delta_ns).max(1)
+                }
+            };
+            state.guest_phys_addr = translated_ns;
+        }
         if (basic_reason == EXIT_MSR_READ || basic_reason == EXIT_MSR_WRITE)
             && try_service_guest_context_msr(ctx, state, basic_reason == EXIT_MSR_WRITE)
         {
@@ -693,6 +760,9 @@ unsafe fn apply_irq_injection(caps: &VmxCaps, state: &VmVcpuState, guest_rflags:
             }
         } else {
             let _ = vmwrite(VM_ENTRY_INTR_INFO_FIELD, 0);
+            if (state.flags & VCPU_FLAG_IRQ_WINDOW) != 0 {
+                proc_desired |= CPU_BASED_INTR_WINDOW_EXITING;
+            }
         }
         let proc_ctls = adjust_vmx_ctrl(proc_desired, msr::read(proc_msr));
         let _ = vmwrite(CPU_BASED_VM_EXEC_CONTROL, u64::from(proc_ctls));
@@ -1144,6 +1214,7 @@ pub(crate) fn verify(memory: &mut Memory) {
         vmxon_phys: 0,
         vmcs_phys,
         ept_root_phys: ept_root,
+        initialized: false,
         launched: false,
         cpu: None,
         ept_dirty: true,
@@ -1224,6 +1295,7 @@ pub(crate) fn verify(memory: &mut Memory) {
             vmxon_phys: 0,
             vmcs_phys,
             ept_root_phys: ept_root,
+            initialized: false,
             launched: false,
             cpu: None,
             ept_dirty: true,

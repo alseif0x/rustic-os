@@ -218,6 +218,7 @@ static void handle_dd_frame(agent_state_t *st, const dd_frame_t *f) {
         }
 
         case DD_OP_NET_SCAN_REQ: {
+            net_bridge_refresh_nic(&st->net, &st->paths, getpid() == 1);
             size_t n = net_bridge_scan(&st->net, out, sizeof(out));
             send_dd_frame(&st->tx, st->hvc_fd, DD_OP_NET_SCAN_RESP, f->seq,
                           (const uint8_t *)out, (uint32_t)n);
@@ -253,6 +254,7 @@ static void handle_dd_frame(agent_state_t *st, const dd_frame_t *f) {
                 memcpy(ssid, raw, slen);
                 ssid[slen] = '\0';
             }
+            net_bridge_refresh_nic(&st->net, &st->paths, getpid() == 1);
             uint8_t status = 0u;
             char detail[256];
             net_bridge_connect(&st->net, ssid, psk, &status, detail, sizeof(detail));
@@ -269,6 +271,7 @@ static void handle_dd_frame(agent_state_t *st, const dd_frame_t *f) {
             break;
 
         case DD_OP_NET_STATUS_REQ: {
+            net_bridge_refresh_nic(&st->net, &st->paths, getpid() == 1);
             size_t n = net_bridge_status(&st->net, &st->paths, out, sizeof(out));
             send_dd_frame(&st->tx, st->hvc_fd, DD_OP_NET_STATUS_RESP, f->seq,
                           (const uint8_t *)out, (uint32_t)n);
