@@ -27,6 +27,7 @@ use rustic_rbus::{
     is_valid_service_name, normalize_workspace_path,
 };
 
+use crate::decision_ops::{DecisionFocusRuntimeState, decision_focus_action_descs};
 use crate::engine::{ExecFailure, optional_str_arg, require_str_arg};
 use crate::intent_schema::IntentRuntimeState;
 
@@ -46,6 +47,7 @@ pub(crate) struct ContractRuntimeState {
     pub(crate) autonomy: AutonomyState,
     pub(crate) intents: IntentRuntimeState,
     pub(crate) living_objects: LivingObjectRuntimeState,
+    pub(crate) decision_focus: DecisionFocusRuntimeState,
     pub(crate) lock_reset_epoch: u64,
 }
 
@@ -65,6 +67,7 @@ impl ContractRuntimeState {
             autonomy: AutonomyState::new_with_defaults(0, SupplyChainFingerprint::default()),
             intents: IntentRuntimeState::new(),
             living_objects: LivingObjectRuntimeState::new(),
+            decision_focus: DecisionFocusRuntimeState::default(),
             lock_reset_epoch: 0,
         }
     }
@@ -78,6 +81,7 @@ impl ContractRuntimeState {
         let _ = self.autonomy.switch_to_manual_mode();
         let _ = self.intents.suspend_on_lock();
         self.living_objects.reset_on_lock();
+        self.decision_focus.reset_on_lock();
         self.lock_reset_epoch = self.lock_reset_epoch.saturating_add(1);
     }
 
@@ -668,6 +672,7 @@ pub(crate) fn contract_and_receipt_action_descs() -> Vec<ActionDesc> {
         },
     ];
     actions.extend(living_object_action_descs());
+    actions.extend(decision_focus_action_descs());
     actions
 }
 

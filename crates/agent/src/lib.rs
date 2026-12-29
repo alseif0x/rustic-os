@@ -9,12 +9,14 @@
 extern crate alloc;
 
 pub mod approval;
+pub mod attention_router;
 pub mod autonomy_presets;
 mod context_cursor;
 pub mod context_deltas;
 pub mod continuum_privacy;
 pub mod contract;
 mod contract_render;
+pub mod decision_inbox;
 pub mod diff;
 pub mod intent;
 pub mod intent_planner;
@@ -39,6 +41,19 @@ pub use approval::{
     MAX_APPROVAL_PREVIEW_LEN, MAX_APPROVAL_SHOW_MAX_BYTES, MAX_DECISION_COMMENT_LEN,
     NewExactApprovalParams, SHORT_CODE_LEN, compute_short_code, hex_encode_digest,
     sanitize_approval_text,
+};
+pub use attention_router::{
+    ATTENTION_ROUTER_SCHEMA, AttentionError, AttentionItem, AttentionMetrics, AttentionPriority,
+    AttentionRouter, BranchStatus, BranchWorkScheduler, BypassReason, ComparisonScenario,
+    DEFAULT_FOCUS_DURATION_TICKS, DEFAULT_FOCUS_QUEUE_CAPACITY,
+    DEFAULT_MODEL_NOTIFICATION_EXPOSURE_ALLOWED, DeliveryDisposition, DraftPin,
+    FocusComparisonReport, FocusMode, FocusProjectProfile, FocusSession, FocusStartOptions,
+    HandoffSummary, LiveDecisionCheck, MAX_ATTENTION_TEXT_LEN, MAX_FOCUS_DURATION_TICKS,
+    MAX_FOCUS_QUEUE_CAPACITY, PendingHandoffDecision, PlanQuestionContext, PlanQuestionFixtures,
+    QuestionCategory, QuestionTiming, QueuedAttentionEntry, RevalidationStatus, UpfrontAnswer,
+    UpfrontQuestion, UpfrontQuestionPlan, WorkBranch, WorkBranchSummary,
+    compare_focus_vs_immediate, extract_upfront_questions, extract_upfront_questions_from_fixture,
+    verify_answers_against_draft,
 };
 
 pub use context_deltas::{
@@ -73,6 +88,16 @@ pub use contract::{
     render_contract_vs_receipts,
 };
 
+pub use decision_inbox::{
+    AllowedResponder, CancelBehavior, CancelDecisionReport, DECISION_INBOX_SCHEMA, DecisionChoice,
+    DecisionError, DecisionGroup, DecisionInbox, DecisionRequest, DecisionResolution,
+    DecisionRiskLevel, DecisionRoute, DecisionState, DeliveryResult, ExecuteChoiceReport,
+    GROUPED_NEVER_MERGES_GRANTS, MAX_DECISION_CHOICES, MAX_DECISION_GROUPS, MAX_DECISION_REQUESTS,
+    MAX_DECISION_TEXT_LEN, MAX_INBOX_PERSIST_BYTES, NewDecisionRequestParams, PolicyRoutineCheck,
+    RECOMMENDATION_GRANTS_AUTHORITY, RebootInboxReport, ResolutionOutcome, ResolveDecisionInput,
+    ResponderKind, SubmitDecisionOutcome, compute_decision_content_digest,
+    parse_allowed_responders, parse_decision_choices_spec, parse_inbox, serialize_inbox,
+};
 pub use diff::{
     MAX_DIFF_LINE_LEN, MAX_DIFF_LINES, SideBySideDiff, SideBySideRow, compute_side_by_side_diff,
 };
