@@ -172,3 +172,27 @@ pub use experience_profiles::{
     translate_shortcut_or_query, verify_guaranteed_reachability,
     verify_preset_authority_invariance,
 };
+
+pub mod composable_desktop;
+pub use composable_desktop::{
+    AMBIENT_SCHEMA, AmbientActionHandoff, AmbientBatchTickReport, AmbientDesktop,
+    AmbientDesktopView, AmbientFaultIsolationReport, AmbientHealthStatus,
+    AmbientInputDispatchResult, AmbientPanelKind, AmbientPanelLayout, AmbientPanelPreview,
+    AmbientPanelRuntime, AmbientPanelSpec, AmbientPollObservation, AmbientRenderedPanel,
+    AmbientScalingBenchmarkReport, AmbientScalingSample, AmbientSourceBinding, AmbientVisualEdit,
+    ComposableError, DEFAULT_AMBIENT_BATCH_CADENCE_MS, FixtureDocumentState, MAX_AMBIENT_PANELS,
+    MAX_MORPH_CONTROLS, MAX_MORPH_OVERRIDES, MAX_PANEL_MEMORY_BYTES, MAX_PANEL_NETWORK_BYTES,
+    MAX_PANEL_POLL_BUDGET_MS, MAX_TOTAL_AMBIENT_MEMORY_BYTES, MIN_PANEL_REFRESH_INTERVAL_MS,
+    MORPH_RESET_SHORTCUT, MORPH_SCHEMA, MorphConditionComparison, MorphConditionMetrics,
+    MorphControlOverride, MorphControlProtection, MorphControlSpec, MorphCustomizationMask,
+    MorphDisplayCondition, MorphEffectiveLayout, MorphEquivalenceReport, MorphLayoutContract,
+    MorphLayoutProposal, MorphPreset, MorphPreview, MorphRecoveryKind, MorphRecoveryReport,
+    MorphRenderedControl, MorphResetReport, MorphSession, MorphUpgradeReport, MorphUserProfile,
+    MorphVisualEdit, OfflineSnapshot, PinnedActionKind, REDACTED_LOCKED_TEXT, REDACTED_SPACE_TEXT,
+    SIMPLIFIED_LAYOUT_IS_NOT_ACCESS_CONTROL, ai_ui_compiled, benchmark_idle_scaling,
+    clean_edition_compatible, compare_rendering_conditions, decode_morph_profile,
+    encode_morph_profile, fixture_ambient_panels, fixture_document_editor_contract,
+    fixture_finance_ledger_contract, propose_ambient_panel_from_text, recover_morph_profile,
+    verify_ambient_fault_isolation, verify_preset_equivalence,
+    verify_simplified_not_access_control,
+};

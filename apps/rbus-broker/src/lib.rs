@@ -18,6 +18,7 @@ pub mod archive_ops;
 pub mod audio_client;
 pub mod audit_chain;
 pub mod autonomy_ops;
+pub mod composable_ops;
 pub mod context_ops;
 mod context_schema;
 pub mod contract_ops;
