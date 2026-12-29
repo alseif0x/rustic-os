@@ -28,6 +28,7 @@ use rustic_rbus::{
 };
 
 use crate::decision_ops::{DecisionFocusRuntimeState, decision_focus_action_descs};
+use crate::ecosystem_ops::EcosystemRuntimeState;
 use crate::engine::{ExecFailure, optional_str_arg, require_str_arg};
 use crate::intent_schema::IntentRuntimeState;
 use crate::spaces_ops::{SpacesRuntimeState, spaces_actions};
@@ -50,6 +51,7 @@ pub(crate) struct ContractRuntimeState {
     pub(crate) living_objects: LivingObjectRuntimeState,
     pub(crate) decision_focus: DecisionFocusRuntimeState,
     pub(crate) spaces: SpacesRuntimeState,
+    pub(crate) ecosystem: EcosystemRuntimeState,
     pub(crate) lock_reset_epoch: u64,
 }
 
@@ -71,6 +73,7 @@ impl ContractRuntimeState {
             living_objects: LivingObjectRuntimeState::new(),
             decision_focus: DecisionFocusRuntimeState::default(),
             spaces: SpacesRuntimeState::default(),
+            ecosystem: EcosystemRuntimeState::new(),
             lock_reset_epoch: 0,
         }
     }
@@ -86,6 +89,7 @@ impl ContractRuntimeState {
         self.living_objects.reset_on_lock();
         self.decision_focus.reset_on_lock();
         self.spaces.reset_on_lock();
+        self.ecosystem.reset_on_lock();
         self.lock_reset_epoch = self.lock_reset_epoch.saturating_add(1);
     }
 
@@ -96,6 +100,7 @@ impl ContractRuntimeState {
         let _ = self.intents.suspend_all_active(reason, tick);
         self.living_objects.revoke_all();
         self.spaces.fence_all_active(reason);
+        self.ecosystem.cancel_all_active(reason);
         let mut count = 0u64;
         for c in &mut self.contracts {
             if c.status.allows_dispatch() && c.cancel_midway(reason, tick).is_ok() {
