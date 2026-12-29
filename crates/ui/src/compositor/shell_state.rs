@@ -313,6 +313,7 @@ pub struct ShellOverlayState {
     pub overview_hover_win: Option<WindowId>,
     pub notification_inbox: Vec<DesktopNotification>,
     pub window_snaps: Vec<(WindowId, ExtendedSnapZone)>,
+    pub workspace_space_owners: [Option<(u32, String)>; WORKSPACE_COUNT as usize],
 }
 
 impl Default for ShellOverlayState {
@@ -337,6 +338,7 @@ impl Default for ShellOverlayState {
             overview_hover_win: None,
             notification_inbox: Vec::new(),
             window_snaps: Vec::new(),
+            workspace_space_owners: [const { None }; WORKSPACE_COUNT as usize],
         }
     }
 }

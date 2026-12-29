@@ -7,6 +7,7 @@
 
 extern crate alloc;
 
+pub mod agent_workspaces;
 pub mod anim;
 pub mod attention_ui;
 pub mod blur;
@@ -28,6 +29,17 @@ pub mod surface;
 pub mod ttf;
 pub mod universal_clipboard;
 
+pub use agent_workspaces::{
+    AGENT_WORKSPACES_SCHEMA, ActiveSyntheticDrag, AgentDispatchOutcome, AgentSyntheticEvent,
+    AgentWorkspaceError, AgentWorkspaceManager, ContentionBenchmarkReport, DispatchModeMetrics,
+    EffectId, HumanInputEvent, HumanInputOutcome, InFlightEffect, InputDispatchMode,
+    MAX_AGENT_WORKSPACES, MAX_IN_FLIGHT_EFFECTS, MAX_QUEUED_SYNTHETIC_EVENTS,
+    MAX_SURFACE_BYTES_PER_WORKSPACE, MAX_WORKSPACE_AUDIT_LOG, MAX_WORKSPACE_CLIPBOARD_BYTES,
+    OverviewControl, OverviewEntry, QueuedSyntheticEvent, ScopeGrantVerification,
+    StopWorkspaceReport, SurfaceBinding, SurfaceId, SyntheticDrainReport, TakeoverReport,
+    WorkspaceAuditEvent, WorkspaceId, WorkspaceLifecycleState, WorkspaceOwner,
+    WorkspaceSecurityInvariants, detect_reserved_human_shortcut, measure_contention_and_dispatch,
+};
 pub use anim::{
     DEFAULT_SPRING_OMEGA_Q16, Q16_ONE, Spring1D, Tween, ease_in_out_cubic, ease_out_cubic,
     ease_out_quad, lerp_q16,

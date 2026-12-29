@@ -31,6 +31,7 @@ pub mod reconcile;
 pub mod run;
 pub mod session;
 pub mod shadow_mode;
+pub mod spaces;
 pub mod stop;
 pub mod store;
 
@@ -206,6 +207,23 @@ pub use shadow_mode::{
     ShadowExposureDestination, ShadowLivePolicy, ShadowProposal, ShadowReadScope, ShadowRecorder,
     ShadowRunReport, ShadowSession, ShadowSkipReason, ShadowToolDescriptor, SkippedShadowTool,
     SyntheticMailbox, generate_synthetic_7day_mailbox,
+};
+pub use spaces::{
+    ActiveSpaceWork, AgentMemoryEntry, AppSpaceBinding, AppearanceProfile, BackgroundTaskPolicy,
+    BoundaryLayer, CrossSpaceTransfer, DEFAULT_SPACE_ID, DEFAULT_TRANSFER_TTL_TICKS,
+    DeliveredTransferRecord, DisposableCleanupEntry, DisposableCleanupReport,
+    FORENSIC_ERASURE_CLAIMED, GpuPriority, HONEST_CLEANUP_LIMITATION_NOTICE, IoPriority,
+    MAX_ACTIVE_WORK_PER_SPACE, MAX_AGENT_MEMORY_PER_SPACE, MAX_APPS_PER_SPACE,
+    MAX_CLIPBOARD_ITEMS_PER_SPACE, MAX_GRANTS_PER_SPACE, MAX_NOTIFICATIONS_PER_SPACE,
+    MAX_PENDING_TRANSFERS, MAX_RECENT_FILES_PER_APP, MAX_SEARCH_DOCS_PER_SPACE,
+    MAX_SECRETS_PER_APP, MAX_SPACE_NAME_LEN, MAX_SPACE_TEXT_LEN, MAX_SPACES, MAX_TRANSFER_BYTES,
+    MAX_TRANSFER_TTL_TICKS, NETWORK_ANONYMITY_CLAIMED, NetworkEgressPermit, NewTransferParams,
+    OsBoundaryMatrix, PreservedAuditRecord, ResourceProfile, SPACES_SCHEMA,
+    SYSTEM_AUDIT_RECORDS_PRESERVED, SearchDocument, SecretHandleRecord, SpaceClipboardItem,
+    SpaceError, SpaceGrant, SpaceId, SpaceLifecycleState, SpaceNotification, SpaceRecord,
+    SpaceRegistry, SpaceSwitchReport, SpaceTemplate, SpaceTemplateConfig, SpaceTemplatePatch,
+    SpaceWorkState, TransferItemKind, TransferPreview, TransferStatus, VpnPolicy, VpnState,
+    WorkspaceOwner,
 };
 pub use stop::{StagedStop, StopStage};
 pub use store::{

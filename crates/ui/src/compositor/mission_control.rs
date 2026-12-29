@@ -354,7 +354,10 @@ impl Desktop {
             .iter()
             .filter(|w| w.visible && w.workspace == ws && (w.flags & WIN_FLAG_OVERLAY) == 0)
             .count();
-        let lbl = format!("WS {} ({win_count})", ws + 1);
+        let lbl = match self.workspace_owner_label(ws as usize) {
+            Some(owner) => format!("WS {} {owner} ({win_count})", ws + 1),
+            None => format!("WS {} ({win_count})", ws + 1),
+        };
         let lbl_r = Rect::new(
             rect.x + pad as i32,
             rect.bottom() - (lbl_h + dp(2, s)) as i32,
@@ -591,5 +594,45 @@ impl Desktop {
         }
         self.set_shell_overlay(ShellOverlayKind::None);
         true
+    }
+
+    /// Tags virtual desktop `desktop_idx` (`0..WORKSPACE_COUNT`) with a Space ID and owner label
+    /// for Mission Control display (presentation only; OS Spaces and RBus enforce isolation).
+    pub fn set_desktop_space_owner(
+        &mut self,
+        desktop_idx: usize,
+        space_id: u32,
+        label: &str,
+    ) -> bool {
+        if desktop_idx >= WORKSPACE_COUNT as usize {
+            return false;
+        }
+        let clean: String = label
+            .chars()
+            .filter(|&c| !matches!(c, '\r' | '\n' | '\0'))
+            .take(24)
+            .collect();
+        let trimmed = clean.trim();
+        self.m92.workspace_space_owners[desktop_idx] = if trimmed.is_empty() {
+            None
+        } else {
+            Some((space_id, String::from(trimmed)))
+        };
+        if self.m92.active_overlay == ShellOverlayKind::MissionControl {
+            self.mark_full_dirty();
+        }
+        true
+    }
+
+    /// Returns the formatted Space/owner badge for virtual desktop `desktop_idx`, if tagged.
+    pub fn workspace_owner_label(&self, desktop_idx: usize) -> Option<String> {
+        let (space_id, label) = self.m92.workspace_space_owners.get(desktop_idx)?.as_ref()?;
+        Some(format!("S{space_id}:{label}"))
+    }
+
+    /// Returns the raw `(space_id, owner_label)` tag for virtual desktop `desktop_idx`, if tagged.
+    pub fn desktop_space_owner(&self, desktop_idx: usize) -> Option<(u32, &str)> {
+        let (space_id, label) = self.m92.workspace_space_owners.get(desktop_idx)?.as_ref()?;
+        Some((*space_id, label.as_str()))
     }
 }

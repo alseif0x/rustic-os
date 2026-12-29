@@ -30,6 +30,7 @@ use rustic_rbus::{
 use crate::decision_ops::{DecisionFocusRuntimeState, decision_focus_action_descs};
 use crate::engine::{ExecFailure, optional_str_arg, require_str_arg};
 use crate::intent_schema::IntentRuntimeState;
+use crate::spaces_ops::{SpacesRuntimeState, spaces_actions};
 
 /// Bounded maximum number of contracts retained in broker RAM.
 pub(crate) const MAX_RETAINED_CONTRACTS: usize = 64;
@@ -48,6 +49,7 @@ pub(crate) struct ContractRuntimeState {
     pub(crate) intents: IntentRuntimeState,
     pub(crate) living_objects: LivingObjectRuntimeState,
     pub(crate) decision_focus: DecisionFocusRuntimeState,
+    pub(crate) spaces: SpacesRuntimeState,
     pub(crate) lock_reset_epoch: u64,
 }
 
@@ -68,6 +70,7 @@ impl ContractRuntimeState {
             intents: IntentRuntimeState::new(),
             living_objects: LivingObjectRuntimeState::new(),
             decision_focus: DecisionFocusRuntimeState::default(),
+            spaces: SpacesRuntimeState::default(),
             lock_reset_epoch: 0,
         }
     }
@@ -82,6 +85,7 @@ impl ContractRuntimeState {
         let _ = self.intents.suspend_on_lock();
         self.living_objects.reset_on_lock();
         self.decision_focus.reset_on_lock();
+        self.spaces.reset_on_lock();
         self.lock_reset_epoch = self.lock_reset_epoch.saturating_add(1);
     }
 
@@ -91,6 +95,7 @@ impl ContractRuntimeState {
         let _ = self.autonomy.revoke_immediately(tick, reason);
         let _ = self.intents.suspend_all_active(reason, tick);
         self.living_objects.revoke_all();
+        self.spaces.fence_all_active(reason);
         let mut count = 0u64;
         for c in &mut self.contracts {
             if c.status.allows_dispatch() && c.cancel_midway(reason, tick).is_ok() {
@@ -673,6 +678,7 @@ pub(crate) fn contract_and_receipt_action_descs() -> Vec<ActionDesc> {
     ];
     actions.extend(living_object_action_descs());
     actions.extend(decision_focus_action_descs());
+    actions.extend(spaces_actions());
     actions
 }
 
