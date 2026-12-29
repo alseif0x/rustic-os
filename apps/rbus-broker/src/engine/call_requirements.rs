@@ -579,6 +579,9 @@ impl<F: BrokerFs> BrokerEngine<F> {
                 }
                 Ok(reqs.labelled(format!("sys:cred_vault_op:{op}")))
             }
+            ("sys", "compat_doctor_scan" | "passport_preview" | "trial_plan" | "recipe_verify") => {
+                crate::migration_ops::migration_call_requirements(req, base)
+            }
             ("pty", "spawn") => {
                 let (program, path) = pty_spawn_target(req)?;
                 Ok(base.labelled(format!("pty:spawn:{program} {path:?}")).also(
