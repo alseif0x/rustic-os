@@ -106,6 +106,9 @@ dependencies = [
 [[package]]
 name = "rustic-ai-local"
 version = "5.0.0"
+dependencies = [
+ "rustic-crypto",
+]
 
 [[package]]
 name = "rustic-app-vm-srv"

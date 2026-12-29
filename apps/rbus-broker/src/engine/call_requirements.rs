@@ -593,6 +593,9 @@ impl<F: BrokerFs> BrokerEngine<F> {
                 | "morph_layout_apply"
                 | "ambient_panel_status",
             ) => crate::composable_ops::composable_call_requirements(req, base),
+            ("sys", a) if crate::local_intel_ops::is_local_intel_action(a) => {
+                crate::local_intel_ops::local_intel_call_requirements(req, base)
+            }
             ("pty", "spawn") => {
                 let (program, path) = pty_spawn_target(req)?;
                 Ok(base.labelled(format!("pty:spawn:{program} {path:?}")).also(

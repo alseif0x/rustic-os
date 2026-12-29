@@ -8,6 +8,7 @@ extern crate alloc;
 
 pub mod engine;
 pub mod model;
+pub mod packs;
 pub mod quant;
 
 pub use engine::{
@@ -17,6 +18,14 @@ pub use engine::{
 pub use model::{
     BIAS_B1, BIAS_B2, ForwardOutput, HIDDEN_DIM, INPUT_DIM, Intent, MACS_PER_INFER, NUM_INTENTS,
     PARAM_COUNT, WEIGHTS_W1, WEIGHTS_W2, extract_features, forward_q8,
+};
+pub use packs::{
+    AcceleratorRequirements, CacheCleanupReport, DeterministicActionKind,
+    DeterministicActionOutput, ExecutionProfile, InstalledPackRecord, LocalPackRunner,
+    OFFLINE_PACKS_SCHEMA_V1, OfflinePackStore, PackCapability, PackDependency, PackError,
+    PackInstallSource, PackManifest, PackProvenance, PackTaskOutput, PackVersion, PreflightReport,
+    QualityMeasurement, RemovalReport, RollbackReport, RuntimeVersion, SelfTestReport,
+    StagedTransferProgress, StagingId, StorageAccounting, StoreConfig,
 };
 pub use quant::{Q8_ACT_SHIFT, dot_i8, integer_softmax_pct, matvec_q8, relu_requantize_i8};
 

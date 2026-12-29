@@ -84,8 +84,10 @@ pub use draw::{
     stroke_rounded_rect_corners,
 };
 pub use font::{
-    GLYPH_HEIGHT, GLYPH_WIDTH, GlyphLookup, TextStats, draw_text, draw_text_aa, lookup_glyph,
-    measure_text,
+    BidiLayout, BidiRun, GLYPH_HEIGHT, GLYPH_WIDTH, GlyphLookup, TextDirection, TextStats,
+    detect_text_direction, draw_bidi_text, draw_text, draw_text_aa, is_bidi_digit,
+    is_ltr_strong_char, is_rtl_char, lookup_glyph, measure_text, mirror_bidi_delimiter,
+    reorder_bidi_line, reorder_bidi_text, resolve_text_direction,
 };
 pub use glyph_atlas::{
     AtlasStats, DEFAULT_ATLAS_CAPACITY, DEFAULT_MONO_FONT_PX, DEFAULT_UI_FONT_PX, FontFamily,
@@ -195,4 +197,19 @@ pub use composable_desktop::{
     fixture_finance_ledger_contract, propose_ambient_panel_from_text, recover_morph_profile,
     verify_ambient_fault_isolation, verify_preset_equivalence,
     verify_simplified_not_access_control,
+};
+
+pub mod translation;
+pub use translation::{
+    AccessibilityTranslationOverlay, AudioCaptionChunk, AudioSourceKind, AudioSourceSelection,
+    CaptionError, CoverageBreakdownReport, DomainFixtureSample, ExternalDisclosureReview,
+    LIVE_CAPTIONS_SCHEMA, LanguageCode, LiveCaptionEntry, LiveCaptionMetrics, LiveCaptionSession,
+    MAX_CAPTION_RING_ENTRIES, NATIVE_TRANSLATION_SCHEMA, NativeTranslationEngine,
+    OverlayActionDispatch, OverlayBuildOptions, OverlayControlSpec, OverlayTranslationReport,
+    ProtectedToken, ProtectedTokenKind, SelectedTextRequest, SelectedTextTranslation,
+    SurfaceCoverageEntry, SurfaceSecurityTag, TerminologyOverride, TranslatedNodeEntry,
+    TranslationError, TranslationExclusionReason, TranslationProvider, TranslationSurfaceKind,
+    UncertaintyIndicator, build_coverage_breakdown_report, check_surface_security,
+    extract_protected_tokens, fixture_domain_samples, fixture_multilingual_form,
+    fixture_swedish_spanish_captions, fixture_trusted_prompt_form, translate_selected_text,
 };

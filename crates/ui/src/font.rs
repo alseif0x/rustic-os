@@ -1,10 +1,20 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Pure embedded 8x16 Unicode bitmap font covering ASCII, Latin-1/Spanish, Greek,
-//! and CJK scripts with zero replacement characters on valid `W2` codepoints.
+//! CJK, and BiDi/RTL (Arabic & Hebrew) scripts with zero replacement characters on
+//! supported codepoints.
 
 mod ascii;
+pub mod bidi;
 mod cjk;
 mod latin_greek;
+
+use alloc::vec::Vec;
+
+pub use bidi::{
+    BidiLayout, BidiRun, TextDirection, detect_text_direction, is_bidi_digit, is_ltr_strong_char,
+    is_rtl_char, mirror_bidi_delimiter, reorder_bidi_line, reorder_bidi_text,
+    resolve_text_direction,
+};
 
 use crate::color::Color;
 use crate::surface::{Rect, Surface};
@@ -59,6 +69,12 @@ pub fn lookup_glyph(ch: char) -> GlyphLookup {
         };
     }
     if let Some(rows) = cjk::lookup_cjk(ch) {
+        return GlyphLookup {
+            rows,
+            replaced: false,
+        };
+    }
+    if let Some(rows) = bidi::lookup_rtl_glyph(ch) {
         return GlyphLookup {
             rows,
             replaced: false,
@@ -205,6 +221,44 @@ fn stats_only(text: &str) -> TextStats {
         codepoints,
         replaced_count,
     }
+}
+
+/// Renders UTF-8 `text` with BiDi/RTL visual reordering (`base` direction `Ltr`, `Rtl`, or
+/// `Auto`) onto `surface` starting at `(x, y)` in `color`, returning combined [`TextStats`] and
+/// per-line [`BidiLayout`] maps for hit-testing and cursor positioning.
+pub fn draw_bidi_text(
+    surface: &mut Surface,
+    x: i32,
+    y: i32,
+    color: Color,
+    text: &str,
+    base: TextDirection,
+    clip: Option<Rect>,
+) -> (TextStats, Vec<BidiLayout>) {
+    if text.is_empty() {
+        return (TextStats::default(), Vec::new());
+    }
+    let layouts = reorder_bidi_text(text, base);
+    let mut max_width: u32 = 0;
+    let mut codepoints: u32 = 0;
+    let mut replaced_count: u32 = 0;
+    for (line_idx, layout) in layouts.iter().enumerate() {
+        let ly = y.saturating_add_unsigned((line_idx as u32).saturating_mul(GLYPH_HEIGHT));
+        let stats = draw_text(surface, x, ly, color, &layout.visual, clip);
+        max_width = max_width.max(stats.width);
+        codepoints = codepoints.saturating_add(stats.codepoints);
+        replaced_count = replaced_count.saturating_add(stats.replaced_count);
+    }
+    let height = (layouts.len() as u32).saturating_mul(GLYPH_HEIGHT);
+    (
+        TextStats {
+            width: max_width,
+            height,
+            codepoints,
+            replaced_count,
+        },
+        layouts,
+    )
 }
 
 /// Renders UTF-8 `text` at `scale` (`1` = 8x16 crisp bitmap; `2` = 16x32 edge-smoothed

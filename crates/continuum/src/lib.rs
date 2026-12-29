@@ -31,6 +31,7 @@ pub mod promotion;
 pub mod repair;
 pub mod replay;
 pub mod rescue;
+pub mod resource_exchange;
 pub mod resource_pressure;
 pub mod staged_updates;
 pub mod supervision;
