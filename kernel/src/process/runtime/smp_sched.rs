@@ -455,12 +455,13 @@ fn has_any_pending_waiter(
 
 fn checkout_slice(ctx: &SharedContext, cpu_id: usize) -> Option<CheckedOutSlice> {
     let _sched = SCHED_LOCK.lock();
-    // SAFETY: `SCHED_LOCK (1)` exclusively serializes `table`, `processes`, and `session`.
-    let (table, processes, session) = unsafe {
+    // SAFETY: `SCHED_LOCK (1)` exclusively serializes `table`, `processes`, `session`, and `sched_policy`.
+    let (table, processes, session, sched_policy) = unsafe {
         (
             &mut (*ctx.manager).table,
             &mut (*ctx.manager).processes,
             &(*ctx.manager).session,
+            &mut (*ctx.manager).sched_policy,
         )
     };
 
@@ -495,33 +496,48 @@ fn checkout_slice(ctx: &SharedContext, cpu_id: usize) -> Option<CheckedOutSlice>
         .map(cpu_busy_for)
         .min()
         .unwrap_or(my_busy);
-    // SMP v2 load-aware dispatch: prefer cache-warm threads that last ran on `cpu_id`
-    // unless this core is significantly busier than an underloaded sibling core.
+    // SMP v2 load-aware dispatch with 3-class weighted policy (`>= 5%` background floor).
     let prefer_local = my_busy <= min_other_busy.saturating_add(8);
-    let picked = if prefer_local {
-        table
-            .schedule_smp(|slot, _pid, _state| {
+    let mut ready_classes = [false; 3];
+    for slot in 0..CAPACITY {
+        if let Some(pid) = table.pid_at(slot)
+            && matches!(table.state(pid), Ok(State::Ready | State::Running))
+            && let Some(p) = processes.get(slot).and_then(Option::as_ref)
+            && !p.quiescing
+            && p.has_ready_thread()
+        {
+            ready_classes[(p.sched_class as usize).min(2)] = true;
+        }
+    }
+    let picked = sched_policy
+        .select_from_mask(ready_classes)
+        .map(rustic_kernel::process::sched_policy::SchedClass::as_u8)
+        .and_then(|want_class| {
+            let matches_any = |slot: usize, _pid: Pid, _state: State| {
                 processes
                     .get(slot)
                     .and_then(Option::as_ref)
-                    .is_some_and(|p| !p.quiescing && p.has_ready_thread_on_cpu(cpu_id))
-            })
-            .or_else(|| {
-                table.schedule_smp(|slot, _pid, _state| {
-                    processes
-                        .get(slot)
-                        .and_then(Option::as_ref)
-                        .is_some_and(|p| !p.quiescing && p.has_ready_thread())
-                })
-            })
-    } else {
-        table.schedule_smp(|slot, _pid, _state| {
-            processes
-                .get(slot)
-                .and_then(Option::as_ref)
-                .is_some_and(|p| !p.quiescing && p.has_ready_thread())
-        })
-    };
+                    .is_some_and(|p| {
+                        !p.quiescing && p.sched_class == want_class && p.has_ready_thread()
+                    })
+            };
+            if prefer_local {
+                table
+                    .schedule_smp(|slot, _pid, _state| {
+                        processes
+                            .get(slot)
+                            .and_then(Option::as_ref)
+                            .is_some_and(|p| {
+                                !p.quiescing
+                                    && p.sched_class == want_class
+                                    && p.has_ready_thread_on_cpu(cpu_id)
+                            })
+                    })
+                    .or_else(|| table.schedule_smp(matches_any))
+            } else {
+                table.schedule_smp(matches_any)
+            }
+        });
 
     let slice = if let Some((slot, pid)) = picked {
         let process = processes[slot].as_mut().expect("scheduled SMP process");

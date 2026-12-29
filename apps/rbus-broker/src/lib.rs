@@ -49,6 +49,7 @@ pub mod power_ops;
 pub mod profiles;
 pub mod pty;
 pub mod receipt_ops;
+pub mod resource_policy_ops;
 pub mod run_ops;
 mod run_schema;
 pub mod server;

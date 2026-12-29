@@ -411,6 +411,58 @@ impl Manager {
                 let process = self.processes[slot].as_mut().ok_or(Error::NotFound)?;
                 process.allow_vm = true;
             }
+            MEM_STATS => {
+                r = [
+                    memory.total_frames() as u64,
+                    memory.free_frames() as u64,
+                    memory.emergency_reserve_frames() as u64,
+                    memory.pressure_level(),
+                    u64::from(memory.reserve_replenished()),
+                    0,
+                    0,
+                    0,
+                ];
+            }
+            PRESSURE_WAIT => {
+                if w[1] > PRESSURE_EMERGENCY {
+                    return Err(Error::Invalid);
+                }
+                let level = memory.pressure_level();
+                r = [
+                    level,
+                    memory.free_frames() as u64,
+                    memory.emergency_reserve_frames() as u64,
+                    memory.total_frames() as u64,
+                    u64::from(level >= w[1]),
+                    0,
+                    0,
+                    0,
+                ];
+            }
+            SCHED_SET_CLASS => {
+                let child = self.owned(w[1])?;
+                let class = rustic_kernel::process::sched_policy::SchedClass::from_raw(w[2])
+                    .ok_or(Error::Invalid)?;
+                if matches!(
+                    self.state(child).map_err(|_| Error::NotFound)?,
+                    State::Exited(_)
+                ) {
+                    return Err(Error::Busy);
+                }
+                let slot = self.table.slot(child).map_err(|_| Error::NotFound)?;
+                let process = self.processes[slot].as_mut().ok_or(Error::NotFound)?;
+                process.sched_class = class.as_u8();
+                r = [
+                    child.0,
+                    class.as_u64(),
+                    rustic_kernel::process::sched_policy::ANTI_STARVATION_FLOOR_PCT,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                ];
+            }
             _ => return Err(Error::Invalid),
         }
         Ok(r)

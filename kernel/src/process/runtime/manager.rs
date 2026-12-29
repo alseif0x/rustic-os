@@ -24,6 +24,7 @@ use rustic_kernel::{
     process::{
         heap::Region,
         lifecycle::{CAPACITY, Error as LifecycleError, Exit, Pid, State, Table},
+        sched_policy::SchedClassPolicy,
         threads::StackPool,
     },
     vm::VmTable,
@@ -40,6 +41,7 @@ pub(super) struct Manager {
     pub(super) vms: VmTable,
     pub(super) mcfg: Vec<McfgEntry>,
     pub(super) text_cache: SharedTextCache,
+    pub(super) sched_policy: SchedClassPolicy,
 }
 
 impl Manager {
@@ -55,6 +57,7 @@ impl Manager {
             vms: VmTable::new(),
             mcfg: Vec::new(),
             text_cache: SharedTextCache::new(),
+            sched_policy: SchedClassPolicy::new(),
         }
     }
 
@@ -105,6 +108,7 @@ impl Manager {
             program: 0,
             allow_device: false,
             allow_vm: false,
+            sched_class: rustic_abi::runtime::SCHED_CLASS_NORMAL as u8,
             space: loaded.space,
             load_bias: loaded.load_bias,
             stack_top: loaded.stack_top,
