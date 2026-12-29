@@ -25,6 +25,7 @@ pub mod migration_doctor;
 pub mod migration_passport;
 pub mod multiverse;
 pub mod objective_ui;
+pub mod portability;
 pub mod promotion;
 pub mod repair;
 pub mod replay;
