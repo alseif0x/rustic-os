@@ -1324,6 +1324,7 @@ pub fn default_schema_registry() -> SchemaRegistry {
     ];
     ui_actions.extend(super::ui_a11y_ops::ui_a11y_action_descs());
     ui_actions.extend(super::ui_shell_ops::ui_m92_action_descs());
+    ui_actions.extend(super::ui_a11y_ops::ui_experience_actions());
     registry.register(ServiceDesc {
         name: String::from("ui"),
         version: String::from("0.1.0"),

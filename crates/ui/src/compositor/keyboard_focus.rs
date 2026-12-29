@@ -98,6 +98,16 @@ impl Desktop {
                 return;
             }
         }
+        if !self.modifiers.meta && !self.modifiers.ctrl && !self.modifiers.alt {
+            let handled = match self.m92.active_overlay {
+                ShellOverlayKind::ControlCenter => self.handle_control_center_key(kind, outcomes),
+                ShellOverlayKind::QuickAccessDrawer => self.handle_quick_drawer_key(kind, outcomes),
+                _ => false,
+            };
+            if handled {
+                return;
+            }
+        }
         if self.handle_m92_key(kind) {
             return;
         }

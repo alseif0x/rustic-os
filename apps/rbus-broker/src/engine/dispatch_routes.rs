@@ -240,6 +240,8 @@ impl<F: BrokerFs> BrokerEngine<F> {
             ("ui", "focus_next") => self.exec_ui_focus_next(req),
             ("ui", "monitors") => self.exec_ui_monitors(req),
             ("ui", "set_scale") => self.exec_ui_set_scale(req),
+            ("ui", "experience_profile") => self.exec_ui_experience_profile(req),
+            ("ui", "shortcut_translate") => self.exec_ui_shortcut_translate(req),
             ("ui", "shell_config") => self.exec_ui_shell_config(),
             ("ui", "set_shell_config") => self.exec_ui_set_shell_config(req),
             ("ui", "set_telemetry") => self.exec_ui_set_telemetry(req),

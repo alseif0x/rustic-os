@@ -11,6 +11,7 @@ use crate::color::Color;
 use crate::draw::{fill_circle, fill_rounded_rect_clipped, stroke_rounded_rect};
 use crate::glyph_atlas::{FontFamily, FontWeight};
 use crate::icons::IconId;
+use crate::input::KeyKind;
 use crate::shadow::ShadowElevation;
 use crate::surface::Rect;
 
@@ -367,6 +368,19 @@ impl Desktop {
             QuickDrawerTab::AiCow => self.render_drawer_ai_cow(&g, &pal),
             QuickDrawerTab::Notifications => self.render_drawer_notifications(&g, &pal),
             QuickDrawerTab::Focus => self.render_drawer_focus(&g, &pal),
+        }
+        if (self.focus_visible || self.a11y.high_contrast)
+            && let Some(r) = self
+                .quick_drawer_focused_item()
+                .and_then(|id| self.quick_drawer_focus_rect(id))
+        {
+            super::a11y::draw_focus_ring(
+                &mut self.surface,
+                r,
+                pal.accent,
+                self.a11y,
+                self.scale_pct,
+            );
         }
     }
 
@@ -924,7 +938,7 @@ impl Desktop {
         );
     }
 
-    pub(super) fn handle_quick_drawer_click(
+    pub(crate) fn handle_quick_drawer_click(
         &mut self,
         px: i32,
         py: i32,
@@ -1035,6 +1049,41 @@ impl Desktop {
             }
         }
         true
+    }
+
+    /// Returns the ordered keyboard focus IDs for the active Quick Access Drawer tab (`#284`).
+    pub const fn quick_drawer_focus_ids(&self) -> &'static [&'static str] {
+        crate::a11y_boot::quick_drawer_focus_ids_for_tab(self.m92.drawer_tab)
+    }
+
+    /// Returns the currently keyboard-focused Quick Access Drawer item identifier, if any.
+    pub fn quick_drawer_focused_item(&self) -> Option<&'static str> {
+        (self.m92.active_overlay == ShellOverlayKind::QuickAccessDrawer)
+            .then(|| {
+                self.m92
+                    .overlay_focus_idx
+                    .and_then(|i| self.quick_drawer_focus_ids().get(i).copied())
+            })
+            .flatten()
+    }
+
+    pub(crate) fn quick_drawer_focus_rect(&self, id: &str) -> Option<Rect> {
+        match id {
+            "tab_performance" => self.quick_drawer_tab_rect(QuickDrawerTab::Performance),
+            "tab_ai_cow" => self.quick_drawer_tab_rect(QuickDrawerTab::AiCow),
+            "tab_notifications" => self.quick_drawer_tab_rect(QuickDrawerTab::Notifications),
+            "tab_focus" => self.quick_drawer_tab_rect(QuickDrawerTab::Focus),
+            _ => self.quick_drawer_item_rect(id),
+        }
+    }
+
+    pub(super) fn handle_quick_drawer_key(
+        &mut self,
+        kind: KeyKind,
+        out: &mut Vec<DesktopOutcome>,
+    ) -> bool {
+        let items = self.quick_drawer_focus_ids();
+        crate::a11y_boot::step_overlay_key(self, kind, true, items, out)
     }
 
     /// Applies a typed [`FocusProfileMode`] alongside the Quick Drawer Do Not Disturb toggle.

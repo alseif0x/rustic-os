@@ -250,6 +250,8 @@ fn default_schema_exposes_all_first_party_services_and_actions() {
             "trusted_prompt_show",
             "trusted_prompt_poll",
             "trusted_prompt_dismiss",
+            "experience_profile",
+            "shortcut_translate",
         ]
     );
 

@@ -651,6 +651,23 @@ impl<F: BrokerFs> BrokerEngine<F> {
                 }
                 Ok(reqs)
             }
+            ("ui", "experience_profile") => {
+                let mut reqs = base;
+                let op = req.arg("op").and_then(Value::as_str).unwrap_or("query");
+                let preview =
+                    op == "preview" || matches!(req.arg("preview"), Some(Value::Bool(true)));
+                if !preview
+                    && (matches!(op, "apply" | "reset")
+                        || arg_is_present(req, "layout")
+                        || arg_is_present(req, "preset"))
+                {
+                    reqs.needed.push((
+                        ResourceScope::Service(String::from("ui")),
+                        ActionMask::WRITE,
+                    ));
+                }
+                Ok(reqs)
+            }
             // The desktop shell itself: the approval counter, do-not-disturb, what covers the
             // screen, global focus announcements, and where every window goes, those of
             // administrators included.
