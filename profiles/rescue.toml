@@ -1,0 +1,78 @@
+# SPDX-License-Identifier: Apache-2.0
+# RusticOS Rescue — Independent 0% AI offline recovery profile (M130 / #282).
+
+[metadata]
+schema = 1
+format = "rustic-image-profile-v1"
+id = "rescue"
+name = "RusticOS Rescue"
+description = "Independent 0% AI offline-capable minimal recovery environment with keyboard-first read-only disk discovery, storage diagnostics, and SHA-256 verified file export."
+arch = "x86_64"
+base_mode = "shell"
+license_allowlist = [
+    "Apache-2.0",
+    "MIT",
+    "MIT OR Apache-2.0",
+    "Apache-2.0 OR MIT",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Zlib",
+    "Unicode-3.0",
+]
+
+[features]
+ui = false
+ai_local = false
+llm_bridge = false
+mcp = false
+assistant = false
+guest_agent = false
+dev_tools = false
+
+[policy]
+allow_ai_reinstall_on_upgrade = false
+require_offline_capable = true
+allow_telemetry = false
+
+[components]
+native_apps = [
+    "sdk-probe",
+    "supervisor",
+    "shell",
+    "virtio-blk-drv",
+    "virtio-rng-drv",
+    "vfs-srv",
+    "rbus-broker",
+    "nvme-drv",
+    "virtio-input-drv",
+    "ahci-drv",
+    "xhci-drv",
+    "ramdisk-drv",
+    "ps2-drv",
+    "i2c-hid-drv",
+]
+standalone_apps = [
+    "disk-probe",
+    "edit",
+    "hwdiag",
+    "installer",
+]
+
+[prohibitions]
+forbidden_crates = [
+    "rustic-ai-local",
+]
+forbidden_binaries = [
+    "mcp-adapter.elf",
+    "assistant.elf",
+    "guest-agent.elf",
+]
+forbidden_services = [
+    "ai",
+    "llm",
+]
+
+[hardware]
+min_ram_mib = 256
+firmware = "uefi-x86_64"

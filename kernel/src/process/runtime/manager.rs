@@ -338,9 +338,10 @@ impl Manager {
     }
 
     pub(super) fn wait(&mut self, memory: &mut Memory, pid: Pid) -> Result<Option<Exit>, Error> {
-        if !matches!(self.table.state(pid)?, State::Exited(_)) {
+        let State::Exited(exit) = self.table.state(pid)? else {
             return Ok(None);
-        }
+        };
+        let abnormal_exit = !matches!(exit, Exit::Code(0));
         let slot = self.table.slot(pid)?;
         let process = self.processes[slot].as_mut().expect("exited process");
         // Tear down any hardware VT-x VMs owned by this process BEFORE closing VMOs
@@ -348,8 +349,9 @@ impl Manager {
         let vm_teardown = self.vms.close_owner(pid.0);
         syscall::vm::reclaim_vm_teardown(vm_teardown, &mut self.vmos, memory);
         // Tear down hardware capabilities BEFORE `destroy_user`: disable Bus Master
-        // first so devices cease DMA before frames are released, unmap MMIO BAR PTEs
-        // without releasing physical device addresses, and free contiguous DMA frames.
+        // first so devices cease DMA before frames are released, fence crashed/faulted
+        // device owners with PCIe FLR where supported, unmap MMIO BAR PTEs without
+        // releasing physical device addresses, and free contiguous DMA frames.
         let (claimed_bdfs, irq_teardowns, mmio_ranges, dma_buffers) = self.hw.close_owner(pid.0);
         for td in irq_teardowns {
             if td.is_msi {
@@ -361,6 +363,9 @@ impl Manager {
         }
         for bdf in &claimed_bdfs {
             pcie::set_command_bits(memory, &self.mcfg, *bdf, 0, 0x0004);
+            if abnormal_exit {
+                let _ = pcie::function_level_reset(memory, &self.mcfg, *bdf);
+            }
         }
         for (va_base, pages) in mmio_ranges {
             memory

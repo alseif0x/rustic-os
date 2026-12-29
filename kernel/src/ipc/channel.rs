@@ -37,14 +37,23 @@ pub(super) struct Channel {
     pub(super) id: u64,
     open: [bool; 2],
     queues: [Queue; 2],
+    endpoint_gen: [u64; 2],
 }
 impl Channel {
-    pub(super) const fn new(id: u64) -> Self {
+    pub(super) const fn new(id: u64, initial_gen: u64) -> Self {
         Self {
             id,
             open: [true; 2],
             queues: [Queue::new(), Queue::new()],
+            endpoint_gen: [initial_gen; 2],
         }
+    }
+    pub(super) fn generation(&self, side: usize) -> u64 {
+        self.endpoint_gen[side]
+    }
+    pub(super) fn rebind_side(&mut self, side: usize, new_gen: u64) {
+        self.endpoint_gen[side] = new_gen;
+        self.queues[side] = Queue::new();
     }
     pub(super) fn send(&mut self, side: usize, message: Message) -> Result<(), Error> {
         if !self.open[1 - side] {

@@ -55,6 +55,7 @@ pub(crate) struct SysState {
     pub pending_restart_driver: Option<String>,
     pub driver_recoveries: u64,
     pub last_recovery: String,
+    pub(crate) supervision: crate::supervision_ops::SupervisionBrokerState,
 }
 
 impl Default for SysState {
@@ -91,6 +92,7 @@ impl SysState {
             pending_restart_driver: None,
             driver_recoveries: 0,
             last_recovery: String::new(),
+            supervision: crate::supervision_ops::SupervisionBrokerState::new(),
         }
     }
 }
@@ -222,6 +224,7 @@ pub(crate) fn register_sys_schema(registry: &mut SchemaRegistry) {
     crate::engine::diag_ops::register_diag_actions(&mut actions);
     crate::engine::driver_domain_ops::register_driver_domain_actions(&mut actions);
     crate::edition::register_edition_actions(&mut actions);
+    actions.extend(crate::supervision_ops::sys_supervision_actions());
     registry.register(ServiceDesc {
         name: String::from("sys"),
         version: String::from("0.1.0"),

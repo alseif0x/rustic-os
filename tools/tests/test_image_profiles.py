@@ -49,7 +49,7 @@ class ImageProfilesTests(unittest.TestCase):
         ids = [p.id for p in profiles]
         self.assertEqual(
             set(ids),
-            {"core", "desktop", "intelligence", "developer", "server", "music-studio"},
+            {"core", "desktop", "intelligence", "developer", "rescue", "server", "music-studio"},
         )
 
         # Named lookup works for both official and example profiles, plus `examples/<id>`.
@@ -515,7 +515,7 @@ class ImageProfilesTests(unittest.TestCase):
         code, out = boot.handle_profile_action(p_list, parser=parser)
         self.assertEqual(code, 0)
         parsed_list = json.loads(out)
-        self.assertEqual(len(parsed_list), 6)
+        self.assertEqual(len(parsed_list), 7)
 
         p_list_table = parser.parse_args(["profile", "list"])
         code_t, table_out = boot.handle_profile_action(p_list_table, parser=parser)
@@ -579,6 +579,61 @@ class ImageProfilesTests(unittest.TestCase):
         )
         self.assertNotIn("rustic-ai-local", report["dependency_check"]["reachable_crates"])
         self.assertTrue(report["ok"], report)
+
+    def test_rescue_profile_is_minimal_offline_zero_ai_and_passes_audits(self):
+        rescue = image_profiles.load_profile("rescue", root=ROOT)
+        self.assertEqual(rescue.id, "rescue")
+        self.assertEqual(rescue.base_mode, "shell")
+        self.assertTrue(rescue.is_clean_edition)
+        for key in ("ui", "ai_local", "llm_bridge", "mcp", "assistant", "guest_agent", "dev_tools"):
+            self.assertFalse(rescue.features[key], f"rescue feature {key} must be false")
+        self.assertTrue(rescue.policy["require_offline_capable"])
+        self.assertFalse(rescue.policy["allow_telemetry"])
+        self.assertFalse(rescue.policy["allow_ai_reinstall_on_upgrade"])
+        self.assertIn("rustic-ai-local", rescue.forbidden_crates)
+        for binary in ("mcp-adapter.elf", "assistant.elf", "guest-agent.elf"):
+            self.assertIn(binary, rescue.forbidden_binaries)
+        for svc in ("ai", "llm"):
+            self.assertIn(svc, rescue.forbidden_services)
+        self.assertNotIn("compositor", rescue.native_apps)
+        self.assertNotIn("net-srv", rescue.native_apps)
+
+        # Edition config round-trip & deterministic recipe hash.
+        conf = image_profiles.render_edition_conf(rescue)
+        parsed = image_profiles.parse_edition_conf(conf)
+        self.assertEqual(parsed["profile"], "rescue")
+        self.assertEqual(parsed["ai_local"], "0")
+        self.assertEqual(parsed["llm_bridge"], "0")
+        self.assertEqual(parsed["allow_ai_reinstall_on_upgrade"], "0")
+        self.assertEqual(parsed["recipe_sha256"], image_profiles.profile_recipe_sha256(rescue))
+
+        # Staged tree audit and live Cargo dependency/SPDX license audit pass cleanly.
+        with tempfile.TemporaryDirectory(prefix="rustic-rescue-audit-") as tmp:
+            base = Path(tmp)
+            staging = base / "staging"
+            native_dir = base / "native-rescue"
+            native_dir.mkdir()
+            _make_clean_staged_tree(staging, rescue)
+            kernel_elf = base / "kernel.elf"
+            kernel_elf.write_bytes(b"\x7fELF\x02\x01clean-rescue-kernel")
+            (native_dir / "rbus-broker.elf").write_bytes(b"\x7fELF\x02\x01clean-rescue-broker")
+            staged_report = image_profiles.audit_staged_tree_and_binaries(
+                rescue,
+                staging,
+                native_dir=native_dir,
+                kernel_elf=kernel_elf,
+                root=ROOT,
+                strict=True,
+            )
+            self.assertTrue(staged_report["verified"])
+            self.assertTrue(staged_report["secret_scan_clean"])
+            self.assertTrue(staged_report["ai_absence_proof"]["verified"])
+
+        dep_report = image_profiles.audit_cargo_dependencies(rescue, root=ROOT)
+        self.assertEqual(dep_report["forbidden_crate_violations"], [])
+        self.assertEqual(dep_report["license_violations"], [])
+        self.assertNotIn("rustic-ai-local", dep_report["dependency_check"]["reachable_crates"])
+        self.assertTrue(dep_report["ok"], dep_report)
 
 
 if __name__ == "__main__":
