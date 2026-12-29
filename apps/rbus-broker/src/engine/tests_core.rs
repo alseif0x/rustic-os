@@ -331,6 +331,11 @@ fn default_schema_exposes_all_first_party_services_and_actions() {
     let context = reg.describe("context").unwrap();
     let context_actions: Vec<&str> = context.actions.iter().map(|a| a.name.as_str()).collect();
     assert_eq!(context_actions, vec!["snapshot", "changes_since"]);
+
+    let sys = reg.describe("sys").unwrap();
+    for a in "supervision_status supervision_report_fault live_evolution_plan repair_diagnose rescue_inspect".split(' ') {
+        assert!(sys.actions.iter().any(|d| d.name == a), "missing sys.{a}");
+    }
 }
 
 #[test]

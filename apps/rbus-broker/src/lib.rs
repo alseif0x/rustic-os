@@ -53,6 +53,7 @@ pub mod run_ops;
 mod run_schema;
 pub mod server;
 pub mod spaces_ops;
+pub mod supervision_ops;
 pub mod sys_diag_ops;
 pub mod sys_ops;
 pub mod tpm_ops;

@@ -299,6 +299,13 @@ impl<F: BrokerFs> BrokerEngine<F> {
             ("sys", "private_mode") => self.exec_sys_private_mode(caller, req, tick),
             ("sys", "privacy_radar") => self.exec_sys_privacy_radar(caller, req, tick),
             ("sys", "inspect_target") => self.exec_sys_inspect_target(caller, req, tick),
+            ("sys", "supervision_status") => self.exec_sys_supervision_status(req),
+            ("sys", "supervision_report_fault") => {
+                self.exec_sys_supervision_report_fault(req, tick)
+            }
+            ("sys", "live_evolution_plan") => self.exec_sys_live_evolution_plan(req, tick),
+            ("sys", "repair_diagnose") => self.exec_sys_repair_diagnose(req, tick),
+            ("sys", "rescue_inspect") => self.exec_sys_rescue_inspect(req),
             ("audio", "info") => self.exec_audio_info(),
             ("audio", "volume") => self.exec_audio_volume(req),
             ("audio", "mute") => self.exec_audio_mute(req),

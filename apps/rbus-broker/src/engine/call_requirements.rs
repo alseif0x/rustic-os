@@ -549,6 +549,17 @@ impl<F: BrokerFs> BrokerEngine<F> {
                 }
                 Ok(reqs)
             }
+            ("sys", "repair_diagnose") => {
+                let mut reqs = base;
+                let op = req.arg("op").and_then(Value::as_str).unwrap_or("diagnose");
+                if op == "apply" {
+                    reqs.needed.push((
+                        ResourceScope::Service(String::from("sys")),
+                        ActionMask::ADMIN,
+                    ));
+                }
+                Ok(reqs.labelled(format!("sys:repair_diagnose:{op}")))
+            }
             ("pty", "spawn") => {
                 let (program, path) = pty_spawn_target(req)?;
                 Ok(base.labelled(format!("pty:spawn:{program} {path:?}")).also(
