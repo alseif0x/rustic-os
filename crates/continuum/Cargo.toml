@@ -11,6 +11,7 @@ publish.workspace = true
 [dependencies]
 rustic-agent = { path = "../agent" }
 rustic-crypto = { path = "../crypto" }
+rustic-pkg = { path = "../pkg" }
 rustic-rbus = { path = "../rbus" }
 rustic-rusticfs = { path = "../rusticfs" }
 

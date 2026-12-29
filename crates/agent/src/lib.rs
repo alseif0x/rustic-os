@@ -17,6 +17,7 @@ pub mod contract;
 mod contract_render;
 pub mod diff;
 pub mod intent;
+pub mod intent_planner;
 pub mod limits;
 pub mod living_objects;
 pub mod mission;
@@ -27,6 +28,7 @@ pub mod receipts;
 pub mod reconcile;
 pub mod run;
 pub mod session;
+pub mod shadow_mode;
 pub mod stop;
 pub mod store;
 
@@ -87,6 +89,20 @@ pub use intent::{
     contains_forbidden_secret_or_grant, independent_step_allowed, is_coarse_tier_token,
     parse_intent_store, recover_store_from_text, redact_intent_text, serialize_intent_store,
     validate_scope_reference,
+};
+pub use intent_planner::{
+    ActionEffectKind, ActionNode, DisambiguationChoice, DraftDeliveryState, DraftGoalProposal,
+    ExecutionPlan, ExecutionProgress, ExecutionReport, ExecutionStatus, GoalConstraints, GoalInput,
+    INTENT_PLANNER_SCHEMA, InformationFlow, IntentGoal, LocalityPolicy, MAX_ACTION_NODES,
+    MAX_GOAL_TEXT_LEN, MAX_PLAN_STEPS, MAX_SOLVER_EXPANSIONS, MIME_ENVELOPE_OVERHEAD_BYTES,
+    MIME_PART_HEADER_OVERHEAD_BYTES, MimeSizeBreakdown, MissionBranchStore,
+    NaturalLanguageProposal, OutputVerificationReport, PHOTO_FIXTURE_COUNT, PhotoEmailDraftRequest,
+    PhotoFixture, PhotoHeader, PlanConsent, PlanError, PlanExecError, PlanStep, StagedEmailDraft,
+    StagedFile, StepDispatchOutput, StepExecutionRecord, StepIdempotencyLedger, StructuredGoalForm,
+    TradeoffAlternative, compute_intent_plan_digest, compute_mime_base64_size,
+    execute_plan_in_branch, execute_plan_in_branch_with, generate_200_photo_fixtures,
+    parse_photo_fixture_header, plan_email_photo_draft, plan_goal, propose_structured_goal_from_nl,
+    register_photo_email_handlers, transcode_photo_deterministic,
 };
 pub use limits::{
     AGGREGATE_DISK_PCT, DEFAULT_MISSION_STEPS, MAX_MISSION_COMMENT_LEN, MAX_MISSION_NAME_LEN,
@@ -156,6 +172,15 @@ pub use session::{
     MAX_AGENT_TTL_TICKS, MAX_PAIRING_CODE_LEN, MAX_RETAINED_AGENT_SESSIONS, NewSessionParams,
     PairingInfo, SessionError, SessionTable, format_duration_ms, ms_to_ticks,
     validate_agent_grant_ttl, validate_agent_name, validate_agent_ttl,
+};
+pub use shadow_mode::{
+    DataExposureReport, MAX_SHADOW_PROPOSALS, MAX_SHADOW_SKIPPED_TOOLS, MAX_SHADOW_TEXT_LEN,
+    MailDraft, MailMessage, MailboxKind, MailboxReadView, PromotionReport, PromotionRequest,
+    PurgeReport, ReviewDecision, ReviewInput, SHADOW_MODE_SCHEMA, ShadowActionKind,
+    ShadowCalibrationReport, ShadowCategoryMetrics, ShadowError, ShadowExecutionMode,
+    ShadowExposureDestination, ShadowLivePolicy, ShadowProposal, ShadowReadScope, ShadowRecorder,
+    ShadowRunReport, ShadowSession, ShadowSkipReason, ShadowToolDescriptor, SkippedShadowTool,
+    SyntheticMailbox, generate_synthetic_7day_mailbox,
 };
 pub use stop::{StagedStop, StopStage};
 pub use store::{

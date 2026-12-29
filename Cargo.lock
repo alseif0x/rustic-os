@@ -168,6 +168,7 @@ version = "5.0.0"
 dependencies = [
  "rustic-agent",
  "rustic-crypto",
+ "rustic-pkg",
  "rustic-rbus",
  "rustic-rusticfs",
 ]
