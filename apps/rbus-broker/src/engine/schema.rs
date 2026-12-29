@@ -466,6 +466,7 @@ pub fn default_schema_registry() -> SchemaRegistry {
         },
     ];
     super::ota_ops::register_ota_actions(&mut pkg_actions);
+    pkg_actions.extend(super::pkg_v2_ops::pkg_v2_actions());
     registry.register(ServiceDesc {
         name: String::from("pkg"),
         version: String::from("0.1.0"),

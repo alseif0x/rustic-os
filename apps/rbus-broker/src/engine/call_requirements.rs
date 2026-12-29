@@ -478,6 +478,18 @@ impl<F: BrokerFs> BrokerEngine<F> {
             }
             ("pkg", action) => {
                 let mut reqs = base.labelled(pkg_label(req));
+                if action == "remove" {
+                    reqs.needed.push((
+                        ResourceScope::Service(String::from("pkg")),
+                        ActionMask::ADMIN,
+                    ));
+                } else if action == "upgrade_diff"
+                    && let Some(raw_pkg) = optional_str_arg(req, "path")?
+                {
+                    let pkg_path =
+                        normalize_workspace_path(raw_pkg).map_err(ExecFailure::from_err)?;
+                    reqs = reqs.also_read(&pkg_path);
+                }
                 if matches!(action, "repo_list" | "check_update") {
                     let pkg_scope = ResourceScope::Service(String::from("pkg"));
                     let net_scope = ResourceScope::Service(String::from("net"));

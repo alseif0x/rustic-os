@@ -15,6 +15,8 @@ pub mod error;
 pub mod hw;
 pub mod ipc;
 pub mod memory;
+#[forbid(unsafe_code)]
+pub mod personal_api;
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
 pub mod process;
 #[forbid(unsafe_code)]
