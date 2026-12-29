@@ -25,6 +25,7 @@ pub mod semantic;
 pub mod shadow;
 pub mod surface;
 pub mod ttf;
+pub mod universal_clipboard;
 
 pub use anim::{
     DEFAULT_SPRING_OMEGA_Q16, Q16_ONE, Spring1D, Tween, ease_in_out_cubic, ease_out_cubic,
@@ -94,3 +95,13 @@ pub use semantic::{NodeId, Role, SemanticNode, SemanticTree, WindowId};
 pub use shadow::{ShadowCache, ShadowElevation, draw_drop_shadow};
 pub use surface::{CaptureResult, DamageTracker, MAX_DAMAGE_RECTS, Rect, Surface};
 pub use ttf::{RasterizedGlyph, TtfError, TtfFont, build_demo_sfnt_font, draw_ttf_text};
+pub use universal_clipboard::{
+    ClipboardAuditEvent, ClipboardEntry, ClipboardError, ClipboardRepresentation,
+    ClipboardTransformPicker, CommittedPaste, CrossSpaceApproval, MAX_CLIPBOARD_HISTORY_ITEMS,
+    MAX_CLIPBOARD_ITEM_BYTES, MAX_TABLE_COLS, MAX_TABLE_ROWS, PasteTarget, PeerGrant,
+    PeerTransferOffer, PeerTransferReceipt, Sensitivity, SensitivityAssessment,
+    SeparateTransformAuth, SpaceId, TableData, TableJsonFormat, TransformDestination,
+    TransformHandlerDesc, TransformOption, TransformPreview, TypedRepresentation,
+    UNIVERSAL_CLIPBOARD_SCHEMA, UniversalClipboard, classify_sensitivity, convert_representation,
+    is_excluded_secret_text,
+};

@@ -33,6 +33,7 @@ mod intent_schema;
 pub mod js_ops;
 pub mod keyring;
 mod launch_args;
+pub mod living_object_ops;
 #[cfg(feature = "llm-bridge")]
 pub mod llm_client;
 pub mod mission;

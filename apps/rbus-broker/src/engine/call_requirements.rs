@@ -740,6 +740,28 @@ impl<F: BrokerFs> BrokerEngine<F> {
                 }
                 Ok(reqs)
             }
+            ("agent", "object_offer_create") => {
+                let raw = require_str_arg(req, "source_path")?;
+                let norm = normalize_workspace_path(raw).map_err(ExecFailure::from_err)?;
+                if rustic_agent::continuum_privacy::is_hard_excluded_path(&norm).is_some() {
+                    return Err(denied("dlp_protected_path_excluded"));
+                }
+                Ok(base
+                    .labelled(format!("agent:object_offer_create@{norm}"))
+                    .also_read(&norm))
+            }
+            ("agent", "object_offer_apply") => {
+                if let Some(oid) = req.arg("offer_id").and_then(Value::as_u64)
+                    && let Some(stored) = self.contracts.living_objects.get(oid)
+                    && stored.owner == caller.subject
+                {
+                    let path = stored.offer.source_path.clone();
+                    return Ok(base
+                        .labelled(format!("agent:object_offer_apply@{path}"))
+                        .also(&path, ActionMask::READ | ActionMask::WRITE));
+                }
+                Ok(base)
+            }
             _ => Ok(base),
         }
     }

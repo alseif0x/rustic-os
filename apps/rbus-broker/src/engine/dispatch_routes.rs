@@ -414,6 +414,19 @@ impl<F: BrokerFs> BrokerEngine<F> {
             ("agent", "intent_wait") => self.exec_agent_intent_wait(caller, req, tick),
             ("agent", "intent_event") => self.exec_agent_intent_event(caller, req, tick),
             ("agent", "intent_complete") => self.exec_agent_intent_complete(caller, req, tick),
+            ("agent", "object_discover") => self.exec_agent_object_discover(caller, req, tick),
+            ("agent", "object_offer_create") => {
+                self.exec_agent_object_offer_create(caller, req, tick)
+            }
+            ("agent", "object_offer_preview") => {
+                self.exec_agent_object_offer_preview(caller, req, tick)
+            }
+            ("agent", "object_offer_apply") => {
+                self.exec_agent_object_offer_apply(caller, req, tick)
+            }
+            ("agent", "object_offer_revoke") => {
+                self.exec_agent_object_offer_revoke(caller, req, tick)
+            }
             ("run", _) => self.exec_run_action(caller, req, tick),
             ("apps", "wine_prefixes") => self.exec_apps_wine_prefixes(),
             ("apps", "wine_reset_prefix") => self.exec_apps_wine_reset_prefix(req),
