@@ -218,6 +218,7 @@ fn populate_dualboot_esp<T: RawBlockTarget, S: LiveSource>(
     plan: &DualBootPlan,
     source: &mut S,
 ) -> Result<(usize, usize), InstallError> {
+    source.report_progress(32, "[3/5] Reading UEFI bootloader & kernel payloads...");
     let bootx64 = source
         .read_file("/install/BOOTX64.EFI")
         .map_err(|_| InstallError::MissingBootPayload("/install/BOOTX64.EFI"))?;
@@ -232,6 +233,10 @@ fn populate_dualboot_esp<T: RawBlockTarget, S: LiveSource>(
     }
     let kernel_len = kernel.len();
 
+    source.report_progress(
+        36,
+        "[3/5] Mounting/formatting FAT32 EFI System Partition...",
+    );
     let esp_sectors = plan
         .layout
         .esp_last_lba
@@ -263,12 +268,15 @@ fn populate_dualboot_esp<T: RawBlockTarget, S: LiveSource>(
     let limine_conf = build_dualboot_limine_conf(&base_limine_conf, has_windows_bootmgr);
 
     let mut esp_files = 0usize;
+    source.report_progress(40, "[3/5] Writing /EFI/RusticOS/BOOTX64.EFI...");
     fat_write_replace(&mut fat, "/EFI/RusticOS/BOOTX64.EFI", &bootx64)?;
     esp_files += 1;
     fat_write_replace(&mut fat, "/boot/limine/limine.conf", &limine_conf)?;
     esp_files += 1;
+    source.report_progress(45, "[3/5] Writing /boot/slot-a/kernel.elf...");
     fat_write_replace(&mut fat, "/boot/slot-a/kernel.elf", &kernel)?;
     esp_files += 1;
+    source.report_progress(51, "[3/5] Writing /boot/slot-b/kernel.elf...");
     fat_write_replace(&mut fat, "/boot/slot-b/kernel.elf", &kernel)?;
     esp_files += 1;
 
@@ -304,6 +312,10 @@ fn populate_dualboot_esp<T: RawBlockTarget, S: LiveSource>(
         }
     }
 
+    source.report_progress(
+        55,
+        "[3/5] Flushing shared FAT32 EFI System Partition to disk...",
+    );
     fat.sync().map_err(|_| InstallError::EspFormat)?;
     Ok((esp_files, kernel_len))
 }
@@ -313,6 +325,8 @@ fn verify_dualboot_disk<T: RawBlockTarget>(
     existing: &ParsedGptTable,
     plan: &DualBootPlan,
     expected_entries_crc: u32,
+    expect_bzimage: bool,
+    expect_initrd: bool,
 ) -> Result<(), InstallError> {
     disk.flush_and_invalidate()
         .map_err(|_| InstallError::VerifyFailed("flush"))?;
@@ -393,6 +407,22 @@ fn verify_dualboot_disk<T: RawBlockTarget>(
     let rfs = RusticFs::mount(root_view).map_err(|_| InstallError::VerifyFailed("rfs_mount"))?;
     rfs.stat("/etc/sys/installed.txt")
         .map_err(|_| InstallError::VerifyFailed("installed_marker"))?;
+    if expect_bzimage {
+        let st = rfs
+            .stat("/var/pkg/bzImage")
+            .map_err(|_| InstallError::VerifyFailed("driver_domain_bzimage"))?;
+        if st.size == 0 {
+            return Err(InstallError::VerifyFailed("driver_domain_bzimage_empty"));
+        }
+    }
+    if expect_initrd {
+        let st = rfs
+            .stat("/var/pkg/initramfs.cpio.gz")
+            .map_err(|_| InstallError::VerifyFailed("driver_domain_initrd"))?;
+        if st.size == 0 {
+            return Err(InstallError::VerifyFailed("driver_domain_initrd_empty"));
+        }
+    }
     Ok(())
 }
 
@@ -423,7 +453,7 @@ pub fn install_dualboot<T: RawBlockTarget, S: LiveSource, P: ProgressSink>(
         db_plan.layout.rootfs_first_lba, db_plan.layout.rootfs_last_lba
     );
     progress.log(&m2);
-    source.report_progress(24, &m2);
+    source.report_progress(22, &m2);
     let gpt_entries_crc32 = write_dualboot_gpt(target, &existing, &db_plan)?;
 
     let m3 = if db_plan.esp_is_existing {
@@ -432,16 +462,18 @@ pub fn install_dualboot<T: RawBlockTarget, S: LiveSource, P: ProgressSink>(
         "[3/5] Creating 64 MiB FAT32 ESP in free space & installing /EFI/RusticOS/BOOTX64.EFI..."
     };
     progress.log(m3);
-    source.report_progress(42, m3);
+    source.report_progress(30, m3);
     let (esp_files, kernel_bytes) = populate_dualboot_esp(target, &db_plan, source)?;
     target.flush_all().map_err(|_| InstallError::EspFormat)?;
 
+    let expect_bzimage = source.exists("/var/pkg/bzImage");
+    let expect_initrd = source.exists("/var/pkg/initramfs.cpio.gz");
     let m4 = format!(
-        "[4/5] Formatting ONLY new RusticFS partition ({root_mib} MiB) & copying OS ({}/{}/{})...",
+        "[4/5] Formatting ONLY new RusticFS partition ({root_mib} MiB) & copying OS + Driver-Domain ({}/{}/{})...",
         plan.lang, plan.keymap, plan.timezone
     );
     progress.log(&m4);
-    source.report_progress(72, &m4);
+    source.report_progress(58, &m4);
     let (rootfs_files, vault_initialized) =
         format_and_populate_rootfs(target, &db_plan.layout, source, plan)?;
     target.flush_all().map_err(|_| InstallError::RootFormat)?;
@@ -450,7 +482,18 @@ pub fn install_dualboot<T: RawBlockTarget, S: LiveSource, P: ProgressSink>(
         "[5/5] Verifying GPT CRC32, untouched existing partitions, shared ESP & RusticFS root...";
     progress.log(m5);
     source.report_progress(92, m5);
-    verify_dualboot_disk(target, &existing, &db_plan, gpt_entries_crc32)?;
+    verify_dualboot_disk(
+        target,
+        &existing,
+        &db_plan,
+        gpt_entries_crc32,
+        expect_bzimage,
+        expect_initrd,
+    )?;
+    source.report_progress(
+        97,
+        "[5/5] Dual-Boot verification passed — finalizing install...",
+    );
 
     let summary = format!(
         "RUSTIC INSTALL ok=1 mode=dualboot preserved_parts={} disk_sectors={total_sectors} esp_files={esp_files} rootfs_files={rootfs_files} kernel_bytes={kernel_bytes} vault_init={} gpt_crc=0x{gpt_entries_crc32:08x}",

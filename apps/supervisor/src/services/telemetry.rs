@@ -232,7 +232,8 @@ pub(super) fn run_installer_process(
         return Err(ControlError::Failed);
     }
 
-    let mut last_pct = 0u64;
+    let mut last_pct = u64::MAX;
+    let mut last_msg = String::new();
     let (exit_kind, exit_code) = loop {
         match runtime::control([abi::REAP, child_pid, 0, 0, 0, 0, 0, 0]) {
             Ok(reaped) => break (reaped[0], reaped[1]),
@@ -242,13 +243,14 @@ pub(super) fn run_installer_process(
                     && let Ok(raw) = vfs.client.read_to_vec("/tmp/install-progress.txt")
                     && let Ok(text) = core::str::from_utf8(&raw)
                     && let Some((pct, msg)) = parse_progress_line(text)
-                    && pct > last_pct
+                    && (pct != last_pct || msg != last_msg)
                 {
                     last_pct = pct;
+                    last_msg = msg.clone();
                     report_sys_progress(broker, "running", pct, &msg);
                 }
                 if matches!(
-                    runtime::wait_set(&[shell_channel_token], 8),
+                    runtime::wait_set(&[shell_channel_token], 5),
                     Err(abi::Error::Closed)
                 ) {
                     kill_and_reap(child_pid);

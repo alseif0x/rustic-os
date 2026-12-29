@@ -176,6 +176,8 @@ pub struct WizardState {
     pub install_state: String,
     pub install_percent: u64,
     pub install_message: String,
+    /// Subtle live activity pulse (`0..4`) while installation is actively running.
+    pub install_pulse: u8,
     pub status_line: String,
 }
 
@@ -234,6 +236,7 @@ impl Default for WizardState {
             install_state: String::from("idle"),
             install_percent: 0,
             install_message: String::from("Listo para instalar / Ready to install"),
+            install_pulse: 0,
             status_line: String::from("RusticOS Live Installer"),
         }
     }

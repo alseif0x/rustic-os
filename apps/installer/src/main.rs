@@ -18,7 +18,7 @@ use rustic_installer::{
 };
 use rustic_sdk::{
     runtime,
-    vfs::{FileKind, OpenFlags, VfsClient},
+    vfs::{Fd, FileKind, OpenFlags, VfsClient},
 };
 
 rustic_sdk::entry!(run);
@@ -32,11 +32,107 @@ impl ProgressSink for ConsoleSink {
     }
 }
 
+struct StreamCursor {
+    path: String,
+    fd: Fd,
+    offset: u64,
+}
+
 struct VfsLiveSource {
     vfs: VfsClient,
+    stream: Option<StreamCursor>,
+}
+
+impl VfsLiveSource {
+    fn close_stream(&mut self) {
+        if let Some(cur) = self.stream.take() {
+            let _ = self.vfs.close(cur.fd);
+        }
+    }
+}
+
+impl Drop for VfsLiveSource {
+    fn drop(&mut self) {
+        self.close_stream();
+    }
 }
 
 impl LiveSource for VfsLiveSource {
+    fn file_size(&mut self, path: &str) -> Result<u64, InstallError> {
+        let st = self.vfs.stat(path).map_err(|_| InstallError::SourceRead)?;
+        if st.kind != FileKind::File {
+            return Err(InstallError::SourceRead);
+        }
+        Ok(st.size)
+    }
+
+    fn read_file_chunk(
+        &mut self,
+        path: &str,
+        offset: u64,
+        buf: &mut [u8],
+    ) -> Result<usize, InstallError> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        let reuse = self
+            .stream
+            .as_ref()
+            .is_some_and(|cur| cur.path == path && cur.offset == offset);
+        if !reuse {
+            self.close_stream();
+            let fd = self
+                .vfs
+                .open(path, OpenFlags::READ)
+                .map_err(|_| InstallError::SourceRead)?;
+            let mut pos = 0u64;
+            if offset > 0 {
+                let mut skip_buf = [0u8; 4096];
+                while pos < offset {
+                    let want = ((offset - pos) as usize).min(skip_buf.len());
+                    match self.vfs.read(fd, &mut skip_buf[..want]) {
+                        Ok(0) => {
+                            let _ = self.vfs.close(fd);
+                            return Ok(0);
+                        }
+                        Ok(n) => pos = pos.saturating_add(n as u64),
+                        Err(_) => {
+                            let _ = self.vfs.close(fd);
+                            return Err(InstallError::SourceRead);
+                        }
+                    }
+                }
+            }
+            self.stream = Some(StreamCursor {
+                path: String::from(path),
+                fd,
+                offset: pos,
+            });
+        }
+
+        let fd = self.stream.as_ref().expect("active stream fd").fd;
+        let mut total = 0usize;
+        while total < buf.len() {
+            match self.vfs.read(fd, &mut buf[total..]) {
+                Ok(0) => {
+                    self.close_stream();
+                    break;
+                }
+                Ok(n) => {
+                    total += n;
+                    if let Some(cur) = self.stream.as_mut() {
+                        cur.offset = cur.offset.saturating_add(n as u64);
+                    }
+                }
+                Err(_) => {
+                    self.close_stream();
+                    return Err(InstallError::SourceRead);
+                }
+            }
+        }
+        Ok(total)
+    }
+
     fn read_file(&mut self, path: &str) -> Result<Vec<u8>, InstallError> {
         let st = self.vfs.stat(path).map_err(|_| InstallError::SourceRead)?;
         if st.kind != FileKind::File {
@@ -120,7 +216,7 @@ fn run(vfs_ep: u64, target_blk_ep: u64, target_blk_pid: u64) -> u64 {
         return 3;
     };
 
-    let mut source = VfsLiveSource { vfs };
+    let mut source = VfsLiveSource { vfs, stream: None };
     let plan = source
         .read_file("/tmp/install-plan.cfg")
         .ok()

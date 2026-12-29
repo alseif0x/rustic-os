@@ -26,8 +26,12 @@ pub const ESP_SECTORS: u64 = 131_072; // 64 MiB
 pub const ESP_END_LBA: u64 = ESP_START_LBA + ESP_SECTORS - 1;
 pub const ROOTFS_START_LBA: u64 = ESP_END_LBA + 1; // 133_120 (65 MiB)
 pub const MIN_ROOTFS_SECTORS: u64 = 131_072; // 64 MiB minimum root volume
-pub const MAX_ROOTFS_SECTORS: u64 = 524_288; // 256 MiB cap for fast formatting
+/// 1 GiB rootfs ceiling (`O(1)` RusticFS format, plenty of headroom for `/bin`, `/var/pkg` Driver-Domain, and `/home`).
+pub const MAX_ROOTFS_SECTORS: u64 = 2_097_152;
 pub const MIN_DISK_SECTORS: u64 = ROOTFS_START_LBA + MIN_ROOTFS_SECTORS + GPT_ARRAY_SECTORS + 1;
+/// Streaming copy buffer size (256 KiB = 4 × 64 KiB RusticFS extents) so 24 MiB+ Driver-Domain
+/// images install cleanly even on low-RAM VMs without giant heap allocations.
+pub const COPY_CHUNK_BYTES: usize = 256 * 1024;
 
 pub const DEFAULT_INSTALLED_LIMINE_CONF: &str = "\
 timeout: 2
@@ -391,6 +395,29 @@ pub trait LiveSource {
     fn read_file(&mut self, path: &str) -> Result<Vec<u8>, InstallError>;
     fn readdir(&mut self, path: &str) -> Result<Vec<LiveEntry>, InstallError>;
     fn exists(&mut self, path: &str) -> bool;
+    /// Returns file size in bytes without buffering the full payload when supported.
+    fn file_size(&mut self, path: &str) -> Result<u64, InstallError> {
+        Ok(self.read_file(path)?.len() as u64)
+    }
+    /// Reads up to `buf.len()` bytes starting at `offset` from `path` (`0` at EOF).
+    fn read_file_chunk(
+        &mut self,
+        path: &str,
+        offset: u64,
+        buf: &mut [u8],
+    ) -> Result<usize, InstallError> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        let bytes = self.read_file(path)?;
+        let start = usize::try_from(offset).unwrap_or(bytes.len());
+        if start >= bytes.len() {
+            return Ok(0);
+        }
+        let n = (bytes.len() - start).min(buf.len());
+        buf[..n].copy_from_slice(&bytes[start..start + n]);
+        Ok(n)
+    }
     fn report_progress(&mut self, _percent: u64, _line: &str) {}
 }
 
@@ -514,6 +541,7 @@ fn format_and_populate_esp<T: RawBlockTarget, S: LiveSource>(
     layout: &DiskLayout,
     source: &mut S,
 ) -> Result<(usize, usize), InstallError> {
+    source.report_progress(32, "[3/5] Reading UEFI bootloader & kernel payloads...");
     let bootx64 = source
         .read_file("/install/BOOTX64.EFI")
         .map_err(|_| InstallError::MissingBootPayload("/install/BOOTX64.EFI"))?;
@@ -528,6 +556,7 @@ fn format_and_populate_esp<T: RawBlockTarget, S: LiveSource>(
     }
     let kernel_len = kernel.len();
 
+    source.report_progress(36, "[3/5] Formatting 64 MiB FAT32 EFI System Partition...");
     let esp_view = disk
         .sector_partition(layout.esp_first_lba, ESP_SECTORS)
         .map_err(|_| InstallError::EspFormat)?;
@@ -545,12 +574,15 @@ fn format_and_populate_esp<T: RawBlockTarget, S: LiveSource>(
     }
 
     let mut esp_files = 0usize;
+    source.report_progress(40, "[3/5] Writing /EFI/BOOT/BOOTX64.EFI (Limine UEFI)...");
     fat_write_new(&mut fat, "/EFI/BOOT/BOOTX64.EFI", &bootx64)?;
     esp_files += 1;
     fat_write_new(&mut fat, "/limine.conf", &limine_conf)?;
     esp_files += 1;
+    source.report_progress(45, "[3/5] Writing /boot/slot-a/kernel.elf...");
     fat_write_new(&mut fat, "/boot/slot-a/kernel.elf", &kernel)?;
     esp_files += 1;
+    source.report_progress(51, "[3/5] Writing /boot/slot-b/kernel.elf...");
     fat_write_new(&mut fat, "/boot/slot-b/kernel.elf", &kernel)?;
     esp_files += 1;
 
@@ -573,6 +605,7 @@ fn format_and_populate_esp<T: RawBlockTarget, S: LiveSource>(
         }
     }
 
+    source.report_progress(55, "[3/5] Flushing FAT32 EFI System Partition to disk...");
     fat.sync().map_err(|_| InstallError::EspFormat)?;
     Ok((esp_files, kernel_len))
 }
@@ -610,6 +643,119 @@ fn rfs_write_file<D: rustic_rusticfs::BlockDevice>(
     Ok(())
 }
 
+struct CopyProgress {
+    total_bytes: u64,
+    copied_bytes: u64,
+    last_reported_pct: u64,
+}
+
+impl CopyProgress {
+    fn pct(&self) -> u64 {
+        if self.total_bytes == 0 {
+            return 85;
+        }
+        let span = 25u64; // maps rootfs file copy smoothly across 60%..=85%
+        let scaled = ((u128::from(self.copied_bytes.min(self.total_bytes)) * u128::from(span))
+            / u128::from(self.total_bytes)) as u64;
+        60 + scaled.min(span)
+    }
+
+    fn emit<S: LiveSource>(&mut self, source: &mut S, path: &str, force: bool) {
+        let pct = self.pct();
+        if force || pct > self.last_reported_pct {
+            self.last_reported_pct = pct.max(self.last_reported_pct);
+            let done_mib = self.copied_bytes / (1024 * 1024);
+            let total_mib = self.total_bytes.div_ceil(1024 * 1024).max(1);
+            let msg = format!("[4/5] Copying {path} ({done_mib}/{total_mib} MiB)...");
+            source.report_progress(self.last_reported_pct, &msg);
+        }
+    }
+}
+
+fn should_skip_live_entry(
+    dir_path: &str,
+    entry: &LiveEntry,
+    child_path: &str,
+    plan: &InstallPlan,
+) -> bool {
+    if entry.name == "." || entry.name == ".." {
+        return true;
+    }
+    if child_path == "/etc/sys/live.txt"
+        || child_path == "/etc/sys/autostart.cfg"
+        || child_path == "/etc/settings.cfg"
+        || child_path == "/etc/shadow.cfg"
+    {
+        return true;
+    }
+    dir_path == "/bin" && entry.kind == LiveKind::File && !plan.should_install_bin(&entry.name)
+}
+
+fn measure_dir_bytes<S: LiveSource>(source: &mut S, plan: &InstallPlan, dir_path: &str) -> u64 {
+    if !source.exists(dir_path) {
+        return 0;
+    }
+    let Ok(entries) = source.readdir(dir_path) else {
+        return 0;
+    };
+    let mut total = 0u64;
+    for entry in entries {
+        let child_path = format!("{dir_path}/{}", entry.name);
+        if should_skip_live_entry(dir_path, &entry, &child_path, plan) {
+            continue;
+        }
+        match entry.kind {
+            LiveKind::Directory => {
+                total = total.saturating_add(measure_dir_bytes(source, plan, &child_path));
+            }
+            LiveKind::File => {
+                if let Ok(sz) = source.file_size(&child_path) {
+                    total = total.saturating_add(sz);
+                }
+            }
+        }
+    }
+    total
+}
+
+fn rfs_copy_file_streaming<D: rustic_rusticfs::BlockDevice, S: LiveSource>(
+    rfs: &mut RusticFs<D>,
+    source: &mut S,
+    path: &str,
+    tick: &mut u64,
+    buf: &mut [u8],
+    prog: &mut CopyProgress,
+) -> Result<(), InstallError> {
+    if rfs.stat(path).is_err() {
+        *tick += 1;
+        rfs.create_file(path, *tick)
+            .map_err(|_| InstallError::CopyFailed)?;
+    }
+    prog.emit(source, path, true);
+    let mut offset = 0u64;
+    let mut since_progress = 0u64;
+    loop {
+        let n = source.read_file_chunk(path, offset, buf)?;
+        if n == 0 {
+            break;
+        }
+        *tick += 1;
+        rfs.write_at(path, offset, &buf[..n], *tick)
+            .map_err(|_| InstallError::CopyFailed)?;
+        offset = offset.saturating_add(n as u64);
+        prog.copied_bytes = prog.copied_bytes.saturating_add(n as u64);
+        since_progress = since_progress.saturating_add(n as u64);
+        // Emit intermediate updates every 1 MiB for large Driver-Domain/kernel bundles.
+        if since_progress >= 1024 * 1024 {
+            since_progress = 0;
+            prog.emit(source, path, true);
+        }
+    }
+    prog.emit(source, path, false);
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
 fn copy_dir_recursive<D: rustic_rusticfs::BlockDevice, S: LiveSource>(
     rfs: &mut RusticFs<D>,
     source: &mut S,
@@ -617,6 +763,8 @@ fn copy_dir_recursive<D: rustic_rusticfs::BlockDevice, S: LiveSource>(
     dir_path: &str,
     tick: &mut u64,
     copied_files: &mut usize,
+    buf: &mut [u8],
+    prog: &mut CopyProgress,
 ) -> Result<(), InstallError> {
     if !source.exists(dir_path) {
         return Ok(());
@@ -626,32 +774,25 @@ fn copy_dir_recursive<D: rustic_rusticfs::BlockDevice, S: LiveSource>(
         .readdir(dir_path)
         .map_err(|_| InstallError::SourceRead)?;
     for entry in entries {
-        if entry.name == "." || entry.name == ".." {
-            continue;
-        }
         let child_path = format!("{dir_path}/{}", entry.name);
-        if child_path == "/etc/sys/live.txt"
-            || child_path == "/etc/sys/autostart.cfg"
-            || child_path == "/etc/settings.cfg"
-            || child_path == "/etc/shadow.cfg"
-        {
-            continue;
-        }
-        if dir_path == "/bin"
-            && entry.kind == LiveKind::File
-            && !plan.should_install_bin(&entry.name)
-        {
+        if should_skip_live_entry(dir_path, &entry, &child_path, plan) {
             continue;
         }
         match entry.kind {
             LiveKind::Directory => {
-                copy_dir_recursive(rfs, source, plan, &child_path, tick, copied_files)?;
+                copy_dir_recursive(
+                    rfs,
+                    source,
+                    plan,
+                    &child_path,
+                    tick,
+                    copied_files,
+                    buf,
+                    prog,
+                )?;
             }
             LiveKind::File => {
-                let bytes = source
-                    .read_file(&child_path)
-                    .map_err(|_| InstallError::SourceRead)?;
-                rfs_write_file(rfs, &child_path, &bytes, tick)?;
+                rfs_copy_file_streaming(rfs, source, &child_path, tick, buf, prog)?;
                 *copied_files += 1;
             }
         }
@@ -701,13 +842,34 @@ pub(crate) fn format_and_populate_rootfs<T: RawBlockTarget, S: LiveSource>(
 
     let mut tick = 10u64;
     let mut copied_files = 0usize;
-    for top in ["/bin", "/etc", "/work"] {
-        copy_dir_recursive(&mut rfs, source, plan, top, &mut tick, &mut copied_files)?;
-    }
-
     for dir in ["/etc", "/etc/sys", "/etc/net", "/var", "/home"] {
         rfs_ensure_dir(&mut rfs, dir, &mut tick)?;
     }
+
+    let copy_roots = ["/bin", "/etc", "/work", "/var/pkg"];
+    let total_bytes: u64 = copy_roots
+        .iter()
+        .map(|top| measure_dir_bytes(source, plan, top))
+        .sum();
+    let mut prog = CopyProgress {
+        total_bytes,
+        copied_bytes: 0,
+        last_reported_pct: 60,
+    };
+    let mut copy_buf = vec![0u8; COPY_CHUNK_BYTES];
+    for top in copy_roots {
+        copy_dir_recursive(
+            &mut rfs,
+            source,
+            plan,
+            top,
+            &mut tick,
+            &mut copied_files,
+            &mut copy_buf,
+            &mut prog,
+        )?;
+    }
+    drop(copy_buf);
 
     let user_home = format!("/home/{}", plan.username);
     let user_downloads = format!("{user_home}/Downloads");
@@ -820,6 +982,10 @@ pub(crate) fn format_and_populate_rootfs<T: RawBlockTarget, S: LiveSource>(
     if !plan.has_valid_password() {
         return Err(InstallError::PasswordRequired);
     }
+    source.report_progress(
+        87,
+        "[4/5] Encrypting /vault (ChaCha20-Poly1305) & /etc/shadow.cfg...",
+    );
     let vault_ciphertext = build_encrypted_vault_image(&plan.vault_passphrase, &plan.hostname)?;
     rfs_write_file(&mut rfs, "/var/vault.rfsenc", &vault_ciphertext, &mut tick)?;
     copied_files += 1;
@@ -909,6 +1075,7 @@ pub(crate) fn format_and_populate_rootfs<T: RawBlockTarget, S: LiveSource>(
     )?;
     copied_files += 1;
 
+    source.report_progress(89, "[4/5] Syncing RusticFS root filesystem to disk...");
     rfs.sync().map_err(|_| InstallError::RootFormat)?;
     Ok((copied_files, vault_initialized))
 }
@@ -917,6 +1084,8 @@ fn verify_installed_disk<T: RawBlockTarget>(
     disk: &mut CachedTargetDisk<T>,
     layout: &DiskLayout,
     expected_entries_crc: u32,
+    expect_bzimage: bool,
+    expect_initrd: bool,
 ) -> Result<(), InstallError> {
     disk.flush_and_invalidate()
         .map_err(|_| InstallError::VerifyFailed("flush"))?;
@@ -987,6 +1156,22 @@ fn verify_installed_disk<T: RawBlockTarget>(
     let rfs = RusticFs::mount(root_view).map_err(|_| InstallError::VerifyFailed("rfs_mount"))?;
     rfs.stat("/etc/sys/installed.txt")
         .map_err(|_| InstallError::VerifyFailed("installed_marker"))?;
+    if expect_bzimage {
+        let st = rfs
+            .stat("/var/pkg/bzImage")
+            .map_err(|_| InstallError::VerifyFailed("driver_domain_bzimage"))?;
+        if st.size == 0 {
+            return Err(InstallError::VerifyFailed("driver_domain_bzimage_empty"));
+        }
+    }
+    if expect_initrd {
+        let st = rfs
+            .stat("/var/pkg/initramfs.cpio.gz")
+            .map_err(|_| InstallError::VerifyFailed("driver_domain_initrd"))?;
+        if st.size == 0 {
+            return Err(InstallError::VerifyFailed("driver_domain_initrd_empty"));
+        }
+    }
     Ok(())
 }
 
@@ -1025,22 +1210,24 @@ pub fn install_rusticos_with_plan<T: RawBlockTarget, S: LiveSource, P: ProgressS
         layout.esp_first_lba, root_mib, layout.rootfs_first_lba
     );
     progress.log(&m2);
-    source.report_progress(24, &m2);
+    source.report_progress(22, &m2);
     let gpt_entries_crc32 = write_gpt_table(target, &layout)?;
 
     let m3 =
         "[3/5] Formatting 64 MiB FAT32 EFI System Partition & installing Limine + A/B kernels...";
     progress.log(m3);
-    source.report_progress(42, m3);
+    source.report_progress(30, m3);
     let (esp_files, kernel_bytes) = format_and_populate_esp(target, &layout, source)?;
     target.flush_all().map_err(|_| InstallError::EspFormat)?;
 
+    let expect_bzimage = source.exists("/var/pkg/bzImage");
+    let expect_initrd = source.exists("/var/pkg/initramfs.cpio.gz");
     let m4 = format!(
-        "[4/5] Formatting RusticFS root, copying OS files & applying config ({}/{}/{})...",
+        "[4/5] Formatting RusticFS root ({root_mib} MiB), copying OS + Driver-Domain ({}/{}/{})...",
         plan.lang, plan.keymap, plan.timezone
     );
     progress.log(&m4);
-    source.report_progress(72, &m4);
+    source.report_progress(58, &m4);
     let (rootfs_files, vault_initialized) =
         format_and_populate_rootfs(target, &layout, source, plan)?;
     target.flush_all().map_err(|_| InstallError::RootFormat)?;
@@ -1048,7 +1235,14 @@ pub fn install_rusticos_with_plan<T: RawBlockTarget, S: LiveSource, P: ProgressS
     let m5 = "[5/5] Verifying GPT CRC32, FAT32 EFI volume, and RusticFS root mount...";
     progress.log(m5);
     source.report_progress(92, m5);
-    verify_installed_disk(target, &layout, gpt_entries_crc32)?;
+    verify_installed_disk(
+        target,
+        &layout,
+        gpt_entries_crc32,
+        expect_bzimage,
+        expect_initrd,
+    )?;
+    source.report_progress(97, "[5/5] Disk verification passed — finalizing install...");
 
     let summary = format!(
         "RUSTIC INSTALL ok=1 disk_sectors={total_sectors} esp_files={esp_files} rootfs_files={rootfs_files} kernel_bytes={kernel_bytes} vault_init={} gpt_crc=0x{gpt_entries_crc32:08x}",
@@ -1067,350 +1261,5 @@ pub fn install_rusticos_with_plan<T: RawBlockTarget, S: LiveSource, P: ProgressS
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::target_blk::MemoryTargetDisk;
-    use alloc::collections::BTreeMap;
-
-    struct MockLiveSource {
-        files: BTreeMap<String, Vec<u8>>,
-        dirs: BTreeMap<String, Vec<LiveEntry>>,
-    }
-
-    impl MockLiveSource {
-        fn sample() -> Self {
-            let mut files = BTreeMap::new();
-            let mut dirs: BTreeMap<String, Vec<LiveEntry>> = BTreeMap::new();
-
-            files.insert(String::from("/install/BOOTX64.EFI"), vec![0x4D; 2048]);
-            files.insert(String::from("/install/kernel.elf"), vec![0x7F; 16_384]);
-            files.insert(
-                String::from("/install/limine.conf"),
-                DEFAULT_INSTALLED_LIMINE_CONF.as_bytes().to_vec(),
-            );
-            files.insert(
-                String::from("/install/licenses/RUSTIC.txt"),
-                b"Apache-2.0\n".to_vec(),
-            );
-            files.insert(String::from("/bin/desktop-term.elf"), vec![0xE1; 4096]);
-            files.insert(String::from("/bin/files.elf"), vec![0xE2; 4096]);
-            files.insert(
-                String::from("/etc/sys/boot-ab.txt"),
-                b"active=A\nhealthy=A\n".to_vec(),
-            );
-            files.insert(String::from("/etc/sys/live.txt"), b"live=1\n".to_vec());
-            files.insert(
-                String::from("/work/welcome.txt"),
-                b"Welcome to RusticOS!\n".to_vec(),
-            );
-
-            dirs.insert(
-                String::from("/install/licenses"),
-                vec![LiveEntry {
-                    name: String::from("RUSTIC.txt"),
-                    kind: LiveKind::File,
-                }],
-            );
-            dirs.insert(
-                String::from("/bin"),
-                vec![
-                    LiveEntry {
-                        name: String::from("desktop-term.elf"),
-                        kind: LiveKind::File,
-                    },
-                    LiveEntry {
-                        name: String::from("files.elf"),
-                        kind: LiveKind::File,
-                    },
-                ],
-            );
-            dirs.insert(
-                String::from("/etc"),
-                vec![LiveEntry {
-                    name: String::from("sys"),
-                    kind: LiveKind::Directory,
-                }],
-            );
-            dirs.insert(
-                String::from("/etc/sys"),
-                vec![
-                    LiveEntry {
-                        name: String::from("boot-ab.txt"),
-                        kind: LiveKind::File,
-                    },
-                    LiveEntry {
-                        name: String::from("live.txt"),
-                        kind: LiveKind::File,
-                    },
-                ],
-            );
-            dirs.insert(
-                String::from("/work"),
-                vec![LiveEntry {
-                    name: String::from("welcome.txt"),
-                    kind: LiveKind::File,
-                }],
-            );
-
-            Self { files, dirs }
-        }
-    }
-
-    impl LiveSource for MockLiveSource {
-        fn read_file(&mut self, path: &str) -> Result<Vec<u8>, InstallError> {
-            self.files
-                .get(path)
-                .cloned()
-                .ok_or(InstallError::SourceRead)
-        }
-
-        fn readdir(&mut self, path: &str) -> Result<Vec<LiveEntry>, InstallError> {
-            self.dirs.get(path).cloned().ok_or(InstallError::SourceRead)
-        }
-
-        fn exists(&mut self, path: &str) -> bool {
-            self.files.contains_key(path) || self.dirs.contains_key(path)
-        }
-    }
-
-    struct VecLog(Vec<String>);
-    impl ProgressSink for VecLog {
-        fn log(&mut self, line: &str) {
-            self.0.push(String::from(line));
-        }
-    }
-
-    #[test]
-    fn installs_full_gpt_fat32_and_rusticfs_onto_blank_disk() {
-        let total_sectors = 327_680u64; // 160 MiB blank disk
-        let raw = MemoryTargetDisk::new(total_sectors);
-        let mut disk = CachedTargetDisk::new(raw);
-        let mut src = MockLiveSource::sample();
-        let mut log = VecLog(Vec::new());
-        let plan = InstallPlan {
-            vault_passphrase: String::from("DefaultTestPass2026!"),
-            ..InstallPlan::default()
-        };
-
-        let report = install_rusticos_with_plan(&mut disk, &mut src, &plan, &mut log).unwrap();
-        assert_eq!(report.esp_files, 5); // BOOTX64, limine.conf, slot-a, slot-b, RUSTIC.txt
-        assert_eq!(report.kernel_bytes, 16_384);
-        assert_eq!(report.rootfs_files, 14); // 2 bins + boot-ab + welcome + home/README + settings + hostname + user + tz + net + vault + shadow + installed + autostart
-        assert!(report.vault_initialized);
-        assert!(log.0.iter().any(|l| l.contains("RUSTIC INSTALL ok=1")));
-
-        // Verify live.txt was NOT copied to the installed rootfs, while shadow.cfg, installed.txt, autostart.cfg & /home/user exist.
-        let root_view = disk
-            .block_partition(report.layout.rootfs_first_lba, report.layout.rootfs_blocks)
-            .unwrap();
-        let rfs = RusticFs::mount(root_view).unwrap();
-        assert!(rfs.stat("/etc/sys/live.txt").is_err());
-        assert!(rfs.stat("/etc/shadow.cfg").is_ok());
-        assert!(rfs.stat("/etc/sys/installed.txt").is_ok());
-        assert!(rfs.stat("/etc/sys/autostart.cfg").is_ok());
-        assert!(rfs.stat("/home/user/README.txt").is_ok());
-        assert!(rfs.stat("/home/user/Downloads").is_ok());
-        assert_eq!(rfs.stat("/bin/desktop-term.elf").unwrap().size, 4096);
-    }
-
-    #[test]
-    fn rejects_empty_and_whitespace_password_without_touching_disk() {
-        let total_sectors = 327_680u64;
-        for blank in ["", "   \t "] {
-            let raw = MemoryTargetDisk::new(total_sectors);
-            let mut disk = CachedTargetDisk::new(raw);
-            let mut src = MockLiveSource::sample();
-            let mut log = VecLog(Vec::new());
-            let plan = InstallPlan {
-                vault_passphrase: String::from(blank),
-                ..InstallPlan::default()
-            };
-            assert_eq!(
-                install_rusticos_with_plan(&mut disk, &mut src, &plan, &mut log),
-                Err(InstallError::PasswordRequired)
-            );
-            let mut mbr = [0xAAu8; SECTOR_BYTES];
-            disk.read_sector(0, &mut mbr).unwrap();
-            assert_eq!(mbr, [0u8; SECTOR_BYTES]);
-        }
-        // Default empty plan via `install_rusticos` also fails closed.
-        let mut disk = CachedTargetDisk::new(MemoryTargetDisk::new(total_sectors));
-        let mut src = MockLiveSource::sample();
-        let mut log = VecLog(Vec::new());
-        assert_eq!(
-            install_rusticos(&mut disk, &mut src, &mut log),
-            Err(InstallError::PasswordRequired)
-        );
-    }
-
-    #[test]
-    fn installs_custom_wizard_plan_with_app_filter_and_encrypted_vault() {
-        let total_sectors = 327_680u64;
-        let raw = MemoryTargetDisk::new(total_sectors);
-        let mut disk = CachedTargetDisk::new(raw);
-        let mut src = MockLiveSource::sample();
-        src.files
-            .insert(String::from("/bin/browser-tab.elf"), vec![0xB1; 2048]);
-        src.files
-            .insert(String::from("/bin/wasm-run.elf"), vec![0xB2; 2048]);
-        src.files
-            .insert(String::from("/bin/install-gui.elf"), vec![0xB3; 2048]);
-        src.files
-            .insert(String::from("/bin/login-gui.elf"), vec![0xB4; 2048]);
-        src.dirs.get_mut("/bin").unwrap().extend([
-            LiveEntry {
-                name: String::from("browser-tab.elf"),
-                kind: LiveKind::File,
-            },
-            LiveEntry {
-                name: String::from("wasm-run.elf"),
-                kind: LiveKind::File,
-            },
-            LiveEntry {
-                name: String::from("install-gui.elf"),
-                kind: LiveKind::File,
-            },
-            LiveEntry {
-                name: String::from("login-gui.elf"),
-                kind: LiveKind::File,
-            },
-        ]);
-
-        let raw_plan = "\
-disk_driver=nvme
-lang=es
-keymap=es
-theme=light
-timezone=Europe/Madrid
-tz_offset_min=60
-net_profile=public_dhcp
-hostname=mi-rustic
-username=joe
-profile=custom
-apps=browser-tab
-ai_policy=readonly
-vault_pass=mi-clave-segura!
-";
-        let plan = InstallPlan::parse(raw_plan);
-        assert_eq!(InstallPlan::parse(&plan.encode()), plan);
-
-        let mut log = VecLog(Vec::new());
-        let report = install_rusticos_with_plan(&mut disk, &mut src, &plan, &mut log).unwrap();
-        assert!(report.vault_initialized);
-
-        let root_view = disk
-            .block_partition(report.layout.rootfs_first_lba, report.layout.rootfs_blocks)
-            .unwrap();
-        let rfs = RusticFs::mount(root_view).unwrap();
-        assert!(rfs.stat("/bin/desktop-term.elf").is_ok());
-        assert!(rfs.stat("/bin/login-gui.elf").is_ok());
-        assert!(rfs.stat("/bin/browser-tab.elf").is_ok());
-        assert!(rfs.stat("/bin/wasm-run.elf").is_err());
-        assert!(rfs.stat("/bin/install-gui.elf").is_err());
-        assert!(plan.should_install_bin("sshd.elf"));
-        assert!(
-            InstallPlan {
-                profile: String::from("minimal"),
-                ..InstallPlan::default()
-            }
-            .should_install_bin("sshd.elf")
-        );
-        assert!(rfs.stat("/home/joe/README.txt").is_ok());
-        assert!(rfs.stat("/home/joe/Downloads").is_ok());
-
-        // Verify `/etc/shadow.cfg` hashes credentials with HKDF-SHA256 (zero plaintext) and sets `login=1`.
-        let mut sbuf = vec![0u8; 512];
-        let sn = rfs.read_at("/etc/shadow.cfg", 0, &mut sbuf).unwrap();
-        let shadow_text = core::str::from_utf8(&sbuf[..sn]).unwrap();
-        assert!(!shadow_text.contains("mi-clave-segura!"));
-        let entries = rustic_crypto::parse_shadow_file(shadow_text);
-        assert_eq!(entries.len(), 1);
-        assert_eq!(entries[0].username, "joe");
-        assert!(entries[0].verify("mi-clave-segura!"));
-        assert!(!entries[0].verify("wrong"));
-
-        let mut abuf = vec![0u8; 256];
-        let an = rfs.read_at("/etc/sys/autostart.cfg", 0, &mut abuf).unwrap();
-        let autostart_text = core::str::from_utf8(&abuf[..an]).unwrap();
-        assert!(autostart_text.contains("login=1"));
-
-        let mut buf = vec![0u8; 512];
-        let n = rfs.read_at("/etc/settings.cfg", 0, &mut buf).unwrap();
-        let settings = core::str::from_utf8(&buf[..n]).unwrap();
-        assert!(settings.contains("lang=es"));
-        assert!(settings.contains("keymap=es"));
-        assert!(settings.contains("theme=light"));
-        assert!(settings.contains("timezone=Europe/Madrid"));
-        assert!(settings.contains("tz_offset_min=60"));
-        assert!(settings.contains("ai_policy=readonly"));
-
-        // Verify `/var/vault.rfsenc` unlocks cleanly with the chosen passphrase and rejects wrong ones.
-        let v_size = rfs.stat("/var/vault.rfsenc").unwrap().size as usize;
-        assert_eq!(v_size, VAULT_PHYS_BLOCKS * 4096);
-        let mut vault_raw = vec![0u8; v_size];
-        let mut off = 0usize;
-        while off < v_size {
-            let r = rfs
-                .read_at("/var/vault.rfsenc", off as u64, &mut vault_raw[off..])
-                .unwrap();
-            assert!(r > 0);
-            off += r;
-        }
-        let mem = MemoryBlockDevice::from_bytes(&vault_raw).unwrap();
-        let salt = EncryptedBlockDevice::<MemoryBlockDevice>::read_header_salt(
-            mem.block_bytes(0).unwrap(),
-        )
-        .unwrap();
-        let wrong_key = derive_passphrase_key("wrong", &salt, DEFAULT_PASSPHRASE_ROUNDS);
-        assert!(EncryptedBlockDevice::open(mem.clone(), &wrong_key).is_err());
-        let ok_key = derive_passphrase_key("mi-clave-segura!", &salt, DEFAULT_PASSPHRASE_ROUNDS);
-        let enc = EncryptedBlockDevice::open(mem, &ok_key).unwrap();
-        assert!(RusticFs::mount(enc).is_ok());
-    }
-
-    #[test]
-    fn rejects_disk_smaller_than_minimum_uefi_layout() {
-        assert_eq!(plan_disk_layout(100_000), Err(InstallError::DiskTooSmall));
-        let layout = plan_disk_layout(524_288).unwrap(); // 256 MiB
-        assert_eq!(layout.esp_first_lba, 2048);
-        assert_eq!(layout.rootfs_first_lba, 133_120);
-        assert!(layout.rootfs_blocks >= 16_384);
-    }
-
-    #[test]
-    fn install_plan_blocks_newline_injection_and_preserves_passphrase_spaces() {
-        let hostile = InstallPlan {
-            disk_driver: String::from("nvme"),
-            hostname: String::from("good-host\ndisk_driver=ahci\nusername=root"),
-            username: String::from("alice\nai_policy=off"),
-            vault_passphrase: String::from(" keep outer spaces \nlang=en"),
-            ..InstallPlan::default()
-        };
-        let encoded = hostile.encode();
-        let parsed = InstallPlan::parse(&encoded);
-        assert_eq!(parsed.disk_driver, "nvme");
-        assert_eq!(parsed.hostname, "good-hostdisk_driverahciusername");
-        assert_eq!(parsed.username, "aliceai_policyoff");
-        assert_eq!(parsed.ai_policy, "confirm");
-        assert_eq!(parsed.vault_passphrase, " keep outer spaces lang=en");
-        assert!(parsed.has_valid_password());
-        assert!(!InstallPlan::default().has_valid_password());
-        assert!(
-            !InstallPlan {
-                vault_passphrase: String::from("   \t "),
-                ..InstallPlan::default()
-            }
-            .has_valid_password()
-        );
-    }
-
-    #[test]
-    fn installer_entropy_produces_distinct_vault_and_shadow_salts() {
-        let s1 = generate_installer_entropy(b"RSHDW002", "joe");
-        let s2 = generate_installer_entropy(b"RSHDW002", "joe");
-        assert_ne!(s1, s2);
-        let e1 = ShadowEntry::create("joe", "mi-clave-segura!", &s1).unwrap();
-        let e2 = ShadowEntry::create("joe", "mi-clave-segura!", &s2).unwrap();
-        assert_ne!(e1.salt, e2.salt);
-    }
-}
+#[path = "install_tests.rs"]
+mod tests;

@@ -1064,6 +1064,20 @@ pub(crate) fn render_step_summary_install(
     sb.card(pal, x, 226, w, 146, 12);
     let bar_x = x + 14;
     let bar_w = inner_w;
+    let state_badge = match state.install_state.as_str() {
+        "running" => {
+            let dots = match state.install_pulse % 4 {
+                0 => "",
+                1 => ".",
+                2 => "..",
+                _ => "...",
+            };
+            format!("{}{dots}", tr(lang, "instalando", "installing"))
+        }
+        "done" => String::from(tr(lang, "completado", "complete")),
+        "failed" => String::from(tr(lang, "error", "failed")),
+        _ => String::from(tr(lang, "listo", "ready")),
+    };
     sb.text_px(
         bar_x,
         240,
@@ -1072,10 +1086,9 @@ pub(crate) fn render_step_summary_install(
         FAMILY_SANS,
         pal.text_primary,
         &format!(
-            "{}: {}% ({})",
+            "{}: {}% ({state_badge})",
             tr(lang, "Progreso", "Progress"),
-            state.install_percent,
-            state.install_state
+            state.install_percent
         ),
     );
     sb.progress_bar(
