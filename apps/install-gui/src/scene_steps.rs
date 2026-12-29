@@ -13,11 +13,9 @@ use crate::{
         NODE_BTN_APP_BROWSER, NODE_BTN_APP_TOOLS, NODE_BTN_APP_WASM, NODE_BTN_AUDIO_TEST,
         NODE_BTN_DISK_BASE, NODE_BTN_INSTALL, NODE_BTN_KEYMAP_ES, NODE_BTN_KEYMAP_US,
         NODE_BTN_LANG_EN, NODE_BTN_LANG_ES, NODE_BTN_MODE_DUALBOOT, NODE_BTN_MODE_ERASE,
-        NODE_BTN_NET_OFFLINE, NODE_BTN_NET_PUBLIC, NODE_BTN_NET_STATIC_MODE, NODE_BTN_NET_TEST,
         NODE_BTN_POWEROFF, NODE_BTN_PROFILE_FULL, NODE_BTN_PROFILE_MIN, NODE_BTN_REBOOT,
         NODE_BTN_THEME_DARK, NODE_BTN_THEME_LIGHT, NODE_BTN_TZ_BASE, NODE_INPUT_HOST,
-        NODE_INPUT_KEYTEST, NODE_INPUT_NET_DNS, NODE_INPUT_NET_GW, NODE_INPUT_NET_IP,
-        NODE_INPUT_NET_MASK, NODE_INPUT_USER, NODE_INPUT_VAULT, WizardState, disk_display_name,
+        NODE_INPUT_KEYTEST, NODE_INPUT_USER, NODE_INPUT_VAULT, WizardState, disk_display_name,
         has_driver_domain_touchpad, is_vmd_driver_domain_disk,
     },
     i18n::{Lang, TIMEZONES, live_mode_banner, tr},
@@ -458,174 +456,6 @@ pub(crate) fn render_step_timezone(
             cur.offset_min
         ),
     );
-}
-
-pub(crate) fn render_step_network(
-    sb: &mut SceneBuilder,
-    pal: &ThemePalette,
-    state: &WizardState,
-    x: u64,
-    w: u64,
-) {
-    let lang = state.lang;
-    let inner_w = w.saturating_sub(28);
-
-    sb.card(pal, x, 50, w, 124, 12);
-    sb.text_px(
-        x + 14,
-        62,
-        13,
-        WEIGHT_BOLD,
-        FAMILY_SANS,
-        pal.text_primary,
-        tr(lang, "Estado de red detectado:", "Detected network status:"),
-    );
-    sb.text_px(
-        x + 14,
-        88,
-        12,
-        WEIGHT_REGULAR,
-        FAMILY_SANS,
-        pal.text_secondary,
-        &fit_line(&state.net_status, inner_w, 12),
-    );
-    sb.button(
-        NODE_BTN_NET_TEST,
-        "TestNet",
-        tr(lang, "Comprobar Red / DHCP", "Test Network / DHCP"),
-        ButtonStyle::Secondary,
-        x + 14,
-        120,
-        214,
-        32,
-        pal,
-    );
-
-    sb.card(pal, x, 186, w, 192, 12);
-    sb.text_px(
-        x + 14,
-        198,
-        13,
-        WEIGHT_BOLD,
-        FAMILY_SANS,
-        pal.text_primary,
-        tr(
-            lang,
-            "Politica de Internet y direccionamiento IPv4:",
-            "Internet policy & IPv4 addressing:",
-        ),
-    );
-    let btn_w = (inner_w.saturating_sub(12)) / 2;
-    sb.button(
-        NODE_BTN_NET_PUBLIC,
-        "NetPublic",
-        tr(lang, "DHCP + HTTPS Publico", "DHCP + Public HTTPS"),
-        choice_style(state.net_profile == "public_dhcp"),
-        x + 14,
-        226,
-        btn_w,
-        32,
-        pal,
-    );
-    sb.button(
-        NODE_BTN_NET_OFFLINE,
-        "NetOffline",
-        tr(lang, "Offline / Default-Deny", "Offline / Default-Deny"),
-        choice_style(state.net_profile == "offline"),
-        x + 14 + btn_w + 12,
-        226,
-        btn_w,
-        32,
-        pal,
-    );
-    let mode_label = if state.net_mode == "static" {
-        tr(
-            lang,
-            "IPv4: Estatica (Clic -> DHCP)",
-            "IPv4: Static (Click -> DHCP)",
-        )
-    } else {
-        tr(
-            lang,
-            "IPv4: DHCP Auto (Clic -> Estatica)",
-            "IPv4: Auto DHCP (Click -> Static)",
-        )
-    };
-    sb.button(
-        NODE_BTN_NET_STATIC_MODE,
-        "NetStaticToggle",
-        mode_label,
-        choice_style(state.net_mode == "static"),
-        x + 14,
-        268,
-        inner_w.min(310),
-        30,
-        pal,
-    );
-    if state.net_mode == "static" {
-        sb.text_px(
-            x + 14,
-            306,
-            11,
-            WEIGHT_MEDIUM,
-            FAMILY_SANS,
-            pal.text_muted,
-            "IPv4 / Mask / Gateway / DNS:",
-        );
-        let col_w = (inner_w.saturating_sub(24)) / 4;
-        for (idx, (nid, name, val)) in [
-            (NODE_INPUT_NET_IP, "NetWizardIp", state.static_ip.as_str()),
-            (
-                NODE_INPUT_NET_MASK,
-                "NetWizardMask",
-                state.static_netmask.as_str(),
-            ),
-            (
-                NODE_INPUT_NET_GW,
-                "NetWizardGw",
-                state.static_gateway.as_str(),
-            ),
-            (
-                NODE_INPUT_NET_DNS,
-                "NetWizardDns",
-                state.static_dns.as_str(),
-            ),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let ix = x + 14 + (idx as u64) * (col_w + 8);
-            draw_input(
-                sb,
-                pal,
-                nid,
-                name,
-                val,
-                val,
-                val.is_empty(),
-                state.focused_input == nid,
-                (ix, 326, col_w, 30),
-            );
-        }
-    } else {
-        sb.text_px(
-            x + 14,
-            318,
-            12,
-            WEIGHT_REGULAR,
-            FAMILY_SANS,
-            pal.text_muted,
-            &fit_line(
-                tr(
-                    lang,
-                    "DHCP + HTTPS carga Root CAs publicas y valida TLS 1.3 con CMOS RTC.",
-                    "Public HTTPS loads public Root CAs and validates TLS 1.3 via CMOS RTC.",
-                ),
-                inner_w,
-                12,
-            ),
-        );
-    }
 }
 
 pub(crate) fn render_step_hardware_apps(
@@ -1146,6 +976,19 @@ pub(crate) fn render_step_summary_install(
             12,
         ),
     );
+    let net_summary = if state.net_profile == "offline" {
+        String::from(tr(lang, "Sin conexion (Offline)", "Offline"))
+    } else if state.wifi_connected && !state.wifi_ssid.is_empty() {
+        format!("Wi-Fi ({})", state.wifi_ssid)
+    } else if state.net_mode == "static" {
+        format!("Ethernet ({})", state.static_ip)
+    } else {
+        String::from(tr(
+            lang,
+            "Wi-Fi / Ethernet (DHCP)",
+            "Wi-Fi / Ethernet (DHCP)",
+        ))
+    };
     sb.text_px(
         x + 14,
         108,
@@ -1154,7 +997,7 @@ pub(crate) fn render_step_summary_install(
         FAMILY_SANS,
         pal.text_secondary,
         &fit_line(
-            &format!("Zona/TZ: {} | Red/Net: {}", tz.id, state.net_profile),
+            &format!("Zona/TZ: {} | Red: {net_summary}", tz.id),
             inner_w,
             12,
         ),

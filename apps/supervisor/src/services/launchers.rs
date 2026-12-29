@@ -551,7 +551,7 @@ pub(super) fn launch_install_gui_app(
         ),
         (
             ResourceScope::Service(String::from("net")),
-            ActionMask::READ | ActionMask::WRITE,
+            ActionMask::READ | ActionMask::WRITE | ActionMask::ADMIN,
             ConfirmationPolicy::None,
         ),
         (

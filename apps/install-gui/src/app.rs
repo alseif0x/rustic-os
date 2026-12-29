@@ -8,12 +8,15 @@ use rustic_sdk::{
 };
 
 pub use crate::install_state::{
-    DetectedDisk, WizardConfig, WizardState, disk_display_name, has_driver_domain_touchpad,
-    is_vmd_driver_domain_disk, parse_hw_summary, probe_hardware,
+    DetectedDisk, InstallerWifiAp, NetTab, WizardConfig, WizardState, disk_display_name,
+    has_driver_domain_touchpad, is_vmd_driver_domain_disk, parse_hw_summary, probe_hardware,
 };
 use crate::{
     i18n::{Lang, TIMEZONES, tr},
-    install_state::{refresh_net_status, sync_shell_theme},
+    install_state::{
+        connect_wifi_network, disconnect_wifi_network, refresh_net_status, scan_wifi_networks,
+        sync_shell_theme,
+    },
     scene::build_scene,
 };
 
@@ -65,6 +68,15 @@ pub const NODE_BTN_MODE_DUALBOOT: u64 = 78;
 pub const NODE_BTN_INSTALL: u64 = 80;
 pub const NODE_BTN_REBOOT: u64 = 81;
 pub const NODE_BTN_POWEROFF: u64 = 82;
+
+pub const NODE_BTN_NET_TAB_WIFI: u64 = 90;
+pub const NODE_BTN_WIFI_SCAN: u64 = 92;
+pub const NODE_BTN_WIFI_DISCONNECT: u64 = 93;
+pub const NODE_INPUT_WIFI_SSID: u64 = 94;
+pub const NODE_INPUT_WIFI_PASS: u64 = 95;
+pub const NODE_BTN_WIFI_CONNECT: u64 = 96;
+pub const NODE_WIFI_ROW_BASE: u64 = 100;
+pub const MAX_VISIBLE_WIFI_APS: usize = 3;
 
 pub trait WizardBus {
     fn call(&mut self, req: &CallRequest) -> Result<CallResponse, RBusError>;
@@ -223,6 +235,19 @@ pub fn execute(bus: &mut impl WizardBus, cfg: &WizardConfig) -> Result<(), &'sta
         }
 
         idle_polls += 1;
+        if cfg.max_idle_polls == 0
+            && state.step == 3
+            && state.net_tab == NetTab::Wifi
+            && (!state.wifi_dd_agent_ready || (state.wifi_aps.is_empty() && idle_polls <= 360))
+            && idle_polls.is_multiple_of(60)
+        {
+            if state.wifi_dd_agent_ready {
+                scan_wifi_networks(bus, &mut state);
+            } else {
+                refresh_net_status(bus, &mut state);
+            }
+            push_scene(bus, window_id, &state, w, h)?;
+        }
         if state.install_state == "running" {
             status_poll_div += 1;
             if status_poll_div.is_multiple_of(3)
@@ -297,6 +322,9 @@ fn handle_event(
     match (node_id, action) {
         (NODE_BTN_BACK, "click") if state.step > 0 && state.install_state != "running" => {
             state.step -= 1;
+            if state.step == 3 {
+                refresh_net_status(bus, state);
+            }
         }
         (NODE_BTN_NEXT, "click") if state.step < 6 && state.install_state != "running" => {
             if state.step == 5 && state.vault_pass.trim().is_empty() {
@@ -308,6 +336,15 @@ fn handle_event(
                 ));
             } else {
                 state.step += 1;
+                if state.step == 3 {
+                    refresh_net_status(bus, state);
+                    if state.net_tab == NetTab::Wifi
+                        && state.wifi_dd_agent_ready
+                        && state.wifi_aps.is_empty()
+                    {
+                        scan_wifi_networks(bus, state);
+                    }
+                }
             }
         }
         (NODE_BTN_LANG_ES, "click") => {
@@ -410,23 +447,79 @@ fn handle_event(
             state.tz_index = idx;
             state.status_line = format!("Timezone: {}", TIMEZONES[idx].id);
         }
-        (NODE_BTN_NET_PUBLIC, "click") => {
+        (NODE_BTN_NET_TAB_WIFI, "click") => {
+            state.net_tab = NetTab::Wifi;
             state.net_profile = String::from("public_dhcp");
-            state.status_line = String::from(tr(
-                state.lang,
-                "Perfil de red: DHCP + HTTPS Publico",
-                "Network profile: DHCP + Public HTTPS",
-            ));
+            state.focused_input = NODE_INPUT_WIFI_SSID;
+            refresh_net_status(bus, state);
+            if state.wifi_dd_agent_ready && state.wifi_aps.is_empty() {
+                scan_wifi_networks(bus, state);
+            } else {
+                state.status_line = state.net_status.clone();
+            }
+        }
+        (NODE_BTN_NET_PUBLIC, "click") => {
+            state.net_tab = NetTab::Ethernet;
+            state.net_profile = String::from("public_dhcp");
+            refresh_net_status(bus, state);
+            state.status_line = state.net_status.clone();
         }
         (NODE_BTN_NET_OFFLINE, "click") => {
+            state.net_tab = NetTab::Offline;
             state.net_profile = String::from("offline");
             state.status_line = String::from(tr(
                 state.lang,
-                "Perfil de red: Offline estricto",
-                "Network profile: Strict Offline",
+                "Instalacion sin conexion seleccionada",
+                "Offline installation selected",
             ));
         }
+        (NODE_BTN_WIFI_SCAN, "click") => {
+            state.net_tab = NetTab::Wifi;
+            state.net_profile = String::from("public_dhcp");
+            scan_wifi_networks(bus, state);
+        }
+        (NODE_BTN_WIFI_DISCONNECT, "click") => {
+            disconnect_wifi_network(bus, state);
+        }
+        (NODE_INPUT_WIFI_SSID, "focus" | "click") => {
+            state.focused_input = NODE_INPUT_WIFI_SSID;
+        }
+        (NODE_INPUT_WIFI_SSID, "set_value") => {
+            state.focused_input = NODE_INPUT_WIFI_SSID;
+            state.wifi_ssid_input = String::from(arg);
+        }
+        (NODE_INPUT_WIFI_SSID, "submit") => {
+            state.focused_input = NODE_INPUT_WIFI_PASS;
+        }
+        (NODE_INPUT_WIFI_PASS, "focus" | "click") => {
+            state.focused_input = NODE_INPUT_WIFI_PASS;
+        }
+        (NODE_INPUT_WIFI_PASS, "set_value") => {
+            state.focused_input = NODE_INPUT_WIFI_PASS;
+            state.wifi_pass_input = String::from(arg);
+        }
+        (NODE_INPUT_WIFI_PASS, "submit") | (NODE_BTN_WIFI_CONNECT, "click") => {
+            connect_wifi_network(bus, state);
+        }
+        (id, "click")
+            if (NODE_WIFI_ROW_BASE..NODE_WIFI_ROW_BASE + MAX_VISIBLE_WIFI_APS as u64)
+                .contains(&id) =>
+        {
+            let idx = (id - NODE_WIFI_ROW_BASE) as usize;
+            if let Some(ap) = state.wifi_aps.get(idx) {
+                state.wifi_ssid_input = ap.ssid.clone();
+                state.focused_input = NODE_INPUT_WIFI_PASS;
+                state.status_line = format!(
+                    "{}: '{}' ({}, {} dBm)",
+                    tr(state.lang, "Red seleccionada", "Selected network"),
+                    ap.ssid,
+                    ap.security,
+                    ap.rssi_dbm
+                );
+            }
+        }
         (NODE_BTN_NET_TEST, "click") => {
+            let _ = bus.call(&rbus_req("net", "dhcp", "service:net", Vec::new()));
             refresh_net_status(bus, state);
             state.status_line = state.net_status.clone();
         }
@@ -666,6 +759,11 @@ mod tests {
         keymap_calls: Vec<String>,
         theme_calls: Vec<String>,
         status_polls: u64,
+        net_dhcp_acquired: bool,
+        wifi_agent_ready: bool,
+        wifi_connected: bool,
+        wifi_connected_ssid: String,
+        dhcp_calls: u64,
     }
 
     impl MockWizardBus {
@@ -677,6 +775,11 @@ mod tests {
                 keymap_calls: Vec::new(),
                 theme_calls: Vec::new(),
                 status_polls: 0,
+                net_dhcp_acquired: true,
+                wifi_agent_ready: true,
+                wifi_connected: false,
+                wifi_connected_ssid: String::new(),
+                dhcp_calls: 0,
             }
         }
     }
@@ -729,7 +832,84 @@ mod tests {
                         Value::Str(String::from("10.0.2.2")),
                     ),
                     (String::from("dns"), Value::Str(String::from("10.0.2.3"))),
+                    (String::from("dhcp"), Value::Bool(self.net_dhcp_acquired)),
                 ]))),
+                ("net", "dhcp") => {
+                    self.dhcp_calls += 1;
+                    Ok(ok_resp(Value::Map(vec![(
+                        String::from("dhcp"),
+                        Value::Bool(self.net_dhcp_acquired),
+                    )])))
+                }
+                ("net", "wifi_status") => Ok(ok_resp(Value::Map(vec![
+                    (String::from("vm_running"), Value::Bool(true)),
+                    (
+                        String::from("dd_agent_ready"),
+                        Value::Bool(self.wifi_agent_ready),
+                    ),
+                    (
+                        String::from("pci_device"),
+                        Value::Str(String::from("Intel CNVi AX211 (8086:51f0)")),
+                    ),
+                    (String::from("connected"), Value::Bool(self.wifi_connected)),
+                    (
+                        String::from("ssid"),
+                        Value::Str(self.wifi_connected_ssid.clone()),
+                    ),
+                    (
+                        String::from("security"),
+                        Value::Str(String::from("WPA3-SAE")),
+                    ),
+                    (String::from("rssi_dbm"), Value::Str(String::from("-49"))),
+                ]))),
+                ("net", "wifi_scan") => Ok(ok_resp(Value::Map(vec![(
+                    String::from("networks"),
+                    Value::List(vec![
+                        Value::Map(vec![
+                            (String::from("ssid"), Value::Str(String::from("Casa-5G"))),
+                            (
+                                String::from("bssid"),
+                                Value::Str(String::from("aa:bb:cc:dd:ee:01")),
+                            ),
+                            (String::from("channel"), Value::U64(36)),
+                            (String::from("rssi_dbm"), Value::Str(String::from("-49"))),
+                            (
+                                String::from("security"),
+                                Value::Str(String::from("WPA3-SAE")),
+                            ),
+                        ]),
+                        Value::Map(vec![
+                            (String::from("ssid"), Value::Str(String::from("Oficina"))),
+                            (
+                                String::from("bssid"),
+                                Value::Str(String::from("aa:bb:cc:dd:ee:02")),
+                            ),
+                            (String::from("channel"), Value::U64(6)),
+                            (String::from("rssi_dbm"), Value::Str(String::from("-61"))),
+                            (
+                                String::from("security"),
+                                Value::Str(String::from("WPA2-PSK")),
+                            ),
+                        ]),
+                    ]),
+                )]))),
+                ("net", "wifi_connect") => {
+                    let ssid = req.arg("ssid").and_then(Value::as_str).unwrap_or("");
+                    let pass = req.arg("passphrase").and_then(Value::as_str).unwrap_or("");
+                    if ssid.is_empty() || (!pass.is_empty() && pass.len() < 8) {
+                        return Err(RBusError::Invalid);
+                    }
+                    self.wifi_connected = true;
+                    self.wifi_connected_ssid = String::from(ssid);
+                    self.net_dhcp_acquired = true;
+                    Ok(ok_resp(Value::Null))
+                }
+                ("net", "wifi_disconnect") => {
+                    self.wifi_connected = false;
+                    self.wifi_connected_ssid.clear();
+                    self.net_dhcp_acquired = false;
+                    Ok(ok_resp(Value::Null))
+                }
                 ("audio", "tone") => Ok(ok_resp(Value::Null)),
                 ("sys", "hw_info") => Ok(ok_resp(Value::Map(vec![
                     (
@@ -1044,5 +1224,105 @@ mod tests {
         let plan = state.build_install_plan();
         assert_eq!(plan.disk_driver, "driver-vm");
         assert_eq!(plan.install_mode, "dualboot");
+    }
+
+    #[test]
+    fn step4_honest_dhcp_fallback_and_wifi_scan_connect_disconnect_flow() {
+        let mut bus = MockWizardBus::new(Vec::new());
+        bus.net_dhcp_acquired = false;
+        let mut state = WizardState {
+            step: 3,
+            lang: Lang::Es,
+            net_drv: String::from("driver-vm-srv"),
+            ..WizardState::default()
+        };
+        let (mut w, mut h) = (860, 560);
+
+        // With dhcp=false and 10.0.2.15 internal fallback, installer must NEVER claim "Online".
+        refresh_net_status(&mut bus, &mut state);
+        assert!(!state.net_online);
+        assert!(!state.net_status.contains("Online"));
+        assert!(!state.net_status.contains("10.0.2.15"));
+        assert!(state.net_status.contains("Sin conexion"));
+
+        // Scan Wi-Fi -> select row 0 ("Casa-5G") -> type passphrase -> Connect -> clears password & triggers DHCP.
+        handle_event(
+            &mut bus,
+            &mut state,
+            NODE_BTN_WIFI_SCAN,
+            "click",
+            "",
+            &mut w,
+            &mut h,
+        );
+        assert_eq!(state.wifi_aps.len(), 2);
+        handle_event(
+            &mut bus,
+            &mut state,
+            NODE_WIFI_ROW_BASE,
+            "click",
+            "",
+            &mut w,
+            &mut h,
+        );
+        assert_eq!(state.wifi_ssid_input, "Casa-5G");
+        assert_eq!(state.focused_input, NODE_INPUT_WIFI_PASS);
+        handle_event(
+            &mut bus,
+            &mut state,
+            NODE_INPUT_WIFI_PASS,
+            "set_value",
+            "mi-clave-wifi",
+            &mut w,
+            &mut h,
+        );
+        handle_event(
+            &mut bus,
+            &mut state,
+            NODE_BTN_WIFI_CONNECT,
+            "click",
+            "",
+            &mut w,
+            &mut h,
+        );
+        assert!(state.wifi_connected && state.net_online);
+        assert_eq!(state.wifi_ssid, "Casa-5G");
+        assert!(state.wifi_pass_input.is_empty());
+        assert_eq!(bus.dhcp_calls, 1);
+        assert!(state.net_status.contains("Wi-Fi: Casa-5G"));
+
+        // Disconnect clears online status honestly; Offline tab sets net_profile="offline".
+        handle_event(
+            &mut bus,
+            &mut state,
+            NODE_BTN_WIFI_DISCONNECT,
+            "click",
+            "",
+            &mut w,
+            &mut h,
+        );
+        assert!(!state.wifi_connected && !state.net_online);
+        handle_event(
+            &mut bus,
+            &mut state,
+            NODE_BTN_NET_OFFLINE,
+            "click",
+            "",
+            &mut w,
+            &mut h,
+        );
+        assert_eq!(state.net_tab, NetTab::Offline);
+        assert_eq!(state.net_profile, "offline");
+        handle_event(
+            &mut bus,
+            &mut state,
+            NODE_BTN_NET_TAB_WIFI,
+            "click",
+            "",
+            &mut w,
+            &mut h,
+        );
+        assert_eq!(state.net_tab, NetTab::Wifi);
+        assert_eq!(state.net_profile, "public_dhcp");
     }
 }
