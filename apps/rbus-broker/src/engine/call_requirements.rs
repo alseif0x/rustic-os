@@ -568,6 +568,17 @@ impl<F: BrokerFs> BrokerEngine<F> {
                 let sc = req.arg("scope").and_then(Value::as_str).unwrap_or("res");
                 Ok(base.labelled(format!("sys:{}:{sc}", req.action)))
             }
+            ("sys", "cred_vault_op") => {
+                let mut reqs = base;
+                let op = req.arg("op").and_then(Value::as_str).unwrap_or("status");
+                if !matches!(op, "status" | "list" | "diagnostics") {
+                    reqs.needed.push((
+                        ResourceScope::Service(String::from("sys")),
+                        ActionMask::WRITE,
+                    ));
+                }
+                Ok(reqs.labelled(format!("sys:cred_vault_op:{op}")))
+            }
             ("pty", "spawn") => {
                 let (program, path) = pty_spawn_target(req)?;
                 Ok(base.labelled(format!("pty:spawn:{program} {path:?}")).also(

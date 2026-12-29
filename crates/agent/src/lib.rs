@@ -290,3 +290,21 @@ pub use multi_agent::{
     restore_automation_after_reboot, restore_graph_after_reboot, restore_memory_after_reboot,
     serialize_automation_rules, serialize_memory_store, serialize_task_graph,
 };
+
+pub mod identity_vault;
+
+pub use identity_vault::{
+    AssertionOutcome, AuthDecision, AuthenticatorTransport, BoundaryAuditEntry,
+    CREDENTIALS_EXCLUDED_FROM_AGENT_CONTEXT, CREDENTIALS_EXCLUDED_FROM_TELEMETRY, CredentialKind,
+    CredentialMetadata, CredentialScope, DecryptedCredential, FLAG_AT, FLAG_BE, FLAG_BS, FLAG_UP,
+    FLAG_UV, FallbackPolicy, Fido2AuthenticatorRegistry, Fido2CredentialRecord, Fido2Signature,
+    IDENTITY_VAULT_SCHEMA, IdentityAction, IdentityBoundaryGate, IdentityCallerRole, IdentityVault,
+    IdentityVaultError, LockZeroizationReport, MAX_ACCOUNT_ID_LEN, MAX_APP_ID_LEN,
+    MAX_AUDIT_LOG_ENTRIES, MAX_CREDENTIAL_ID_LEN, MAX_CREDENTIAL_SECRET_BYTES,
+    MAX_CREDENTIALS_PER_ACCOUNT, MAX_ORIGIN_LEN, MAX_PASSKEYS_PER_ACCOUNT, MAX_PLANTED_MARKERS,
+    PUBLIC_TRUST_COMMITMENTS, PasswordManager, PlantedSecretMarker, RedactedIdentityDiagnostics,
+    SealedCredentialBlob, SoftwarePasskeyAuthenticator, StoreCredentialParams,
+    TRUST_COMMITMENTS_SCHEMA, TrustCommitmentRow, TrustCommitmentStatus, VerificationRequirement,
+    WebAuthnAssertion, build_authenticator_data, build_client_data_json, encode_ecdsa_der,
+    zeroize_bytes,
+};

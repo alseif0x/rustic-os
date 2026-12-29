@@ -29,6 +29,7 @@ pub mod dynamic_services;
 pub mod ecosystem_ops;
 pub mod edition;
 pub mod engine;
+pub mod identity_ops;
 pub mod index;
 pub mod intent_ops;
 mod intent_schema;
