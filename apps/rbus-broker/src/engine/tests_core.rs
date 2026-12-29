@@ -144,6 +144,9 @@ fn default_schema_exposes_all_first_party_services_and_actions() {
             "slot_rollback",
             "check_update",
             "sys_upgrade",
+            "remove",
+            "inspect",
+            "upgrade_diff",
         ]
     );
 

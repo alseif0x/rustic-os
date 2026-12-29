@@ -23,6 +23,7 @@ mod net_ops;
 mod net_policy;
 mod ota_ops;
 mod pkg_ops;
+mod pkg_v2_ops;
 mod schema;
 mod ssh_ops;
 mod ui_a11y_ops;

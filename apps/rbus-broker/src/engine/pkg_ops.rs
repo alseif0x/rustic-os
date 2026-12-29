@@ -8,7 +8,8 @@ use alloc::vec::Vec;
 
 use rustic_net::HttpMethod;
 use rustic_pkg::{
-    InstallReceipt, Package, PkgError, PkgFs, RECEIPT_DIR, RepoIndex, SLOTS_META_PATH, SystemSlots,
+    AnyPackage, InstallReceipt, Package, PkgError, PkgFs, RECEIPT_DIR, RepoIndex, SLOTS_META_PATH,
+    SystemSlots,
 };
 use rustic_rbus::{ActionMask, CallRequest, RBusError, Value};
 use rustic_sdk::vfs::VfsError;
@@ -73,27 +74,35 @@ impl<F: BrokerFs> BrokerEngine<F> {
                 ));
             }
         };
-        let verified =
-            Package::decode_and_verify(&pkg_bytes, &trusted_pubkeys).map_err(map_pkg_error)?;
-        crate::edition::check_pkg_allowed_by_edition(&mut self.fs, &verified, allow_ai)?;
-
-        self.audit_chain.flush_anchor(&mut self.fs);
-        let mut pkg_fs = BrokerPkgFs(&mut self.fs);
-        let receipt = self
-            .pkg_manager
-            .install_and_activate(&mut pkg_fs, &pkg_bytes, &trusted_pubkeys, tick)
-            .map_err(map_pkg_error)?;
-
-        let payload = Value::Map(vec![
-            (String::from("name"), Value::Str(receipt.name)),
-            (String::from("version"), Value::Str(receipt.version)),
-            (String::from("snapshot"), Value::Str(receipt.snapshot_name)),
-            (
-                String::from("files_installed"),
-                Value::U64(receipt.files.len() as u64),
+        match AnyPackage::decode_and_verify(&pkg_bytes, &trusted_pubkeys).map_err(map_pkg_error)? {
+            AnyPackage::V1(verified) => {
+                crate::edition::check_pkg_allowed_by_edition(&mut self.fs, &verified, allow_ai)?;
+                self.audit_chain.flush_anchor(&mut self.fs);
+                let mut pkg_fs = BrokerPkgFs(&mut self.fs);
+                let receipt = self
+                    .pkg_manager
+                    .install_and_activate(&mut pkg_fs, &pkg_bytes, &trusted_pubkeys, tick)
+                    .map_err(map_pkg_error)?;
+                let payload = Value::Map(vec![
+                    (String::from("name"), Value::Str(receipt.name)),
+                    (String::from("version"), Value::Str(receipt.version)),
+                    (String::from("snapshot"), Value::Str(receipt.snapshot_name)),
+                    (
+                        String::from("files_installed"),
+                        Value::U64(receipt.files.len() as u64),
+                    ),
+                ]);
+                Ok((None, payload, pkg_path))
+            }
+            AnyPackage::V2(_) => self.exec_pkg_install_v2(
+                req,
+                &pkg_bytes,
+                &trusted_pubkeys,
+                allow_ai,
+                pkg_path,
+                tick,
             ),
-        ]);
-        Ok((None, payload, pkg_path))
+        }
     }
 
     pub(super) fn exec_pkg_rollback(
@@ -451,6 +460,22 @@ impl<F: BrokerFs> PkgFs for BrokerPkgFs<'_, F> {
         Err(PkgError::FsError)
     }
 
+    fn read_file_mut(&mut self, path: &str) -> Result<Vec<u8>, PkgError> {
+        self.0.read_file(path).map_err(|_| PkgError::FsError)
+    }
+
+    fn list_dir(&mut self, path: &str) -> Result<Vec<String>, PkgError> {
+        match self.0.readdir(path) {
+            Ok(entries) => Ok(entries
+                .into_iter()
+                .filter(|e| e.kind == FileKind::File)
+                .map(|e| e.name)
+                .collect()),
+            Err(VfsError::NotFound) => Ok(Vec::new()),
+            Err(_) => Err(PkgError::FsError),
+        }
+    }
+
     fn unlink(&mut self, path: &str) -> Result<(), PkgError> {
         self.0.unlink(path).map_err(|_| PkgError::FsError)
     }
@@ -488,6 +513,24 @@ pub(super) fn map_pkg_error(err: PkgError) -> ExecFailure {
             ExecFailure::with_detail(RBusError::Invalid, "invalid_format")
         }
         PkgError::TooLarge => ExecFailure::with_detail(RBusError::TooLarge, "too_large"),
+        PkgError::DependencyMissing => {
+            ExecFailure::with_detail(RBusError::Invalid, "dependency_missing")
+        }
+        PkgError::DependencyInUse => {
+            ExecFailure::with_detail(RBusError::Conflict, "dependency_in_use")
+        }
+        PkgError::IncompatibleAbi => {
+            ExecFailure::with_detail(RBusError::Invalid, "incompatible_abi")
+        }
+        PkgError::IncompatibleArch => {
+            ExecFailure::with_detail(RBusError::Invalid, "incompatible_arch")
+        }
+        PkgError::SourceMismatch => ExecFailure::with_detail(RBusError::Denied, "source_mismatch"),
+        PkgError::InvalidDna => ExecFailure::with_detail(RBusError::Invalid, "invalid_dna"),
+        PkgError::NotInstalled => ExecFailure::with_detail(RBusError::NotFound, "not_installed"),
+        PkgError::CleanEditionAiBlocked => {
+            ExecFailure::with_detail(RBusError::Denied, "clean_edition_ai_blocked")
+        }
         PkgError::FsError | PkgError::RollbackFailed | PkgError::Crypto(_) => {
             ExecFailure::with_detail(RBusError::Io, "install_failed")
         }
