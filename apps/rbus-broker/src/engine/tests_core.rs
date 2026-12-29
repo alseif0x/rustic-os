@@ -333,7 +333,7 @@ fn default_schema_exposes_all_first_party_services_and_actions() {
     assert_eq!(context_actions, vec!["snapshot", "changes_since"]);
 
     let sys = reg.describe("sys").unwrap();
-    for a in "supervision_status supervision_report_fault live_evolution_plan repair_diagnose rescue_inspect resource_status resource_profile_set resource_pressure_eval resource_budget_reserve resource_budget_reconcile fde_inventory cred_vault_op hw_swap_rehearse trust_commitments compat_doctor_scan passport_preview trial_plan recipe_verify".split(' ') {
+    for a in "supervision_status supervision_report_fault live_evolution_plan repair_diagnose rescue_inspect resource_status resource_profile_set resource_pressure_eval resource_budget_reserve resource_budget_reconcile fde_inventory cred_vault_op hw_swap_rehearse trust_commitments compat_doctor_scan passport_preview trial_plan recipe_verify exit_export_preview exit_export_run rcapsule_pack rcapsule_inspect".split(' ') {
         assert!(sys.actions.iter().any(|d| d.name == a), "missing sys.{a}");
     }
     let agent = reg.describe("agent").unwrap();
