@@ -61,6 +61,7 @@ mod run_schema;
 pub mod runtime_twin_ops;
 pub mod server;
 pub mod spaces_ops;
+pub mod studio_ops;
 pub mod supervision_ops;
 pub mod sys_diag_ops;
 pub mod sys_ops;

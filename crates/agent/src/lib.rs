@@ -292,6 +292,7 @@ pub use multi_agent::{
 };
 
 pub mod identity_vault;
+pub mod time_budget;
 
 pub use identity_vault::{
     AssertionOutcome, AuthDecision, AuthenticatorTransport, BoundaryAuditEntry,
@@ -307,4 +308,15 @@ pub use identity_vault::{
     TRUST_COMMITMENTS_SCHEMA, TrustCommitmentRow, TrustCommitmentStatus, VerificationRequirement,
     WebAuthnAssertion, build_authenticator_data, build_client_data_json, encode_ecdsa_der,
     zeroize_bytes,
+};
+pub use time_budget::{
+    ActivityKind, DEFAULT_MAX_PATTERNS, DEFAULT_MAX_RETAINED_EVENTS, DEFAULT_RETENTION_WINDOW_MS,
+    DeleteHistoryReport, DerivedSuggestionRecord, DetectedPattern, DetectionReport, DetectorConfig,
+    DraftSkillProposal, DryRunPreview, DryRunStepPreview, EMPLOYER_MONITORING_SUPPORTED,
+    EventPayloadKind, ForecastCalibrationReport, ForecastCostModel, ForecastLabel, GroupingOutcome,
+    MAX_TIME_BUDGET_TEXT_LEN, MeasuredOutcome, ObservationError, ObservedSemanticEvent,
+    ObserverStatus, PRODUCTIVITY_SCORING_ENABLED, PatternDetector, PatternStepSummary,
+    ProposedWorkflowStep, SavingsForecast, SavingsForecaster, SemanticEventCategory,
+    SemanticEventInput, TIME_BUDGET_SCHEMA, TimeBreakdown, TimeBudgetObserver, VariableInputSpec,
+    compute_time_breakdown,
 };

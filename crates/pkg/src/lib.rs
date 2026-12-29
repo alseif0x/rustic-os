@@ -16,6 +16,7 @@ pub mod manager;
 pub mod repo;
 pub mod runtimes;
 pub mod slots;
+pub mod studio;
 pub mod v2;
 
 pub use boot_ab::{BOOT_AB_MAGIC, BOOT_AB_META_PATH, BootSlotMeta, DEFAULT_MAX_BOOT_ATTEMPTS};
@@ -53,6 +54,18 @@ pub use runtimes::{
     export_raw_user_data_offline, launcher_recognition_establishes_compat,
 };
 pub use slots::{BASELINE_VERSION, SLOTS_META_PATH, SlotId, SystemSlots};
+pub use studio::{
+    ActionInvocation, AiAssistScope, BuildArtifact, BuildDiagnostic, BuildOptions, BuildOutput,
+    CUSTOM_LOGIC_END_MARKER, CUSTOM_LOGIC_START_MARKER, CallerContext, DisposableSandboxData,
+    ExportReport, HOST_ASSISTED_PROVES_SELF_HOSTING, LAYOUT_END_MARKER, LAYOUT_START_MARKER,
+    LayoutWidget, MAX_STUDIO_DIAGNOSTICS, MAX_STUDIO_FILES, MAX_STUDIO_SOURCE_BYTES,
+    MAX_STUDIO_TEXT_LEN, MAX_STUDIO_WIDGETS, PermissionPreview, PermissionPreviewEntry,
+    PreviewRunReport, ProjectTemplateConfig, Rect, ReproducibilityComparison, STUDIO_SCHEMA,
+    SelectedFileRange, SelfHostingMilestone, SelfHostingStage, StudioError, StudioProject,
+    StudioWorkspace, ToolchainAvailability, ToolchainComponent, ToolchainMatrix, VisualEditReport,
+    VisualLayoutEditor, WindowLayout, compare_offline_vs_ai_exports, compile_project,
+    export_signed_rpkg_v2, extract_custom_logic_block, run_isolated_preview,
+};
 pub use v2::{
     ActivationPlan, AnyPackage, FileClass, HostActivationContext, MAGIC_V2, MAX_SOURCE_ID_LEN,
     PackageV2, PermissionDiff, PkgFileV2, VERSION_V2, package_v2_targets_ai, validate_activation,

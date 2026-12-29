@@ -599,6 +599,9 @@ impl<F: BrokerFs> BrokerEngine<F> {
             ("sys", a) if crate::runtime_twin_ops::is_runtime_twin_action(a) => {
                 crate::runtime_twin_ops::runtime_twin_call_requirements(req, base)
             }
+            ("sys", a) if crate::studio_ops::is_studio_action(a) => {
+                crate::studio_ops::studio_call_requirements(req, base)
+            }
             ("pty", "spawn") => {
                 let (program, path) = pty_spawn_target(req)?;
                 Ok(base.labelled(format!("pty:spawn:{program} {path:?}")).also(
