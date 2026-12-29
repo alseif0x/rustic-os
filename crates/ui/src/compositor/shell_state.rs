@@ -9,7 +9,8 @@ use crate::input::KeyKind;
 use crate::semantic::WindowId;
 use crate::surface::Rect;
 
-use super::{Desktop, DesktopNotification, DesktopOutcome, WORKSPACE_COUNT};
+use super::{Desktop, DesktopNotification, DesktopOutcome, MAX_CLIPBOARD_BYTES, WORKSPACE_COUNT};
+use crate::universal_clipboard::{Sensitivity, is_excluded_secret_text, wipe_string_buffer};
 
 /// Maximum entries retained in the floating clipboard history (`Super+V`).
 pub const MAX_CLIPBOARD_HISTORY: usize = 8;
@@ -342,12 +343,39 @@ impl Default for ShellOverlayState {
 
 impl ShellOverlayState {
     pub fn record_clipboard(&mut self, text: &str) {
-        if text.is_empty() {
-            return;
+        let _ = self.record_clipboard_with_sensitivity(text, Sensitivity::Normal);
+    }
+
+    /// Records `text` in the floating clipboard history ring (`Super+V`) unless `sensitivity`
+    /// is excluded (`Secret`/`ProtectedInput`) or `text` matches a marked secret heuristic.
+    pub fn record_clipboard_with_sensitivity(
+        &mut self,
+        text: &str,
+        sensitivity: Sensitivity,
+    ) -> bool {
+        if text.is_empty() || sensitivity.is_excluded_secret() || is_excluded_secret_text(text) {
+            return false;
         }
         self.clipboard_history.retain(|s| s != text);
         self.clipboard_history.insert(0, String::from(text));
         self.clipboard_history.truncate(MAX_CLIPBOARD_HISTORY);
+        true
+    }
+
+    /// Scrubs any secret-marked entries defensively and closes the clipboard overlay on lock.
+    pub fn clear_clipboard_on_lock(&mut self) {
+        let mut retained = Vec::with_capacity(self.clipboard_history.len());
+        for mut item in self.clipboard_history.drain(..) {
+            if is_excluded_secret_text(&item) {
+                wipe_string_buffer(&mut item);
+            } else {
+                retained.push(item);
+            }
+        }
+        self.clipboard_history = retained;
+        if self.active_overlay == ShellOverlayKind::ClipboardHistory {
+            self.active_overlay = ShellOverlayKind::None;
+        }
     }
 
     pub fn record_notification(&mut self, note: DesktopNotification) {
@@ -438,6 +466,36 @@ impl Desktop {
     /// Returns the recent clipboard history entries (most recent first).
     pub fn clipboard_history(&self) -> &[String] {
         &self.m92.clipboard_history
+    }
+
+    /// Updates the desktop clipboard with an explicit [`Sensitivity`] classification.
+    ///
+    /// Excluded secrets (`Secret`/`ProtectedInput`) and marker-matched secrets remain
+    /// ephemeral in the active clipboard buffer until lock and NEVER enter `clipboard_history`.
+    pub fn record_clipboard_with_sensitivity(
+        &mut self,
+        text: &str,
+        sensitivity: Sensitivity,
+    ) -> bool {
+        wipe_string_buffer(&mut self.clipboard);
+        for ch in text.chars() {
+            if self.clipboard.len() + ch.len_utf8() > MAX_CLIPBOARD_BYTES {
+                break;
+            }
+            self.clipboard.push(ch);
+        }
+        self.m92
+            .record_clipboard_with_sensitivity(&self.clipboard, sensitivity)
+    }
+
+    /// Wipes the active ephemeral desktop clipboard buffer and closes the clipboard overlay on lock.
+    pub fn clear_clipboard_on_lock(&mut self) {
+        let was_open = self.m92.active_overlay == ShellOverlayKind::ClipboardHistory;
+        wipe_string_buffer(&mut self.clipboard);
+        self.m92.clear_clipboard_on_lock();
+        if was_open {
+            self.mark_full_dirty();
+        }
     }
 
     /// Returns the retained notification inbox entries (most recent first).

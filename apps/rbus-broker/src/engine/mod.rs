@@ -671,6 +671,7 @@ impl<F: BrokerFs> BrokerEngine<F> {
         }
         let revoked_count = self.authority.revoke_subject(subject, tick) as u64;
         self.end_unfinished_work_of(subject);
+        self.contracts.living_objects.revoke_subject_offers(subject);
         let detail = format!("revoked={revoked_count}");
         let seq = self.record_audit(
             tick,

@@ -18,7 +18,9 @@ mod contract_render;
 pub mod diff;
 pub mod intent;
 pub mod limits;
+pub mod living_objects;
 pub mod mission;
+pub mod object_offer;
 pub mod policy;
 mod receipt_render;
 pub mod receipts;
@@ -92,11 +94,35 @@ pub use limits::{
     MAX_RETAINED_MISSIONS, MAX_REVIEW_BYTES, MAX_REVIEW_FILES, PER_MISSION_DISK_PCT, QuotaError,
     ReviewSummary, branch_limits_for_volume, check_open_mission_quota, check_review_limits,
 };
+pub use living_objects::{
+    ActionPickerEntry, ActionPickerView, CacheInvalidationReport, CollisionResolution,
+    CollisionWarning, ContentDetection, ContentType, DisabledReason, DuplicateInvoiceMatch,
+    EffectClass, ExecutionLocation, FieldCitation, InvoiceComparison, InvoiceDocument,
+    InvoiceLineDiff, InvoiceLineItem, LIVING_OBJECTS_MAX_SCHEMA_VERSION,
+    LIVING_OBJECTS_MIN_SCHEMA_VERSION, LIVING_OBJECTS_SCHEMA, LivingActionGrant,
+    LivingActionOutcome, LivingActionPreview, LivingObjectError, LivingObjectRegistry,
+    MAX_HANDLER_TEXT_LEN, MAX_REGISTERED_HANDLERS, MAX_SELECTION_OBJECTS, MAX_SNIFF_BYTES,
+    ObjectHandlerDesc, ObjectMetaTag, PickerLatencyReport, PreferredHandlerPolicy, ScopedObject,
+    TrackedFolderStore, UncertaintyMarker, compare_invoices, detect_content_type,
+    detect_duplicate_invoices, discover_object_actions, dispatch_living_action, extract_invoice,
+    measure_picker_latency, preview_living_action,
+};
 pub use mission::{
     AGENTS_DIR, MISSIONS_DIR, MissionEgressPolicy, MissionError, MissionId, MissionRecord,
     MissionState, NewMissionParams, ReconcileStatus, VAR_DIR, compute_review_digest,
     mission_branch_root, mission_vfs_path, path_within_scope, sanitize_mission_comment,
     sanitize_mission_name, validate_mission_scope,
+};
+pub use object_offer::{
+    AnchoredPatch, DEFAULT_FOLDER_MAX_ENTRIES, DiagnosticAdapter, DiagnosticInput, DiagnosticItem,
+    DlpDirection, DlpFinding, DlpFindingKind, DlpGate, DlpScanResult, DlpSeverity, EditorDocument,
+    EditorParagraph, EditorSelectionAdapter, FolderAdapterConfig, FolderEntry,
+    FolderPreviewAdapter, MAX_FOLDER_ENTRIES_HARD_CAP, MAX_OFFER_BYTES, MAX_OFFER_META_LEN,
+    NewObjectOfferParams, OBJECT_OFFER_SCHEMA, ObjectOffer, OfferDestination, OfferError,
+    OfferGrant, OfferMode, OfferPayloadPreview, OfferRepresentation, PatchApplyOutcome,
+    PatchConflict, PatchDecision, PatchHunk, PatchPreview, TableColumn, TableDocument,
+    TwoDocComparisonAdapter, apply_anchored_patch, instructions_cannot_grant_authority,
+    preview_anchored_patch, preview_object_offer,
 };
 pub use policy::{
     AGENT_POLICY_FORMAT, AGENT_POLICY_PATH, AgentPolicy, MAX_POLICY_BYTES, MAX_POLICY_RULES,
