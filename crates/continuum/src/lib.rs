@@ -32,3 +32,4 @@ pub mod staged_updates;
 pub mod supervision;
 pub mod task_resume;
 pub mod trial;
+pub mod volume_crypto;
