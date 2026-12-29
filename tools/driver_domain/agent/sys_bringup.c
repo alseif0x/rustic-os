@@ -264,7 +264,39 @@ int sys_load_modules(const sys_paths_t *paths) {
         return 0;
     }
 
-    /* Ordered dependency sequence covering VirtIO, Wi-Fi, Ethernet, BT, Storage, Audio, Input. */
+    char kver_mod_dir[PATH_MAX];
+    int vn = snprintf(kver_mod_dir, sizeof(kver_mod_dir), "%s/%s", paths->modules_root, kver);
+    if (vn <= 0 || (size_t)vn >= sizeof(kver_mod_dir)) {
+        return 0;
+    }
+
+    int loaded = 0;
+
+    /* First load topological dependency order emitted by `build_driver_domain.py` from
+     * `modules.dep` (`/etc/rustic-dd-modules.order`) when running on a live initramfs. */
+    if (strcmp(paths->modules_root, "/lib/modules") == 0) {
+        FILE *fp = fopen("/etc/rustic-dd-modules.order", "r");
+        if (fp) {
+            char line[PATH_MAX];
+            while (fgets(line, sizeof(line), fp)) {
+                trim_whitespace(line);
+                if (line[0] == '\0' || line[0] == '#' || strstr(line, "..") != NULL) {
+                    continue;
+                }
+                char full[PATH_MAX];
+                int mn = snprintf(full, sizeof(full), "%s/%s", kver_mod_dir, line);
+                if (mn > 0 && (size_t)mn < sizeof(full) && access(full, R_OK) == 0) {
+                    int r = load_one_module_file(full);
+                    if (r > 0) {
+                        loaded += r;
+                    }
+                }
+            }
+            fclose(fp);
+        }
+    }
+
+    /* Ordered dependency fallback sequence covering VirtIO, Wi-Fi, Ethernet, BT, Storage, Audio, Input. */
     static const char *const ordered_mods[] = {
         "drivers/virtio/virtio",
         "drivers/virtio/virtio_ring",
@@ -274,6 +306,7 @@ int sys_load_modules(const sys_paths_t *paths) {
         "drivers/block/virtio_blk",
         "drivers/virtio/virtio_input",
         "sound/virtio/virtio_snd",
+        "lib/crypto/libarc4",
         "net/rfkill/rfkill",
         "net/wireless/cfg80211",
         "net/mac80211/mac80211",
@@ -300,17 +333,22 @@ int sys_load_modules(const sys_paths_t *paths) {
         "drivers/nvme/host/nvme",
         "sound/core/snd",
         "sound/pci/hda/snd-hda-intel",
+        "sound/hda/controllers/snd-hda-intel",
+        "sound/hda/codecs/side-codecs/snd-hda-scodec-cs35l41",
+        "sound/hda/codecs/side-codecs/snd-hda-scodec-cs35l41-i2c",
         "sound/soc/sof/snd-sof",
         "sound/soc/sof/snd-sof-pci",
         "sound/soc/sof/intel/snd-sof-pci-intel-tgl",
+        "drivers/mfd/intel-lpss",
+        "drivers/mfd/intel-lpss-pci",
         "drivers/i2c/busses/i2c-designware-core",
         "drivers/i2c/busses/i2c-designware-pci",
+        "drivers/hid/hid-multitouch",
         "drivers/hid/i2c-hid/i2c-hid",
         "drivers/hid/i2c-hid/i2c-hid-acpi",
         "drivers/usb/host/xhci-pci",
     };
 
-    int loaded = 0;
     for (size_t i = 0; i < sizeof(ordered_mods) / sizeof(ordered_mods[0]); i++) {
         int r = try_load_module_variants(kernel_mod_dir, ordered_mods[i]);
         if (r > 0) {

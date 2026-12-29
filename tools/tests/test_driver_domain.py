@@ -1095,6 +1095,91 @@ class DriverDomainTests(unittest.TestCase):
             self.assertEqual(parsed["version"], "6.12")
             self.assertIn("missing_prereqs", parsed)
 
+    def test_modules_dep_transitive_topological_order_and_ux3402z_extras(self):
+        with tempfile.TemporaryDirectory(prefix="rustic-dd-moddep-") as tmp:
+            root = Path(tmp)
+            mods_dir = root / "lib/modules/7.0.0-mock"
+            fw_dir = root / "lib/firmware"
+            for rel in (
+                "kernel/lib/crypto/libarc4.ko.zst",
+                "kernel/net/wireless/cfg80211.ko.zst",
+                "kernel/net/mac80211/mac80211.ko.zst",
+                "kernel/drivers/net/wireless/intel/iwlwifi/iwlwifi.ko.zst",
+                "kernel/drivers/net/wireless/intel/iwlwifi/mvm/iwlmvm.ko.zst",
+                "kernel/sound/soundcore.ko.zst",
+                "kernel/sound/core/snd.ko.zst",
+                "kernel/sound/hda/controllers/snd-hda-intel.ko.zst",
+                "kernel/sound/hda/codecs/side-codecs/snd-hda-scodec-cs35l41-i2c.ko.zst",
+                "kernel/drivers/mfd/intel-lpss.ko.zst",
+                "kernel/drivers/mfd/intel-lpss-pci.ko.zst",
+                "kernel/drivers/hid/hid.ko.zst",
+                "kernel/drivers/hid/hid-multitouch.ko.zst",
+            ):
+                p = mods_dir / rel
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_bytes(b"mock-ko")
+            (mods_dir / "modules.dep").write_text(
+                "kernel/drivers/net/wireless/intel/iwlwifi/mvm/iwlmvm.ko.zst: "
+                "kernel/drivers/net/wireless/intel/iwlwifi/iwlwifi.ko.zst "
+                "kernel/net/mac80211/mac80211.ko.zst "
+                "kernel/net/wireless/cfg80211.ko.zst "
+                "kernel/lib/crypto/libarc4.ko.zst\n"
+                "kernel/net/mac80211/mac80211.ko.zst: "
+                "kernel/net/wireless/cfg80211.ko.zst "
+                "kernel/lib/crypto/libarc4.ko.zst\n"
+                "kernel/sound/hda/controllers/snd-hda-intel.ko.zst: "
+                "kernel/sound/core/snd.ko.zst kernel/sound/soundcore.ko.zst\n"
+                "kernel/drivers/mfd/intel-lpss-pci.ko.zst: kernel/drivers/mfd/intel-lpss.ko.zst\n"
+                "kernel/drivers/hid/hid-multitouch.ko.zst: kernel/drivers/hid/hid.ko.zst\n",
+                encoding="utf-8",
+            )
+            for fw_rel in (
+                "regulatory.db",
+                "regulatory.db.p7s",
+                "iwlwifi-so-a0-gf-a0-89.ucode.zst",
+                "cirrus/cs35l41-dsp1-spk-prot-104312af.wmfw.zst",
+            ):
+                p = fw_dir / fw_rel
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_bytes(b"mock-fw")
+
+            mods = dd_builder.collect_kernel_modules(mods_dir, profile="ux3402z")
+            rels = [r for r, _ in mods]
+            # Transitive dependencies not explicitly globbed (libarc4, soundcore, hid) are resolved
+            # and placed strictly before their dependents.
+            self.assertIn("kernel/lib/crypto/libarc4.ko.zst", rels)
+            self.assertIn("kernel/sound/soundcore.ko.zst", rels)
+            self.assertIn("kernel/drivers/hid/hid.ko.zst", rels)
+            self.assertIn("kernel/sound/hda/controllers/snd-hda-intel.ko.zst", rels)
+            self.assertIn("kernel/sound/hda/codecs/side-codecs/snd-hda-scodec-cs35l41-i2c.ko.zst", rels)
+            self.assertIn("kernel/drivers/mfd/intel-lpss-pci.ko.zst", rels)
+            self.assertIn("kernel/drivers/hid/hid-multitouch.ko.zst", rels)
+            self.assertLess(
+                rels.index("kernel/lib/crypto/libarc4.ko.zst"),
+                rels.index("kernel/net/mac80211/mac80211.ko.zst"),
+            )
+            self.assertLess(
+                rels.index("kernel/drivers/mfd/intel-lpss.ko.zst"),
+                rels.index("kernel/drivers/mfd/intel-lpss-pci.ko.zst"),
+            )
+
+            fws = [r for r, _ in dd_builder.collect_firmware_files(fw_dir, profile="ux3402z")]
+            self.assertIn("regulatory.db", fws)
+            self.assertIn("regulatory.db.p7s", fws)
+            self.assertIn("cirrus/cs35l41-dsp1-spk-prot-104312af.wmfw.zst", fws)
+
+            initrd = dd_builder.build_initramfs_cpio_gz(
+                kernel_version="7.0.0-mock",
+                profile="ux3402z",
+                firmware_files=dd_builder.collect_firmware_files(fw_dir, profile="ux3402z"),
+                module_files=mods,
+                init_bytes=b"#!/bin/sh\n",
+            )
+            entries = _parse_cpio_entries(initrd)
+            self.assertIn("etc/rustic-dd-modules.order", entries)
+            order_lines = entries["etc/rustic-dd-modules.order"][1].decode("utf-8").splitlines()
+            self.assertEqual(order_lines, rels)
+
 
 if __name__ == "__main__":
     unittest.main()

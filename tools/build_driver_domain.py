@@ -107,12 +107,20 @@ AUDIO_MODULE_PATTERNS: tuple[str, ...] = (
     "sound/core/snd.ko*",
     "sound/pci/hda/snd-hda-intel.ko*",
     "sound/pci/hda/snd-hda-codec*.ko*",
+    "sound/hda/controllers/snd-hda-intel.ko*",
+    "sound/hda/codecs/realtek/snd-hda-codec-*.ko*",
+    "sound/hda/codecs/generic/snd-hda-codec-generic.ko*",
+    "sound/hda/codecs/side-codecs/snd-hda-scodec-cs35l41*.ko*",
+    "sound/soc/codecs/snd-soc-cs35l41*.ko*",
+    "sound/soc/intel/boards/snd-soc-intel-sof-realtek*.ko*",
     "sound/soc/sof/snd-sof*.ko*",
     "sound/soc/sof/intel/snd-sof*.ko*",
 )
 
 INPUT_MODULE_PATTERNS: tuple[str, ...] = (
+    "drivers/mfd/intel-lpss*.ko*",
     "drivers/i2c/busses/i2c-designware*.ko*",
+    "drivers/hid/hid-multitouch.ko*",
     "drivers/hid/i2c-hid/i2c-hid*.ko*",
     "drivers/usb/host/xhci-pci.ko*",
     "drivers/hid/usbhid/usbhid.ko*",
@@ -120,6 +128,7 @@ INPUT_MODULE_PATTERNS: tuple[str, ...] = (
 
 # Reusable firmware prefix families (relative to `/lib/firmware`).
 FW_INTEL_AX211: tuple[str, ...] = (
+    "regulatory.db",
     "iwlwifi-so-a0-gf-a0",
     "iwlwifi-so-a0-hr-b0",
     "iwlwifi-so-a0-jf-b0",
@@ -135,15 +144,18 @@ FW_INTEL_ALDERLAKE_SOF: tuple[str, ...] = (
     "intel/sof/sof-adl",
     "intel/sof-tplg/sof-adl",
     "intel/sof-tplg/sof-hda",
+    "cirrus/cs35l41-dsp1-spk-prot-1043",
 )
 
 FW_AUDIO_ALL: tuple[str, ...] = (
     "intel/sof/",
     "intel/sof-tplg/",
     "intel/avs/",
+    "cirrus/cs35l41-dsp1-spk-prot-1043",
 )
 
 FW_BROAD_WIFI: tuple[str, ...] = (
+    "regulatory.db",
     "iwlwifi-",
     "intel/ibt-",
     "rtw89/",
@@ -545,27 +557,70 @@ def collect_firmware_files(
     )
 
 
+def parse_modules_dep(modules_dir: Path) -> dict[str, list[str]]:
+    """Parse `<modules_dir>/modules.dep` into `{rel_mod: [dep_rel_mod, ...]}`."""
+    dep_file = modules_dir / "modules.dep"
+    if not dep_file.is_file():
+        return {}
+    graph: dict[str, list[str]] = {}
+    for raw_line in dep_file.read_text(encoding="utf-8", errors="ignore").splitlines():
+        line = raw_line.strip()
+        if not line or ":" not in line:
+            continue
+        mod_rel, deps_str = line.split(":", 1)
+        mod_rel = mod_rel.strip().lstrip("/")
+        deps = [d.strip().lstrip("/") for d in deps_str.split() if d.strip()]
+        if mod_rel:
+            graph[mod_rel] = deps
+    return graph
+
+
 def collect_kernel_modules_for_patterns(
     modules_dir: Path | None,
     patterns: tuple[str, ...],
 ) -> list[tuple[str, Path]]:
-    """Collect kernel modules matching `patterns` under `<modules_dir>/kernel/...`."""
+    """Collect kernel modules matching `patterns` under `<modules_dir>/kernel/...`,
+    recursively resolving transitive dependencies from `modules.dep` in topological order
+    (deepest dependencies first, dependents after)."""
     if modules_dir is None or not modules_dir.is_dir():
         return []
     kernel_root = modules_dir / "kernel"
     if not kernel_root.is_dir():
         return []
 
-    found: list[tuple[str, Path]] = []
-    seen: set[str] = set()
+    dep_graph = parse_modules_dep(modules_dir)
+    seed_rels: list[str] = []
+    seed_seen: set[str] = set()
     for pattern in patterns:
         for entry in sorted(kernel_root.glob(pattern)):
             if not entry.is_file():
                 continue
             rel = entry.relative_to(modules_dir).as_posix()
-            if rel not in seen:
-                seen.add(rel)
-                found.append((rel, entry.resolve()))
+            if rel not in seed_seen:
+                seed_seen.add(rel)
+                seed_rels.append(rel)
+
+    found: list[tuple[str, Path]] = []
+    visited: set[str] = set()
+    visiting: set[str] = set()
+
+    def _visit(rel: str) -> None:
+        if rel in visited or rel in visiting:
+            return
+        mod_path = modules_dir / rel
+        if not mod_path.is_file():
+            return
+        visiting.add(rel)
+        # In `modules.dep`, Linux lists immediate/transitive deps left-to-right from closest
+        # to deepest, so iterating reversed emits deepest prerequisites first.
+        for dep in reversed(dep_graph.get(rel, ())):
+            _visit(dep)
+        visiting.remove(rel)
+        visited.add(rel)
+        found.append((rel, mod_path.resolve()))
+
+    for rel in seed_rels:
+        _visit(rel)
     return found
 
 
@@ -654,6 +709,16 @@ def build_initramfs_cpio_gz(
         target = f"lib/modules/{kernel_version}/{rel.lstrip('/')}"
         _register_parents(target)
         files.append((target, 0o100644, host_path.read_bytes()))
+
+    if module_files:
+        order_lines = [rel.lstrip("/") for rel, _ in module_files]
+        files.append(
+            (
+                "etc/rustic-dd-modules.order",
+                0o100644,
+                ("\n".join(order_lines) + "\n").encode("utf-8"),
+            )
+        )
 
     archive = bytearray()
     ino = 1

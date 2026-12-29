@@ -68,7 +68,10 @@ pub const fn aux_may_claim_pci(
             aux_allows_storage_passthrough(aux_flags)
                 && is_vmd_or_raid_storage_pci(vendor_id, device_id, class, subclass)
         }
-        (PCI_CLASS_MULTIMEDIA, PCI_SUBCLASS_AUDIO_LEGACY | PCI_SUBCLASS_HDA) => {
+        (
+            PCI_CLASS_MULTIMEDIA,
+            PCI_SUBCLASS_AUDIO_LEGACY | PCI_SUBCLASS_HDA | PCI_SUBCLASS_MULTIMEDIA_OTHER,
+        ) => {
             aux_allows_audio_passthrough(aux_flags)
                 && is_audio_domain_pci(vendor_id, device_id, class, subclass)
         }
@@ -129,6 +132,7 @@ pub const PCI_SUBCLASS_OTHER_NET: u8 = 0x80;
 pub const PCI_CLASS_MULTIMEDIA: u8 = 0x04;
 pub const PCI_SUBCLASS_AUDIO_LEGACY: u8 = 0x01;
 pub const PCI_SUBCLASS_HDA: u8 = 0x03;
+pub const PCI_SUBCLASS_MULTIMEDIA_OTHER: u8 = 0x80;
 pub const PCI_CLASS_SERIAL_BUS: u8 = 0x0C;
 pub const PCI_SUBCLASS_USB: u8 = 0x03;
 pub const PCI_SUBCLASS_SERIAL_OTHER: u8 = 0x80;
@@ -881,6 +885,20 @@ mod tests {
             0x51C8,
             PCI_CLASS_MULTIMEDIA,
             PCI_SUBCLASS_AUDIO_LEGACY
+        ));
+        assert!(aux_may_claim_pci(
+            all_allowed,
+            0x8086,
+            0x51C8,
+            PCI_CLASS_MULTIMEDIA,
+            PCI_SUBCLASS_MULTIMEDIA_OTHER
+        ));
+        assert!(!aux_may_claim_pci(
+            all_allowed,
+            0x1234,
+            0x5678,
+            PCI_CLASS_MULTIMEDIA,
+            PCI_SUBCLASS_MULTIMEDIA_OTHER
         ));
         assert!(aux_may_claim_pci(
             all_allowed,

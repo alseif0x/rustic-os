@@ -408,12 +408,13 @@ pub(crate) mod guest_hw {
         protocol::{
             PCI_CLASS_MULTIMEDIA, PCI_CLASS_NETWORK, PCI_CLASS_SERIAL_BUS, PCI_CLASS_STORAGE,
             PCI_SUBCLASS_AUDIO_LEGACY, PCI_SUBCLASS_ETHERNET, PCI_SUBCLASS_HDA,
-            PCI_SUBCLASS_OTHER_NET, PCI_SUBCLASS_RAID, PCI_SUBCLASS_SAS, PCI_SUBCLASS_SERIAL_OTHER,
-            PCI_SUBCLASS_USB, aux_allows_audio_passthrough, aux_allows_input_passthrough,
-            aux_allows_net_passthrough, aux_allows_storage_passthrough,
-            build_embedded_driver_guest_code, identify_audio_pci, identify_exotic_ethernet_pci,
-            identify_input_pci, identify_storage_pci, identify_wifi_pci, is_audio_domain_pci,
-            is_lpss_i2c_input_pci, is_native_ethernet_pci, is_vmd_or_raid_storage_pci,
+            PCI_SUBCLASS_MULTIMEDIA_OTHER, PCI_SUBCLASS_OTHER_NET, PCI_SUBCLASS_RAID,
+            PCI_SUBCLASS_SAS, PCI_SUBCLASS_SERIAL_OTHER, PCI_SUBCLASS_USB,
+            aux_allows_audio_passthrough, aux_allows_input_passthrough, aux_allows_net_passthrough,
+            aux_allows_storage_passthrough, build_embedded_driver_guest_code, identify_audio_pci,
+            identify_exotic_ethernet_pci, identify_input_pci, identify_storage_pci,
+            identify_wifi_pci, is_audio_domain_pci, is_lpss_i2c_input_pci, is_native_ethernet_pci,
+            is_vmd_or_raid_storage_pci,
         },
     };
     use alloc::format;
@@ -694,11 +695,16 @@ pub(crate) mod guest_hw {
             None
         };
 
-        // 3. Gated Audio passthrough (`0x04/0x01`, `0x04/0x03`, skipping VirtIO) on slot `00:04.0`.
+        // 3. Gated Audio passthrough (`0x04/0x01`, `0x04/0x03`, and `0x04/0x80` Intel SOF DSP,
+        //    skipping VirtIO) on slot `00:04.0`.
         let audio_pci = if aux_allows_audio_passthrough(aux_flags) {
             scan_pci_subclasses(
                 PCI_CLASS_MULTIMEDIA,
-                &[PCI_SUBCLASS_AUDIO_LEGACY, PCI_SUBCLASS_HDA],
+                &[
+                    PCI_SUBCLASS_AUDIO_LEGACY,
+                    PCI_SUBCLASS_HDA,
+                    PCI_SUBCLASS_MULTIMEDIA_OTHER,
+                ],
                 is_audio_domain_pci,
                 identify_audio_pci,
             )
