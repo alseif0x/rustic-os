@@ -15,6 +15,7 @@
 extern crate alloc;
 
 pub mod context_engine;
+pub mod continuum_rpc;
 pub mod graph;
 pub mod journal;
 pub mod knowledge_vault;

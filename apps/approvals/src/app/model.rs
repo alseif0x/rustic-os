@@ -15,6 +15,7 @@ pub(super) enum AgentsTab {
     Runs,
     Permissions,
     History,
+    Objectives,
 }
 
 /// Active sub-view for the bottom security panel inside the `Permissions` tab.

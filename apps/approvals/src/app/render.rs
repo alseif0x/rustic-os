@@ -18,8 +18,8 @@ use super::{
     MAX_SIDEBAR_MISSIONS, MAX_SIDEBAR_SESSIONS, NODE_DIFF_LABEL, NODE_MISSION_NEXT,
     NODE_MISSION_PREV, NODE_MISSION_SELECT_BASE, NODE_REFRESH, NODE_SESSION_NEXT,
     NODE_SESSION_PAUSE, NODE_SESSION_PREV, NODE_SESSION_SELECT_BASE, NODE_SESSION_STAGE_LABEL,
-    NODE_SESSION_STOP, NODE_STATUS_LABEL, NODE_TAB_CHANGES, NODE_TAB_HISTORY, NODE_TAB_PERMISSIONS,
-    NODE_TAB_RUNS,
+    NODE_SESSION_STOP, NODE_STATUS_LABEL, NODE_TAB_CHANGES, NODE_TAB_HISTORY, NODE_TAB_OBJECTIVES,
+    NODE_TAB_PERMISSIONS, NODE_TAB_RUNS,
 };
 
 pub(super) fn clip_chars(text: &str, max_chars: usize) -> String {
@@ -103,6 +103,9 @@ impl GuardState {
             AgentsTab::History => {
                 self.render_history_tab(&mut sb, &pal, main_x, content_y, card_w, status_y);
                 rendered_diff_label = true;
+            }
+            AgentsTab::Objectives => {
+                self.render_objectives_tab(&mut sb, &pal, main_x, content_y, card_w, status_y);
             }
         }
 
@@ -636,11 +639,11 @@ impl GuardState {
         };
 
         let tabs_avail = ref_x.saturating_sub(main_x + 8);
-        let (w_chg, w_run, w_prm, w_his) = if tabs_avail >= 376 {
-            (84u64, 78u64, 108u64, 80u64)
+        let (w_chg, w_run, w_prm, w_his, w_obj, gap) = if tabs_avail >= 445 {
+            (76u64, 72u64, 96u64, 68u64, 86u64, 5u64)
         } else {
-            let unit = tabs_avail.saturating_sub(18) / 4;
-            (unit, unit, unit, unit)
+            let unit = tabs_avail.saturating_sub(20) / 5;
+            (unit, unit, unit, unit, unit, 4u64)
         };
 
         let style = |t| {
@@ -680,13 +683,20 @@ impl GuardState {
                 w_his,
                 AgentsTab::History,
             ),
+            (
+                NODE_TAB_OBJECTIVES,
+                "tab_objectives",
+                "Objectives",
+                w_obj,
+                AgentsTab::Objectives,
+            ),
         ];
         for (nid, name, label, bw, tab) in specs {
             if bw < 32 || tx + bw > ref_x.saturating_sub(4) {
                 break;
             }
             sb.button(nid, name, label, style(tab), tx, 8, bw, 28, pal);
-            tx += bw + 6;
+            tx += bw + gap;
         }
     }
 
@@ -702,7 +712,7 @@ impl GuardState {
         };
         let ref_w = 52u64;
         let ref_x = w.saturating_sub(ref_w + 6);
-        let unit = ref_x.saturating_sub(24) / 4;
+        let unit = ref_x.saturating_sub(26) / 5;
         let tabs = [
             (
                 NODE_TAB_CHANGES,
@@ -722,6 +732,12 @@ impl GuardState {
                 "tab_history",
                 "History",
                 AgentsTab::History,
+            ),
+            (
+                NODE_TAB_OBJECTIVES,
+                "tab_objectives",
+                "Obj",
+                AgentsTab::Objectives,
             ),
         ];
         let mut tx = 6u64;

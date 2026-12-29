@@ -14,6 +14,9 @@
 //! - `tests.rs`: unit tests covering all 4 tabs, Dark/Light themes, scrolling, and `InputOrigin`
 
 mod actions;
+#[cfg(test)]
+mod continuum_tests;
+mod continuum_view;
 mod diff;
 mod model;
 mod render;
@@ -50,6 +53,7 @@ pub(super) const NODE_TAB_CHANGES: u64 = 2;
 pub(super) const NODE_TAB_RUNS: u64 = 3;
 pub(super) const NODE_TAB_PERMISSIONS: u64 = 4;
 pub(super) const NODE_TAB_HISTORY: u64 = 5;
+pub(super) const NODE_TAB_OBJECTIVES: u64 = 6;
 
 // Semantic summary labels
 pub(super) const NODE_DIFF_LABEL: u64 = 50;
@@ -411,6 +415,7 @@ fn refresh_on_idle(state: &mut GuardState, bus: &mut impl GuardBus) -> bool {
     let prev_audit = state.audit_rows.clone();
     let prev_fw = state.fw_rows.clone();
     let prev_trust = state.trust_center.clone();
+    let prev_continuum = state.continuum.clone();
     let theme_changed = state.sync_theme(bus);
     state.refresh(bus);
     let next_diff_key = state
@@ -430,6 +435,7 @@ fn refresh_on_idle(state: &mut GuardState, bus: &mut impl GuardBus) -> bool {
         || state.audit_rows != prev_audit
         || state.fw_rows != prev_fw
         || state.trust_center != prev_trust
+        || state.continuum != prev_continuum
 }
 
 /// Returns `true` for every security-sensitive decision control that MUST verify
@@ -464,6 +470,7 @@ pub(super) fn is_privileged_decision_node(node_id: u64) -> bool {
         || (NODE_HISTORY_UNDO_BASE..NODE_HISTORY_UNDO_BASE + MAX_HISTORY_MISSIONS as u64)
             .contains(&node_id)
         || (NODE_ROLLBACK_BASE..NODE_ROLLBACK_BASE + MAX_VISIBLE_SNAPS as u64).contains(&node_id)
+        || continuum_view::is_continuum_privileged_node(node_id)
 }
 
 fn handle_scroll(state: &mut GuardState, arg: &str) {
@@ -480,6 +487,7 @@ fn handle_scroll(state: &mut GuardState, arg: &str) {
         AgentsTab::Runs => state.scroll_run_output(step),
         AgentsTab::Permissions => state.scroll_approval_content(step),
         AgentsTab::History => {}
+        AgentsTab::Objectives => state.scroll_continuum(step),
     }
 }
 
@@ -517,6 +525,12 @@ fn handle_key(
             }
             _ => {}
         }
+        return;
+    }
+
+    if matches!(arg, "5" | "o" | "O") {
+        state.tab = AgentsTab::Objectives;
+        state.refresh_continuum(bus);
         return;
     }
 
@@ -558,6 +572,7 @@ fn handle_key(
             }
         }
         AgentsTab::History => {}
+        AgentsTab::Objectives => state.handle_continuum_key(arg, allow_decision_click, bus),
     }
 }
 
@@ -597,6 +612,10 @@ fn handle_click(
         NODE_TAB_HISTORY => {
             state.tab = AgentsTab::History;
             state.refresh(bus);
+        }
+        NODE_TAB_OBJECTIVES => {
+            state.tab = AgentsTab::Objectives;
+            state.refresh_continuum(bus);
         }
         NODE_REFRESH => {
             state.sync_theme(bus);
@@ -762,7 +781,11 @@ fn handle_click(
         // History tab controls
         NODE_AUDIT_VERIFY => state.verify_audit_chain(bus),
 
-        _ => handle_indexed_click(state, node_id, bus),
+        _ => {
+            if !state.handle_continuum_click(node_id, bus) {
+                handle_indexed_click(state, node_id, bus);
+            }
+        }
     }
 }
 

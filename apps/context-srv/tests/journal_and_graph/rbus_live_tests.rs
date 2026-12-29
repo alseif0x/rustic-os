@@ -47,7 +47,7 @@ fn live_broker_engine_dynamic_m112_rbus_end_to_end_context_srv() {
     );
 
     let desc = context_engine_service_desc();
-    assert!(desc.validate().is_ok() && desc.actions.len() == 24);
+    assert!(desc.validate().is_ok() && desc.actions.len() == 32);
     bus.grant(ADMIN, PROVIDER.subject, ActionMask::ADMIN, 1);
     bus.engine
         .handle_register_service(PROVIDER, desc, 2)
@@ -69,7 +69,7 @@ fn live_broker_engine_dynamic_m112_rbus_end_to_end_context_srv() {
         .unwrap()
         .actions
         .len(),
-        24
+        32
     );
 
     // Unauthorized caller denied synchronously before forwarding.
@@ -383,4 +383,416 @@ fn live_broker_engine_dynamic_m112_rbus_end_to_end_context_srv() {
     assert!(audits.len() >= 19);
     assert!(audits.iter().any(|e| e.outcome == AuditOutcome::Denied));
     assert!(audits.iter().any(|e| e.outcome == AuditOutcome::Allowed));
+}
+
+fn call_live_with_confirmed(
+    bus: &mut LiveRBus,
+    caller: CallerContext,
+    action: &str,
+    args: Vec<(String, Value)>,
+    confirmed: bool,
+    tick: u64,
+) -> rustic_rbus::CallResponse {
+    let req = CallRequest {
+        service: s(CONTEXT_ENGINE_SERVICE_NAME),
+        action: s(action),
+        resource: format!("service:{CONTEXT_ENGINE_SERVICE_NAME}"),
+        args,
+        expected_version: None,
+        idempotency_key: None,
+        confirmed,
+    };
+    let CallDispatch::Deferred { forward_id, .. } =
+        bus.engine.handle_call_or_forward(caller, &req, tick, None)
+    else {
+        panic!("expected CallDispatch::Deferred for {action}");
+    };
+    let (polled_id, raw) = bus
+        .engine
+        .handle_poll_forward(bus.provider, tick, 65_536)
+        .unwrap()
+        .expect("forwarded call queued");
+    assert_eq!(polled_id, forward_id);
+    let fwd = rustic_rbus::ForwardedCall::decode(&raw).unwrap();
+    let resp = bus.server.handle_forwarded_call(&fwd, tick);
+    let len = resp.encode().unwrap().len() as u64;
+    bus.engine
+        .handle_complete_forward(bus.provider, forward_id, resp, len, tick)
+        .unwrap();
+    bus.engine
+        .take_completed_forwards()
+        .into_iter()
+        .next()
+        .unwrap()
+        .response
+}
+
+#[test]
+fn live_broker_engine_continuum_eight_actions_end_to_end() {
+    const ADMIN: CallerContext = CallerContext {
+        subject: SubjectId::new(BOOT_GEN, 1),
+        is_admin: true,
+    };
+    const PROVIDER: CallerContext = CallerContext {
+        subject: SubjectId::new(BOOT_GEN, 210),
+        is_admin: false,
+    };
+    const OPERATOR: CallerContext = CallerContext {
+        subject: SubjectId::new(BOOT_GEN, 310),
+        is_admin: false,
+    };
+    const OTHER_SPACE: CallerContext = CallerContext {
+        subject: SubjectId::new(BOOT_GEN, 311),
+        is_admin: false,
+    };
+
+    let mut bus = LiveRBus {
+        engine: BrokerEngine::new(NullBrokerFs),
+        server: ContextServer::new(),
+        provider: PROVIDER,
+    };
+    bus.server.bind_caller_auth(
+        OPERATOR.subject,
+        CallerAuthView::scoped("space_fixture5", vec![s("/workspace")]),
+    );
+    bus.server.bind_caller_auth(
+        OTHER_SPACE.subject,
+        CallerAuthView::scoped("space_other", vec![s("/work/other")]),
+    );
+
+    let desc = context_engine_service_desc();
+    assert!(desc.validate().is_ok());
+    assert_eq!(desc.actions.len(), 32);
+    bus.grant(ADMIN, PROVIDER.subject, ActionMask::ADMIN, 1);
+    bus.engine
+        .handle_register_service(PROVIDER, desc, 2)
+        .unwrap();
+
+    let rw = ActionMask::READ | ActionMask::WRITE;
+    bus.grant(ADMIN, OPERATOR.subject, rw, 5);
+    bus.grant(ADMIN, OTHER_SPACE.subject, rw, 6);
+
+    // 1. continuum_list + space-switch redaction verification.
+    let list_ok = bus.call_strs(OPERATOR, "continuum_list", &[], 10);
+    assert_eq!(list_ok.status, Ok(()));
+    assert_eq!(
+        list_ok
+            .payload
+            .get("objective_count")
+            .and_then(Value::as_u64),
+        Some(1)
+    );
+    assert!(
+        list_ok
+            .payload
+            .get("rendered_cli")
+            .and_then(Value::as_str)
+            .unwrap()
+            .contains("[OBSERVED]")
+    );
+
+    let list_redacted = bus.call_strs(OTHER_SPACE, "continuum_list", &[], 11);
+    assert_eq!(list_redacted.status, Ok(()));
+    let red_cli = list_redacted
+        .payload
+        .get("rendered_cli")
+        .and_then(Value::as_str)
+        .unwrap();
+    assert!(red_cli.contains("[UNAVAILABLE]"));
+    assert!(!red_cli.contains("intent_001"));
+    assert!(!red_cli.contains("Keep compatible dependency A"));
+
+    // 2. continuum_inspect + 3. continuum_impact (0 live writes).
+    let inspect = bus.call_strs(
+        OPERATOR,
+        "continuum_inspect",
+        &[("objective_id", "intent_001"), ("query", "deps.toml")],
+        12,
+    );
+    assert_eq!(inspect.status, Ok(()));
+    assert!(
+        inspect
+            .payload
+            .get("timeline_count")
+            .and_then(Value::as_u64)
+            .unwrap()
+            >= 1
+    );
+
+    let impact = bus.call_strs(
+        OPERATOR,
+        "continuum_impact",
+        &[("target_op_id", "op_001")],
+        13,
+    );
+    assert_eq!(impact.status, Ok(()));
+    assert_eq!(
+        impact.payload.get("live_writes").and_then(Value::as_u64),
+        Some(0)
+    );
+    assert_eq!(
+        impact
+            .payload
+            .get("auto_promotable")
+            .and_then(Value::as_bool),
+        Some(true)
+    );
+
+    // 4. continuum_preview -> 5. continuum_compare -> 6. continuum_discard (0 live writes).
+    let pv1 = bus.call_strs(
+        OPERATOR,
+        "continuum_preview",
+        &[("target_op_id", "op_001")],
+        20,
+    );
+    assert_eq!(pv1.status, Ok(()));
+    assert_eq!(
+        pv1.payload.get("live_writes").and_then(Value::as_u64),
+        Some(0)
+    );
+    assert_eq!(
+        pv1.payload
+            .get("live_smoke_passed")
+            .and_then(Value::as_bool),
+        Some(false)
+    );
+    assert_eq!(
+        pv1.payload
+            .get("candidate_smoke_passed")
+            .and_then(Value::as_bool),
+        Some(true)
+    );
+    let digest1 = pv1
+        .payload
+        .get("approval_digest")
+        .and_then(Value::as_str)
+        .unwrap()
+        .to_string();
+    assert_eq!(digest1.len(), 64);
+
+    let cmp1 = bus.call_strs(OPERATOR, "continuum_compare", &[], 21);
+    assert_eq!(cmp1.status, Ok(()));
+    assert_eq!(
+        cmp1.payload.get("stale").and_then(Value::as_bool),
+        Some(false)
+    );
+
+    let disc = bus.call_strs(OPERATOR, "continuum_discard", &[], 22);
+    assert_eq!(disc.status, Ok(()));
+    assert_eq!(
+        disc.payload.get("discarded").and_then(Value::as_bool),
+        Some(true)
+    );
+    assert_eq!(
+        disc.payload.get("live_writes").and_then(Value::as_u64),
+        Some(0)
+    );
+
+    // 7. continuum_apply: reject non-confirmed, reject stale drift, then succeed with exact digest.
+    let pv2 = bus.call_strs(
+        OPERATOR,
+        "continuum_preview",
+        &[("target_op_id", "op_001")],
+        30,
+    );
+    assert_eq!(pv2.status, Ok(()));
+    let digest2 = pv2
+        .payload
+        .get("approval_digest")
+        .and_then(Value::as_str)
+        .unwrap()
+        .to_string();
+
+    // Non-confirmed call fails closed.
+    let no_hw = call_live_with_confirmed(
+        &mut bus,
+        OPERATOR,
+        "continuum_apply",
+        vec![sv("approval_digest", &digest2), sv("idempotency_key", "k1")],
+        false,
+        31,
+    );
+    assert_eq!(no_hw.status, Err(RBusError::Denied));
+
+    // Live file edit while comparison open -> compare reports stale -> apply fails closed!
+    bus.server
+        .continuum
+        .write_live_fixture_file("docs/notes.md", b"# Live drift while open\n", 32)
+        .unwrap();
+    let cmp_stale = bus.call_strs(OPERATOR, "continuum_compare", &[], 33);
+    assert_eq!(cmp_stale.status, Ok(()));
+    assert_eq!(
+        cmp_stale.payload.get("stale").and_then(Value::as_bool),
+        Some(true)
+    );
+    let stale_apply = call_live_with_confirmed(
+        &mut bus,
+        OPERATOR,
+        "continuum_apply",
+        vec![sv("approval_digest", &digest2), sv("idempotency_key", "k2")],
+        true,
+        34,
+    );
+    assert_eq!(stale_apply.status, Err(RBusError::Conflict));
+    let _ = bus.call_strs(OPERATOR, "continuum_discard", &[], 35);
+
+    // Fresh preview on clean server -> exact hardware-confirmed apply succeeds!
+    let mut bus2 = LiveRBus {
+        engine: BrokerEngine::new(NullBrokerFs),
+        server: ContextServer::new(),
+        provider: PROVIDER,
+    };
+    bus2.server.bind_caller_auth(
+        OPERATOR.subject,
+        CallerAuthView::scoped("space_fixture5", vec![s("/workspace")]),
+    );
+    bus2.grant(ADMIN, PROVIDER.subject, ActionMask::ADMIN, 1);
+    bus2.engine
+        .handle_register_service(PROVIDER, context_engine_service_desc(), 2)
+        .unwrap();
+    bus2.grant(ADMIN, OPERATOR.subject, rw, 5);
+
+    let pv3 = bus2.call_strs(
+        OPERATOR,
+        "continuum_preview",
+        &[("target_op_id", "op_001")],
+        40,
+    );
+    let digest3 = pv3
+        .payload
+        .get("approval_digest")
+        .and_then(Value::as_str)
+        .unwrap()
+        .to_string();
+    let applied = call_live_with_confirmed(
+        &mut bus2,
+        OPERATOR,
+        "continuum_apply",
+        vec![
+            sv("approval_digest", &digest3),
+            sv("idempotency_key", "k-ok"),
+        ],
+        true,
+        41,
+    );
+    assert_eq!(applied.status, Ok(()));
+    assert_eq!(
+        applied.payload.get("applied").and_then(Value::as_bool),
+        Some(true)
+    );
+    assert_eq!(
+        applied
+            .payload
+            .get("live_smoke_passed")
+            .and_then(Value::as_bool),
+        Some(true)
+    );
+
+    // 8. continuum_resume: review, resume (0 revived grants, 0 shell replay), handoff gate, opt-out.
+    let res_rev = bus2.call_strs(
+        OPERATOR,
+        "continuum_resume",
+        &[("mode", "review"), ("project_id", "proj_fixture5")],
+        50,
+    );
+    assert_eq!(res_rev.status, Ok(()));
+    assert_eq!(
+        res_rev
+            .payload
+            .get("revived_grants")
+            .and_then(Value::as_u64),
+        Some(0)
+    );
+
+    let res_run = bus2.call_strs(
+        OPERATOR,
+        "continuum_resume",
+        &[("mode", "resume"), ("project_id", "proj_fixture5")],
+        51,
+    );
+    assert_eq!(res_run.status, Ok(()));
+    assert_eq!(
+        res_run
+            .payload
+            .get("opened_windows")
+            .and_then(Value::as_u64),
+        Some(1)
+    );
+    assert_eq!(
+        res_run
+            .payload
+            .get("revived_grants")
+            .and_then(Value::as_u64),
+        Some(0)
+    );
+    assert_eq!(
+        res_run
+            .payload
+            .get("restarted_agent_processes")
+            .and_then(Value::as_u64),
+        Some(0)
+    );
+    assert_eq!(
+        res_run
+            .payload
+            .get("executed_commands_on_restore")
+            .and_then(Value::as_u64),
+        Some(0)
+    );
+
+    // Retry is duplicate-free.
+    let res_retry = bus2.call_strs(
+        OPERATOR,
+        "continuum_resume",
+        &[("mode", "resume"), ("project_id", "proj_fixture5")],
+        52,
+    );
+    assert_eq!(
+        res_retry
+            .payload
+            .get("opened_windows")
+            .and_then(Value::as_u64),
+        Some(0)
+    );
+    assert_eq!(
+        res_retry
+            .payload
+            .get("skipped_duplicate_windows")
+            .and_then(Value::as_u64),
+        Some(1)
+    );
+
+    // Handoff fails without human_requested=true and succeeds when true with 0 revived grants.
+    let no_human = bus2.call(
+        OPERATOR,
+        "continuum_resume",
+        vec![
+            sv("mode", "handoff"),
+            sv("project_id", "proj_fixture5"),
+            sv("target", "worker_2"),
+            bv("human_requested", false),
+        ],
+        53,
+    );
+    assert_eq!(no_human.status, Err(RBusError::Denied));
+
+    let human_ok = bus2.call(
+        OPERATOR,
+        "continuum_resume",
+        vec![
+            sv("mode", "handoff"),
+            sv("project_id", "proj_fixture5"),
+            sv("target", "worker_2"),
+            bv("human_requested", true),
+        ],
+        54,
+    );
+    assert_eq!(human_ok.status, Ok(()));
+    assert_eq!(
+        human_ok
+            .payload
+            .get("revived_grants")
+            .and_then(Value::as_u64),
+        Some(0)
+    );
 }

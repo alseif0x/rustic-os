@@ -220,7 +220,12 @@ python3 tools/boot.py run --mode agent --timeout 180
 
 # 20-attack live adversarial redteam suite (artifacts/boot/agent-redteam/redteam-evidence.json)
 python3 tools/boot.py run --mode agent-redteam --timeout 180
+
+# 3-boot Continuum selective-recovery demo, paired capture-on/off metrics & 8-case fault matrix (#349/#359)
+python3 tools/boot.py run --mode continuum --timeout 240
 ```
+
+For Continuum persistent-intent selective recovery across VM reboots (removing an earlier bad dependency while preserving sibling mission edits and post-mission human work), paired capture-on vs. capture-off overhead measurements, and the 8-case denial/fault matrix, see [ADR-0008 (Continuum)](architecture/ADR-0008-continuum.md) and [Continuum Demonstration & Validation Guide](CONTINUUM-DEMO-AND-VALIDATION.md).
 
 The `agent-redteam` suite verifies live blocking of all 20 adversarial checks across every threat boundary: forged `confirmed: true` (MCP & direct RBus), unprivileged `ui.action` on admin windows, Trusted System Prompt spoofing/visibility/capture plus Attack 20 unprivileged Ring-3 window impersonation while a real Trusted System Prompt is active, symlink escape to `/vault` & `/etc`, cross-scope rename/hardlink escape, path traversal, direct `/vault` reads, Rule 3 live workspace write rejection (`for_mission` rejected on live writes), scoped agent egress (method/IP pinning and expiry), wrong-host credential exfiltration & raw keyring reads, revoked/stopped session replay, stale `Stat.generation` overwrites, double-approve & single-use replay, modified payloads against approved tickets, Attack 19c post-approval ELF swap rejection, cross-session mission/run hijack, raw internal admin MCP tool calls, and hostile isolated runs (timeout kill, 256 KiB output cap + flood kill, sandbox escape, and staged stop waiting for run termination).
 
