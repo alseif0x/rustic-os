@@ -26,6 +26,8 @@ fn control_shapes_reject_unknown_operations_and_reserved_words() {
         (POWER_CONTROL, 3),
         (TPM_INFO, 1),
         (VM_GRANT, 2),
+        (MEM_STATS, 1),
+        (PRESSURE_WAIT, 2),
     ] {
         let mut w = [0; 8];
         w[0] = op;
@@ -72,6 +74,17 @@ fn control_shapes_reject_unknown_operations_and_reserved_words() {
     assert_eq!(TPM_INFO, 21);
     assert_eq!(SPAWN_DYN_ELF_VMO, 22);
     assert_eq!(VM_GRANT, 23);
+    assert_eq!(MEM_STATS, 24);
+    assert_eq!(PRESSURE_WAIT, 25);
+    assert_eq!(SCHED_SET_CLASS, 26);
+    assert_eq!(SCHED_CLASS_INTERACTIVE, 0);
+    assert_eq!(SCHED_CLASS_NORMAL, 1);
+    assert_eq!(SCHED_CLASS_BACKGROUND, 2);
+    assert_eq!(PRESSURE_NORMAL, 0);
+    assert_eq!(PRESSURE_ELEVATED, 1);
+    assert_eq!(PRESSURE_CRITICAL, 2);
+    assert_eq!(PRESSURE_EMERGENCY, 3);
+    assert_eq!(EMERGENCY_RESERVE_MAX_FRAMES, 4096);
 
     // `SPAWN_ELF_VMO` requires non-zero `vmo_handle` and `byte_len`, zero `flags`, and zero padding.
     let valid_elf_vmo = [SPAWN_ELF_VMO, 0x0200_0001, 4096, 0, 0, 0, 0, 0];
@@ -161,7 +174,59 @@ fn control_shapes_reject_unknown_operations_and_reserved_words() {
         assert_eq!(validate_control(invalid), Err(Error::Invalid));
     }
 
-    for unknown in [24, 25, u64::MAX] {
+    // `PRESSURE_WAIT` accepts threshold `0..=PRESSURE_EMERGENCY` and requires zero `w[2..=7]`.
+    for level in [
+        PRESSURE_NORMAL,
+        PRESSURE_ELEVATED,
+        PRESSURE_CRITICAL,
+        PRESSURE_EMERGENCY,
+    ] {
+        let valid = [PRESSURE_WAIT, level, 0, 0, 0, 0, 0, 0];
+        assert_eq!(validate_control(valid), Ok(()));
+        assert_eq!(decode(&encode(valid)), Ok(valid));
+    }
+    for invalid in [
+        [PRESSURE_WAIT, PRESSURE_EMERGENCY + 1, 0, 0, 0, 0, 0, 0],
+        [PRESSURE_WAIT, u64::MAX, 0, 0, 0, 0, 0, 0],
+        [PRESSURE_WAIT, PRESSURE_ELEVATED, 1, 0, 0, 0, 0, 0],
+        [PRESSURE_WAIT, PRESSURE_ELEVATED, 0, 0, 0, 0, 0, 1],
+    ] {
+        assert_eq!(validate_control(invalid), Err(Error::Invalid));
+    }
+
+    // `SCHED_SET_CLASS` requires non-zero `pid`, class `0..=SCHED_CLASS_BACKGROUND`, zero `w[3..=7]`.
+    for class in [
+        SCHED_CLASS_INTERACTIVE,
+        SCHED_CLASS_NORMAL,
+        SCHED_CLASS_BACKGROUND,
+    ] {
+        let valid = [SCHED_SET_CLASS, 7, class, 0, 0, 0, 0, 0];
+        assert_eq!(validate_control(valid), Ok(()));
+        assert_eq!(decode(&encode(valid)), Ok(valid));
+    }
+    for invalid in [
+        [SCHED_SET_CLASS, 0, SCHED_CLASS_NORMAL, 0, 0, 0, 0, 0],
+        [
+            SCHED_SET_CLASS,
+            7,
+            SCHED_CLASS_BACKGROUND + 1,
+            0,
+            0,
+            0,
+            0,
+            0,
+        ],
+        [SCHED_SET_CLASS, 7, u64::MAX, 0, 0, 0, 0, 0],
+        [SCHED_SET_CLASS, 7, SCHED_CLASS_INTERACTIVE, 1, 0, 0, 0, 0],
+        [SCHED_SET_CLASS, 7, SCHED_CLASS_INTERACTIVE, 0, 1, 0, 0, 0],
+        [SCHED_SET_CLASS, 7, SCHED_CLASS_INTERACTIVE, 0, 0, 1, 0, 0],
+        [SCHED_SET_CLASS, 7, SCHED_CLASS_INTERACTIVE, 0, 0, 0, 1, 0],
+        [SCHED_SET_CLASS, 7, SCHED_CLASS_INTERACTIVE, 0, 0, 0, 0, 1],
+    ] {
+        assert_eq!(validate_control(invalid), Err(Error::Invalid));
+    }
+
+    for unknown in [27, 28, u64::MAX] {
         assert_eq!(
             validate_control([unknown, 0, 0, 0, 0, 0, 0, 0]),
             Err(Error::Invalid)

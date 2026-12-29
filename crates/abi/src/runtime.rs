@@ -44,6 +44,26 @@ pub const TPM_INFO: u64 = 21;
 pub const SPAWN_DYN_ELF_VMO: u64 = 22;
 /// Grant least-privilege hypervisor (`VM_*`) capability without PCI/DMA/MMIO device access.
 pub const VM_GRANT: u64 = 23;
+/// Query physical memory frame totals, bounded emergency reserve, and pressure level (`#280`).
+pub const MEM_STATS: u64 = 24;
+/// Non-blocking pressure-level query against an explicit threshold (`0..=PRESSURE_EMERGENCY`).
+pub const PRESSURE_WAIT: u64 = 25;
+/// Assign a supervisor-owned process to one of the three scheduling classes (`0..=2`).
+pub const SCHED_SET_CLASS: u64 = 26;
+
+/// Scheduling class constants for [`SCHED_SET_CLASS`] (`#280` / `#268`).
+pub const SCHED_CLASS_INTERACTIVE: u64 = 0;
+pub const SCHED_CLASS_NORMAL: u64 = 1;
+pub const SCHED_CLASS_BACKGROUND: u64 = 2;
+
+/// Memory pressure levels reported by [`MEM_STATS`] and checked by [`PRESSURE_WAIT`].
+pub const PRESSURE_NORMAL: u64 = 0;
+pub const PRESSURE_ELEVATED: u64 = 1;
+pub const PRESSURE_CRITICAL: u64 = 2;
+pub const PRESSURE_EMERGENCY: u64 = 3;
+
+/// Upper bound on emergency reserve frames (4096 x 4 KiB = 16 MiB).
+pub const EMERGENCY_RESERVE_MAX_FRAMES: u64 = 4096;
 /// Clean v2 embedded catalog identifiers.
 pub const SUPERVISOR: u64 = 0;
 pub const SHELL: u64 = 1;
@@ -119,9 +139,21 @@ impl Error {
 pub fn validate_control(w: [u64; 8]) -> Result<(), Error> {
     let end = match w[0] {
         INFO | IPC_INFO | SHUTDOWN | DEVICE | POWER_OFF | REBOOT | CPU_INFO | POWER_INFO
-        | TPM_INFO => 1,
+        | TPM_INFO | MEM_STATS => 1,
         SPAWN | CONSOLE_GRANT | PROCESS | PROC_MEM | KILL | REAP | VM_GRANT => 2,
+        PRESSURE_WAIT => {
+            if w[1] > PRESSURE_EMERGENCY {
+                return Err(Error::Invalid);
+            }
+            2
+        }
         CONNECT | CLOSE_ENDPOINT | POWER_CONTROL => 3,
+        SCHED_SET_CLASS => {
+            if w[1] == 0 || w[2] > SCHED_CLASS_BACKGROUND {
+                return Err(Error::Invalid);
+            }
+            3
+        }
         SPAWN_ELF_VMO => {
             if w[1] == 0 || w[2] == 0 || w[3] != 0 {
                 return Err(Error::Invalid);

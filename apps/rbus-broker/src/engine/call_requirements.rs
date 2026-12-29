@@ -560,6 +560,14 @@ impl<F: BrokerFs> BrokerEngine<F> {
                 }
                 Ok(reqs.labelled(format!("sys:repair_diagnose:{op}")))
             }
+            ("sys", "resource_profile_set") => {
+                let p = req.arg("profile").and_then(Value::as_str).unwrap_or("?");
+                Ok(base.labelled(format!("sys:resource_profile:{p}")))
+            }
+            ("sys", "resource_budget_reserve" | "resource_budget_reconcile") => {
+                let sc = req.arg("scope").and_then(Value::as_str).unwrap_or("res");
+                Ok(base.labelled(format!("sys:{}:{sc}", req.action)))
+            }
             ("pty", "spawn") => {
                 let (program, path) = pty_spawn_target(req)?;
                 Ok(base.labelled(format!("pty:spawn:{program} {path:?}")).also(

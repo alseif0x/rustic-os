@@ -107,6 +107,22 @@ impl Memory {
         self.usable
     }
 
+    pub(crate) fn total_frames(&self) -> usize {
+        self.physical.frames.total_count()
+    }
+
+    pub(crate) fn emergency_reserve_frames(&self) -> usize {
+        self.physical.frames.emergency_reserve_frames()
+    }
+
+    pub(crate) fn pressure_level(&self) -> u64 {
+        self.physical.frames.pressure_level()
+    }
+
+    pub(crate) fn reserve_replenished(&self) -> bool {
+        self.physical.frames.reserve_replenished()
+    }
+
     /// Allocates one zeroed physical RAM frame (used by Intel VT-d IOMMU SLPT management).
     pub(crate) fn alloc_zeroed_frame(&mut self) -> Result<u64, Error> {
         let phys = self.physical.frames.allocate()?;

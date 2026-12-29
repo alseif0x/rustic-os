@@ -289,6 +289,45 @@ impl<'a> FrameAllocator<'a> {
     pub fn total_count(&self) -> usize {
         self.total
     }
+
+    /// Bounded emergency frame reserve (`min(4096, total / 16)`, capped at 16 MiB)
+    /// held back for input, supervisor, filesystem metadata, and recovery paths.
+    pub fn emergency_reserve_frames(&self) -> usize {
+        (self.total / 16).min(rustic_abi::runtime::EMERGENCY_RESERVE_MAX_FRAMES as usize)
+    }
+
+    /// Classifies current physical memory pressure relative to [`Self::emergency_reserve_frames`]:
+    /// `0=Normal`, `1=Elevated` (`free <= 4x reserve`), `2=Critical` (`free <= 2x reserve`),
+    /// `3=Emergency` (`free <= reserve`).
+    pub fn pressure_level(&self) -> u64 {
+        let reserve = self.emergency_reserve_frames();
+        if self.free <= reserve {
+            rustic_abi::runtime::PRESSURE_EMERGENCY
+        } else if self.free <= reserve.saturating_mul(2) {
+            rustic_abi::runtime::PRESSURE_CRITICAL
+        } else if self.free <= reserve.saturating_mul(4) {
+            rustic_abi::runtime::PRESSURE_ELEVATED
+        } else {
+            rustic_abi::runtime::PRESSURE_NORMAL
+        }
+    }
+
+    /// Allocates one frame, refusing non-emergency callers with [`FrameError::Exhausted`]
+    /// once `free <= emergency_reserve_frames()`. Callers marked `emergency_privileged`
+    /// may consume reserve frames for input, supervisor, filesystem metadata, or recovery.
+    pub fn allocate_for_class(&mut self, emergency_privileged: bool) -> Result<u64, FrameError> {
+        if !emergency_privileged && self.free <= self.emergency_reserve_frames() {
+            return Err(FrameError::Exhausted);
+        }
+        self.allocate()
+    }
+
+    /// Returns `true` when free physical frames strictly exceed the emergency reserve,
+    /// indicating the emergency reserve is intact / replenished.
+    pub fn reserve_replenished(&self) -> bool {
+        self.free > self.emergency_reserve_frames()
+    }
+
     /// Exclusive physical bound covered by the two bitmaps. The owner sizes its
     /// storage from this value, so callers must not assume any fixed machine size.
     pub fn address_limit(&self) -> u64 {

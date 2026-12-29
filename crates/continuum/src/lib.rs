@@ -15,6 +15,8 @@
 
 extern crate alloc;
 
+pub mod adaptive_core;
+pub mod currency_ledger;
 pub mod fixture5;
 pub mod ghost_apps;
 pub mod impact;
@@ -25,6 +27,7 @@ pub mod promotion;
 pub mod repair;
 pub mod replay;
 pub mod rescue;
+pub mod resource_pressure;
 pub mod staged_updates;
 pub mod supervision;
 pub mod task_resume;
