@@ -230,3 +230,63 @@ pub use store::{
     LoadReport, MISSION_FORMAT_VERSION, MissionStoreFs, StoreError, load_all_missions, meta_path,
     parse_meta_filename, parse_mission, save_mission, serialize_mission, tmp_meta_path,
 };
+
+pub mod ai_router;
+pub mod guest_adapter;
+pub mod mcp_ecosystem;
+pub mod multi_agent;
+
+pub use ai_router::{
+    AI_ROUTER_SCHEMA, ActiveLocalGeneration, AiRouter, AiRouterError, CompanionCapabilities,
+    CompanionDeviceRecord, CompanionJob, CompanionJobResult, CompanionJobState,
+    CompanionPairingState, CompanionWorkerRegistry, DataBoundaryPolicy, IS_EXTERNAL_MCP_CLIENT,
+    InferenceRequest, InferenceResponse, LoadedLocalModel, LocalGenBenchmark, LocalModelGuard,
+    LocalModelManifest, LocalRetryOffer, MAX_AUDIT_ENTRIES, MAX_COMPANION_DEVICES,
+    MAX_COMPANION_JOBS, MAX_OUTBOUND_PREVIEW_BYTES, MAX_PROVIDERS, MAX_ROUTER_TEXT_LEN,
+    MAX_STREAM_CHUNKS, ManualWorkflowStatus, MemoryPressureLevel, MemoryPressureReliefReport,
+    ModelExecutionLocality, ModelIdentity, ModelLicense, MonetaryCap, PairCompanionParams,
+    PricingModel, ProviderBehavior, ProviderCapabilities, ProviderDescriptor, ProviderEndpoint,
+    ProviderKind, QuantizationFormat, RedactedOutboundPreview, RouterAuditEntry, RouterMetrics,
+    RoutingPolicy, SelectionDecision, StreamChunk, StreamSession, StreamState,
+    StructuredProviderError, TransportCredential, TrustBoundaryApproval, UsageReport,
+    build_redacted_outbound_preview, check_pricing_against_cap, compute_preview_digest,
+    endpoint_matches_boundary, select_provider, validate_destination_policy,
+    validate_trust_boundary_approval,
+};
+pub use guest_adapter::{
+    AdapterOverheadMetrics, AppDomainInventoryEntry, AppDomainStage, CapabilityMatrixRow,
+    EvidenceTier, ForbiddenFallback, GUEST_ADAPTER_SCHEMA, GuestActionKind, GuestActionRequest,
+    GuestActionResult, GuestAdapterError, GuestAppDomain, GuestCapabilityMatrix, GuestDocHandle,
+    HostAuthContext, LinuxGuestAdapter, MAX_GUEST_COMPACT_RESULT_BYTES, NativeVsGuestParityReport,
+    ObjectShareBinding, StageSupportStatus, UnsupportedActionGuidance,
+    build_default_capability_matrix, compare_native_vs_guest_open_read,
+    recorded_app_domain_inventory,
+};
+pub use mcp_ecosystem::{
+    CallerAttribution, CallerBoundary, CollisionPolicy, ConfigOrigin,
+    DEFAULT_CONNECTOR_MAX_RESPONSE_BYTES, DEFAULT_CONNECTOR_MAX_TIMEOUT_MS, EffectReversibility,
+    ExternalSendRecord, ExternalSendStatus, GateDirection, MAX_ECOSYSTEM_TEXT_LEN,
+    MCP_ECOSYSTEM_SCHEMA, McpCallOutcome, McpCallRequest, McpConnectorGrant, McpConnectorManager,
+    McpEcosystemError, McpServerRegistration, McpToolSpec, McpTransport, MissionTimeline,
+    PrivacyAuditRecord, PrivacyClassificationStatus, PrivacyDecision, PrivacyDecisionKind,
+    PrivacyPolicyRule, PrivacyReleaseGate, PrivacyRuleAction, RecordedSemanticStep,
+    RecoveryOutcome, ReleaseDestination, ReleasePayload, SemanticRecorder, SkillCatalog,
+    SkillExecutionReport, SkillExecutorKind, SkillGrantSet, SkillManifest, SkillRegistry,
+    SkillRollbackReport, SkillStatus, SkillStep, SkillUpdateOutcome, StreamReleaseDecision,
+    TimelineEvent, UntrustedToolText,
+};
+pub use multi_agent::{
+    AUTOMATION_SCHEMA, AgentRole, AutomationEngine, AutomationEnvironment, AutomationEvent,
+    AutomationEventSource, AutomationGrant, AutomationRebootReport, AutomationResourceLimits,
+    AutomationRule, AutomationRunOutcome, AutomationRunRecord, AutomationSchedule,
+    CascadeStopReport, ConfirmationRequirement, DEFAULT_AUTOMATION_QUEUE_CAP, ExternalEffectStatus,
+    GraphRebootReport, MAX_AUTOMATION_RULES, MAX_GRAPH_TASKS, MAX_MEMORY_RECORDS,
+    MAX_MULTI_AGENT_TEXT_LEN, MAX_TASK_DEPTH, MEMORY_SCHEMA, MULTI_AGENT_SCHEMA,
+    MemoryCallerContext, MemoryQuery, MemoryQueryResult, MemoryRecord, MemoryRetention,
+    MemoryScope, MemorySensitivity, MemoryStore, MergeConflict, MergeResult, MissedSchedulePolicy,
+    MultiAgentError, NewChildTaskParams, NewMemoryParams, NewRootTaskParams, PilotWorkflowKind,
+    RETRIEVED_TEXT_CANNOT_GRANT_AUTHORITY, ResourceReclaimReport, RetrievedMemoryItem,
+    ReviewVerdict, TaskAuthority, TaskGraph, TaskNode, TaskRevisions, TaskState, WriterBranch,
+    restore_automation_after_reboot, restore_graph_after_reboot, restore_memory_after_reboot,
+    serialize_automation_rules, serialize_memory_store, serialize_task_graph,
+};

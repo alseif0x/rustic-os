@@ -18,6 +18,7 @@ mod actions;
 mod continuum_tests;
 mod continuum_view;
 mod diff;
+pub mod ecosystem_view;
 mod model;
 mod render;
 mod render_security;

@@ -844,6 +844,16 @@ impl<F: BrokerFs> BrokerEngine<F> {
                     .unwrap_or("propose");
                 Ok(base.labelled(format!("agent:space_transfer:{act}")))
             }
+            ("agent", "router_select" | "connector_call" | "skill_run" | "guest_action") => {
+                for key in ["source_path", "host_path", "scope"] {
+                    if let Some(raw) = req.arg(key).and_then(Value::as_str)
+                        && rustic_agent::continuum_privacy::is_hard_excluded_path(raw).is_some()
+                    {
+                        return Err(denied("vault_scope_forbidden"));
+                    }
+                }
+                Ok(base.labelled(format!("agent:{}", req.action)))
+            }
             _ => Ok(base),
         }
     }

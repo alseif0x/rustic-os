@@ -26,6 +26,7 @@ pub mod credential_inject;
 pub mod decision_ops;
 pub mod driver_vm_client;
 pub mod dynamic_services;
+pub mod ecosystem_ops;
 pub mod edition;
 pub mod engine;
 pub mod index;

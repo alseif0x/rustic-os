@@ -336,6 +336,13 @@ fn default_schema_exposes_all_first_party_services_and_actions() {
     for a in "supervision_status supervision_report_fault live_evolution_plan repair_diagnose rescue_inspect resource_status resource_profile_set resource_pressure_eval resource_budget_reserve resource_budget_reconcile".split(' ') {
         assert!(sys.actions.iter().any(|d| d.name == a), "missing sys.{a}");
     }
+    let agent = reg.describe("agent").unwrap();
+    for a in "router_select connector_call skill_run guest_action".split(' ') {
+        assert!(
+            agent.actions.iter().any(|d| d.name == a),
+            "missing agent.{a}"
+        );
+    }
 }
 
 #[test]
