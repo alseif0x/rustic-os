@@ -14,6 +14,7 @@ pub mod error;
 pub mod format;
 pub mod manager;
 pub mod repo;
+pub mod runtimes;
 pub mod slots;
 pub mod v2;
 
@@ -39,6 +40,18 @@ pub use manager::{
     UpgradeDiffPreview,
 };
 pub use repo::{MAX_REPO_ENTRIES, REPO_MAGIC, RepoEntry, RepoIndex};
+pub use runtimes::{
+    AbiSpec, AppIsolationProfile, AppLaunchReceipt, AppRuntimeRequirement, AppRuntimeSandbox, Arch,
+    CompatibilityEvidenceKind, DownloadPreview, EndOfSupportPolicy, EvidenceSeparationReport,
+    GcReport, HostRuntimeEnv, HostUpgradeReport, InstalledAppState, MAX_APP_USER_FILES,
+    MAX_RUNTIME_DEPS, MAX_RUNTIME_ID_LEN, MigrationRollbackReport, ObsoleteRestrictions,
+    OfflineExportPath, OfflineExportReceipt, PermissionMask, PinPolicy, ResolutionError,
+    ResolvedRuntime, RuntimeDep, RuntimeError, RuntimeManifest, RuntimeMetricsReport,
+    RuntimeProvenance, RuntimeResolver, RuntimeStore, RuntimeVersion, SandboxBuildInput,
+    ServicingStatus, StoreSnapshot, StoredRuntime, UnavailableDiagnosis, UnavailableReason,
+    VERSIONED_RUNTIMES_SCHEMA, VersionRange, classify_catalog_evidence,
+    export_raw_user_data_offline, launcher_recognition_establishes_compat,
+};
 pub use slots::{BASELINE_VERSION, SLOTS_META_PATH, SlotId, SystemSlots};
 pub use v2::{
     ActivationPlan, AnyPackage, FileClass, HostActivationContext, MAGIC_V2, MAX_SOURCE_ID_LEN,

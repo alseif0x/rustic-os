@@ -62,6 +62,7 @@ pub(crate) struct SysState {
     pub(crate) portability: crate::portability_ops::PortabilityBrokerState,
     pub(crate) composable: crate::composable_ops::ComposableBrokerState,
     pub(crate) local_intel: crate::local_intel_ops::LocalIntelBrokerState,
+    pub(crate) runtime_twin: crate::runtime_twin_ops::RuntimeTwinBrokerState,
 }
 
 impl Default for SysState {
@@ -105,6 +106,7 @@ impl SysState {
             portability: crate::portability_ops::PortabilityBrokerState::new(),
             composable: crate::composable_ops::ComposableBrokerState::new(),
             local_intel: crate::local_intel_ops::LocalIntelBrokerState::new(),
+            runtime_twin: crate::runtime_twin_ops::RuntimeTwinBrokerState::new(),
         }
     }
 }
@@ -243,6 +245,7 @@ pub(crate) fn register_sys_schema(registry: &mut SchemaRegistry) {
     actions.extend(crate::portability_ops::sys_portability_actions());
     actions.extend(crate::composable_ops::sys_composable_actions());
     actions.extend(crate::local_intel_ops::sys_local_intel_actions());
+    actions.extend(crate::runtime_twin_ops::sys_runtime_twin_actions());
     registry.register(ServiceDesc {
         name: String::from("sys"),
         version: String::from("0.1.0"),
