@@ -10,11 +10,13 @@ use alloc::vec::Vec;
 
 use crate::error::NetError;
 use crate::frame::{
-    ARP_OP_REPLY, ARP_OP_REQUEST, BROADCAST_MAC, ETH_TYPE_ARP, ETH_TYPE_IPV4, IP_PROTO_TCP,
-    IP_PROTO_UDP, IPV4_DEFAULT_TTL, TCP_FLAG_ACK, TCP_FLAG_FIN, TCP_FLAG_PSH, TCP_FLAG_RST,
-    TCP_FLAG_SYN, TcpHeader, encode_arp_reply, encode_arp_request, encode_ethernet, encode_ipv4,
-    encode_tcp, encode_udp, parse_arp, parse_ethernet, parse_ipv4, parse_tcp, parse_udp,
+    ARP_OP_REPLY, ARP_OP_REQUEST, BROADCAST_MAC, ETH_TYPE_ARP, ETH_TYPE_IPV4, IP_PROTO_ICMP,
+    IP_PROTO_TCP, IP_PROTO_UDP, IPV4_DEFAULT_TTL, TCP_FLAG_ACK, TCP_FLAG_FIN, TCP_FLAG_PSH,
+    TCP_FLAG_RST, TCP_FLAG_SYN, TcpHeader, encode_arp_reply, encode_arp_request, encode_ethernet,
+    encode_ipv4, encode_tcp, encode_udp, parse_arp, parse_ethernet, parse_ipv4, parse_tcp,
+    parse_udp,
 };
+use crate::icmp::Icmpv4EchoReply;
 use crate::ipv6::{
     ETH_TYPE_IPV6, ICMPV6_ECHO_REPLY, ICMPV6_ECHO_REQUEST, ICMPV6_NEIGHBOR_ADVERT,
     ICMPV6_NEIGHBOR_SOLICIT, ICMPV6_ROUTER_ADVERT, IP_PROTO_ICMPV6, IPV6_ALL_ROUTERS_MULTICAST,
@@ -250,7 +252,7 @@ impl TcpConn {
 
 /// Sans-I/O Ethernet II / ARP / IPv4 / IPv6 / NDP / ICMPv6 / UDP / TCP stack.
 pub struct NetStack {
-    config: NetConfig,
+    pub(crate) config: NetConfig,
     /// Resolved IPv4-to-MAC ARP cache.
     pub arp_cache: BTreeMap<[u8; 4], [u8; 6]>,
     arp_last_req: BTreeMap<[u8; 4], u64>,
@@ -266,6 +268,7 @@ pub struct NetStack {
     ndp_last_req: BTreeMap<[u8; 16], u64>,
     pending_ndp: Vec<PendingIpv6>,
     udp6_rx: VecDeque<Udp6Datagram>,
+    pub(crate) icmpv4_echo_rx: VecDeque<Icmpv4EchoReply>,
     icmpv6_echo_rx: VecDeque<Icmpv6EchoReply>,
     tx_queue: Vec<Vec<u8>>,
     udp_rx: VecDeque<UdpDatagram>,
@@ -293,6 +296,7 @@ impl NetStack {
             ndp_last_req: BTreeMap::new(),
             pending_ndp: Vec::new(),
             udp6_rx: VecDeque::new(),
+            icmpv4_echo_rx: VecDeque::new(),
             icmpv6_echo_rx: VecDeque::new(),
             tx_queue: Vec::new(),
             udp_rx: VecDeque::new(),
@@ -720,7 +724,7 @@ impl NetStack {
         id
     }
 
-    fn alloc_ip_id(&mut self) -> u16 {
+    pub(crate) fn alloc_ip_id(&mut self) -> u16 {
         let id = self.next_ip_id;
         self.next_ip_id = self.next_ip_id.wrapping_add(1).max(1);
         id
@@ -742,7 +746,7 @@ impl NetStack {
         }
     }
 
-    fn queue_ipv4(
+    pub(crate) fn queue_ipv4(
         &mut self,
         dst_ip: [u8; 4],
         ipv4_packet: Vec<u8>,
@@ -869,6 +873,9 @@ impl NetStack {
             return;
         }
         match ip_hdr.protocol {
+            IP_PROTO_ICMP if ip_hdr.dst_ip == self.config.ip => {
+                self.handle_icmpv4(ip_hdr.src_ip, ip_hdr.ttl, ip_payload, now_tick);
+            }
             IP_PROTO_UDP => self.handle_udp(ip_hdr.src_ip, ip_hdr.dst_ip, ip_payload),
             IP_PROTO_TCP if ip_hdr.dst_ip == self.config.ip => {
                 if let Ok((tcp, body)) = parse_tcp(ip_hdr.src_ip, ip_hdr.dst_ip, ip_payload) {

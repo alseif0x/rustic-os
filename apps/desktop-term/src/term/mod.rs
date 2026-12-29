@@ -2,8 +2,12 @@
 //! Pure `#![no_std]` interactive graphical terminal state machine, Ring-3 PTY bridge,
 //! ANSI/VT100 command dispatcher, and hardware keyboard event loop.
 
+mod commands;
+mod fs_cmds;
+mod net_cmds;
 mod scene;
 pub mod selection;
+mod sys_cmds;
 #[cfg(test)]
 mod tests;
 
@@ -52,11 +56,11 @@ pub const CHAR_WIDTH: u32 = 8;
 /// Maximum visible output lines rendered simultaneously.
 pub const MAX_VISIBLE_LINES: usize = 40;
 /// Maximum scrollback output lines retained in memory.
-pub const MAX_HISTORY_LINES: usize = 64;
+pub const MAX_HISTORY_LINES: usize = 256;
 /// Maximum command-history entries retained for Up/Down navigation.
-pub const MAX_CMD_HISTORY: usize = 32;
+pub const MAX_CMD_HISTORY: usize = 64;
 /// Maximum input buffer length in Unicode scalar values.
-pub const MAX_INPUT_CHARS: usize = 72;
+pub const MAX_INPUT_CHARS: usize = 256;
 /// Semantic node identifier reserved for the live prompt paragraph.
 pub const PROMPT_NODE_ID: u64 = 100;
 
@@ -64,8 +68,8 @@ const MIN_WIN_DIM: u64 = 48;
 pub(super) const SHELL_TOP_Y: u32 = 8;
 pub(super) const PTY_STRIP_HEIGHT: u32 = 22;
 pub(super) const PTY_TOP_Y: u32 = 30;
-const MAX_LS_ENTRIES: usize = 32;
-const MAX_CAT_LINES: usize = 32;
+pub(super) const MAX_LS_ENTRIES: usize = 64;
+pub(super) const MAX_CAT_LINES: usize = 96;
 
 /// Parsed optional `key=value` configuration for `/bin/desktop-term.elf`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -231,9 +235,13 @@ pub struct TermState {
     pub(super) raw_ansi_lines: Vec<String>,
     pub(super) scroll_offset: usize,
     pub(super) input_buf: String,
-    cmd_history: Vec<String>,
+    pub(super) cursor_pos: usize,
+    pub(super) cwd: String,
+    pub(super) user_home: String,
+    pub(super) user_name: String,
+    pub(super) cmd_history: Vec<String>,
     history_idx: Option<usize>,
-    commands_run: usize,
+    pub(super) commands_run: usize,
     pub(super) vt: Vt100Screen,
     pub(super) active_pty: Option<ActivePty>,
     pub(super) shell_theme: ShellThemeSnapshot,
@@ -246,7 +254,7 @@ impl TermState {
     pub fn new(title: String, client_w: u32, client_h: u32) -> Self {
         let cols = compute_grid_cols(client_w);
         let rows = compute_grid_rows(client_h);
-        let welcome = String::from("Ready. Type 'help', 'ansi' (256/RGB), or 'edit <path>' (PTY).");
+        let welcome = String::from("Ready. Type 'help', 'ping <ip>', 'ip', or 'edit <path>'.");
         Self {
             title,
             client_w,
@@ -255,6 +263,10 @@ impl TermState {
             raw_ansi_lines: vec![welcome],
             scroll_offset: 0,
             input_buf: String::new(),
+            cursor_pos: 0,
+            cwd: String::from("/"),
+            user_home: String::from("/"),
+            user_name: String::from("rustic"),
             cmd_history: Vec::new(),
             history_idx: None,
             commands_run: 0,
@@ -264,6 +276,80 @@ impl TermState {
             selection: None,
             context_menu: None,
         }
+    }
+
+    pub(super) fn sync_session_from_bus(&mut self, bus: &mut impl TermBus) {
+        let req = CallRequest {
+            service: String::from("session"),
+            action: String::from("status"),
+            resource: String::from("service:session"),
+            args: Vec::new(),
+            expected_version: None,
+            idempotency_key: None,
+            confirmed: false,
+        };
+        if let Ok(resp) = bus.call(&req)
+            && resp.status.is_ok()
+        {
+            if let Some(u) = resp.payload.get("user").and_then(Value::as_str)
+                && !u.is_empty()
+            {
+                self.user_name = String::from(u);
+            }
+            if let Some(h) = resp.payload.get("home").and_then(Value::as_str)
+                && h.starts_with('/')
+            {
+                self.user_home = String::from(h);
+                self.cwd = String::from(h);
+            }
+        }
+    }
+
+    pub(super) fn set_input_buf(&mut self, next: String) {
+        self.cursor_pos = next.chars().count();
+        self.input_buf = next;
+    }
+
+    fn char_byte_offset(&self, char_idx: usize) -> usize {
+        self.input_buf
+            .char_indices()
+            .nth(char_idx)
+            .map_or(self.input_buf.len(), |(b, _)| b)
+    }
+
+    fn insert_char_at_cursor(&mut self, ch: char) -> bool {
+        let len = self.input_buf.chars().count();
+        if len >= MAX_INPUT_CHARS {
+            return false;
+        }
+        let pos = self.cursor_pos.min(len);
+        let byte_idx = self.char_byte_offset(pos);
+        self.input_buf.insert(byte_idx, ch);
+        self.cursor_pos = pos + 1;
+        true
+    }
+
+    fn backspace_at_cursor(&mut self) -> bool {
+        let len = self.input_buf.chars().count();
+        let pos = self.cursor_pos.min(len);
+        if pos == 0 {
+            return false;
+        }
+        let byte_idx = self.char_byte_offset(pos - 1);
+        self.input_buf.remove(byte_idx);
+        self.cursor_pos = pos - 1;
+        true
+    }
+
+    fn delete_at_cursor(&mut self) -> bool {
+        let len = self.input_buf.chars().count();
+        let pos = self.cursor_pos.min(len);
+        if pos >= len {
+            return false;
+        }
+        let byte_idx = self.char_byte_offset(pos);
+        self.input_buf.remove(byte_idx);
+        true
     }
 
     /// Updates the live Aurora Forge Dark/Light + Accent snapshot.
@@ -309,8 +395,8 @@ impl TermState {
         let prev_len = self.input_buf.len();
         self.scroll_offset = 0;
         for ch in text.chars() {
-            if !ch.is_control() && self.input_buf.len() < 240 {
-                self.input_buf.push(ch);
+            if !ch.is_control() && !self.insert_char_at_cursor(ch) {
+                break;
             }
         }
         self.input_buf.len() != prev_len
@@ -338,6 +424,7 @@ impl TermState {
         if self.input_buf.is_empty() {
             None
         } else {
+            self.cursor_pos = 0;
             Some(core::mem::take(&mut self.input_buf))
         }
     }
@@ -446,7 +533,57 @@ impl TermState {
         }
         match arg {
             "Backspace" => {
-                if self.input_buf.pop().is_some() {
+                if self.backspace_at_cursor() {
+                    self.history_idx = None;
+                    KeyOutcome::Redraw
+                } else {
+                    KeyOutcome::Unchanged
+                }
+            }
+            "Delete" => {
+                if self.delete_at_cursor() {
+                    self.history_idx = None;
+                    KeyOutcome::Redraw
+                } else {
+                    KeyOutcome::Unchanged
+                }
+            }
+            "Left" => {
+                if self.cursor_pos > 0 {
+                    self.cursor_pos -= 1;
+                    KeyOutcome::Redraw
+                } else {
+                    KeyOutcome::Unchanged
+                }
+            }
+            "Right" => {
+                let len = self.input_buf.chars().count();
+                if self.cursor_pos < len {
+                    self.cursor_pos += 1;
+                    KeyOutcome::Redraw
+                } else {
+                    KeyOutcome::Unchanged
+                }
+            }
+            "Home" => {
+                if self.cursor_pos != 0 {
+                    self.cursor_pos = 0;
+                    KeyOutcome::Redraw
+                } else {
+                    KeyOutcome::Unchanged
+                }
+            }
+            "End" => {
+                let len = self.input_buf.chars().count();
+                if self.cursor_pos != len {
+                    self.cursor_pos = len;
+                    KeyOutcome::Redraw
+                } else {
+                    KeyOutcome::Unchanged
+                }
+            }
+            "Tab" => {
+                if commands::tab_complete(self, bus) {
                     self.history_idx = None;
                     KeyOutcome::Redraw
                 } else {
@@ -455,7 +592,9 @@ impl TermState {
             }
             "Enter" => {
                 let raw_cmd = core::mem::take(&mut self.input_buf);
+                self.cursor_pos = 0;
                 self.history_idx = None;
+                self.scroll_offset = 0;
                 self.push_line(&format!("{PROMPT_PREFIX}{raw_cmd}"));
                 let trimmed = raw_cmd.trim();
                 if !trimmed.is_empty() {
@@ -466,7 +605,7 @@ impl TermState {
                         }
                     }
                     self.commands_run = self.commands_run.saturating_add(1);
-                    if self.run_command(trimmed, bus) {
+                    if commands::run_line(self, trimmed, bus) {
                         return KeyOutcome::Exit;
                     }
                 }
@@ -475,6 +614,7 @@ impl TermState {
             "Escape" => {
                 if !self.input_buf.is_empty() {
                     self.input_buf.clear();
+                    self.cursor_pos = 0;
                     self.history_idx = None;
                     KeyOutcome::Redraw
                 } else {
@@ -491,10 +631,11 @@ impl TermState {
                     Some(i) => i - 1,
                 };
                 self.history_idx = Some(next_idx);
-                self.input_buf = self.cmd_history[next_idx]
+                let next: String = self.cmd_history[next_idx]
                     .chars()
                     .take(MAX_INPUT_CHARS)
                     .collect();
+                self.set_input_buf(next);
                 KeyOutcome::Redraw
             }
             "Down" => {
@@ -504,24 +645,23 @@ impl TermState {
                 if cur_idx + 1 < self.cmd_history.len() {
                     let next_idx = cur_idx + 1;
                     self.history_idx = Some(next_idx);
-                    self.input_buf = self.cmd_history[next_idx]
+                    let next: String = self.cmd_history[next_idx]
                         .chars()
                         .take(MAX_INPUT_CHARS)
                         .collect();
+                    self.set_input_buf(next);
                 } else {
                     self.history_idx = None;
-                    self.input_buf.clear();
+                    self.set_input_buf(String::new());
                 }
                 KeyOutcome::Redraw
             }
-            "Tab" | "Left" | "Right" => KeyOutcome::Unchanged,
             other => {
                 let mut chars = other.chars();
                 if let (Some(ch), None) = (chars.next(), chars.next())
                     && !ch.is_control()
-                    && self.input_buf.chars().count() < MAX_INPUT_CHARS
+                    && self.insert_char_at_cursor(ch)
                 {
-                    self.input_buf.push(ch);
                     self.history_idx = None;
                     return KeyOutcome::Redraw;
                 }
@@ -530,114 +670,12 @@ impl TermState {
         }
     }
 
-    fn run_command(&mut self, line: &str, bus: &mut impl TermBus) -> bool {
-        let (cmd, rest) = split_first_word(line);
-        match cmd {
-            "help" => {
-                self.push_ansi_line(String::from(
-                    "\x1b[1;36mCommands:\x1b[0m help, echo, ls, cat, ansi, edit, ui, windows, cursor, clear, exit",
-                ));
-                self.push_line("  echo <text>   Print text (supports \\x1b ANSI color escapes)");
-                self.push_line(
-                    "  ls [path]     List directory entries with ANSI colors over RBus VFS",
-                );
-                self.push_line("  cat <path>    Read file contents over RBus VFS");
-                self.push_line(
-                    "  ansi          Render 16-color, 256-color & 24-bit TrueColor palette",
-                );
-                self.push_line("  edit <path>   Launch /bin/edit.elf full-screen over Ring-3 PTY");
-                self.push_line("  ui / windows  Show compositor info or open windows");
-                self.push_line("  cursor        Show live mouse cursor and VirtIO input stats");
-                self.push_line("  clear / exit  Clear output or close terminal");
-                false
-            }
-            "echo" => {
-                self.push_line(rest);
-                false
-            }
-            "ansi" => {
-                self.exec_ansi_demo();
-                false
-            }
-            "edit" => {
-                self.exec_pty_edit(rest, bus);
-                false
-            }
-            "ls" => {
-                self.exec_ls(rest, bus);
-                false
-            }
-            "cat" => {
-                self.exec_cat(rest, bus);
-                false
-            }
-            "ui" => {
-                self.exec_ui_info(bus);
-                false
-            }
-            "windows" => {
-                self.exec_ui_windows(bus);
-                false
-            }
-            "cursor" => {
-                self.exec_ui_cursor(bus);
-                false
-            }
-            "clear" => {
-                self.output_lines.clear();
-                self.raw_ansi_lines.clear();
-                self.vt.clear_all();
-                false
-            }
-            "exit" => true,
-            _ => {
-                self.push_ansi_line(format!(
-                    "\x1b[91munknown command:\x1b[0m {cmd} (type 'help')"
-                ));
-                false
-            }
-        }
-    }
-
-    fn exec_ansi_demo(&mut self) {
-        self.push_ansi_line(String::from(
-            "\x1b[1;37m=== RusticOS VT100 / xterm-256 / 24-bit TrueColor Demo ===\x1b[0m",
-        ));
-        self.push_ansi_line(String::from(
-            "16-Color: \x1b[31mRED \x1b[32mGRN \x1b[33mYEL \x1b[34mBLU \x1b[35mMAG \x1b[36mCYN \x1b[97;44m REV-BG \x1b[0m \x1b[4mUNDERLINE\x1b[0m",
-        ));
-        // 256-color palette blocks (12 vivid steps from the 6x6x6 cube)
-        let mut cube = String::from("256-Cube: ");
-        for idx in [196u8, 202, 208, 214, 226, 118, 46, 51, 39, 27, 129, 201] {
-            cube.push_str(&format!("\x1b[48;5;{idx}m   "));
-        }
-        cube.push_str("\x1b[0m");
-        self.push_ansi_line(cube);
-        // 24-bit TrueColor smooth RGB spectrum gradient
-        let mut rgb = String::from("TrueRGB : ");
-        for step in 0..12u8 {
-            let r = 255u8.saturating_sub(step * 20);
-            let g = if step < 6 {
-                step * 42
-            } else {
-                (11 - step) * 42
-            };
-            let b = step * 22;
-            rgb.push_str(&format!("\x1b[48;2;{r};{g};{b}m   "));
-        }
-        rgb.push_str("\x1b[0m");
-        self.push_ansi_line(rgb);
-        self.push_ansi_line(String::from(
-            "\x1b[38;2;56;189;248mVT100 Grid:\x1b[0m alt-screen(?1049h) + DECSTBM scroll + Ring-3 PTY ready",
-        ));
-    }
-
-    fn exec_pty_edit(&mut self, raw_arg: &str, bus: &mut impl TermBus) {
-        let (first, _) = split_first_word(raw_arg);
+    pub(super) fn exec_pty_edit(&mut self, raw_arg: &str, bus: &mut impl TermBus) {
+        let first = raw_arg.trim();
         let path = if first.is_empty() {
             String::from("/work/untitled.txt")
         } else {
-            normalize_guest_path(first)
+            fs_cmds::resolve_path(&self.cwd, first, &self.user_home)
         };
         let cols = compute_grid_cols(self.client_w);
         let rows = compute_grid_rows(self.client_h);
@@ -758,225 +796,6 @@ impl TermState {
         }
     }
 
-    fn exec_ls(&mut self, raw_arg: &str, bus: &mut impl TermBus) {
-        let (first, _) = split_first_word(raw_arg);
-        let path = if first.is_empty() {
-            String::from("/")
-        } else {
-            normalize_guest_path(first)
-        };
-        let req = CallRequest {
-            service: String::from("vfs"),
-            action: String::from("list"),
-            resource: path.clone(),
-            args: vec![(String::from("path"), Value::Str(path.clone()))],
-            expected_version: None,
-            idempotency_key: None,
-            confirmed: false,
-        };
-        let resp = match bus.call(&req) {
-            Ok(resp) => resp,
-            Err(err) => {
-                self.push_line(&format!("ls: {path}: {err}"));
-                return;
-            }
-        };
-        if let Err(err) = resp.status {
-            self.push_line(&format!("ls: {path}: {}", call_error_detail(&resp, err)));
-            return;
-        }
-        let entries = match resp.payload.get("entries") {
-            Some(Value::List(items)) => items.as_slice(),
-            _ => &[],
-        };
-        if entries.is_empty() {
-            self.push_line("(empty)");
-            return;
-        }
-        for item in entries.iter().take(MAX_LS_ENTRIES) {
-            let name = item.get("name").and_then(Value::as_str).unwrap_or("");
-            let kind = item.get("kind").and_then(Value::as_str).unwrap_or("file");
-            let size = item.get("size").and_then(Value::as_u64).unwrap_or(0);
-            if kind == "dir" {
-                self.push_ansi_line(format!("\x1b[1;94m{name}/\x1b[0m"));
-            } else {
-                self.push_ansi_line(format!("\x1b[96m{name}\x1b[0m ({size}B)"));
-            }
-        }
-        if entries.len() > MAX_LS_ENTRIES {
-            self.push_line(&format!("... (+{} more)", entries.len() - MAX_LS_ENTRIES));
-        }
-    }
-
-    fn exec_cat(&mut self, raw_arg: &str, bus: &mut impl TermBus) {
-        let (first, _) = split_first_word(raw_arg);
-        if first.is_empty() {
-            self.push_line("usage: cat <path>");
-            return;
-        }
-        let path = normalize_guest_path(first);
-        let req = CallRequest {
-            service: String::from("vfs"),
-            action: String::from("read"),
-            resource: path.clone(),
-            args: vec![(String::from("path"), Value::Str(path.clone()))],
-            expected_version: None,
-            idempotency_key: None,
-            confirmed: false,
-        };
-        let resp = match bus.call(&req) {
-            Ok(resp) => resp,
-            Err(err) => {
-                self.push_line(&format!("cat: {path}: {err}"));
-                return;
-            }
-        };
-        if let Err(err) = resp.status {
-            self.push_line(&format!("cat: {path}: {}", call_error_detail(&resp, err)));
-            return;
-        }
-        match resp.payload.get("content") {
-            Some(Value::Str(text)) => {
-                let mut shown = 0usize;
-                for line in text.lines() {
-                    if shown >= MAX_CAT_LINES {
-                        self.push_line("... (truncated)");
-                        break;
-                    }
-                    self.push_line(line);
-                    shown += 1;
-                }
-                if shown == 0 {
-                    self.push_line("(empty file)");
-                }
-            }
-            Some(Value::Bytes(bytes)) => {
-                self.push_line(&format!("<binary {} bytes>", bytes.len()));
-            }
-            _ => self.push_line("(empty file)"),
-        }
-    }
-
-    fn exec_ui_info(&mut self, bus: &mut impl TermBus) {
-        let resp = match bus.call(&ui_request("info", Vec::new())) {
-            Ok(resp) => resp,
-            Err(err) => {
-                self.push_line(&format!("ui: {err}"));
-                return;
-            }
-        };
-        if let Err(err) = resp.status {
-            self.push_line(&format!("ui: {}", call_error_detail(&resp, err)));
-            return;
-        }
-        let w = resp
-            .payload
-            .get("width")
-            .and_then(Value::as_u64)
-            .unwrap_or(0);
-        let h = resp
-            .payload
-            .get("height")
-            .and_then(Value::as_u64)
-            .unwrap_or(0);
-        let bpp = resp.payload.get("bpp").and_then(Value::as_u64).unwrap_or(0);
-        let gop = u8::from(
-            resp.payload
-                .get("gop")
-                .and_then(Value::as_bool)
-                .unwrap_or(false),
-        );
-        let windows = resp
-            .payload
-            .get("windows")
-            .and_then(Value::as_u64)
-            .unwrap_or(0);
-        let blits = resp
-            .payload
-            .get("blits")
-            .and_then(Value::as_u64)
-            .unwrap_or(0);
-        self.push_line(&format!(
-            "fb={w}x{h}@{bpp} gop={gop} windows={windows} blits={blits}"
-        ));
-    }
-
-    fn exec_ui_windows(&mut self, bus: &mut impl TermBus) {
-        let resp = match bus.call(&ui_request("windows", Vec::new())) {
-            Ok(resp) => resp,
-            Err(err) => {
-                self.push_line(&format!("windows: {err}"));
-                return;
-            }
-        };
-        if let Err(err) = resp.status {
-            self.push_line(&format!("windows: {}", call_error_detail(&resp, err)));
-            return;
-        }
-        let windows = match resp.payload.get("windows") {
-            Some(Value::List(items)) => items.as_slice(),
-            _ => &[],
-        };
-        if windows.is_empty() {
-            self.push_line("(no windows)");
-            return;
-        }
-        for item in windows {
-            let id = item.get("id").and_then(Value::as_u64).unwrap_or(0);
-            let pid = item.get("owner_pid").and_then(Value::as_u64).unwrap_or(0);
-            let active = u8::from(item.get("active").and_then(Value::as_bool).unwrap_or(false));
-            let x = item.get("x").and_then(Value::as_u64).unwrap_or(0);
-            let y = item.get("y").and_then(Value::as_u64).unwrap_or(0);
-            let w = item.get("w").and_then(Value::as_u64).unwrap_or(0);
-            let h = item.get("h").and_then(Value::as_u64).unwrap_or(0);
-            let title = item.get("title").and_then(Value::as_str).unwrap_or("");
-            self.push_line(&format!(
-                "win={id} pid={pid} active={active} ({x},{y} {w}x{h}) {title}"
-            ));
-        }
-    }
-
-    fn exec_ui_cursor(&mut self, bus: &mut impl TermBus) {
-        let resp = match bus.call(&ui_request("cursor", Vec::new())) {
-            Ok(resp) => resp,
-            Err(err) => {
-                self.push_line(&format!("cursor: {err}"));
-                return;
-            }
-        };
-        if let Err(err) = resp.status {
-            self.push_line(&format!("cursor: {}", call_error_detail(&resp, err)));
-            return;
-        }
-        let x = resp.payload.get("x").and_then(Value::as_u64).unwrap_or(0);
-        let y = resp.payload.get("y").and_then(Value::as_u64).unwrap_or(0);
-        let down = u8::from(
-            resp.payload
-                .get("left_down")
-                .and_then(Value::as_bool)
-                .unwrap_or(false),
-        );
-        let visible = u8::from(
-            resp.payload
-                .get("visible")
-                .and_then(Value::as_bool)
-                .unwrap_or(false),
-        );
-        let devices = resp
-            .payload
-            .get("input_devices")
-            .and_then(Value::as_u64)
-            .unwrap_or(0);
-        let events = resp
-            .payload
-            .get("events_received")
-            .and_then(Value::as_u64)
-            .unwrap_or(0);
-        self.push_line(&format!(
-            "cursor x={x} y={y} down={down} visible={visible} devices={devices} events={events}"
-        ));
-    }
-
     /// Encodes the terminal's semantic tree and coalesced ANSI display list for `ui.set_scene`.
     pub fn encode_scene(&self) -> (Vec<Value>, Vec<Value>) {
         scene::encode_scene(self)
@@ -1052,22 +871,6 @@ pub fn encode_shortcut_for_pty(arg: &str) -> Option<u8> {
         "ctrl+n" => Some(0x0E),
         "ctrl+t" => Some(0x14),
         _ => None,
-    }
-}
-
-fn split_first_word(raw: &str) -> (&str, &str) {
-    let trimmed = raw.trim();
-    match trimmed.find(char::is_whitespace) {
-        Some(idx) => (&trimmed[..idx], trimmed[idx..].trim_start()),
-        None => (trimmed, ""),
-    }
-}
-
-fn normalize_guest_path(raw: &str) -> String {
-    if raw.starts_with('/') {
-        String::from(raw)
-    } else {
-        format!("/{raw}")
     }
 }
 
@@ -1253,6 +1056,7 @@ pub fn execute(config: &TermConfig, bus: &mut impl TermBus) -> Result<TermReport
     let window_id = open_term_window(config, bus)?;
     let mut state = TermState::new(config.title.clone(), client_w, client_h);
     state.set_shell_theme(query_live_shell_theme(bus));
+    state.sync_session_from_bus(bus);
     match push_term_scene(window_id, &state, bus) {
         Ok(ScenePushOutcome::Ok) => {}
         Ok(ScenePushOutcome::WindowClosed) => {

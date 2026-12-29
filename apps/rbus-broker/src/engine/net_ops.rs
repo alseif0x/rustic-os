@@ -560,6 +560,116 @@ impl<F: BrokerFs> BrokerEngine<F> {
         Ok((None, payload, format!("wss://{host}:{port}{path}")))
     }
 
+    pub(super) fn exec_net_ping(
+        &mut self,
+        caller: CallerContext,
+        req: &CallRequest,
+        tick: u64,
+    ) -> Result<ExecSuccess, ExecFailure> {
+        let raw_target = optional_str_arg(req, "target")?
+            .or(optional_str_arg(req, "ip")?)
+            .or(optional_str_arg(req, "host")?)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| ExecFailure::with_detail(RBusError::Invalid, "missing_target"))?;
+
+        // Local loopback responds immediately without leaving the machine.
+        if raw_target.eq_ignore_ascii_case("localhost") || raw_target == "127.0.0.1" {
+            let ip_s = String::from("127.0.0.1");
+            let payload = Value::Map(vec![
+                (String::from("target"), Value::Str(String::from(raw_target))),
+                (String::from("ip"), Value::Str(ip_s.clone())),
+                (String::from("rtt_ticks"), Value::U64(0)),
+                (String::from("bytes"), Value::U64(32)),
+                (String::from("ttl"), Value::U64(64)),
+            ]);
+            return Ok((None, payload, ip_s));
+        }
+        if raw_target == "::1" {
+            let ip_s = String::from("::1");
+            let payload = Value::Map(vec![
+                (String::from("target"), Value::Str(ip_s.clone())),
+                (String::from("ip"), Value::Str(ip_s.clone())),
+                (String::from("rtt_ticks"), Value::U64(0)),
+                (String::from("bytes"), Value::U64(12)),
+                (String::from("ttl"), Value::U64(64)),
+            ]);
+            return Ok((None, payload, ip_s));
+        }
+
+        // IPv6 literal target delegates cleanly to ICMPv6 Echo.
+        if let Some(dst_v6) = rustic_net::parse_ipv6_literal(raw_target) {
+            let canonical = rustic_net::format_ipv6(dst_v6);
+            self.check_network_isolation(caller, raw_target, Some(&canonical), tick)?;
+            self.check_app_egress(
+                caller,
+                "icmp6",
+                raw_target,
+                0,
+                ActionMask::READ,
+                Some(&canonical),
+                tick,
+            )?;
+            let net = self.net.as_deref_mut().ok_or_else(|| {
+                ExecFailure::with_detail(RBusError::Unsupported, "net_unavailable")
+            })?;
+            let (rtt_ticks, bytes) = net.ping6(dst_v6).map_err(ExecFailure::from_net)?;
+            let payload = Value::Map(vec![
+                (String::from("target"), Value::Str(String::from(raw_target))),
+                (String::from("ip"), Value::Str(canonical.clone())),
+                (String::from("rtt_ticks"), Value::U64(rtt_ticks)),
+                (String::from("bytes"), Value::U64(bytes)),
+                (String::from("ttl"), Value::U64(64)),
+            ]);
+            return Ok((None, payload, canonical));
+        }
+
+        // IPv4 literal or DNS hostname resolution + ICMPv4 Echo.
+        let explicit_v4 = parse_ipv4_literal(raw_target);
+        let forced_ip = explicit_v4.map(format_ipv4);
+        self.check_network_isolation(caller, raw_target, forced_ip.as_deref(), tick)?;
+        self.check_app_egress(
+            caller,
+            "icmp",
+            raw_target,
+            0,
+            ActionMask::READ,
+            forced_ip.as_deref(),
+            tick,
+        )?;
+        let net = self
+            .net
+            .as_deref_mut()
+            .ok_or_else(|| ExecFailure::with_detail(RBusError::Unsupported, "net_unavailable"))?;
+        let dst_ip = match explicit_v4 {
+            Some(ip) => ip,
+            None => {
+                let dns_ip = net
+                    .info()
+                    .ok()
+                    .map(|i| i.dns_server)
+                    .filter(|&ip| ip != [0, 0, 0, 0])
+                    .unwrap_or(DEFAULT_DNS_SERVER_IP);
+                net.dns_resolve(raw_target, dns_ip, 53)
+                    .map_err(ExecFailure::from_net)?
+            }
+        };
+        let ip_str = format_ipv4(dst_ip);
+        let (rtt_ticks, bytes, ttl) = if dst_ip[0] == 127 {
+            (0, 32, 64)
+        } else {
+            net.ping4(dst_ip).map_err(ExecFailure::from_net)?
+        };
+        let payload = Value::Map(vec![
+            (String::from("target"), Value::Str(String::from(raw_target))),
+            (String::from("ip"), Value::Str(ip_str.clone())),
+            (String::from("rtt_ticks"), Value::U64(rtt_ticks)),
+            (String::from("bytes"), Value::U64(bytes)),
+            (String::from("ttl"), Value::U64(u64::from(ttl))),
+        ]);
+        Ok((None, payload, ip_str))
+    }
+
     pub(super) fn exec_net_ping6(
         &mut self,
         caller: CallerContext,

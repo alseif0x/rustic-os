@@ -23,6 +23,10 @@ struct MockTermBus {
     pty_written: Vec<Vec<u8>>,
     pty_reads: VecDeque<(Vec<u8>, bool, u64)>,
     pty_resizes: Vec<(u64, u64)>,
+    written_files: Vec<(String, String)>,
+    created_dirs: Vec<String>,
+    removed_files: Vec<String>,
+    ping_targets: Vec<String>,
 }
 
 impl MockTermBus {
@@ -38,6 +42,10 @@ impl MockTermBus {
             pty_written: Vec::new(),
             pty_reads: VecDeque::new(),
             pty_resizes: Vec::new(),
+            written_files: Vec::new(),
+            created_dirs: Vec::new(),
+            removed_files: Vec::new(),
+            ping_targets: Vec::new(),
         }
     }
 
@@ -240,20 +248,202 @@ impl TermBus for MockTermBus {
                 ]),
                 audit_seq: 8,
             }),
-            ("vfs", "read") => Ok(CallResponse {
+            ("vfs", "read") => {
+                let req_path = req.arg("path").and_then(Value::as_str).unwrap_or("");
+                let content = self
+                    .written_files
+                    .iter()
+                    .rev()
+                    .find(|(p, _)| p == req_path)
+                    .map(|(_, c)| c.clone())
+                    .unwrap_or_else(|| String::from("Welcome to RusticOS!\nLine two.\n"));
+                Ok(CallResponse {
+                    status: Ok(()),
+                    new_version: Some(1),
+                    payload: Value::Map(vec![
+                        (String::from("path"), Value::Str(String::from(req_path))),
+                        (String::from("content"), Value::Str(content)),
+                    ]),
+                    audit_seq: 9,
+                })
+            }
+            ("vfs", "write") => {
+                let path = req.arg("path").and_then(Value::as_str).unwrap_or("");
+                let content = req.arg("content").and_then(Value::as_str).unwrap_or("");
+                self.written_files
+                    .push((String::from(path), String::from(content)));
+                Ok(CallResponse {
+                    status: Ok(()),
+                    new_version: Some(2),
+                    payload: Value::Map(vec![(String::from("ok"), Value::Bool(true))]),
+                    audit_seq: 9,
+                })
+            }
+            ("vfs", "mkdir") => {
+                let path = req.arg("path").and_then(Value::as_str).unwrap_or("");
+                self.created_dirs.push(String::from(path));
+                Ok(CallResponse {
+                    status: Ok(()),
+                    new_version: Some(1),
+                    payload: Value::Map(vec![(String::from("ok"), Value::Bool(true))]),
+                    audit_seq: 9,
+                })
+            }
+            ("vfs", "unlink") => {
+                let path = req.arg("path").and_then(Value::as_str).unwrap_or("");
+                self.removed_files.push(String::from(path));
+                Ok(CallResponse {
+                    status: Ok(()),
+                    new_version: None,
+                    payload: Value::Map(vec![(String::from("ok"), Value::Bool(true))]),
+                    audit_seq: 9,
+                })
+            }
+            ("vfs", "stat") => Ok(CallResponse {
                 status: Ok(()),
                 new_version: Some(1),
                 payload: Value::Map(vec![
-                    (
-                        String::from("path"),
-                        Value::Str(String::from("/work/welcome.txt")),
-                    ),
-                    (
-                        String::from("content"),
-                        Value::Str(String::from("Welcome to RusticOS!\nLine two.\n")),
-                    ),
+                    (String::from("kind"), Value::Str(String::from("file"))),
+                    (String::from("size"), Value::U64(42)),
+                    (String::from("generation"), Value::U64(1)),
                 ]),
                 audit_seq: 9,
+            }),
+            ("net", "ping") => {
+                let target = req.arg("target").and_then(Value::as_str).unwrap_or("");
+                self.ping_targets.push(String::from(target));
+                Ok(CallResponse {
+                    status: Ok(()),
+                    new_version: None,
+                    payload: Value::Map(vec![
+                        (String::from("target"), Value::Str(String::from(target))),
+                        (String::from("ip"), Value::Str(String::from("1.1.1.1"))),
+                        (String::from("rtt_ticks"), Value::U64(2)),
+                        (String::from("bytes"), Value::U64(32)),
+                        (String::from("ttl"), Value::U64(57)),
+                    ]),
+                    audit_seq: 16,
+                })
+            }
+            ("net", "info") => Ok(CallResponse {
+                status: Ok(()),
+                new_version: None,
+                payload: Value::Map(vec![
+                    (String::from("ip"), Value::Str(String::from("192.168.1.42"))),
+                    (
+                        String::from("netmask"),
+                        Value::Str(String::from("255.255.255.0")),
+                    ),
+                    (
+                        String::from("gateway"),
+                        Value::Str(String::from("192.168.1.1")),
+                    ),
+                    (String::from("dns"), Value::Str(String::from("1.1.1.1"))),
+                    (
+                        String::from("mac"),
+                        Value::Str(String::from("52:54:00:12:34:56")),
+                    ),
+                    (String::from("dhcp"), Value::Bool(true)),
+                    (String::from("ipv6"), Value::Str(String::from("fe80::1"))),
+                ]),
+                audit_seq: 16,
+            }),
+            ("net", "dns") => Ok(CallResponse {
+                status: Ok(()),
+                new_version: None,
+                payload: Value::Map(vec![
+                    (
+                        String::from("host"),
+                        Value::Str(String::from("example.com")),
+                    ),
+                    (
+                        String::from("ip"),
+                        Value::Str(String::from("93.184.216.34")),
+                    ),
+                ]),
+                audit_seq: 16,
+            }),
+            ("net", "https_get") => Ok(CallResponse {
+                status: Ok(()),
+                new_version: None,
+                payload: Value::Map(vec![
+                    (String::from("status"), Value::U64(200)),
+                    (
+                        String::from("body"),
+                        Value::Str(String::from("hello-https")),
+                    ),
+                ]),
+                audit_seq: 16,
+            }),
+            ("net", "wifi_status") => Ok(CallResponse {
+                status: Ok(()),
+                new_version: None,
+                payload: Value::Map(vec![
+                    (String::from("vm_running"), Value::Bool(true)),
+                    (String::from("dd_agent_ready"), Value::Bool(true)),
+                    (
+                        String::from("dd_kernel_ver"),
+                        Value::Str(String::from("7.0.0-48-generic")),
+                    ),
+                    (String::from("connected"), Value::Bool(false)),
+                ]),
+                audit_seq: 16,
+            }),
+            ("sys", "telemetry") => Ok(CallResponse {
+                status: Ok(()),
+                new_version: None,
+                payload: Value::Map(vec![
+                    (String::from("cpu_usage_pct"), Value::U64(12)),
+                    (String::from("cpu_cores"), Value::U64(4)),
+                    (String::from("total_frames"), Value::U64(262_144)),
+                    (String::from("free_frames"), Value::U64(200_000)),
+                    (String::from("heap_pages"), Value::U64(64)),
+                    (
+                        String::from("procs"),
+                        Value::List(vec![Value::Map(vec![
+                            (String::from("pid"), Value::U64(15)),
+                            (String::from("cpu_pct"), Value::U64(2)),
+                            (String::from("role"), Value::Str(String::from("app"))),
+                            (
+                                String::from("name"),
+                                Value::Str(String::from("desktop-term")),
+                            ),
+                        ])]),
+                    ),
+                ]),
+                audit_seq: 17,
+            }),
+            ("sys", "driver_domains") => Ok(CallResponse {
+                status: Ok(()),
+                new_version: None,
+                payload: Value::Map(vec![
+                    (String::from("mode"), Value::Str(String::from("hybrid"))),
+                    (String::from("vm_running"), Value::Bool(true)),
+                    (String::from("dd_agent_ready"), Value::Bool(true)),
+                    (
+                        String::from("dd_kernel_ver"),
+                        Value::Str(String::from("7.0.0-48-generic")),
+                    ),
+                ]),
+                audit_seq: 17,
+            }),
+            ("sys", "dmesg") => Ok(CallResponse {
+                status: Ok(()),
+                new_version: None,
+                payload: Value::Map(vec![(
+                    String::from("text"),
+                    Value::Str(String::from("[0.10] rustic-kernel booted")),
+                )]),
+                audit_seq: 17,
+            }),
+            ("sys", "lspci") => Ok(CallResponse {
+                status: Ok(()),
+                new_version: None,
+                payload: Value::Map(vec![(
+                    String::from("text"),
+                    Value::Str(String::from("00:14.3 Network controller: Intel AX211")),
+                )]),
+                audit_seq: 17,
             }),
             ("pty", "open") => Ok(CallResponse {
                 status: Ok(()),
@@ -627,4 +817,88 @@ fn mouse_drag_selection_and_right_click_copy_paste_context_menu_work() {
         .and_then(Value::as_list)
         .expect("document node actions");
     assert!(actions.iter().any(|a| a.as_str() == Some("drag")));
+}
+
+#[test]
+fn full_terminal_commands_ping_net_fs_sys_pipes_redirection_and_tab_complete_work() {
+    let mut bus = MockTermBus::new();
+    // Network commands: ping, ip, nslookup, curl, wifi
+    bus.push_text("ping -c 2 1.1.1.1");
+    bus.push_key("Enter");
+    bus.push_text("ip");
+    bus.push_key("Enter");
+    bus.push_text("nslookup example.com");
+    bus.push_key("Enter");
+    bus.push_text("curl https://example.com/");
+    bus.push_key("Enter");
+    bus.push_text("wifi status");
+    bus.push_key("Enter");
+    // Filesystem + pipeline + redirection + chaining
+    bus.push_text("mkdir /work/sub ; echo hello world > /work/out.txt");
+    bus.push_key("Enter");
+    bus.push_text("cat /work/welcome.txt | grep RusticOS | wc");
+    bus.push_key("Enter");
+    // System diagnostics
+    bus.push_text("uname -a");
+    bus.push_key("Enter");
+    bus.push_text("ps");
+    bus.push_key("Enter");
+    bus.push_text("free");
+    bus.push_key("Enter");
+    bus.push_text("drivers");
+    bus.push_key("Enter");
+    bus.push_text("lspci");
+    bus.push_key("Enter");
+    bus.push_text("dmesg 5");
+    bus.push_key("Enter");
+    // Tab completion ("hostn" -> "hostname ") + cursor Left/Insert editing
+    bus.push_text("hostn");
+    bus.push_key("Tab");
+    bus.push_key("Enter");
+    bus.push_close();
+
+    let report = execute(&TermConfig::default(), &mut bus).unwrap();
+    assert_eq!(report.commands_run, 14);
+    assert_eq!(
+        bus.ping_targets,
+        vec![String::from("1.1.1.1"), String::from("1.1.1.1")]
+    );
+    assert_eq!(bus.created_dirs, vec![String::from("/work/sub")]);
+    assert!(
+        bus.written_files
+            .iter()
+            .any(|(p, c)| p == "/work/out.txt" && c.trim() == "hello world")
+    );
+
+    let all_texts: Vec<String> = bus
+        .scenes
+        .iter()
+        .flat_map(|(nodes, _)| {
+            nodes
+                .iter()
+                .filter_map(|n| n.get("text").and_then(Value::as_str).map(String::from))
+        })
+        .collect();
+    assert!(
+        all_texts
+            .iter()
+            .any(|t| t.contains("32 bytes from 1.1.1.1: icmp_seq=2 ttl=57 time=20 ms"))
+    );
+    assert!(all_texts.iter().any(|t| t.contains("inet  192.168.1.42")));
+    assert!(
+        all_texts
+            .iter()
+            .any(|t| t.contains("Address: 93.184.216.34"))
+    );
+    assert!(all_texts.iter().any(|t| t.contains("hello-https")));
+    assert!(all_texts.iter().any(|t| t.contains("7.0.0-48-generic")));
+    assert!(
+        all_texts
+            .iter()
+            .any(|t| t.contains("RusticOS rustic-os 5.0.0"))
+    );
+    assert!(all_texts.iter().any(|t| t.contains("desktop-term")));
+    assert!(all_texts.iter().any(|t| t.contains("Mem (MiB):")));
+    assert!(all_texts.iter().any(|t| t.contains("Intel AX211")));
+    assert!(all_texts.iter().any(|t| t == "rustic-os"));
 }

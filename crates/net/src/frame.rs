@@ -24,10 +24,19 @@ pub const ARP_OP_REPLY: u16 = 2;
 pub const IPV4_MIN_HEADER_LEN: usize = 20;
 /// Default IPv4 TTL used on transmitted packets.
 pub const IPV4_DEFAULT_TTL: u8 = 64;
+/// IPv4 protocol number for ICMP (RFC 792).
+pub const IP_PROTO_ICMP: u8 = 1;
 /// IPv4 protocol number for TCP.
 pub const IP_PROTO_TCP: u8 = 6;
 /// IPv4 protocol number for UDP.
 pub const IP_PROTO_UDP: u8 = 17;
+
+/// ICMPv4 header length in bytes (type + code + checksum + identifier + sequence).
+pub const ICMP_HEADER_LEN: usize = 8;
+/// ICMPv4 Echo Reply message type.
+pub const ICMP_ECHO_REPLY: u8 = 0;
+/// ICMPv4 Echo Request message type.
+pub const ICMP_ECHO_REQUEST: u8 = 8;
 
 /// UDP header length in bytes.
 pub const UDP_HEADER_LEN: usize = 8;
@@ -67,6 +76,15 @@ pub struct Ipv4Header {
     pub ttl: u8,
     pub identification: u16,
     pub total_len: u16,
+}
+
+/// Decoded ICMPv4 Echo Request / Echo Reply packet (RFC 792).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Icmpv4Echo {
+    pub icmp_type: u8,
+    pub identifier: u16,
+    pub sequence: u16,
+    pub payload: Vec<u8>,
 }
 
 /// Decoded UDP datagram header.
@@ -444,4 +462,50 @@ pub fn parse_tcp(
         },
         &bytes[data_offset..],
     ))
+}
+
+fn encode_icmpv4_echo(icmp_type: u8, identifier: u16, sequence: u16, payload: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(ICMP_HEADER_LEN + payload.len());
+    out.push(icmp_type);
+    out.push(0); // code = 0
+    out.extend_from_slice(&[0, 0]); // checksum placeholder
+    out.extend_from_slice(&identifier.to_be_bytes());
+    out.extend_from_slice(&sequence.to_be_bytes());
+    out.extend_from_slice(payload);
+    let csum = internet_checksum(&out);
+    out[2..4].copy_from_slice(&csum.to_be_bytes());
+    out
+}
+
+/// Encodes an ICMPv4 Echo Request (`type = 8`, RFC 792) with a valid RFC 1071 checksum.
+pub fn encode_icmpv4_echo_request(identifier: u16, sequence: u16, payload: &[u8]) -> Vec<u8> {
+    encode_icmpv4_echo(ICMP_ECHO_REQUEST, identifier, sequence, payload)
+}
+
+/// Encodes an ICMPv4 Echo Reply (`type = 0`, RFC 792) with a valid RFC 1071 checksum.
+pub fn encode_icmpv4_echo_reply(identifier: u16, sequence: u16, payload: &[u8]) -> Vec<u8> {
+    encode_icmpv4_echo(ICMP_ECHO_REPLY, identifier, sequence, payload)
+}
+
+/// Parses and validates an ICMPv4 Echo Request or Echo Reply packet (RFC 792).
+pub fn parse_icmpv4_echo(bytes: &[u8]) -> Result<Icmpv4Echo, NetError> {
+    if bytes.len() < ICMP_HEADER_LEN {
+        return Err(NetError::Invalid);
+    }
+    if internet_checksum(bytes) != 0 {
+        return Err(NetError::Invalid);
+    }
+    let icmp_type = bytes[0];
+    let code = bytes[1];
+    if (icmp_type != ICMP_ECHO_REQUEST && icmp_type != ICMP_ECHO_REPLY) || code != 0 {
+        return Err(NetError::Invalid);
+    }
+    let identifier = u16::from_be_bytes([bytes[4], bytes[5]]);
+    let sequence = u16::from_be_bytes([bytes[6], bytes[7]]);
+    Ok(Icmpv4Echo {
+        icmp_type,
+        identifier,
+        sequence,
+        payload: bytes[ICMP_HEADER_LEN..].to_vec(),
+    })
 }

@@ -187,6 +187,7 @@ pub fn cmd_net(
             out.extend_from_slice(line.as_bytes());
             Ok(())
         }
+        "ping" => crate::ping_cmd::cmd_ping(rest, rbus, out),
         "ping6" => {
             if rest.len() != 1 {
                 return Err(String::from("usage: net ping6 <ipv6>"));

@@ -530,7 +530,8 @@ fn encode_shell_scene(state: &TermState) -> (Vec<Value>, Vec<Value>) {
     if !state.input_buf.is_empty() {
         cmds.push(cmd_text(input_x, prompt_y, tc.input_fg, &state.input_buf));
     }
-    let cursor_x = input_x + (state.input_buf.chars().count() as u64) * u64::from(CHAR_WIDTH);
+    let cursor_col = state.cursor_pos.min(state.input_buf.chars().count()) as u64;
+    let cursor_x = input_x + cursor_col * u64::from(CHAR_WIDTH);
     cmds.push(cmd_text(cursor_x, prompt_y, tc.cursor_fg, "_"));
 
     // Sleek rounded right-edge scrollbar whenever scrollback exceeds visible rows.

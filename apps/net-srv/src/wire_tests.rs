@@ -75,6 +75,9 @@ fn wire_request_reply_and_https_payload_round_trip() {
         Request::Ping6 {
             dst_ip: [0xfe, 0xc0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2],
         },
+        Request::Ping4 {
+            dst_ip: [1, 1, 1, 1],
+        },
         Request::HttpsV6Request {
             req_offset: 0,
             req_len: 96,
@@ -108,6 +111,7 @@ fn wire_request_reply_and_https_payload_round_trip() {
             Some([0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2]),
         ),
         Reply::ping6_ok(4, 12),
+        Reply::ping4_ok(3, 32, 64),
         Reply::info(
             [0x52, 0x54, 0x00, 0x12, 0x34, 0x56],
             [10, 0, 2, 15],

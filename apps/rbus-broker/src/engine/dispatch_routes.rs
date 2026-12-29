@@ -185,6 +185,7 @@ impl<F: BrokerFs> BrokerEngine<F> {
             ("net", "ntp") => self.exec_net_ntp(caller, req, tick),
             ("net", "dns_aaaa") => self.exec_net_dns_aaaa(caller, req, tick),
             ("net", "ws_send") => self.exec_net_ws_send(caller, req, tick),
+            ("net", "ping") => self.exec_net_ping(caller, req, tick),
             ("net", "ping6") => self.exec_net_ping6(caller, req, tick),
             ("net", "https6") => self.exec_net_https6(caller, req, tick),
             ("net", "set_app_policy") => self.exec_net_set_app_policy(caller, req, tick),

@@ -17,6 +17,7 @@ pub mod h2;
 pub mod hpack;
 mod hpack_huffman;
 pub mod http;
+mod icmp;
 pub mod inflate;
 pub mod ipv6;
 pub mod ntp;
@@ -42,11 +43,13 @@ pub use crate::dns::{
 pub use crate::error::NetError;
 pub use crate::frame::{
     ARP_LEN, ARP_OP_REPLY, ARP_OP_REQUEST, ArpPacket, BROADCAST_MAC, ETH_HEADER_LEN, ETH_TYPE_ARP,
-    ETH_TYPE_IPV4, EthernetHeader, IP_PROTO_TCP, IP_PROTO_UDP, IPV4_MIN_HEADER_LEN, Ipv4Header,
+    ETH_TYPE_IPV4, EthernetHeader, ICMP_ECHO_REPLY, ICMP_ECHO_REQUEST, ICMP_HEADER_LEN,
+    IP_PROTO_ICMP, IP_PROTO_TCP, IP_PROTO_UDP, IPV4_MIN_HEADER_LEN, Icmpv4Echo, Ipv4Header,
     TCP_FLAG_ACK, TCP_FLAG_FIN, TCP_FLAG_PSH, TCP_FLAG_RST, TCP_FLAG_SYN, TCP_MIN_HEADER_LEN,
     TcpHeader, UDP_HEADER_LEN, UdpHeader, encode_arp_reply, encode_arp_request, encode_ethernet,
-    encode_ipv4, encode_tcp, encode_udp, internet_checksum, parse_arp, parse_ethernet, parse_ipv4,
-    parse_tcp, parse_udp, transport_checksum,
+    encode_icmpv4_echo_reply, encode_icmpv4_echo_request, encode_ipv4, encode_tcp, encode_udp,
+    internet_checksum, parse_arp, parse_ethernet, parse_icmpv4_echo, parse_ipv4, parse_tcp,
+    parse_udp, transport_checksum,
 };
 pub use crate::h2::{
     FLAG_ACK, FLAG_END_HEADERS, FLAG_END_STREAM, FLAG_PADDED, FLAG_PRIORITY, FRAME_CONTINUATION,
@@ -62,6 +65,7 @@ pub use crate::http::{
     parse_http_response_streaming_framed, parse_url, resolve_redirect, resolve_redirect_from,
     resolve_redirect_with_ip, validate_redirect,
 };
+pub use crate::icmp::Icmpv4EchoReply;
 pub use crate::inflate::{
     InflateError, adler32, crc32_ieee, inflate_gzip, inflate_raw, inflate_zlib,
 };

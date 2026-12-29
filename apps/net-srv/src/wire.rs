@@ -30,6 +30,7 @@ pub const OP_SET_DOH: u64 = 18;
 pub const OP_NET_STATS: u64 = 19;
 pub const OP_HTTPS_STREAM_START: u64 = 20;
 pub const OP_HTTPS_STREAM_POLL: u64 = 21;
+pub const OP_PING4: u64 = 27;
 pub use crate::tcp_server::{
     OP_TCP_ACCEPT, OP_TCP_CLOSE, OP_TCP_IO, OP_TCP_LISTEN, OP_TCP_UNLISTEN, TcpServerRequest,
 };
@@ -512,6 +513,9 @@ pub enum Request {
     Ping6 {
         dst_ip: [u8; 16],
     },
+    Ping4 {
+        dst_ip: [u8; 4],
+    },
     HttpsV6Request {
         req_offset: u64,
         req_len: u64,
@@ -678,6 +682,7 @@ impl Request {
                 let (lo, hi) = pack_ipv6(dst_ip);
                 [OP_PING6, lo, hi, 0, 0, 0, 0, 0]
             }
+            Self::Ping4 { dst_ip } => [OP_PING4, pack_ipv4(dst_ip), 0, 0, 0, 0, 0, 0],
             Self::HttpsV6Request {
                 req_offset,
                 req_len,
@@ -938,6 +943,10 @@ impl Request {
                 },
                 3,
             ),
+            OP_PING4 => {
+                let dst_ip = unpack_ipv4(words[1]).ok_or(WireError::Invalid)?;
+                (Self::Ping4 { dst_ip }, 2)
+            }
             OP_HTTPS_V6 => {
                 if words[2] == 0 || words[4] == 0 {
                     return Err(WireError::Invalid);
@@ -1158,6 +1167,18 @@ impl Reply {
             w1: rtt_ticks,
             w2: bytes,
             w3: 0,
+            w4: 0,
+            w5: 0,
+            w6: 0,
+        }
+    }
+
+    pub const fn ping4_ok(rtt_ticks: u64, bytes: u64, ttl: u8) -> Self {
+        Self {
+            status: STATUS_OK,
+            w1: rtt_ticks,
+            w2: bytes,
+            w3: ttl as u64,
             w4: 0,
             w5: 0,
             w6: 0,

@@ -581,6 +581,10 @@ fn execute_stage(
             crate::m61_cmds::cmd_mission(&state.cwd, args, rbus, out)?;
             Ok(false)
         }
+        "ping" => {
+            crate::ping_cmd::cmd_ping(args, rbus, out)?;
+            Ok(false)
+        }
         "net" => {
             m4_cmds::cmd_net(args, rbus, out)?;
             Ok(false)

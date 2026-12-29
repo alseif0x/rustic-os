@@ -410,10 +410,21 @@ pub(super) fn launch_terminal_app(
     pending_rbus: &[PendingRBusChild],
     args: &str,
 ) {
-    // `edit` works on a file with the terminal's own rights, so it needs them where the
-    // signed-in user may write.
+    // Interactive terminal grants match the signed-in user's authority:
+    // full read/write/create/delete inside the user's writable scope, plus
+    // diagnostic and network services needed for ping, ip, curl, wifi, ps, dmesg, etc.
     let (_, home, is_admin) = query_active_session(rbus);
     let edit_scope = if is_admin { String::from("/") } else { home };
+    let net_mask = if is_admin {
+        ActionMask::READ | ActionMask::WRITE
+    } else {
+        ActionMask::READ
+    };
+    let sys_mask = if is_admin {
+        ActionMask::READ | ActionMask::WRITE
+    } else {
+        ActionMask::READ
+    };
     let grants = [
         (
             ResourceScope::Service(String::from("ui")),
@@ -426,13 +437,43 @@ pub(super) fn launch_terminal_app(
             ConfirmationPolicy::None,
         ),
         (
+            ResourceScope::Service(String::from("session")),
+            ActionMask::READ,
+            ConfirmationPolicy::None,
+        ),
+        (
+            ResourceScope::Service(String::from("net")),
+            net_mask,
+            ConfirmationPolicy::None,
+        ),
+        (
+            ResourceScope::Service(String::from("sys")),
+            sys_mask,
+            ConfirmationPolicy::None,
+        ),
+        (
+            ResourceScope::Service(String::from("pkg")),
+            ActionMask::READ,
+            ConfirmationPolicy::None,
+        ),
+        (
+            ResourceScope::Service(String::from("apps")),
+            ActionMask::READ,
+            ConfirmationPolicy::None,
+        ),
+        (
+            ResourceScope::Service(String::from("ssh")),
+            ActionMask::READ,
+            ConfirmationPolicy::None,
+        ),
+        (
             ResourceScope::Workspace(String::from("/")),
             ActionMask::READ,
             ConfirmationPolicy::None,
         ),
         (
             ResourceScope::Workspace(edit_scope),
-            ActionMask::READ | ActionMask::WRITE | ActionMask::CREATE,
+            ActionMask::READ | ActionMask::WRITE | ActionMask::CREATE | ActionMask::DELETE,
             ConfirmationPolicy::None,
         ),
     ];

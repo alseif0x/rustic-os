@@ -223,6 +223,12 @@ pub trait NetBackend {
             "ping6_unsupported",
         ))
     }
+    fn ping4(&mut self, _dst_ip: [u8; 4]) -> Result<(u64, u64, u8), NetCallError> {
+        Err(NetCallError::new(
+            RBusError::Unsupported,
+            "ping4_unsupported",
+        ))
+    }
     fn https_v6_request(
         &mut self,
         _method: HttpMethod,
@@ -339,6 +345,7 @@ pub const NET_OP_TCP_UNLISTEN: u64 = 23;
 pub const NET_OP_TCP_ACCEPT: u64 = 24;
 pub const NET_OP_TCP_IO: u64 = 25;
 pub const NET_OP_TCP_CLOSE: u64 = 26;
+pub const NET_OP_PING4: u64 = 27;
 
 /// `net-srv` wire status codes.
 pub const NET_STATUS_OK: u64 = 0;
@@ -1060,6 +1067,17 @@ mod guest {
                 return Err(map_net_status(reply[0]));
             }
             Ok((reply[1], reply[2]))
+        }
+
+        fn ping4(&mut self, dst_ip: [u8; 4]) -> Result<(u64, u64, u8), NetCallError> {
+            let reply = self.rpc(
+                [NET_OP_PING4, pack_ipv4(dst_ip), 0, 0, 0, 0, 0, 0],
+                RPC_TIMEOUT_TICKS,
+            )?;
+            if reply[0] != NET_STATUS_OK {
+                return Err(map_net_status(reply[0]));
+            }
+            Ok((reply[1], reply[2], reply[3].min(255) as u8))
         }
 
         fn https_v6_request(

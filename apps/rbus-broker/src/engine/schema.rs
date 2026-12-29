@@ -712,6 +712,19 @@ pub fn default_schema_registry() -> SchemaRegistry {
             ],
         },
         ActionDesc {
+            name: String::from("ping"),
+            description: String::from(
+                "Send an ICMPv4/ICMPv6 Echo Request (RFC 792/4443) to an IP or hostname",
+            ),
+            required_action: ActionMask::READ,
+            params: vec![param(
+                "target",
+                ParamType::Str,
+                true,
+                "Target IPv4, IPv6, or hostname",
+            )],
+        },
+        ActionDesc {
             name: String::from("ping6"),
             description: String::from(
                 "Send an ICMPv6 Echo Request (RFC 4443) over NDP to an IPv6 target",

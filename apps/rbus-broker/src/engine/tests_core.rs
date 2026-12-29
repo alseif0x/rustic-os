@@ -169,6 +169,7 @@ fn default_schema_exposes_all_first_party_services_and_actions() {
             "ntp",
             "dns_aaaa",
             "ws_send",
+            "ping",
             "ping6",
             "https6",
             "set_app_policy",

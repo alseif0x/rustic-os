@@ -31,6 +31,7 @@ pub mod m63_cmds;
 pub mod mobile_cmds;
 pub mod ota_cmds;
 pub mod parser;
+pub mod ping_cmd;
 pub mod rbus_cmds;
 pub mod run_cmds;
 pub mod ssh_cmds;
