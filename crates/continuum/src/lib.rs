@@ -21,6 +21,8 @@ pub mod fixture5;
 pub mod ghost_apps;
 pub mod impact;
 pub mod live_evolution;
+pub mod migration_doctor;
+pub mod migration_passport;
 pub mod multiverse;
 pub mod objective_ui;
 pub mod promotion;

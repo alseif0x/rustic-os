@@ -39,6 +39,7 @@ mod launch_args;
 pub mod living_object_ops;
 #[cfg(feature = "llm-bridge")]
 pub mod llm_client;
+pub mod migration_ops;
 pub mod mission;
 pub mod mission_diff;
 pub mod mission_ops;

@@ -58,6 +58,7 @@ pub(crate) struct SysState {
     pub(crate) supervision: crate::supervision_ops::SupervisionBrokerState,
     pub(crate) resource_policy: crate::resource_policy_ops::ResourcePolicyBrokerState,
     pub(crate) identity: crate::identity_ops::IdentityBrokerState,
+    pub(crate) migration: crate::migration_ops::MigrationBrokerState,
 }
 
 impl Default for SysState {
@@ -97,6 +98,7 @@ impl SysState {
             supervision: crate::supervision_ops::SupervisionBrokerState::new(),
             resource_policy: crate::resource_policy_ops::ResourcePolicyBrokerState::new(),
             identity: crate::identity_ops::IdentityBrokerState::new(),
+            migration: crate::migration_ops::MigrationBrokerState::new(),
         }
     }
 }
@@ -231,6 +233,7 @@ pub(crate) fn register_sys_schema(registry: &mut SchemaRegistry) {
     actions.extend(crate::supervision_ops::sys_supervision_actions());
     actions.extend(crate::resource_policy_ops::sys_resource_policy_actions());
     actions.extend(crate::identity_ops::sys_identity_actions());
+    actions.extend(crate::migration_ops::sys_migration_actions());
     registry.register(ServiceDesc {
         name: String::from("sys"),
         version: String::from("0.1.0"),
