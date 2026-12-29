@@ -17,6 +17,7 @@ extern crate alloc;
 
 pub mod adaptive_core;
 pub mod currency_ledger;
+pub mod data_ownership;
 pub mod fixture5;
 pub mod ghost_apps;
 pub mod impact;

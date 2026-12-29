@@ -60,6 +60,7 @@ pub(crate) struct SysState {
     pub(crate) identity: crate::identity_ops::IdentityBrokerState,
     pub(crate) migration: crate::migration_ops::MigrationBrokerState,
     pub(crate) portability: crate::portability_ops::PortabilityBrokerState,
+    pub(crate) composable: crate::composable_ops::ComposableBrokerState,
 }
 
 impl Default for SysState {
@@ -101,6 +102,7 @@ impl SysState {
             identity: crate::identity_ops::IdentityBrokerState::new(),
             migration: crate::migration_ops::MigrationBrokerState::new(),
             portability: crate::portability_ops::PortabilityBrokerState::new(),
+            composable: crate::composable_ops::ComposableBrokerState::new(),
         }
     }
 }
@@ -237,6 +239,7 @@ pub(crate) fn register_sys_schema(registry: &mut SchemaRegistry) {
     actions.extend(crate::identity_ops::sys_identity_actions());
     actions.extend(crate::migration_ops::sys_migration_actions());
     actions.extend(crate::portability_ops::sys_portability_actions());
+    actions.extend(crate::composable_ops::sys_composable_actions());
     registry.register(ServiceDesc {
         name: String::from("sys"),
         version: String::from("0.1.0"),

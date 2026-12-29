@@ -586,6 +586,13 @@ impl<F: BrokerFs> BrokerEngine<F> {
                 "sys",
                 "exit_export_preview" | "exit_export_run" | "rcapsule_pack" | "rcapsule_inspect",
             ) => crate::portability_ops::portability_call_requirements(req, base),
+            (
+                "sys",
+                "record_store_op"
+                | "live_component_sync"
+                | "morph_layout_apply"
+                | "ambient_panel_status",
+            ) => crate::composable_ops::composable_call_requirements(req, base),
             ("pty", "spawn") => {
                 let (program, path) = pty_spawn_target(req)?;
                 Ok(base.labelled(format!("pty:spawn:{program} {path:?}")).also(
