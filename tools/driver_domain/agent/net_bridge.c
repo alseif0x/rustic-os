@@ -332,11 +332,18 @@ static void dispatch_rdrv_control(net_bridge_t *net, bt_bridge_t *bt, const rdrv
             break;
         }
         case RDRV_KIND_WIFI_CONNECT_REQ: {
-            /* Payload is [passphrase_len: u8][ssid UTF-8]. */
-            const char *ssid = (const char *)(msg->payload + 1u);
+            /* Payload is [passphrase_len: u8][ssid UTF-8]. Passphrases travel exclusively over
+             * DD-CTRL (hvc0); never clobber an active WPA2/WPA3 session with an empty-PSK call. */
+            uint8_t psk_len = (msg->payload_len > 0u) ? msg->payload[0] : 0u;
+            const char *ssid = (msg->payload_len > 1u) ? (const char *)(msg->payload + 1u) : "";
             uint8_t status = 0u;
             char detail[128];
-            net_bridge_connect(net, ssid, "", &status, detail, sizeof(detail));
+            if (psk_len > 0u) {
+                status = (net->connected && strcmp(net->connected_ssid, ssid) == 0) ? 1u : 0u;
+                net_copy_str(detail, sizeof(detail), "use_dd_ctrl_for_psk");
+            } else {
+                net_bridge_connect(net, ssid, "", &status, detail, sizeof(detail));
+            }
             resp_payload[0] = status;
             size_t dlen = strlen(detail);
             if (dlen > RDRV_MAX_PAYLOAD - 1u) {
@@ -562,21 +569,41 @@ size_t net_bridge_parse_iw_scan(const char *raw, char *out, size_t cap) {
     return pos;
 }
 
-size_t net_bridge_scan(net_bridge_t *net, char *out, size_t cap) {
-    if (!out || cap == 0u) {
-        return 0u;
+static void unblock_wifi_rfkill(void) {
+    DIR *d = opendir("/sys/class/rfkill");
+    if (!d) {
+        return;
     }
-    out[0] = '\0';
-    if (!net || !net->has_nic || !net->nic_is_wireless) {
-        return 0u;
+    struct dirent *ent;
+    while ((ent = readdir(d)) != NULL) {
+        if (strncmp(ent->d_name, "rfkill", 6) != 0) {
+            continue;
+        }
+        char p[PATH_MAX];
+        char rtype[32];
+        if (snprintf(p, sizeof(p), "/sys/class/rfkill/%s/type", ent->d_name) >= (int)sizeof(p)) {
+            continue;
+        }
+        if (!net_read_file(p, rtype, sizeof(rtype)) || strcmp(rtype, "wlan") != 0) {
+            continue;
+        }
+        if (snprintf(p, sizeof(p), "/sys/class/rfkill/%s/soft", ent->d_name) < (int)sizeof(p)) {
+            int fd = open(p, O_WRONLY | O_CLOEXEC);
+            if (fd >= 0) {
+                ssize_t w = write(fd, "0\n", 2);
+                (void)w;
+                close(fd);
+            }
+        }
     }
+    closedir(d);
+}
 
-    static const char *const iw_paths[] = { "/sbin/iw", "/usr/sbin/iw", "/bin/iw", "/usr/bin/iw" };
-    const char *iw = find_tool(iw_paths, sizeof(iw_paths) / sizeof(iw_paths[0]));
-    if (!iw) {
-        return 0u;
-    }
-
+static size_t run_iw_scan_cmd(const char *iw,
+                              const char *ifname,
+                              bool dump_only,
+                              char *raw,
+                              size_t raw_cap) {
     int pipefd[2];
     if (pipe(pipefd) != 0) {
         return 0u;
@@ -596,16 +623,20 @@ size_t net_bridge_scan(net_bridge_t *net, char *out, size_t cap) {
             (void)dup2(devnull, STDERR_FILENO);
             close(devnull);
         }
-        char *argv[] = { (char *)iw, "dev", net->nic_if, "scan", NULL };
-        execv(iw, argv);
+        if (dump_only) {
+            char *argv[] = { (char *)iw, "dev", (char *)ifname, "scan", "dump", NULL };
+            execv(iw, argv);
+        } else {
+            char *argv[] = { (char *)iw, "dev", (char *)ifname, "scan", NULL };
+            execv(iw, argv);
+        }
         _exit(127);
     }
 
     close(pipefd[1]);
-    char raw[32768];
     size_t got = 0u;
-    while (got < sizeof(raw) - 1u) {
-        ssize_t r = read(pipefd[0], raw + got, (sizeof(raw) - 1u) - got);
+    while (got + 1u < raw_cap) {
+        ssize_t r = read(pipefd[0], raw + got, (raw_cap - 1u) - got);
         if (r <= 0) {
             break;
         }
@@ -615,7 +646,36 @@ size_t net_bridge_scan(net_bridge_t *net, char *out, size_t cap) {
     close(pipefd[0]);
     int status = 0;
     (void)waitpid(pid, &status, 0);
+    return got;
+}
 
+size_t net_bridge_scan(net_bridge_t *net, char *out, size_t cap) {
+    if (!out || cap == 0u) {
+        return 0u;
+    }
+    out[0] = '\0';
+    if (!net || !net->has_nic || !net->nic_is_wireless) {
+        return 0u;
+    }
+
+    static const char *const iw_paths[] = { "/sbin/iw", "/usr/sbin/iw", "/bin/iw", "/usr/bin/iw" };
+    const char *iw = find_tool(iw_paths, sizeof(iw_paths) / sizeof(iw_paths[0]));
+    if (!iw) {
+        return 0u;
+    }
+
+    unblock_wifi_rfkill();
+    (void)bring_interface_up_promisc(net->nic_if);
+
+    char raw[32768];
+    size_t got = run_iw_scan_cmd(iw, net->nic_if, false, raw, sizeof(raw));
+    if (got == 0u) {
+        /* Fallback to cached BSS dump when a hardware scan is already in progress (-EBUSY). */
+        got = run_iw_scan_cmd(iw, net->nic_if, true, raw, sizeof(raw));
+    }
+    if (got == 0u) {
+        return 0u;
+    }
     return net_bridge_parse_iw_scan(raw, out, cap);
 }
 
@@ -659,6 +719,8 @@ void net_bridge_connect(net_bridge_t *net,
     }
 
     net_bridge_disconnect(net);
+    unblock_wifi_rfkill();
+    (void)bring_interface_up_promisc(net->nic_if);
 
     if (psk && psk[0] != '\0') {
         static const char *const wpa_paths[] = {
@@ -676,9 +738,10 @@ void net_bridge_connect(net_bridge_t *net,
             net_copy_str(detail, detail_cap, "wpa_conf_write_failed");
             return;
         }
-        char cfg[256];
+        char cfg[384];
         int n = snprintf(cfg, sizeof(cfg),
-                         "network={\n\tssid=\"%s\"\n\tpsk=\"%s\"\n}\n", ssid, psk);
+                         "network={\n\tssid=\"%s\"\n\tpsk=\"%s\"\n\tkey_mgmt=WPA-PSK SAE\n\tieee80211w=1\n}\n",
+                         ssid, psk);
         if (n <= 0 || (size_t)n >= sizeof(cfg) || write(fd, cfg, (size_t)n) != n) {
             close(fd);
             net_copy_str(detail, detail_cap, "wpa_conf_write_failed");
@@ -692,7 +755,9 @@ void net_bridge_connect(net_bridge_t *net,
             return;
         }
         if (pid == 0) {
-            char *argv[] = { (char *)wpa, "-i", net->nic_if, "-c", (char *)cfg_path, NULL };
+            char *argv[] = {
+                (char *)wpa, "-D", "nl80211", "-i", net->nic_if, "-c", (char *)cfg_path, NULL
+            };
             execv(wpa, argv);
             _exit(127);
         }

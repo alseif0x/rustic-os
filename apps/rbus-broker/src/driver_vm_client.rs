@@ -116,6 +116,7 @@ mod guest {
     };
 
     const RPC_TIMEOUT_TICKS: u64 = 300;
+    const SCAN_TIMEOUT_TICKS: u64 = 650;
     const RESTART_TIMEOUT_TICKS: u64 = 2_000;
     const EXIT_TIMEOUT_TICKS: u64 = 50;
 
@@ -331,7 +332,7 @@ mod guest {
                     0,
                     0,
                 ],
-                RPC_TIMEOUT_TICKS,
+                SCAN_TIMEOUT_TICKS,
             )?;
             map_rpc_status(reply[0])?;
             self.read_vmo_utf8(reply[1])
@@ -391,7 +392,7 @@ mod guest {
                     0,
                     0,
                 ],
-                RPC_TIMEOUT_TICKS,
+                SCAN_TIMEOUT_TICKS,
             )?;
             map_rpc_status(reply[0])?;
             self.read_vmo_utf8(reply[1])

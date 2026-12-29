@@ -527,6 +527,10 @@ int main(int argc, char **argv) {
             break;
         }
         if (rc == 0) {
+            /* Async firmware drivers (e.g. Intel iwlwifi AX211) register wlan0 after init. */
+            if (is_pid1 && !st.net.has_nic) {
+                net_bridge_refresh_nic(&st.net, &st.paths, true);
+            }
             continue;
         }
 

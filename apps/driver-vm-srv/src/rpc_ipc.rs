@@ -131,14 +131,17 @@ pub fn write_rows_to_vmo(
     Ok(written)
 }
 
-/// Enqueues both `DD-CTRL` `NetScanReq` and `0x88B5` `WifiScanReq` and flushes to guest RAM.
+/// Enqueues `DD-CTRL` `NetScanReq` (and legacy `0x88B5` `WifiScanReq` only before `DD-CTRL`
+/// ready so the Linux agent never runs duplicate concurrent `iw scan` invocations).
 pub fn trigger_wifi_scan(rt: &mut DriverDomainRuntime, mem: &mut dyn GuestMem) {
     rt.send_dd_ctrl(&DdCtrlMsg::NetScanReq);
-    rt.bridge.enqueue_ctrl(
-        rt.bus.net.mac,
-        HOST_BRIDGE_MAC,
-        &DriverControlMsg::WifiScanReq,
-    );
+    if !rt.dd_agent_ready {
+        rt.bridge.enqueue_ctrl(
+            rt.bus.net.mac,
+            HOST_BRIDGE_MAC,
+            &DriverControlMsg::WifiScanReq,
+        );
+    }
     rt.pump_dataplane(mem);
 }
 
@@ -306,28 +309,34 @@ pub fn dispatch_rpc_request(
             };
             let passphrase_len = psk.len() as u8;
             // Forward credentials transiently into the guest VM; never store or log `psk`.
+            // When `dd_agent_ready` is true, send ONLY over `DD-CTRL` (hvc0) so the legacy
+            // L2 `RDRV` frame (which omits passphrases) never clobbers `wpa_supplicant`.
             rt.send_dd_ctrl(&DdCtrlMsg::NetConnectReq {
                 ssid: ssid.clone(),
                 psk,
             });
-            rt.bridge.enqueue_ctrl(
-                rt.bus.net.mac,
-                HOST_BRIDGE_MAC,
-                &DriverControlMsg::WifiConnectReq {
-                    ssid,
-                    passphrase_len,
-                },
-            );
+            if !rt.dd_agent_ready {
+                rt.bridge.enqueue_ctrl(
+                    rt.bus.net.mac,
+                    HOST_BRIDGE_MAC,
+                    &DriverControlMsg::WifiConnectReq {
+                        ssid,
+                        passphrase_len,
+                    },
+                );
+            }
             rt.pump_dataplane(mem);
             RpcDispatchOutcome::Reply(status_reply(DRV_RPC_STATUS_OK))
         }
         DRV_RPC_OP_WIFI_DISCONNECT => {
             rt.send_dd_ctrl(&DdCtrlMsg::NetDisconnectReq);
-            rt.bridge.enqueue_ctrl(
-                rt.bus.net.mac,
-                HOST_BRIDGE_MAC,
-                &DriverControlMsg::WifiDisconnectReq,
-            );
+            if !rt.dd_agent_ready {
+                rt.bridge.enqueue_ctrl(
+                    rt.bus.net.mac,
+                    HOST_BRIDGE_MAC,
+                    &DriverControlMsg::WifiDisconnectReq,
+                );
+            }
             rt.pump_dataplane(mem);
             RpcDispatchOutcome::Reply(status_reply(DRV_RPC_STATUS_OK))
         }
@@ -390,19 +399,22 @@ pub fn dispatch_rpc_request(
 mod guest {
     use super::*;
     use crate::{
-        runtime::{PciIrqForwarder, RunSliceResult},
-        vmm::VcpuRunner,
+        runtime::RunSliceResult,
+        vmm::{VcpuRunner, guest_hw::HardwareIrqForwarder},
     };
+    use alloc::vec::Vec;
     use rustic_sdk::{
         Error,
         abi::{ipc as ipc_abi, runtime as rt_abi},
         ipc::{Endpoint, Message},
-        runtime as sdk_runtime,
+        runtime as sdk_runtime, time,
         vmo::{Vmo, VmoMapping},
     };
 
-    const SCAN_PUMP_MAX_STEPS: u32 = 256;
-    const SCAN_PUMP_MAX_EXT_INTR: u32 = 64;
+    const SCAN_PUMP_MAX_STEPS: u32 = 4_096;
+    const SCAN_PUMP_MAX_EXT_INTR: u32 = 256;
+    /// Real-time ceiling (~4.5 s at 100 Hz) for a live Linux `iw dev <if> scan` across 2.4/5/6 GHz.
+    const SCAN_WAIT_DEADLINE_TICKS: u64 = 450;
 
     struct AttachedVmo {
         vmo: Vmo,
@@ -531,12 +543,12 @@ mod guest {
         }
 
         /// Drains pending `DRV_RPC_OP_*` messages from `rpc_ep` without blocking the VMM loop.
-        pub fn poll_requests(
+        pub(crate) fn poll_requests(
             &mut self,
             rt: &mut DriverDomainRuntime,
             mem: &mut dyn GuestMem,
             runner: &mut impl VcpuRunner,
-            forwarder: &mut impl PciIrqForwarder,
+            forwarder: &mut HardwareIrqForwarder<'_>,
             flags: RpcRuntimeFlags,
         ) -> RpcPollResult {
             let mut result = RpcPollResult::default();
@@ -580,24 +592,62 @@ mod guest {
                             Some(buf) => match validate_out_range(words[1], words[2], buf.len()) {
                                 Err(st) => status_reply(st),
                                 Ok(_) => {
+                                    let before_seq = if is_wifi {
+                                        rt.wifi_scan_seq
+                                    } else {
+                                        rt.bt_scan_seq
+                                    };
                                     if is_wifi {
                                         trigger_wifi_scan(rt, mem);
                                     } else {
                                         trigger_bt_scan(rt, mem);
                                     }
                                     result.injected_guest_work = true;
-                                    // Give the guest agent a bounded non-blocking slice to reply immediately.
-                                    if matches!(
-                                        rt.run_slice_budget(
+                                    // Pump the live Linux guest with real hardware IRQ & timer wakeups
+                                    // until the scan response arrives (or the bounded ~4.5s ceiling expires).
+                                    let deadline =
+                                        sdk_runtime::clock().saturating_add(if rt.dd_agent_ready {
+                                            SCAN_WAIT_DEADLINE_TICKS
+                                        } else {
+                                            5
+                                        });
+                                    let mut last_ns = time::monotonic_ns();
+                                    let mut wait_tokens = Vec::with_capacity(4);
+                                    loop {
+                                        let slice = rt.run_slice_budget(
                                             runner,
                                             mem,
                                             forwarder,
                                             SCAN_PUMP_MAX_STEPS,
                                             SCAN_PUMP_MAX_EXT_INTR,
-                                        ),
-                                        RunSliceResult::Stopped
-                                    ) {
-                                        result.vm_stopped = true;
+                                        );
+                                        if matches!(slice, RunSliceResult::Stopped) {
+                                            result.vm_stopped = true;
+                                            break;
+                                        }
+                                        let cur_seq = if is_wifi {
+                                            rt.wifi_scan_seq
+                                        } else {
+                                            rt.bt_scan_seq
+                                        };
+                                        if cur_seq != before_seq || sdk_runtime::clock() >= deadline
+                                        {
+                                            break;
+                                        }
+                                        if matches!(slice, RunSliceResult::Halted { .. }) {
+                                            wait_tokens.clear();
+                                            forwarder.append_wait_tokens(&mut wait_tokens);
+                                            let _ = sdk_runtime::wait_set(&wait_tokens, 2);
+                                        }
+                                        let now_ns = time::monotonic_ns();
+                                        let delta_ns = now_ns.saturating_sub(last_ns);
+                                        last_ns = now_ns;
+                                        rt.tick_timers(delta_ns, now_ns);
+                                        if forwarder.poll_hardware_wakeup()
+                                            || rt.inject_pending_lapic_irq()
+                                        {
+                                            rt.halted = false;
+                                        }
                                     }
                                     if is_wifi {
                                         encode_wifi_scan_reply(rt, buf, words[1], words[2])
@@ -857,6 +907,56 @@ mod tests {
             }
         );
         assert_eq!(dd_frames[2].msg, DdCtrlMsg::NetDisconnectReq);
+    }
+
+    #[test]
+    fn dd_agent_ready_wifi_scan_and_connect_avoid_duplicate_rdrv_clobber() {
+        let mut ram = vec![0u8; 0x2_0000];
+        let mut rt = setup_dual_virtio_rt(&mut ram);
+        rt.dd_agent_ready = true;
+        let mut mem = SliceGuestMem::new(&mut ram);
+        let mut vmo = vec![0u8; 4096];
+        let flags = RpcRuntimeFlags::default();
+
+        let _ = dispatch_rpc_request(
+            [DRV_RPC_OP_WIFI_SCAN, 0, 1024, 0, 0, 0, 0, 0],
+            &mut rt,
+            &mut mem,
+            Some(&mut vmo),
+            flags,
+        );
+        let ssid = b"Office5G";
+        let secret = b"MyStrongWpa3Pass!";
+        vmo[0..ssid.len()].copy_from_slice(ssid);
+        vmo[64..64 + secret.len()].copy_from_slice(secret);
+        let _ = dispatch_rpc_request(
+            [
+                DRV_RPC_OP_WIFI_CONNECT,
+                0,
+                ssid.len() as u64,
+                64,
+                secret.len() as u64,
+                0,
+                0,
+                0,
+            ],
+            &mut rt,
+            &mut mem,
+            Some(&mut vmo),
+            flags,
+        );
+        // Zero RDRV control frames queued on virtio-net RX when DD-CTRL agent is active.
+        assert_eq!(rt.bridge.stats().ctrl_tx_msgs, 0);
+        let dd_frames = read_console_rx_dd_frames(&mem);
+        assert_eq!(dd_frames.len(), 2);
+        assert_eq!(dd_frames[0].msg, DdCtrlMsg::NetScanReq);
+        assert_eq!(
+            dd_frames[1].msg,
+            DdCtrlMsg::NetConnectReq {
+                ssid: String::from("Office5G"),
+                psk: String::from("MyStrongWpa3Pass!"),
+            }
+        );
     }
 
     #[test]

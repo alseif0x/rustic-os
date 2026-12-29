@@ -98,6 +98,8 @@ pub struct DriverDomainRuntime {
     pub dd_input_list_gen: u64,
     pub input_events: VecDeque<DdInputEvent>,
     pub next_ctrl_seq: u32,
+    pub wifi_scan_seq: u64,
+    pub bt_scan_seq: u64,
     pub report: DriverDomainReport,
     pub last_exit: u32,
     pub halted: bool,
@@ -132,6 +134,8 @@ impl DriverDomainRuntime {
             dd_input_list_gen: 0,
             input_events: VecDeque::new(),
             next_ctrl_seq: 1,
+            wifi_scan_seq: 0,
+            bt_scan_seq: 0,
             report,
             last_exit: 0,
             halted: false,
@@ -244,9 +248,11 @@ impl DriverDomainRuntime {
             match msg {
                 DriverControlMsg::WifiScanResp(aps) => {
                     self.report.networks_encoded = aps;
+                    self.wifi_scan_seq = self.wifi_scan_seq.wrapping_add(1);
                 }
                 DriverControlMsg::BtScanResp(devs) => {
                     self.report.bt_devices_encoded = devs;
+                    self.bt_scan_seq = self.bt_scan_seq.wrapping_add(1);
                     self.report.bt_enabled = true;
                     if self.report.bt_backend.is_empty() || self.report.bt_backend == "hci-standby"
                     {
@@ -338,9 +344,11 @@ impl DriverDomainRuntime {
                 }
                 DdCtrlMsg::NetScanResp(aps) => {
                     self.report.networks_encoded = aps;
+                    self.wifi_scan_seq = self.wifi_scan_seq.wrapping_add(1);
                 }
                 DdCtrlMsg::BtScanResp(devs) => {
                     self.report.bt_devices_encoded = devs;
+                    self.bt_scan_seq = self.bt_scan_seq.wrapping_add(1);
                     self.report.bt_enabled = true;
                     self.report.bt_backend = String::from("dd-ctrl-hci");
                 }
