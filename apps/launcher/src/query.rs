@@ -7,90 +7,128 @@ use alloc::{format, string::String, vec, vec::Vec};
 use rustic_sdk::rbus::Value;
 
 use crate::app::{
-    InstalledApp, LauncherBus, LauncherState, LinuxDesktopApp, MAX_VISIBLE_RESULTS, ResultTarget,
-    SearchResult, rbus_req,
+    AppCategory, InstalledApp, LauncherBus, LauncherState, LinuxDesktopApp, MAX_VISIBLE_RESULTS,
+    ResultTarget, SearchResult, rbus_req,
 };
 
 #[derive(Clone, Copy, Debug)]
 struct BuiltinApp {
     id: &'static str,
     title: &'static str,
+    subtitle: &'static str,
     keywords: &'static str,
+    category: AppCategory,
 }
 
 const BUILTIN_APPS: &[BuiltinApp] = &[
     BuiltinApp {
         id: "terminal",
         title: "Terminal",
+        subtitle: "Shell & PTY",
         keywords: "terminal shell console cli bash",
+        category: AppCategory::Tools,
     },
     BuiltinApp {
         id: "browser",
-        title: "Firefox",
-        keywords: "firefox mozilla browser web internet https html",
+        title: "RusticBrowser",
+        subtitle: "Built-in Web Browser",
+        keywords: "rusticbrowser browser firefox mozilla web internet https html",
+        category: AppCategory::Tools,
     },
     BuiltinApp {
         id: "browser-fallback",
-        title: "Lite Browser (Offline)",
-        keywords: "lite browser fallback offline builtin",
+        title: "RusticBrowser (Lite)",
+        subtitle: "Offline Web Browser",
+        keywords: "lite browser fallback offline builtin rusticbrowser",
+        category: AppCategory::Tools,
     },
     BuiltinApp {
         id: "files",
         title: "Files",
+        subtitle: "File Manager",
         keywords: "files manager explorer snapshots folders",
+        category: AppCategory::System,
     },
     BuiltinApp {
         id: "editor",
         title: "Editor",
+        subtitle: "Code & Notes",
         keywords: "editor notes text code notepad",
-    },
-    BuiltinApp {
-        id: "sysmon",
-        title: "System Monitor",
-        keywords: "sysmon system monitor cpu ram memory processes",
-    },
-    BuiltinApp {
-        id: "settings",
-        title: "Settings",
-        keywords: "settings config theme keymap audio network users",
+        category: AppCategory::Tools,
     },
     BuiltinApp {
         id: "store",
         title: "App Store",
+        subtitle: "Packages & Updates",
         keywords: "store packages apps update install",
+        category: AppCategory::System,
+    },
+    BuiltinApp {
+        id: "settings",
+        title: "Settings",
+        subtitle: "System Config",
+        keywords: "settings config theme keymap audio network users",
+        category: AppCategory::System,
+    },
+    BuiltinApp {
+        id: "sysmon",
+        title: "System Monitor",
+        subtitle: "CPU & Memory",
+        keywords: "sysmon system monitor cpu ram memory processes",
+        category: AppCategory::System,
     },
     #[cfg(feature = "ai-ui")]
     BuiltinApp {
         id: "ai",
         title: "AI Assistant",
+        subtitle: "Copilot Chat",
         keywords: "ai assistant llm chat agent",
+        category: AppCategory::Tools,
     },
     BuiltinApp {
         id: "guard",
         title: "Agents",
+        subtitle: "Security & Runs",
         keywords: "agents guard security approvals audit permissions missions runs",
+        category: AppCategory::System,
     },
     BuiltinApp {
         id: "hwdiag",
-        title: "Hardware Diagnostics",
+        title: "Hardware Diag",
+        subtitle: "Devices & Drivers",
         keywords: "hwdiag hardware cpu cpuid diagnostics selftest usb",
+        category: AppCategory::System,
     },
     BuiltinApp {
         id: "inspector",
         title: "RBus Inspector",
+        subtitle: "IPC & Grants",
         keywords: "inspector rbus grants audit events tree workflows",
+        category: AppCategory::System,
     },
     BuiltinApp {
         id: "install-gui",
         title: "Install RusticOS",
+        subtitle: "Disk Installer",
         keywords: "install installer setup dualboot disk live",
+        category: AppCategory::System,
     },
     BuiltinApp {
         id: "demo3d",
         title: "3D Demo",
+        subtitle: "GPU Renderer",
         keywords: "demo3d 3d gpu virgl cube graphics",
+        category: AppCategory::Tools,
     },
 ];
+
+fn builtin_display(app: &BuiltinApp, firefox_available: bool) -> (&'static str, &'static str) {
+    if app.id == "browser" && firefox_available {
+        ("Firefox", "App-Domain Browser")
+    } else {
+        (app.title, app.subtitle)
+    }
+}
 
 fn contains_ascii_ci(haystack: &str, needle: &str) -> bool {
     if needle.is_empty() {
@@ -333,21 +371,147 @@ pub fn parse_linux_apps_tsv(tsv: &str) -> Vec<LinuxDesktopApp> {
         .collect()
 }
 
+fn tsv_has_linux_firefox(tsv: &str) -> bool {
+    tsv.lines().any(|line| {
+        let mut cols = line.split('\t');
+        let id = cols.next().map_or("", str::trim);
+        let _name = cols.next();
+        let _exec = cols.next();
+        let domain = cols.next().map_or("", str::trim);
+        id.eq_ignore_ascii_case("firefox") && domain.eq_ignore_ascii_case("linux")
+    })
+}
+
 pub(crate) fn discover_linux_apps(bus: &mut impl LauncherBus, state: &mut LauncherState) {
-    let Ok(resp) = bus.call(&rbus_req(
+    state.firefox_available = false;
+    if let Ok(resp) = bus.call(&rbus_req(
         "apps",
         "list",
         "service:apps",
         vec![(String::from("domain"), Value::Str(String::from("all")))],
-    )) else {
-        return;
-    };
-    if resp.status.is_err() {
-        return;
-    }
-    if let Some(tsv) = resp.payload.get("apps").and_then(Value::as_str) {
+    )) && resp.status.is_ok()
+        && let Some(tsv) = resp.payload.get("apps").and_then(Value::as_str)
+    {
+        if tsv_has_linux_firefox(tsv) {
+            state.firefox_available = true;
+        }
         state.linux_apps = parse_guest_apps_tsv(tsv);
     }
+
+    if let Ok(resp) = bus.call(&rbus_req("apps", "status", "service:apps", Vec::new()))
+        && resp.status.is_ok()
+    {
+        let default_browser = resp
+            .payload
+            .get("default_browser")
+            .and_then(Value::as_str)
+            .unwrap_or("auto");
+        let linux_running = resp
+            .payload
+            .get("linux_running")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let ff_avail = resp
+            .payload
+            .get("firefox_available")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let bundle_present = resp
+            .payload
+            .get("bundle_present")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        if !default_browser.eq_ignore_ascii_case("browser-tab")
+            && ((linux_running && ff_avail) || bundle_present)
+        {
+            state.firefox_available = true;
+        }
+    }
+}
+
+fn guest_app_result(app: &LinuxDesktopApp) -> SearchResult {
+    let dom = app.domain.as_str();
+    let (lbl, badge, target) = if dom.eq_ignore_ascii_case("windows") {
+        (
+            "Windows App",
+            "WIN",
+            ResultTarget::WindowsApp(app.id.clone()),
+        )
+    } else if dom.eq_ignore_ascii_case("macos") {
+        ("macOS App", "MAC", ResultTarget::MacOsApp(app.id.clone()))
+    } else if dom.eq_ignore_ascii_case("android") {
+        (
+            "Android App",
+            "AND",
+            ResultTarget::AndroidApp(app.id.clone()),
+        )
+    } else if dom.eq_ignore_ascii_case("ios") {
+        ("iOS App", "IOS", ResultTarget::IosApp(app.id.clone()))
+    } else {
+        ("Linux App", "LINUX", ResultTarget::LinuxApp(app.id.clone()))
+    };
+    let detail = if app.categories.is_empty() {
+        format!("{lbl} ({})", app.id)
+    } else {
+        format!("{} ({})", app.categories, app.id)
+    };
+    SearchResult {
+        badge,
+        label: app.name.clone(),
+        detail,
+        target,
+    }
+}
+
+fn rebuild_grid_results(state: &mut LauncherState) {
+    let mut results = Vec::new();
+    let cat = state.category;
+
+    if matches!(
+        cat,
+        AppCategory::All | AppCategory::System | AppCategory::Tools
+    ) {
+        for app in BUILTIN_APPS {
+            if app.id == "browser-fallback" && !state.firefox_available {
+                continue;
+            }
+            if cat != AppCategory::All && app.category != cat {
+                continue;
+            }
+            let (title, subtitle) = builtin_display(app, state.firefox_available);
+            results.push(SearchResult {
+                badge: "APP",
+                label: String::from(title),
+                detail: String::from(subtitle),
+                target: ResultTarget::App(String::from(app.id)),
+            });
+        }
+    }
+
+    if matches!(cat, AppCategory::All | AppCategory::External) {
+        for app in &state.installed_apps {
+            results.push(SearchResult {
+                badge: "PKG",
+                label: app.name.clone(),
+                detail: app.desc.clone(),
+                target: ResultTarget::File(app.exec.clone()),
+            });
+        }
+        for app in &state.linux_apps {
+            results.push(guest_app_result(app));
+        }
+    }
+
+    state.results = results;
+    state.clamp_selection_and_page();
+    state.status_line = if state.results.is_empty() {
+        format!("No {} apps installed · Type to search files", cat.label())
+    } else {
+        format!(
+            "{} apps · Click or Enter to launch · Type to search",
+            state.results.len()
+        )
+    };
 }
 
 fn is_launchable_url(q: &str) -> bool {
@@ -358,12 +522,22 @@ fn is_launchable_url(q: &str) -> bool {
 
 pub(crate) fn rebuild_results(bus: &mut impl LauncherBus, state: &mut LauncherState) {
     let q = state.query.trim();
+    if q.is_empty() {
+        rebuild_grid_results(state);
+        return;
+    }
+
     let mut results = Vec::new();
 
     if is_launchable_url(q) {
+        let url_lbl = if state.firefox_available {
+            "Open URL in Firefox"
+        } else {
+            "Open URL in Browser"
+        };
         results.push(SearchResult {
             badge: "URL",
-            label: String::from("Open URL in Firefox"),
+            label: String::from(url_lbl),
             detail: String::from(q),
             target: ResultTarget::OpenUrl(String::from(q)),
         });
@@ -374,7 +548,7 @@ pub(crate) fn rebuild_results(bus: &mut impl LauncherBus, state: &mut LauncherSt
 
     // 1. Installed `.rpkg` applications discovered under `/apps` and `/opt` (high visibility).
     for app in &state.installed_apps {
-        let primary_match = q.is_empty() || contains_ascii_ci(&app.name, q);
+        let primary_match = contains_ascii_ci(&app.name, q);
         let secondary_match = !primary_match
             && (contains_ascii_ci(&app.desc, q) || contains_ascii_ci(&app.keywords, q));
         if primary_match || secondary_match {
@@ -394,14 +568,14 @@ pub(crate) fn rebuild_results(bus: &mut impl LauncherBus, state: &mut LauncherSt
 
     // 2. Built-in first-party desktop applications.
     for app in BUILTIN_APPS {
-        let primary_match =
-            q.is_empty() || contains_ascii_ci(app.title, q) || contains_ascii_ci(app.id, q);
+        let (title, subtitle) = builtin_display(app, state.firefox_available);
+        let primary_match = contains_ascii_ci(title, q) || contains_ascii_ci(app.id, q);
         let secondary_match = !primary_match && contains_ascii_ci(app.keywords, q);
         if primary_match || secondary_match {
             let item = SearchResult {
                 badge: "APP",
-                label: String::from(app.title),
-                detail: format!("Launch {}", app.title),
+                label: String::from(title),
+                detail: String::from(subtitle),
                 target: ResultTarget::App(String::from(app.id)),
             };
             if primary_match {
@@ -415,8 +589,7 @@ pub(crate) fn rebuild_results(bus: &mut impl LauncherBus, state: &mut LauncherSt
     // 3. Discovered Linux, Windows, macOS, Android & iOS App-Domain applications (`apps.list`).
     for app in &state.linux_apps {
         let dom = app.domain.as_str();
-        let primary_match =
-            q.is_empty() || contains_ascii_ci(&app.name, q) || contains_ascii_ci(&app.id, q);
+        let primary_match = contains_ascii_ci(&app.name, q) || contains_ascii_ci(&app.id, q);
         let domain_kw_match = if dom.eq_ignore_ascii_case("windows") {
             contains_ascii_ci("windows", q) || contains_ascii_ci("wine", q)
         } else if dom.eq_ignore_ascii_case("macos") {
@@ -441,36 +614,7 @@ pub(crate) fn rebuild_results(bus: &mut impl LauncherBus, state: &mut LauncherSt
                 || contains_ascii_ci(&app.exec, q)
                 || domain_kw_match);
         if primary_match || secondary_match {
-            let (lbl, badge, target) = if dom.eq_ignore_ascii_case("windows") {
-                (
-                    "Windows App",
-                    "WIN",
-                    ResultTarget::WindowsApp(app.id.clone()),
-                )
-            } else if dom.eq_ignore_ascii_case("macos") {
-                ("macOS App", "MAC", ResultTarget::MacOsApp(app.id.clone()))
-            } else if dom.eq_ignore_ascii_case("android") {
-                (
-                    "Android App",
-                    "AND",
-                    ResultTarget::AndroidApp(app.id.clone()),
-                )
-            } else if dom.eq_ignore_ascii_case("ios") {
-                ("iOS App", "IOS", ResultTarget::IosApp(app.id.clone()))
-            } else {
-                ("Linux App", "LINUX", ResultTarget::LinuxApp(app.id.clone()))
-            };
-            let detail = if app.categories.is_empty() {
-                format!("{lbl} ({})", app.id)
-            } else {
-                format!("{} ({})", app.categories, app.id)
-            };
-            let item = SearchResult {
-                badge,
-                label: app.name.clone(),
-                detail,
-                target,
-            };
+            let item = guest_app_result(app);
             if primary_match {
                 primary.push(item);
             } else {

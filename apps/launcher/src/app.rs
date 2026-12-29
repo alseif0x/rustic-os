@@ -22,8 +22,45 @@ pub const NODE_QUERY: u64 = 2;
 pub const NODE_BTN_LAUNCH: u64 = 3;
 pub const NODE_BTN_CLOSE: u64 = 4;
 pub const NODE_STATUS: u64 = 5;
+pub const NODE_CAT_BASE: u64 = 10;
+pub const NODE_PAGE_PREV: u64 = 14;
+pub const NODE_PAGE_NEXT: u64 = 15;
 pub const NODE_RESULT_BASE: u64 = 20;
 pub const MAX_VISIBLE_RESULTS: usize = 8;
+pub const GRID_COLS: usize = 4;
+pub const GRID_ROWS: usize = 3;
+pub const GRID_PAGE_SIZE: usize = GRID_COLS * GRID_ROWS;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AppCategory {
+    All,
+    System,
+    Tools,
+    External,
+}
+
+impl AppCategory {
+    pub const ALL: [Self; 4] = [Self::All, Self::System, Self::Tools, Self::External];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::All => "All",
+            Self::System => "System",
+            Self::Tools => "Tools",
+            Self::External => "External",
+        }
+    }
+
+    pub const fn from_index(idx: usize) -> Option<Self> {
+        match idx {
+            0 => Some(Self::All),
+            1 => Some(Self::System),
+            2 => Some(Self::Tools),
+            3 => Some(Self::External),
+            _ => None,
+        }
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LauncherConfig {
@@ -38,10 +75,10 @@ pub struct LauncherConfig {
 impl Default for LauncherConfig {
     fn default() -> Self {
         Self {
-            x: 340,
-            y: 120,
-            w: 600,
-            h: 420,
+            x: 290,
+            y: 90,
+            w: 700,
+            h: 480,
             scope: String::from("/work"),
             max_idle_polls: 0,
         }
@@ -119,6 +156,9 @@ pub struct LauncherState {
     pub theme: String,
     pub shell_theme: ShellThemeSnapshot,
     pub query: String,
+    pub category: AppCategory,
+    pub page: usize,
+    pub firefox_available: bool,
     pub scope: String,
     pub user_home: String,
     pub installed_apps: Vec<InstalledApp>,
@@ -135,6 +175,9 @@ impl LauncherState {
             theme: String::from("dark"),
             shell_theme: ShellThemeSnapshot::default(),
             query: String::new(),
+            category: AppCategory::All,
+            page: 0,
+            firefox_available: false,
             scope,
             user_home: String::from("/home/rustic"),
             installed_apps: Vec::new(),
@@ -143,8 +186,39 @@ impl LauncherState {
             results: Vec::new(),
             selected: 0,
             status_line: String::from(
-                "Type to search apps, packages & files · Enter: Launch · Esc: Close",
+                "Browse all apps or type to search · Enter: Launch · Esc: Close",
             ),
+        }
+    }
+
+    pub fn is_grid_mode(&self) -> bool {
+        self.query.trim().is_empty()
+    }
+
+    pub fn total_pages(&self) -> usize {
+        if self.results.is_empty() {
+            1
+        } else {
+            self.results.len().div_ceil(GRID_PAGE_SIZE)
+        }
+    }
+
+    pub fn clamp_selection_and_page(&mut self) {
+        if self.results.is_empty() {
+            self.selected = 0;
+            self.page = 0;
+            return;
+        }
+        if self.selected >= self.results.len() {
+            self.selected = 0;
+        }
+        if self.is_grid_mode() {
+            let max_page = self.total_pages().saturating_sub(1);
+            if self.page > max_page {
+                self.page = max_page;
+            }
+        } else {
+            self.page = 0;
         }
     }
 }
@@ -436,12 +510,15 @@ pub fn execute(bus: &mut impl LauncherBus, cfg: &LauncherConfig) -> Result<(), &
             "set_value" if node_id == NODE_QUERY => {
                 state.query = String::from(arg);
                 state.selected = 0;
+                state.page = 0;
                 rebuild_results(bus, &mut state);
                 dirty = true;
             }
             "submit" if node_id == NODE_QUERY => {
                 if !arg.is_empty() && arg != state.query {
                     state.query = String::from(arg);
+                    state.selected = 0;
+                    state.page = 0;
                     rebuild_results(bus, &mut state);
                 }
                 if let Some(item) = state.results.get(state.selected) {
@@ -463,8 +540,38 @@ pub fn execute(bus: &mut impl LauncherBus, cfg: &LauncherConfig) -> Result<(), &
                     }
                 }
             }
+            "click" if (NODE_CAT_BASE..NODE_CAT_BASE + 4).contains(&node_id) => {
+                if let Some(cat) = AppCategory::from_index((node_id - NODE_CAT_BASE) as usize)
+                    && state.category != cat
+                {
+                    state.category = cat;
+                    state.selected = 0;
+                    state.page = 0;
+                    rebuild_results(bus, &mut state);
+                    dirty = true;
+                }
+            }
+            "click" if node_id == NODE_PAGE_PREV => {
+                if state.page > 0 {
+                    state.page -= 1;
+                    state.selected = state.page * GRID_PAGE_SIZE;
+                    dirty = true;
+                }
+            }
+            "click" if node_id == NODE_PAGE_NEXT => {
+                if state.page + 1 < state.total_pages() {
+                    state.page += 1;
+                    state.selected = state.page * GRID_PAGE_SIZE;
+                    dirty = true;
+                }
+            }
             "click" if node_id >= NODE_RESULT_BASE => {
-                let idx = (node_id - NODE_RESULT_BASE) as usize;
+                let slot = (node_id - NODE_RESULT_BASE) as usize;
+                let idx = if state.is_grid_mode() {
+                    state.page * GRID_PAGE_SIZE + slot
+                } else {
+                    slot
+                };
                 if let Some(item) = state.results.get(idx) {
                     let target = item.target.clone();
                     should_close = activate_result(bus, &target);
@@ -475,16 +582,50 @@ pub fn execute(bus: &mut impl LauncherBus, cfg: &LauncherConfig) -> Result<(), &
                 }
             }
             "key" => match arg {
-                "Down" if !state.results.is_empty() => {
+                "Right" if state.is_grid_mode() && !state.results.is_empty() => {
                     state.selected = (state.selected + 1) % state.results.len();
+                    state.page = state.selected / GRID_PAGE_SIZE;
                     dirty = true;
                 }
-                "Up" if !state.results.is_empty() => {
+                "Left" if state.is_grid_mode() && !state.results.is_empty() => {
                     state.selected = if state.selected == 0 {
                         state.results.len() - 1
                     } else {
                         state.selected - 1
                     };
+                    state.page = state.selected / GRID_PAGE_SIZE;
+                    dirty = true;
+                }
+                "Down" if !state.results.is_empty() => {
+                    if state.is_grid_mode() {
+                        state.selected = (state.selected + GRID_COLS).min(state.results.len() - 1);
+                        state.page = state.selected / GRID_PAGE_SIZE;
+                    } else {
+                        state.selected = (state.selected + 1) % state.results.len();
+                    }
+                    dirty = true;
+                }
+                "Up" if !state.results.is_empty() => {
+                    if state.is_grid_mode() {
+                        state.selected = state.selected.saturating_sub(GRID_COLS);
+                        state.page = state.selected / GRID_PAGE_SIZE;
+                    } else {
+                        state.selected = if state.selected == 0 {
+                            state.results.len() - 1
+                        } else {
+                            state.selected - 1
+                        };
+                    }
+                    dirty = true;
+                }
+                "PageDown" if state.is_grid_mode() && state.page + 1 < state.total_pages() => {
+                    state.page += 1;
+                    state.selected = state.page * GRID_PAGE_SIZE;
+                    dirty = true;
+                }
+                "PageUp" if state.is_grid_mode() && state.page > 0 => {
+                    state.page -= 1;
+                    state.selected = state.page * GRID_PAGE_SIZE;
                     dirty = true;
                 }
                 "Enter" => {
@@ -731,8 +872,52 @@ mod tests {
             bus.open_flags,
             WIN_FLAG_FRAMELESS | WIN_FLAG_OVERLAY | WIN_FLAG_CENTERED
         );
-        assert_eq!(bus.open_size, (600, 420));
+        assert_eq!(bus.open_size, (700, 480));
         assert!(bus.last_cmds_len > 0 && bus.last_cmds_len < 160);
+    }
+
+    #[test]
+    fn launchpad_grid_lists_all_apps_filters_categories_paginates_and_uses_honest_browser_name() {
+        // Without Firefox App-Domain bundle, empty query shows visual All-Apps Grid with RusticBrowser
+        // and paginates across > 12 apps. Clicking Next + first tile on page 2 launches that app.
+        let mut bus = MockLauncherBus::with_events([
+            ("click", NODE_CAT_BASE + 1, ""), // System
+            ("click", NODE_CAT_BASE + 3, ""), // External (/apps/c11-gui-demo.elf & /opt/synth.wasm)
+            ("click", NODE_CAT_BASE, ""),     // All
+            ("click", NODE_PAGE_NEXT, ""),    // Page 2
+            ("click", NODE_RESULT_BASE, ""),  // First app on Page 2
+        ]);
+        execute(&mut bus, &LauncherConfig::default()).unwrap();
+        assert!(
+            !bus.launched_apps.is_empty() || !bus.opened_files.is_empty(),
+            "clicking tile on page 2 must launch the app"
+        );
+        assert!(bus.last_cmds_len > 0 && bus.last_cmds_len < 160);
+
+        // Verify honest browser label when Firefox App-Domain is absent vs present.
+        let mut bus_native = MockLauncherBus::with_events([("click", NODE_BTN_CLOSE, "")]);
+        execute(&mut bus_native, &LauncherConfig::default()).unwrap();
+        assert!(bus_native.last_cmds.iter().any(|c| {
+            c.get("text")
+                .and_then(Value::as_str)
+                .is_some_and(|t| t == "RusticBrowser")
+        }));
+        assert!(!bus_native.last_cmds.iter().any(|c| {
+            c.get("text")
+                .and_then(Value::as_str)
+                .is_some_and(|t| t == "Firefox")
+        }));
+
+        let mut bus_ff = MockLauncherBus::with_events([("click", NODE_BTN_CLOSE, "")]);
+        bus_ff.linux_apps_tsv = String::from(
+            "firefox\tFirefox Web Browser\t/usr/bin/firefox\tlinux\tfirefox\tNetwork\n",
+        );
+        execute(&mut bus_ff, &LauncherConfig::default()).unwrap();
+        assert!(bus_ff.last_cmds.iter().any(|c| {
+            c.get("text")
+                .and_then(Value::as_str)
+                .is_some_and(|t| t == "Firefox")
+        }));
     }
 
     #[test]
@@ -859,6 +1044,9 @@ mod tests {
             ("set_value", NODE_QUERY, "https://example.com"),
             ("submit", NODE_QUERY, "https://example.com"),
         ]);
+        bus.linux_apps_tsv = String::from(
+            "firefox\tFirefox Web Browser\t/usr/bin/firefox\tlinux\tfirefox\tNetwork\n",
+        );
         execute(&mut bus, &LauncherConfig::default()).unwrap();
         assert_eq!(
             bus.launched_linux_apps,
@@ -875,7 +1063,7 @@ mod tests {
                 .is_some_and(|t| t.contains("Open URL in Firefox"))
         }));
 
-        // When apps.launch fails, fall back cleanly to sys.launch_app("browser").
+        // Without Firefox App-Domain, label honestly says "Open URL in Browser" and falls back cleanly.
         let mut fb_bus = MockLauncherBus::with_events([
             ("set_value", NODE_QUERY, "http://rustic.local/docs"),
             ("submit", NODE_QUERY, "http://rustic.local/docs"),
@@ -884,6 +1072,11 @@ mod tests {
         execute(&mut fb_bus, &LauncherConfig::default()).unwrap();
         assert!(fb_bus.launched_linux_apps.is_empty());
         assert_eq!(fb_bus.launched_apps, vec![String::from("browser")]);
+        assert!(fb_bus.last_cmds.iter().any(|c| {
+            c.get("text")
+                .and_then(Value::as_str)
+                .is_some_and(|t| t.contains("Open URL in Browser"))
+        }));
     }
 
     #[test]

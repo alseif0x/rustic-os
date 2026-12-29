@@ -1022,7 +1022,7 @@ fn interactive_window_resize_grip_and_taskbar_launcher_buttons() {
     let _ = desktop.resize_window(w1, 240, 160).expect("restore size");
     assert_eq!(
         DOCK_PINNED_APPS.len(),
-        if cfg!(feature = "ai-ui") { 8 } else { 7 }
+        if cfg!(feature = "ai-ui") { 9 } else { 8 }
     );
     for (idx, app) in DOCK_PINNED_APPS.iter().enumerate() {
         let tile = desktop.dock_launcher_rect(idx).expect("pinned dock tile");

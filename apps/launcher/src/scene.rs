@@ -5,14 +5,15 @@ use alloc::{format, string::String, vec::Vec};
 use rustic_sdk::{
     rbus::Value,
     ui_kit::{
-        BadgeTone, ButtonStyle, FAMILY_SANS, SHADOW_FLOATING, SceneBuilder, WEIGHT_BOLD,
-        WEIGHT_MEDIUM, WEIGHT_REGULAR, center_text_y, icon,
+        BadgeTone, ButtonStyle, FAMILY_SANS, SHADOW_FLOATING, SceneBuilder, ThemePalette,
+        WEIGHT_BOLD, WEIGHT_MEDIUM, WEIGHT_REGULAR, center_text_y, icon,
     },
 };
 
 use crate::app::{
-    LauncherState, NODE_BTN_CLOSE, NODE_BTN_LAUNCH, NODE_HEADING, NODE_QUERY, NODE_RESULT_BASE,
-    NODE_STATUS, ResultTarget, SearchResult,
+    AppCategory, GRID_COLS, GRID_PAGE_SIZE, GRID_ROWS, LauncherState, NODE_BTN_CLOSE,
+    NODE_BTN_LAUNCH, NODE_CAT_BASE, NODE_HEADING, NODE_PAGE_NEXT, NODE_PAGE_PREV, NODE_QUERY,
+    NODE_RESULT_BASE, NODE_STATUS, ResultTarget, SearchResult,
 };
 
 fn fit_line(text: &str, max_px: u64, px_size: u16) -> String {
@@ -105,21 +106,272 @@ fn result_shortcut_or_badge(item: &SearchResult) -> (&'static str, BadgeTone) {
     }
 }
 
+fn emit_launchpad_grid(
+    sb: &mut SceneBuilder,
+    state: &LauncherState,
+    cw: u64,
+    status_y: u64,
+    pal: &ThemePalette,
+) {
+    // Category filter pills row.
+    let cat_y = 80u64;
+    let cat_h = 24u64;
+    let mut cx = 16u64;
+    for (idx, cat) in AppCategory::ALL.iter().enumerate() {
+        let lbl = cat.label();
+        let pill_w = ((lbl.len() as u64) * 8 + 22).clamp(48, 92);
+        let active = state.category == *cat;
+        let bg = if active { pal.accent } else { pal.bg_elevated };
+        let fg = if active {
+            pal.text_on_accent
+        } else {
+            pal.text_secondary
+        };
+        sb.rounded_rect(cx, cat_y, pill_w, cat_h, 12, bg);
+        let tx = cx + pill_w.saturating_sub((lbl.len() as u64) * 7) / 2;
+        sb.text_px(
+            tx,
+            center_text_y(cat_y, cat_h, 12),
+            12,
+            if active { WEIGHT_BOLD } else { WEIGHT_MEDIUM },
+            FAMILY_SANS,
+            fg,
+            lbl,
+        );
+        sb.push_node(
+            NODE_CAT_BASE + idx as u64,
+            "button",
+            &format!("Category:{lbl}"),
+            lbl,
+            "",
+            active,
+            (cx, cat_y, pill_w, cat_h),
+            &["focus", "click"],
+        );
+        cx += pill_w + 8;
+    }
+
+    let count_lbl = format!("{} apps", state.results.len());
+    let count_w = (count_lbl.len() as u64) * 7;
+    sb.text_px(
+        cw.saturating_sub(count_w + 18),
+        center_text_y(cat_y, cat_h, 11),
+        11,
+        WEIGHT_MEDIUM,
+        FAMILY_SANS,
+        pal.text_muted,
+        &count_lbl,
+    );
+
+    sb.divider(pal, 16, 110, cw.saturating_sub(32));
+
+    let grid_x = 16u64;
+    let grid_y = 118u64;
+    let grid_w = cw.saturating_sub(32);
+    let avail_h = status_y.saturating_sub(grid_y + 8);
+    let col_gap = 12u64;
+    let row_gap = 10u64;
+    let tile_w = grid_w.saturating_sub(col_gap * (GRID_COLS as u64 - 1)) / GRID_COLS as u64;
+    let tile_h = (avail_h.saturating_sub(row_gap * (GRID_ROWS as u64 - 1)) / GRID_ROWS as u64)
+        .clamp(60, 106);
+
+    let page_start = state.page * GRID_PAGE_SIZE;
+    let page_items = if page_start < state.results.len() {
+        let end = (page_start + GRID_PAGE_SIZE).min(state.results.len());
+        &state.results[page_start..end]
+    } else {
+        &[]
+    };
+
+    if page_items.is_empty() {
+        sb.text_px(
+            grid_x + 12,
+            grid_y + 28,
+            13,
+            WEIGHT_REGULAR,
+            FAMILY_SANS,
+            pal.text_muted,
+            "No external apps installed yet. Open App Store or search files above.",
+        );
+        return;
+    }
+
+    for (slot, item) in page_items.iter().enumerate() {
+        let abs_idx = page_start + slot;
+        let col = (slot % GRID_COLS) as u64;
+        let row = (slot / GRID_COLS) as u64;
+        let tx = grid_x + col * (tile_w + col_gap);
+        let ty = grid_y + row * (tile_h + row_gap);
+        let is_sel = abs_idx == state.selected;
+
+        sb.rounded_rect(
+            tx,
+            ty,
+            tile_w,
+            tile_h,
+            12,
+            if is_sel {
+                pal.accent_soft
+            } else {
+                pal.bg_elevated
+            },
+        );
+        if is_sel {
+            sb.rounded_border(tx, ty, tile_w, tile_h, 12, 2, pal.accent);
+        }
+
+        let ico = result_icon(item);
+        let icon_sz: u16 = if tile_h >= 78 { 24 } else { 20 };
+        let icon_x = tx + tile_w.saturating_sub(u64::from(icon_sz)) / 2;
+        let icon_y = ty + if tile_h >= 78 { 14 } else { 8 };
+        let icon_fg = if is_sel { pal.accent } else { pal.text_primary };
+        sb.icon(icon_x, icon_y, icon_sz, ico, icon_fg);
+
+        let title = fit_line(&item.label, tile_w.saturating_sub(14), 12);
+        let title_w = (title.chars().count() as u64) * 7;
+        let title_x = tx + tile_w.saturating_sub(title_w) / 2;
+        let title_y = icon_y + u64::from(icon_sz) + 8;
+        sb.text_px(
+            title_x.max(tx + 6),
+            title_y,
+            12,
+            WEIGHT_BOLD,
+            FAMILY_SANS,
+            if is_sel {
+                pal.text_primary
+            } else {
+                pal.text_secondary
+            },
+            &title,
+        );
+
+        let sub_raw = if item.badge != "APP" {
+            item.badge
+        } else {
+            item.detail.as_str()
+        };
+        let sub = fit_line(sub_raw, tile_w.saturating_sub(14), 10);
+        let sub_w = (sub.chars().count() as u64) * 6;
+        let sub_x = tx + tile_w.saturating_sub(sub_w) / 2;
+        let sub_y = (title_y + 16).min(ty + tile_h.saturating_sub(14));
+        sb.text_px(
+            sub_x.max(tx + 6),
+            sub_y,
+            10,
+            WEIGHT_REGULAR,
+            FAMILY_SANS,
+            pal.text_muted,
+            &sub,
+        );
+
+        sb.push_node(
+            NODE_RESULT_BASE + slot as u64,
+            "button",
+            &format!("Result:{}:{}", item.badge, item.label),
+            &format!("{} · {}", item.label, item.detail),
+            "",
+            is_sel,
+            (tx, ty, tile_w, tile_h),
+            &["focus", "click"],
+        );
+    }
+}
+
+fn emit_spotlight_list(
+    sb: &mut SceneBuilder,
+    state: &LauncherState,
+    cw: u64,
+    status_y: u64,
+    pal: &ThemePalette,
+) {
+    sb.divider(pal, 16, 82, cw.saturating_sub(32));
+
+    let row_y0 = 90u64;
+    let row_h = 34u64;
+    let row_stride = 36u64;
+    let row_x = 16u64;
+    let row_w = cw.saturating_sub(32);
+    let max_rows = (status_y.saturating_sub(row_y0 + 6) / row_stride) as usize;
+
+    for (idx, item) in state.results.iter().take(max_rows).enumerate() {
+        let ry = row_y0 + (idx as u64) * row_stride;
+        let is_sel = idx == state.selected;
+        if is_sel {
+            sb.rounded_rect(row_x, ry, row_w, row_h, 10, pal.accent_soft);
+            sb.rounded_border(row_x, ry, row_w, row_h, 10, 1, pal.accent);
+        } else if idx % 2 == 1 {
+            sb.rounded_rect(row_x, ry, row_w, row_h, 10, pal.bg_row_alt);
+        }
+
+        let ico = result_icon(item);
+        let icon_fg = if is_sel {
+            pal.accent
+        } else {
+            pal.text_secondary
+        };
+        sb.icon(row_x + 10, ry + 8, 18, ico, icon_fg);
+
+        let (right_lbl, right_tone) = result_shortcut_or_badge(item);
+        let badge_w = ((right_lbl.len() as u64) * 8 + 18).clamp(46, 100);
+        let badge_x = row_x + row_w.saturating_sub(badge_w + 8);
+        sb.badge(right_lbl, right_tone, badge_x, ry + 7, badge_w, 20, pal);
+
+        let text_max = badge_x.saturating_sub(row_x + 44);
+        let label_line = format!("{}  ·  {}", item.label, item.detail);
+        let shown = fit_line(&label_line, text_max, 13);
+        sb.text_px(
+            row_x + 36,
+            center_text_y(ry, row_h, 13),
+            13,
+            if is_sel { WEIGHT_BOLD } else { WEIGHT_MEDIUM },
+            FAMILY_SANS,
+            if is_sel {
+                pal.text_primary
+            } else {
+                pal.text_secondary
+            },
+            &shown,
+        );
+
+        let nid = NODE_RESULT_BASE + idx as u64;
+        sb.push_node(
+            nid,
+            "button",
+            &format!("Result:{}:{}", item.badge, item.label),
+            &label_line,
+            "",
+            is_sel,
+            (row_x, ry, row_w, row_h),
+            &["focus", "click"],
+        );
+    }
+}
+
 pub fn build_scene(state: &LauncherState, win_w: u64, win_h: u64) -> (Vec<Value>, Vec<Value>) {
     // Frameless overlay exposes full `(win_w, win_h)` client coordinates.
     let cw = win_w.max(440);
     let ch = win_h.max(300);
     let pal = state.shell_theme.palette();
+    let grid_mode = state.is_grid_mode();
 
     let mut sb = SceneBuilder::new();
 
-    // Floating rounded Spotlight surface with drop shadow & accent focus border.
+    // Floating rounded Spotlight / Launchpad surface with drop shadow & accent focus border.
     sb.shadow(0, 0, cw, ch, 16, SHADOW_FLOATING);
     sb.rounded_rect(0, 0, cw, ch, 16, pal.bg_surface);
     sb.rounded_border(0, 0, cw, ch, 16, 2, pal.accent);
 
     // Compact top eyebrow header (no duplicate window titlebar).
-    sb.icon(16, 12, 16, icon::HEX_LOGO, pal.accent);
+    let (hdr_icon, hdr_title, hint) = if grid_mode {
+        (
+            icon::SNAP_GRID,
+            "Applications",
+            "Super+Space · Type to search",
+        )
+    } else {
+        (icon::HEX_LOGO, "Spotlight", "Super+Space · Ctrl+K")
+    };
+    sb.icon(16, 12, 16, hdr_icon, pal.accent);
     sb.text_px(
         38,
         13,
@@ -127,9 +379,8 @@ pub fn build_scene(state: &LauncherState, win_w: u64, win_h: u64) -> (Vec<Value>
         WEIGHT_BOLD,
         FAMILY_SANS,
         pal.text_primary,
-        "Spotlight",
+        hdr_title,
     );
-    let hint = "Super+Space · Ctrl+K";
     let hint_w = (hint.len() as u64) * 7;
     sb.text_px(
         cw.saturating_sub(hint_w + 18),
@@ -144,7 +395,7 @@ pub fn build_scene(state: &LauncherState, win_w: u64, win_h: u64) -> (Vec<Value>
         NODE_HEADING,
         "heading",
         "SpotlightHeading",
-        "Spotlight — Apps, Packages & Files",
+        "Applications & Spotlight",
         "",
         false,
         (16, 10, cw.saturating_sub(32), 20),
@@ -153,7 +404,7 @@ pub fn build_scene(state: &LauncherState, win_w: u64, win_h: u64) -> (Vec<Value>
 
     // Rounded search bar with `icon::SEARCH` + Open + Esc pills.
     let bar_y = 36u64;
-    let bar_h = 38u64;
+    let bar_h = 36u64;
     let close_w = 54u64;
     let launch_w = 68u64;
     let close_x = cw.saturating_sub(close_w + 16);
@@ -163,14 +414,14 @@ pub fn build_scene(state: &LauncherState, win_w: u64, win_h: u64) -> (Vec<Value>
 
     sb.rounded_rect(query_x, bar_y, query_w, bar_h, 10, pal.bg_input);
     sb.rounded_border(query_x, bar_y, query_w, bar_h, 10, 2, pal.accent);
-    sb.icon(query_x + 12, bar_y + 11, 16, icon::SEARCH, pal.accent);
+    sb.icon(query_x + 12, bar_y + 10, 16, icon::SEARCH, pal.accent);
 
     let (display_q, q_col) = if state.query.is_empty() {
         (
             fit_line(
-                "Search apps, installed packages, or files...",
+                "Search apps, installed packages, files, or URL...",
                 query_w.saturating_sub(44),
-                14,
+                13,
             ),
             pal.text_muted,
         )
@@ -178,14 +429,14 @@ pub fn build_scene(state: &LauncherState, win_w: u64, win_h: u64) -> (Vec<Value>
         let mut with_caret = state.query.clone();
         with_caret.push('|');
         (
-            fit_line(&with_caret, query_w.saturating_sub(44), 14),
+            fit_line(&with_caret, query_w.saturating_sub(44), 13),
             pal.text_primary,
         )
     };
     sb.text_px(
         query_x + 36,
-        center_text_y(bar_y, bar_h, 14),
-        14,
+        center_text_y(bar_y, bar_h, 13),
+        13,
         WEIGHT_REGULAR,
         FAMILY_SANS,
         q_col,
@@ -225,74 +476,27 @@ pub fn build_scene(state: &LauncherState, win_w: u64, win_h: u64) -> (Vec<Value>
         &pal,
     );
 
-    sb.divider(&pal, 16, 82, cw.saturating_sub(32));
-
-    // Rounded result rows with per-app vector icons and right shortcut badges.
-    let status_h = 30u64;
+    let status_h = 32u64;
     let status_y = ch.saturating_sub(status_h);
-    let row_y0 = 90u64;
-    let row_h = 34u64;
-    let row_stride = 36u64;
-    let row_x = 16u64;
-    let row_w = cw.saturating_sub(32);
-    let max_rows = (status_y.saturating_sub(row_y0 + 6) / row_stride) as usize;
-
-    for (idx, item) in state.results.iter().take(max_rows).enumerate() {
-        let ry = row_y0 + (idx as u64) * row_stride;
-        let is_sel = idx == state.selected;
-        if is_sel {
-            sb.rounded_rect(row_x, ry, row_w, row_h, 10, pal.accent_soft);
-            sb.rounded_border(row_x, ry, row_w, row_h, 10, 1, pal.accent);
-        } else if idx % 2 == 1 {
-            sb.rounded_rect(row_x, ry, row_w, row_h, 10, pal.bg_row_alt);
-        }
-
-        let ico = result_icon(item);
-        let icon_fg = if is_sel {
-            pal.accent
-        } else {
-            pal.text_secondary
-        };
-        sb.icon(row_x + 10, ry + 8, 18, ico, icon_fg);
-
-        let (right_lbl, right_tone) = result_shortcut_or_badge(item);
-        let badge_w = ((right_lbl.len() as u64) * 8 + 18).clamp(46, 100);
-        let badge_x = row_x + row_w.saturating_sub(badge_w + 8);
-        sb.badge(right_lbl, right_tone, badge_x, ry + 7, badge_w, 20, &pal);
-
-        let text_max = badge_x.saturating_sub(row_x + 44);
-        let label_line = format!("{}  ·  {}", item.label, item.detail);
-        let shown = fit_line(&label_line, text_max, 13);
-        sb.text_px(
-            row_x + 36,
-            center_text_y(ry, row_h, 13),
-            13,
-            if is_sel { WEIGHT_BOLD } else { WEIGHT_MEDIUM },
-            FAMILY_SANS,
-            if is_sel {
-                pal.text_primary
-            } else {
-                pal.text_secondary
-            },
-            &shown,
-        );
-
-        let nid = NODE_RESULT_BASE + idx as u64;
-        sb.push_node(
-            nid,
-            "button",
-            &format!("Result:{}:{}", item.badge, item.label),
-            &label_line,
-            "",
-            is_sel,
-            (row_x, ry, row_w, row_h),
-            &["focus", "click"],
-        );
+    if grid_mode {
+        emit_launchpad_grid(&mut sb, state, cw, status_y, &pal);
+    } else {
+        emit_spotlight_list(&mut sb, state, cw, status_y, &pal);
     }
 
-    // Compact footer status bar.
+    // Compact footer status bar + optional pagination pills in grid mode.
     sb.divider(&pal, 16, status_y, cw.saturating_sub(32));
-    let status_fit = fit_line(&state.status_line, cw.saturating_sub(32), 11);
+    let total_pages = state.total_pages();
+    let pager_reserve = if grid_mode && total_pages > 1 {
+        166u64
+    } else {
+        0u64
+    };
+    let status_fit = fit_line(
+        &state.status_line,
+        cw.saturating_sub(32 + pager_reserve),
+        11,
+    );
     sb.text_px(
         16,
         center_text_y(status_y, status_h, 11),
@@ -309,9 +513,95 @@ pub fn build_scene(state: &LauncherState, win_w: u64, win_h: u64) -> (Vec<Value>
         &state.status_line,
         "",
         false,
-        (16, status_y, cw.saturating_sub(32), status_h),
+        (
+            16,
+            status_y,
+            cw.saturating_sub(32 + pager_reserve),
+            status_h,
+        ),
         &[],
     );
+
+    if grid_mode && total_pages > 1 {
+        let btn_w = 52u64;
+        let btn_h = 22u64;
+        let btn_y = status_y + 5;
+        let next_x = cw.saturating_sub(16 + btn_w);
+        let page_lbl = format!("{}/{}", state.page + 1, total_pages);
+        let page_x = next_x.saturating_sub(42);
+        let prev_x = page_x.saturating_sub(btn_w + 6);
+
+        let prev_bg = if state.page > 0 {
+            pal.bg_elevated
+        } else {
+            pal.bg_surface
+        };
+        sb.rounded_rect(prev_x, btn_y, btn_w, btn_h, 6, prev_bg);
+        sb.text_px(
+            prev_x + 8,
+            center_text_y(btn_y, btn_h, 11),
+            11,
+            WEIGHT_MEDIUM,
+            FAMILY_SANS,
+            if state.page > 0 {
+                pal.text_primary
+            } else {
+                pal.text_muted
+            },
+            "< Prev",
+        );
+        sb.push_node(
+            NODE_PAGE_PREV,
+            "button",
+            "PagePrev",
+            "Previous page",
+            "",
+            false,
+            (prev_x, btn_y, btn_w, btn_h),
+            &["focus", "click"],
+        );
+
+        sb.text_px(
+            page_x + 8,
+            center_text_y(btn_y, btn_h, 11),
+            11,
+            WEIGHT_BOLD,
+            FAMILY_SANS,
+            pal.text_secondary,
+            &page_lbl,
+        );
+
+        let has_next = state.page + 1 < total_pages;
+        let next_bg = if has_next {
+            pal.bg_elevated
+        } else {
+            pal.bg_surface
+        };
+        sb.rounded_rect(next_x, btn_y, btn_w, btn_h, 6, next_bg);
+        sb.text_px(
+            next_x + 8,
+            center_text_y(btn_y, btn_h, 11),
+            11,
+            WEIGHT_MEDIUM,
+            FAMILY_SANS,
+            if has_next {
+                pal.text_primary
+            } else {
+                pal.text_muted
+            },
+            "Next >",
+        );
+        sb.push_node(
+            NODE_PAGE_NEXT,
+            "button",
+            "PageNext",
+            "Next page",
+            "",
+            false,
+            (next_x, btn_y, btn_w, btn_h),
+            &["focus", "click"],
+        );
+    }
 
     sb.finish("Spotlight", cw, ch)
 }

@@ -14,6 +14,7 @@ use super::*;
 
 struct MockTermBus {
     events: VecDeque<(&'static str, String)>,
+    node_events: VecDeque<(u64, &'static str, String)>,
     scenes: Vec<(Vec<Value>, Vec<Value>)>,
     closed_windows: Vec<u64>,
     clipboard: String,
@@ -28,6 +29,7 @@ impl MockTermBus {
     fn new() -> Self {
         Self {
             events: VecDeque::new(),
+            node_events: VecDeque::new(),
             scenes: Vec::new(),
             closed_windows: Vec::new(),
             clipboard: String::new(),
@@ -95,7 +97,19 @@ impl TermBus for MockTermBus {
                 })
             }
             ("ui", "poll_event") => {
-                if let Some((action, arg)) = self.events.pop_front() {
+                if let Some((node_id, action, arg)) = self.node_events.pop_front() {
+                    Ok(CallResponse {
+                        status: Ok(()),
+                        new_version: None,
+                        payload: Value::Map(vec![
+                            (String::from("has_event"), Value::Bool(true)),
+                            (String::from("node_id"), Value::U64(node_id)),
+                            (String::from("action"), Value::Str(String::from(action))),
+                            (String::from("arg"), Value::Str(arg)),
+                        ]),
+                        audit_seq: 3,
+                    })
+                } else if let Some((action, arg)) = self.events.pop_front() {
                     Ok(CallResponse {
                         status: Ok(()),
                         new_version: None,
@@ -144,6 +158,15 @@ impl TermBus for MockTermBus {
                     audit_seq: 4,
                 })
             }
+            ("ui", "clipboard_get") => Ok(CallResponse {
+                status: Ok(()),
+                new_version: None,
+                payload: Value::Map(vec![(
+                    String::from("text"),
+                    Value::Str(self.clipboard.clone()),
+                )]),
+                audit_seq: 4,
+            }),
             ("ui", "info") => Ok(CallResponse {
                 status: Ok(()),
                 new_version: None,
@@ -546,4 +569,62 @@ fn shell_mode_omits_bulky_header_banner_and_syncs_dark_and_light_canvas() {
         c.get("text").and_then(Value::as_str) == Some(PROMPT_PREFIX)
             && c.get("color").and_then(Value::as_u64) == Some(0xFFE8_703A)
     }));
+}
+
+#[test]
+fn mouse_drag_selection_and_right_click_copy_paste_context_menu_work() {
+    use selection::{CTX_MENU_COPY, CTX_MENU_PASTE, CTX_MENU_SELECT_ALL};
+
+    let mut bus = MockTermBus::new();
+    // Row 0 is "Ready. Type 'help', 'ansi' (256/RGB), or 'edit <path>' (PTY)." at y = 8..24.
+    // Drag across cols 0..5 ("Ready") -> Right-click -> Click "Copiar" -> Right-click -> Click "Pegar".
+    bus.node_events
+        .push_back((0, "click", String::from("8,12")));
+    bus.node_events
+        .push_back((0, "drag", String::from("48,12")));
+    bus.node_events
+        .push_back((0, "context_menu", String::from("60,18")));
+    bus.node_events
+        .push_back((CTX_MENU_COPY, "click", String::new()));
+    bus.node_events
+        .push_back((0, "context_menu", String::from("70,22")));
+    bus.node_events
+        .push_back((CTX_MENU_PASTE, "click", String::new()));
+    bus.node_events
+        .push_back((0, "context_menu", String::from("70,22")));
+    bus.node_events
+        .push_back((CTX_MENU_SELECT_ALL, "click", String::new()));
+    bus.node_events.push_back((0, "close", String::new()));
+
+    execute(&TermConfig::default(), &mut bus).unwrap();
+
+    // Copied exact drag-selected substring "Ready" into system clipboard and pasted into prompt!
+    assert_eq!(bus.clipboard, "Ready");
+    assert!(
+        bus.scenes.iter().any(|(nodes, _)| {
+            nodes.iter().any(|n| {
+                n.get("id").and_then(Value::as_u64) == Some(CTX_MENU_COPY)
+                    && n.get("role").and_then(Value::as_str) == Some("button")
+            })
+        }),
+        "right-click must emit clickable Copy/Paste context menu buttons"
+    );
+    assert!(
+        bus.scenes.iter().any(|(nodes, _)| {
+            nodes.iter().any(|n| {
+                n.get("id").and_then(Value::as_u64) == Some(PROMPT_NODE_ID)
+                    && n.get("text")
+                        .and_then(Value::as_str)
+                        .is_some_and(|t| t.ends_with("Ready"))
+            })
+        }),
+        "clicking Paste in right-click menu must paste clipboard into prompt"
+    );
+    // Root document node advertises "drag" so compositor activates CanvasSelect.
+    let (first_nodes, _) = &bus.scenes[0];
+    let actions = first_nodes[0]
+        .get("actions")
+        .and_then(Value::as_list)
+        .expect("document node actions");
+    assert!(actions.iter().any(|a| a.as_str() == Some("drag")));
 }

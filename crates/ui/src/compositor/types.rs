@@ -158,7 +158,7 @@ pub const LAUNCHER_BUTTONS: [LauncherButton; 8] = [
     },
     LauncherButton {
         id: "browser",
-        label: "Firefox",
+        label: "Browser",
         x: 88,
         w: 74,
     },

@@ -3,8 +3,11 @@
 //! ANSI/VT100 command dispatcher, and hardware keyboard event loop.
 
 mod scene;
+pub mod selection;
 #[cfg(test)]
 mod tests;
+
+use selection::{TermContextMenu, TermSelection};
 
 use alloc::format;
 use alloc::string::String;
@@ -234,6 +237,8 @@ pub struct TermState {
     pub(super) vt: Vt100Screen,
     pub(super) active_pty: Option<ActivePty>,
     pub(super) shell_theme: ShellThemeSnapshot,
+    pub(super) selection: Option<TermSelection>,
+    pub(super) context_menu: Option<TermContextMenu>,
 }
 
 impl TermState {
@@ -256,6 +261,8 @@ impl TermState {
             vt: Vt100Screen::new(cols, rows),
             active_pty: None,
             shell_theme: ShellThemeSnapshot::default(),
+            selection: None,
+            context_menu: None,
         }
     }
 
@@ -309,8 +316,12 @@ impl TermState {
         self.input_buf.len() != prev_len
     }
 
-    /// Returns text to copy (`input_buf` if non-empty, otherwise the last non-empty output line).
+    /// Returns text to copy (active mouse selection first, else `input_buf` or last output line).
     pub fn copy_text(&self) -> String {
+        let selected = selection::extract_selected_text(self);
+        if !selected.is_empty() {
+            return selected;
+        }
         if !self.input_buf.is_empty() {
             return self.input_buf.clone();
         }
@@ -1312,6 +1323,11 @@ pub fn execute(config: &TermConfig, bus: &mut impl TermBus) -> Result<TermReport
         }
 
         events_handled = events_handled.saturating_add(1);
+        let node_id = poll_resp
+            .payload
+            .get("node_id")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
         let action = poll_resp
             .payload
             .get("action")
@@ -1328,6 +1344,15 @@ pub fn execute(config: &TermConfig, bus: &mut impl TermBus) -> Result<TermReport
             "close" => {
                 close_term_window(window_id, &state, bus);
                 break;
+            }
+            "click" => {
+                needs_redraw = selection::handle_click(&mut state, node_id, arg, bus);
+            }
+            "drag" => {
+                needs_redraw = selection::handle_drag(&mut state, arg);
+            }
+            "context_menu" => {
+                needs_redraw = selection::handle_context_menu(&mut state, arg);
             }
             "resize" => {
                 if let Some((new_w, new_h)) = parse_size_arg(arg) {
@@ -1372,17 +1397,7 @@ pub fn execute(config: &TermConfig, bus: &mut impl TermBus) -> Result<TermReport
                 }
             }
             "clipboard_copy" => {
-                if let Some(pty) = state.active_pty.clone() {
-                    let _ = pty_write_master(bus, pty.pty_id, &[0x03]); // Ctrl+C to PTY child
-                } else {
-                    let text = state.copy_text();
-                    if !text.is_empty() {
-                        let _ = bus.call(&ui_request(
-                            "clipboard_set",
-                            vec![(String::from("text"), Value::Str(text))],
-                        ));
-                    }
-                }
+                needs_redraw = selection::handle_clipboard_copy(&mut state, bus);
             }
             "clipboard_cut" => {
                 if !state.has_active_pty()
@@ -1417,14 +1432,22 @@ pub fn execute(config: &TermConfig, bus: &mut impl TermBus) -> Result<TermReport
                     needs_redraw = true;
                 }
             }
-            "key" => match state.handle_key(arg, bus) {
-                KeyOutcome::Unchanged => {}
-                KeyOutcome::Redraw => needs_redraw = true,
-                KeyOutcome::Exit => {
-                    close_term_window(window_id, &state, bus);
-                    break;
+            "key" if arg == "Escape" && state.context_menu.is_some() => {
+                state.context_menu = None;
+                needs_redraw = true;
+            }
+            "key" => {
+                let had_overlay = state.context_menu.take().is_some();
+                let had_sel = state.selection.take().is_some_and(|s| s.is_non_empty());
+                match state.handle_key(arg, bus) {
+                    KeyOutcome::Unchanged => needs_redraw = had_overlay || had_sel,
+                    KeyOutcome::Redraw => needs_redraw = true,
+                    KeyOutcome::Exit => {
+                        close_term_window(window_id, &state, bus);
+                        break;
+                    }
                 }
-            },
+            }
             _ => {}
         }
 

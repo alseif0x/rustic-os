@@ -16,7 +16,7 @@ use crate::vt100::{Cell, DEFAULT_BG, DEFAULT_FG, Vt100Screen};
 
 use super::{
     CHAR_WIDTH, LINE_HEIGHT, PROMPT_NODE_ID, PROMPT_PREFIX, PTY_STRIP_HEIGHT, PTY_TOP_Y,
-    SHELL_TOP_Y, TermState,
+    SHELL_TOP_Y, TermState, selection,
 };
 
 /// Upper bound on total draw commands emitted in a single `ui.set_scene` packet so colorful
@@ -61,6 +61,35 @@ impl TermColors {
             }
         }
     }
+}
+
+fn semantic_document_node(
+    title: &str,
+    bounds: (u64, u64, u64, u64),
+    children: Vec<Value>,
+) -> Value {
+    Value::Map(vec![
+        (String::from("id"), Value::U64(0)),
+        (String::from("role"), Value::Str(String::from("document"))),
+        (String::from("name"), Value::Str(String::from(title))),
+        (String::from("text"), Value::Str(String::new())),
+        (String::from("value"), Value::Str(String::new())),
+        (String::from("href"), Value::Str(String::new())),
+        (String::from("focused"), Value::Bool(false)),
+        (String::from("x"), Value::U64(bounds.0)),
+        (String::from("y"), Value::U64(bounds.1)),
+        (String::from("w"), Value::U64(bounds.2)),
+        (String::from("h"), Value::U64(bounds.3)),
+        (
+            String::from("actions"),
+            Value::List(vec![
+                Value::Str(String::from("focus")),
+                Value::Str(String::from("click")),
+                Value::Str(String::from("drag")),
+            ]),
+        ),
+        (String::from("children"), Value::List(children)),
+    ])
 }
 
 fn semantic_node(
@@ -280,16 +309,8 @@ fn encode_pty_vt_scene(state: &TermState) -> (Vec<Value>, Vec<Value>) {
         child_ids.push(Value::U64(2 + r as u64));
     }
 
-    let mut nodes = Vec::with_capacity(rows + 2);
-    nodes.push(semantic_node(
-        0,
-        "document",
-        &state.title,
-        "",
-        false,
-        (0, 0, u64::from(state.client_w), u64::from(state.client_h)),
-        child_ids,
-    ));
+    let mut nodes = Vec::with_capacity(rows + 6);
+    nodes.push(Value::Null); // placeholder for root document node 0 once menu children are known
 
     let pty_label = match &state.active_pty {
         Some(p) => format!(
@@ -377,6 +398,14 @@ fn encode_pty_vt_scene(state: &TermState) -> (Vec<Value>, Vec<Value>) {
             (8, y, line_w, u64::from(LINE_HEIGHT)),
             Vec::new(),
         ));
+        selection::emit_row_selection_bg(
+            state.selection,
+            r,
+            text.chars().count(),
+            y,
+            &tc.pal,
+            &mut cmds,
+        );
         emit_row_spans(cells, y, &tc, &mut cmds);
     }
 
@@ -399,6 +428,15 @@ fn encode_pty_vt_scene(state: &TermState) -> (Vec<Value>, Vec<Value>) {
         }
     }
 
+    if let Some(menu) = state.context_menu {
+        selection::emit_context_menu_overlay(menu, &tc.pal, &mut nodes, &mut child_ids, &mut cmds);
+    }
+    nodes[0] = semantic_document_node(
+        &state.title,
+        (0, 0, u64::from(state.client_w), u64::from(state.client_h)),
+        child_ids,
+    );
+
     (nodes, cmds)
 }
 
@@ -416,16 +454,8 @@ fn encode_shell_scene(state: &TermState) -> (Vec<Value>, Vec<Value>) {
     }
     child_ids.push(Value::U64(PROMPT_NODE_ID));
 
-    let mut nodes = Vec::with_capacity(visible.len() + 3);
-    nodes.push(semantic_node(
-        0,
-        "document",
-        &state.title,
-        "",
-        false,
-        (0, 0, u64::from(state.client_w), u64::from(state.client_h)),
-        child_ids,
-    ));
+    let mut nodes = Vec::with_capacity(visible.len() + 7);
+    nodes.push(Value::Null); // placeholder for root document node 0 once menu children are known
     // Preserve semantic node id=1 name="banner" for accessibility/test contracts while keeping
     // the visual canvas completely clean (zero bulky internal titlebar/divider chrome).
     nodes.push(semantic_node(
@@ -461,6 +491,14 @@ fn encode_shell_scene(state: &TermState) -> (Vec<Value>, Vec<Value>) {
             (8, y, line_w, u64::from(LINE_HEIGHT)),
             Vec::new(),
         ));
+        selection::emit_row_selection_bg(
+            state.selection,
+            idx,
+            line.chars().count(),
+            y,
+            &tc.pal,
+            &mut cmds,
+        );
         let styled = visible_ansi.get(idx).map(String::as_str).unwrap_or(line);
         emit_styled_line(styled, max_cols, y, &tc, &mut cmds);
     }
@@ -479,6 +517,14 @@ fn encode_shell_scene(state: &TermState) -> (Vec<Value>, Vec<Value>) {
         Vec::new(),
     ));
 
+    selection::emit_row_selection_bg(
+        state.selection,
+        visible.len(),
+        prompt_text.chars().count(),
+        prompt_y,
+        &tc.pal,
+        &mut cmds,
+    );
     cmds.push(cmd_text(8, prompt_y, tc.prompt_fg, PROMPT_PREFIX));
     let input_x = 8 + (PROMPT_PREFIX.len() as u64) * u64::from(CHAR_WIDTH);
     if !state.input_buf.is_empty() {
@@ -517,6 +563,15 @@ fn encode_shell_scene(state: &TermState) -> (Vec<Value>, Vec<Value>) {
             tc.thumb_bg,
         ));
     }
+
+    if let Some(menu) = state.context_menu {
+        selection::emit_context_menu_overlay(menu, &tc.pal, &mut nodes, &mut child_ids, &mut cmds);
+    }
+    nodes[0] = semantic_document_node(
+        &state.title,
+        (0, 0, u64::from(state.client_w), u64::from(state.client_h)),
+        child_ids,
+    );
 
     (nodes, cmds)
 }

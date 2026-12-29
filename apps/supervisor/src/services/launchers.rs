@@ -1200,7 +1200,7 @@ pub(super) fn launch_spotlight_app(
     } else {
         home.clone()
     };
-    let args = format!("win_x=340 win_y=104 win_w=620 win_h=396 scope={scope}");
+    let args = format!("win_x=290 win_y=90 win_w=700 win_h=480 scope={scope}");
     let mut grants = vec![
         (
             ResourceScope::Service(String::from("ui")),

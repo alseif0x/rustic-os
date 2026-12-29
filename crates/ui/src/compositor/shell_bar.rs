@@ -45,11 +45,12 @@ const fn app(id: &'static str, label: &'static str, icon: IconId) -> DockPinnedA
     DockPinnedApp { id, label, icon }
 }
 
-/// Pinned Aurora Forge v5 Dock applications (8 with `ai-ui`, 7 in Clean Edition).
+/// Pinned Aurora Forge v5 Dock applications (9 with `ai-ui`, 8 in Clean Edition).
 #[cfg(feature = "ai-ui")]
-pub const DOCK_PINNED_APPS: [DockPinnedApp; 8] = [
+pub const DOCK_PINNED_APPS: [DockPinnedApp; 9] = [
+    app("launcher", "Apps", IconId::SnapGrid),
     app("terminal", "Terminal", IconId::Terminal),
-    app("browser", "Firefox", IconId::Browser),
+    app("browser", "Browser", IconId::Browser),
     app("files", "Files", IconId::Files),
     app("notes", "Editor", IconId::Editor),
     app("store", "Store", IconId::Store),
@@ -60,9 +61,10 @@ pub const DOCK_PINNED_APPS: [DockPinnedApp; 8] = [
 
 /// Pinned Aurora Forge v5 Dock applications (Clean Edition without Copilot).
 #[cfg(not(feature = "ai-ui"))]
-pub const DOCK_PINNED_APPS: [DockPinnedApp; 7] = [
+pub const DOCK_PINNED_APPS: [DockPinnedApp; 8] = [
+    app("launcher", "Apps", IconId::SnapGrid),
     app("terminal", "Terminal", IconId::Terminal),
-    app("browser", "Firefox", IconId::Browser),
+    app("browser", "Browser", IconId::Browser),
     app("files", "Files", IconId::Files),
     app("notes", "Editor", IconId::Editor),
     app("store", "Store", IconId::Store),
@@ -204,6 +206,7 @@ pub(super) fn pinned_index_for_window(title: &str) -> Option<usize> {
 
 pub(super) fn dock_launcher_id_to_index(id: &str) -> Option<usize> {
     let canonical = match id {
+        "launcher" | "apps" | "spotlight" => "launcher",
         "terminal" => "terminal",
         "browser" => "browser",
         "files" => "files",
@@ -813,38 +816,48 @@ mod tests {
     use super::*;
 
     #[test]
-    fn dock_uses_firefox_label_with_browser_id_and_icon_matching() {
+    fn dock_uses_apps_pin_and_browser_label_with_icon_matching() {
+        assert_eq!(DOCK_PINNED_APPS[0].id, "launcher");
+        assert_eq!(DOCK_PINNED_APPS[0].label, "Apps");
+        assert_eq!(DOCK_PINNED_APPS[0].icon, IconId::SnapGrid);
+        assert_eq!(dock_launcher_id_to_index("launcher"), Some(0));
+        assert_eq!(dock_launcher_id_to_index("apps"), Some(0));
+
         let entry = DOCK_PINNED_APPS
             .iter()
             .find(|a| a.id == "browser")
             .expect("browser dock entry");
-        assert_eq!(entry.label, "Firefox");
+        assert_eq!(entry.label, "Browser");
         assert_eq!(entry.icon, IconId::Browser);
         assert_eq!(
             WindowChrome::app_icon_for_title("Mozilla Firefox"),
             IconId::Browser
         );
         assert_eq!(WindowChrome::app_icon_for_title("Firefox"), IconId::Browser);
-        assert_eq!(pinned_index_for_window("Mozilla Firefox"), Some(1));
+        assert_eq!(
+            WindowChrome::app_icon_for_title("RusticBrowser Library"),
+            IconId::Browser
+        );
+        assert_eq!(pinned_index_for_window("Mozilla Firefox"), Some(2));
     }
 
     #[test]
     fn dock_copilot_pin_respects_ai_ui_feature_gate() {
         #[cfg(feature = "ai-ui")]
         {
-            assert_eq!(DOCK_PINNED_APPS.len(), 8);
+            assert_eq!(DOCK_PINNED_APPS.len(), 9);
             assert!(DOCK_PINNED_APPS.iter().any(|a| a.id == "ai"));
-            assert_eq!(dock_launcher_id_to_index("ai"), Some(5));
-            assert_eq!(dock_launcher_id_to_index("settings"), Some(7));
+            assert_eq!(dock_launcher_id_to_index("ai"), Some(6));
+            assert_eq!(dock_launcher_id_to_index("settings"), Some(8));
         }
         #[cfg(not(feature = "ai-ui"))]
         {
-            assert_eq!(DOCK_PINNED_APPS.len(), 7);
+            assert_eq!(DOCK_PINNED_APPS.len(), 8);
             assert!(!DOCK_PINNED_APPS.iter().any(|a| a.id == "ai"));
             assert_eq!(dock_launcher_id_to_index("ai"), None);
             assert_eq!(dock_launcher_id_to_index("copilot"), None);
-            assert_eq!(dock_launcher_id_to_index("guard"), Some(5));
-            assert_eq!(dock_launcher_id_to_index("settings"), Some(6));
+            assert_eq!(dock_launcher_id_to_index("guard"), Some(6));
+            assert_eq!(dock_launcher_id_to_index("settings"), Some(7));
         }
     }
 }
