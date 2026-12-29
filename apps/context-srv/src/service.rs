@@ -21,6 +21,7 @@ use rustic_rbus::{
 };
 
 use crate::context_engine::ContextEngine;
+use crate::continuum_rpc::ContinuumRpcRuntime;
 use crate::graph::SemanticGraph;
 use crate::journal::{
     AttestationKind, CAUSAL_JOURNAL_SCHEMA_VERSION, CausalJournal, CommitPhase, EffectClass,
@@ -39,6 +40,7 @@ pub struct ContextServer {
     pub context: ContextEngine,
     pub graph: SemanticGraph,
     pub search_vault: SearchVaultRuntime,
+    pub continuum: ContinuumRpcRuntime,
     caller_auth_bindings: BTreeMap<SubjectId, CallerAuthView>,
 }
 
@@ -56,6 +58,7 @@ impl ContextServer {
             context: ContextEngine::new(),
             graph: SemanticGraph::new(),
             search_vault: SearchVaultRuntime::new(),
+            continuum: ContinuumRpcRuntime::new(),
             caller_auth_bindings: BTreeMap::new(),
         }
     }
@@ -67,6 +70,7 @@ impl ContextServer {
             context: ContextEngine::new(),
             graph: SemanticGraph::new(),
             search_vault: SearchVaultRuntime::new(),
+            continuum: ContinuumRpcRuntime::new(),
             caller_auth_bindings: BTreeMap::new(),
         }
     }
@@ -114,6 +118,10 @@ impl ContextServer {
                     caller_auth.is_admin,
                     effective_tick,
                 )
+                .or_else(|| {
+                    self.continuum
+                        .handle_action(other, req, &caller_auth, effective_tick)
+                })
                 .unwrap_or_else(|| err_resp(RBusError::NotFound, "unknown_action")),
         }
     }

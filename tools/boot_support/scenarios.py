@@ -3,6 +3,7 @@
 from .agent_evidence import verified as agent_verified
 from .agent_redteam_evidence import verified as agent_redteam_verified
 from .block_evidence import MODES as BLOCK_MODES, verified as block_verified
+from .continuum_evidence import verified as continuum_verified
 from .desktop_evidence import verified as desktop_verified
 from .hardware_evidence import verified as hardware_verified
 from .ipc_evidence import verified as ipc_verified
@@ -42,6 +43,7 @@ EXPECTED["hardware"] = "success"
 AGENT_EXPECTED = {
     "agent": "success",
     "agent-redteam": "success",
+    "continuum": "success",
 }
 MODES = tuple(EXPECTED) + tuple(AGENT_EXPECTED)
 
@@ -51,6 +53,8 @@ def reached(mode, serial):
         return agent_verified(serial, records)
     if mode == "agent-redteam":
         return agent_redteam_verified(serial, records)
+    if mode == "continuum":
+        return continuum_verified(serial, records)
     if mode == "desktop":
         return desktop_verified(serial, records)
     if mode == "hardware":

@@ -21,9 +21,11 @@ class AgentScenariosContractTests(unittest.TestCase):
         self.assertEqual(len(EXPECTED), 26)
         self.assertNotIn("agent", EXPECTED)
         self.assertNotIn("agent-redteam", EXPECTED)
-        self.assertEqual(set(AGENT_EXPECTED), {"agent", "agent-redteam"})
+        self.assertNotIn("continuum", EXPECTED)
+        self.assertEqual(set(AGENT_EXPECTED), {"agent", "agent-redteam", "continuum"})
         self.assertIn("agent", MODES)
         self.assertIn("agent-redteam", MODES)
+        self.assertIn("continuum", MODES)
         self.assertEqual(IMAGE_MODES, MODES)
 
     def test_boot_cli_parses_demo_agents_and_extended_timeout(self):

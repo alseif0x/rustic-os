@@ -206,6 +206,7 @@ pub fn context_engine_service_desc() -> ServiceDesc {
         ),
     ];
     actions.extend(crate::search_rpc::search_and_vault_action_descs());
+    actions.extend(crate::continuum_rpc::continuum_action_descs());
 
     ServiceDesc {
         name: String::from(CONTEXT_ENGINE_SERVICE_NAME),

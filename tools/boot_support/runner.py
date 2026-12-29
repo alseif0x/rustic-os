@@ -12,7 +12,13 @@ from . import harness_report
 from .image import OUTPUT, build, memory_supported
 from .scenarios import EXPECTED, reached
 
-MODE_FLOOR = {"desktop": 180, "net": 60, "agent": 180, "agent-redteam": 180}
+MODE_FLOOR = {
+    "desktop": 180,
+    "net": 60,
+    "agent": 180,
+    "agent-redteam": 180,
+    "continuum": 180,
+}
 SMP_CPUS = 2
 
 
@@ -47,6 +53,7 @@ def run(image, timeout, memory=None):
         agent_redteam_runner,
         agent_runner,
         block_runner,
+        continuum_runner,
         desktop_runner,
         hardware_runner,
         net_runner,
@@ -69,6 +76,10 @@ def run(image, timeout, memory=None):
         )
     if metadata["mode"] == "agent-redteam":
         return agent_redteam_runner.run(
+            image, timeout, classify=classify, guest_memory=guest_memory, memory=memory
+        )
+    if metadata["mode"] == "continuum":
+        return continuum_runner.run(
             image, timeout, classify=classify, guest_memory=guest_memory, memory=memory
         )
     if metadata["mode"] == "desktop":

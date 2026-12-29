@@ -10,6 +10,7 @@ use alloc::vec::Vec;
 use rustic_sdk::rbus::{CallRequest, Value};
 use rustic_sdk::ui_kit::{ShellThemeSnapshot, parse_shell_config, query_shell_config_request};
 
+use super::continuum_view::ContinuumUiState;
 use super::diff::{ActiveDiffView, visible_diff_rows_for_height};
 use super::model::{
     APPROVAL_SHOW_CHUNK_BYTES, AgentSessionItem, AgentsTab, AppFirewallRow, AppendChunkOutcome,
@@ -71,6 +72,7 @@ pub(super) struct GuardState {
     pub(super) fw_total_allowed: u64,
     pub(super) fw_total_blocked: u64,
     pub(super) trust_center: TrustCenterUiState,
+    pub(super) continuum: ContinuumUiState,
 
     // Compositor Trusted System Prompt (P1 #8)
     pub(super) pending_trusted: Option<PendingTrustedPrompt>,
@@ -123,6 +125,7 @@ impl GuardState {
             fw_total_allowed: 0,
             fw_total_blocked: 0,
             trust_center: TrustCenterUiState::default(),
+            continuum: ContinuumUiState::default(),
             pending_trusted: None,
             snapshots: Vec::new(),
             audit_rows: Vec::new(),
@@ -193,6 +196,9 @@ impl GuardState {
         self.refresh_audit_and_grants(bus);
         self.refresh_app_firewall(bus);
         self.refresh_trust_center(bus);
+        if self.tab == AgentsTab::Objectives {
+            self.refresh_continuum(bus);
+        }
 
         if let Some(mid) = self.selected_mission_id {
             let mission_meta = self.missions.iter().find(|m| m.id == mid);
@@ -309,6 +315,7 @@ impl GuardState {
                 self.snapshots.len(),
                 self.audit_rows.len()
             ),
+            AgentsTab::Objectives => self.continuum.status_summary(),
         };
     }
 
