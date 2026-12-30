@@ -99,6 +99,9 @@ pub struct DriverDomainRuntime {
     pub input_events: VecDeque<DdInputEvent>,
     pub next_ctrl_seq: u32,
     pub wifi_scan_seq: u64,
+    pub wifi_connect_seq: u64,
+    pub wifi_connect_ok: bool,
+    pub wifi_connect_detail: String,
     pub bt_scan_seq: u64,
     pub report: DriverDomainReport,
     pub last_exit: u32,
@@ -135,6 +138,9 @@ impl DriverDomainRuntime {
             input_events: VecDeque::new(),
             next_ctrl_seq: 1,
             wifi_scan_seq: 0,
+            wifi_connect_seq: 0,
+            wifi_connect_ok: false,
+            wifi_connect_detail: String::new(),
             bt_scan_seq: 0,
             report,
             last_exit: 0,
@@ -345,6 +351,11 @@ impl DriverDomainRuntime {
                 DdCtrlMsg::NetScanResp(aps) => {
                     self.report.networks_encoded = aps;
                     self.wifi_scan_seq = self.wifi_scan_seq.wrapping_add(1);
+                }
+                DdCtrlMsg::NetConnectResp { ok, detail } => {
+                    self.wifi_connect_ok = ok;
+                    self.wifi_connect_detail = detail;
+                    self.wifi_connect_seq = self.wifi_connect_seq.wrapping_add(1);
                 }
                 DdCtrlMsg::BtScanResp(devs) => {
                     self.report.bt_devices_encoded = devs;
@@ -1139,6 +1150,13 @@ mod tests {
                 16,
                 DdCtrlMsg::BtScanResp(String::from("AA:BB:CC:DD:EE:FF\tAirPods\t-50")),
             ),
+            (
+                17,
+                DdCtrlMsg::NetConnectResp {
+                    ok: false,
+                    detail: String::from("wpa_exited:auth_failed"),
+                },
+            ),
             (0xBEEF_0042, DdCtrlMsg::Ping),
         ] {
             batch.extend_from_slice(&encode_frame(seq, &msg));
@@ -1192,6 +1210,9 @@ mod tests {
         );
         assert!(rt.report.bt_enabled);
         assert_eq!(rt.report.bt_backend, "dd-ctrl-hci");
+        assert_eq!(rt.wifi_connect_seq, 1);
+        assert!(!rt.wifi_connect_ok);
+        assert_eq!(rt.wifi_connect_detail, "wpa_exited:auth_failed");
 
         // Verify RX Queue 0 descriptor 1 holds Pong with exact matching seq 0xBEEF_0042!
         assert_eq!(mem.read_u16(0x1_2002), Some(2));

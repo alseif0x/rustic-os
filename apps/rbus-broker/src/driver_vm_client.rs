@@ -116,7 +116,8 @@ mod guest {
     };
 
     const RPC_TIMEOUT_TICKS: u64 = 300;
-    const SCAN_TIMEOUT_TICKS: u64 = 650;
+    const SCAN_TIMEOUT_TICKS: u64 = 1_000;
+    const CONNECT_TIMEOUT_TICKS: u64 = 1_000;
     const RESTART_TIMEOUT_TICKS: u64 = 2_000;
     const EXIT_TIMEOUT_TICKS: u64 = 50;
 
@@ -364,7 +365,7 @@ mod guest {
                     0,
                     0,
                 ],
-                RPC_TIMEOUT_TICKS,
+                CONNECT_TIMEOUT_TICKS,
             );
             // Scrub passphrase bytes from shared VMO RAM immediately after the RPC returns.
             self.zero_vmo_prefix(total);

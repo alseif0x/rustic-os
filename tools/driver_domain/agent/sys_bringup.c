@@ -174,6 +174,25 @@ static bool ends_with(const char *str, const char *suffix) {
     return slen >= suflen && strcmp(str + slen - suflen, suffix) == 0;
 }
 
+static void sys_klog_mod_err(const char *path, int err) {
+    if (!path || getpid() != 1) {
+        return;
+    }
+    const char *base = strrchr(path, '/');
+    const char *name = base ? (base + 1) : path;
+    char msg[192];
+    int n = snprintf(msg, sizeof(msg), "RUSTIC-DD:MOD-ERR %s errno=%d\n", name, err);
+    if (n <= 0) {
+        return;
+    }
+    int cfd = open("/dev/console", O_WRONLY | O_NOCTTY | O_NONBLOCK | O_CLOEXEC);
+    if (cfd >= 0) {
+        ssize_t w = write(cfd, msg, (size_t)n < sizeof(msg) ? (size_t)n : sizeof(msg) - 1u);
+        (void)w;
+        close(cfd);
+    }
+}
+
 static int load_one_module_file(const char *path) {
     int fd = open(path, O_RDONLY | O_CLOEXEC);
     if (fd < 0) {
@@ -186,13 +205,15 @@ static int load_one_module_file(const char *path) {
     int flags = compressed ? MODULE_INIT_COMPRESSED_FILE : 0;
 
     long rc = -1;
+    int last_err = 0;
 #ifdef SYS_finit_module
     rc = syscall(SYS_finit_module, fd, "", flags);
     if (rc == 0) {
         close(fd);
         return 1;
     }
-    if (errno == EEXIST) {
+    last_err = errno;
+    if (last_err == EEXIST) {
         close(fd);
         return 0;
     }
@@ -200,7 +221,7 @@ static int load_one_module_file(const char *path) {
 
     /* Fallback to SYS_init_module for uncompressed `.ko` on kernels lacking finit_module. */
 #ifdef SYS_init_module
-    if (!compressed && (rc < 0 && (errno == ENOSYS || errno == EINVAL))) {
+    if (!compressed && (rc < 0 && (last_err == ENOSYS || last_err == EINVAL))) {
         struct stat st;
         if (fstat(fd, &st) == 0 && st.st_size > 0 && st.st_size <= (32 * 1024 * 1024)) {
             size_t sz = (size_t)st.st_size;
@@ -221,12 +242,16 @@ static int load_one_module_file(const char *path) {
                         close(fd);
                         return 1;
                     }
+                    last_err = errno;
                 }
                 free(buf);
             }
         }
     }
 #endif
+    if (last_err != 0 && last_err != EEXIST) {
+        sys_klog_mod_err(path, last_err);
+    }
     close(fd);
     return 0;
 }
@@ -306,6 +331,11 @@ int sys_load_modules(const sys_paths_t *paths) {
         "drivers/block/virtio_blk",
         "drivers/virtio/virtio_input",
         "sound/virtio/virtio_snd",
+        "crypto/ccm",
+        "crypto/cmac",
+        "crypto/michael_mic",
+        "arch/x86/crypto/aesni-intel",
+        "arch/x86/crypto/ghash-clmulni-intel",
         "lib/crypto/libarc4",
         "net/rfkill/rfkill",
         "net/wireless/cfg80211",

@@ -385,8 +385,32 @@ impl TermBus for MockTermBus {
                         String::from("dd_kernel_ver"),
                         Value::Str(String::from("7.0.0-48-generic")),
                     ),
+                    (
+                        String::from("pci_device"),
+                        Value::Str(String::from("Intel AX211 (8086:51f0)")),
+                    ),
+                    (
+                        String::from("guest_log"),
+                        Value::Str(String::from(
+                            "RUSTIC-DD:READY mods=12 virtio=eth0 nic=wlan0 wifi=1\nRUSTIC-DD:LINK-UP if=wlan0",
+                        )),
+                    ),
                     (String::from("connected"), Value::Bool(false)),
                 ]),
+                audit_seq: 16,
+            }),
+            ("net", "wifi_scan") => Ok(CallResponse {
+                status: Ok(()),
+                new_version: None,
+                payload: Value::Map(vec![(
+                    String::from("networks"),
+                    Value::List(vec![Value::Map(vec![
+                        (String::from("ssid"), Value::Str(String::from("Home-5G"))),
+                        (String::from("channel"), Value::U64(36)),
+                        (String::from("rssi_dbm"), Value::Str(String::from("-48"))),
+                        (String::from("security"), Value::Str(String::from("WPA3"))),
+                    ])]),
+                )]),
                 audit_seq: 16,
             }),
             ("sys", "telemetry") => Ok(CallResponse {
@@ -1007,4 +1031,31 @@ fn sshd_subcommands_control_daemon_and_keys_in_desktop_terminal() {
             .any(|t| t.contains("sshd: key removed (count=0)"))
     );
     assert!(all_texts.iter().any(|t| t.contains("sshd: disabled")));
+}
+
+#[test]
+fn wifi_log_and_scan_display_guest_log_and_rssi_dbm() {
+    let mut bus = MockTermBus::new();
+    for line in ["wifi status", "wifi log", "wifi scan"] {
+        bus.push_text(line);
+        bus.push_key("Enter");
+    }
+    bus.push_close();
+    let report = execute(&TermConfig::default(), &mut bus).unwrap();
+    assert_eq!(report.commands_run, 3);
+    let all_texts: Vec<String> = bus
+        .scenes
+        .iter()
+        .flat_map(|(nodes, _)| {
+            nodes
+                .iter()
+                .filter_map(|n| n.get("text").and_then(Value::as_str).map(String::from))
+        })
+        .collect();
+    assert!(all_texts.iter().any(|t| t.contains("RUSTIC-DD:LINK-UP")));
+    assert!(
+        all_texts
+            .iter()
+            .any(|t| t.contains("Home-5G") && t.contains("-48 dBm"))
+    );
 }

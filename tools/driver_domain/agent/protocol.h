@@ -260,10 +260,15 @@ typedef struct net_bridge {
     bool has_virtio;
     bool has_nic;
     bool nic_is_wireless;
+    bool has_nic_mac;
+    bool has_guest_mac;
+    bool wpa_link_up;
     char virtio_if[32];
     char nic_if[32];
     char nic_mac[24];
     char virtio_mac[24];
+    uint8_t nic_mac_bytes[6];
+    uint8_t guest_mac_bytes[6];
     char links_csv[256];
     int virtio_ifindex;
     int nic_ifindex;
@@ -277,9 +282,20 @@ typedef struct net_bridge {
     uint64_t rdrv_ctrl_frames;
 } net_bridge_t;
 
+bool net_bridge_parse_mac(const char *str, uint8_t out[6]);
+void net_bridge_rewrite_tx(uint8_t *frame,
+                           size_t len,
+                           const uint8_t guest_mac[6],
+                           const uint8_t nic_mac[6]);
+bool net_bridge_rewrite_rx(uint8_t *frame,
+                           size_t len,
+                           const uint8_t nic_mac[6],
+                           const uint8_t guest_mac[6]);
+
 void net_bridge_discover(net_bridge_t *net, const sys_paths_t *paths);
 void net_bridge_init(net_bridge_t *net, const sys_paths_t *paths, bool open_sockets);
 void net_bridge_refresh_nic(net_bridge_t *net, const sys_paths_t *paths, bool open_socket);
+void net_bridge_poll_wpa(net_bridge_t *net);
 void net_bridge_close(net_bridge_t *net);
 
 void net_bridge_handle_virtio_rx(net_bridge_t *net, bt_bridge_t *bt);

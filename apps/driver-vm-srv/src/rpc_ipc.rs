@@ -413,8 +413,10 @@ mod guest {
 
     const SCAN_PUMP_MAX_STEPS: u32 = 4_096;
     const SCAN_PUMP_MAX_EXT_INTR: u32 = 256;
-    /// Real-time ceiling (~4.5 s at 100 Hz) for a live Linux `iw dev <if> scan` across 2.4/5/6 GHz.
-    const SCAN_WAIT_DEADLINE_TICKS: u64 = 450;
+    /// Real-time ceiling (~8.0 s at 100 Hz) for a live Linux `iw dev <if> scan` across 2.4/5/6 GHz.
+    const SCAN_WAIT_DEADLINE_TICKS: u64 = 800;
+    /// Real-time ceiling (~8.5 s at 100 Hz) for `wpa_supplicant` WPA2/WPA3 association response.
+    const CONNECT_WAIT_DEADLINE_TICKS: u64 = 850;
 
     struct AttachedVmo {
         vmo: Vmo,
@@ -657,6 +659,67 @@ mod guest {
                                 }
                             },
                         };
+                        if let Some(ep) = self.endpoint.as_ref()
+                            && send_reply(ep, corr, reply).is_err()
+                        {
+                            self.close();
+                        }
+                        if result.vm_stopped {
+                            break;
+                        }
+                    }
+                    DRV_RPC_OP_WIFI_CONNECT => {
+                        let before_seq = rt.wifi_connect_seq;
+                        let vmo_slice = self.vmo.as_mut().and_then(AttachedVmo::slice_mut);
+                        let mut reply = match dispatch_rpc_request(words, rt, mem, vmo_slice, flags)
+                        {
+                            RpcDispatchOutcome::Reply(r) => r,
+                            _ => status_reply(DRV_RPC_STATUS_INVALID),
+                        };
+                        if reply[0] == DRV_RPC_STATUS_OK {
+                            result.injected_guest_work = true;
+                            if rt.dd_agent_ready {
+                                let deadline = sdk_runtime::clock()
+                                    .saturating_add(CONNECT_WAIT_DEADLINE_TICKS);
+                                let mut last_ns = time::monotonic_ns();
+                                let mut wait_tokens = Vec::with_capacity(4);
+                                loop {
+                                    let slice = rt.run_slice_budget(
+                                        runner,
+                                        mem,
+                                        forwarder,
+                                        SCAN_PUMP_MAX_STEPS,
+                                        SCAN_PUMP_MAX_EXT_INTR,
+                                    );
+                                    if matches!(slice, RunSliceResult::Stopped) {
+                                        result.vm_stopped = true;
+                                        break;
+                                    }
+                                    if rt.wifi_connect_seq != before_seq
+                                        || sdk_runtime::clock() >= deadline
+                                    {
+                                        break;
+                                    }
+                                    if matches!(slice, RunSliceResult::Halted { .. }) {
+                                        wait_tokens.clear();
+                                        forwarder.append_wait_tokens(&mut wait_tokens);
+                                        let _ = sdk_runtime::wait_set(&wait_tokens, 2);
+                                    }
+                                    let now_ns = time::monotonic_ns();
+                                    let delta_ns = now_ns.saturating_sub(last_ns);
+                                    last_ns = now_ns;
+                                    rt.tick_timers(delta_ns, now_ns);
+                                    if forwarder.poll_hardware_wakeup()
+                                        || rt.inject_pending_lapic_irq()
+                                    {
+                                        rt.halted = false;
+                                    }
+                                }
+                                if rt.wifi_connect_seq != before_seq && !rt.wifi_connect_ok {
+                                    reply = status_reply(DRV_RPC_STATUS_IO);
+                                }
+                            }
+                        }
                         if let Some(ep) = self.endpoint.as_ref()
                             && send_reply(ep, corr, reply).is_err()
                         {

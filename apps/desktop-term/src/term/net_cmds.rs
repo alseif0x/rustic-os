@@ -408,17 +408,31 @@ pub(super) fn exec_wifi(state: &mut TermState, args: &[String], bus: &mut impl T
                     .get("dd_kernel_ver")
                     .and_then(Value::as_str)
                     .unwrap_or("none");
+                let pci = p
+                    .get("pci_device")
+                    .and_then(Value::as_str)
+                    .unwrap_or("none");
+                let l2_tx = p.get("l2_bridged_tx").and_then(Value::as_u64).unwrap_or(0);
+                let l2_rx = p.get("l2_bridged_rx").and_then(Value::as_u64).unwrap_or(0);
                 state.push_ansi_line(format!(
-                    "\x1b[1;36mWi-Fi\x1b[0m: vm={} agent={} kernel={kver}",
+                    "\x1b[1;36mWi-Fi\x1b[0m: vm={} agent={} kernel={kver} l2={l2_tx}/{l2_rx}",
                     if vm { "running" } else { "stopped" },
                     if agent { "ready" } else { "starting" }
                 ));
+                state.push_line(&format!("  pci: {pci}"));
                 if connected {
                     state.push_ansi_line(format!("  state: \x1b[92mconnected\x1b[0m ssid={ssid}"));
                 } else {
                     state.push_line(
-                        "  state: disconnected (run 'wifi scan' or 'wifi connect <ssid> <pass>')",
+                        "  state: disconnected (run 'wifi scan', 'wifi connect <ssid> <pass>', or 'wifi log')",
                     );
+                }
+                if let Some(last_log) = p
+                    .get("guest_log")
+                    .and_then(Value::as_str)
+                    .and_then(|g| g.lines().rev().map(str::trim).find(|l| !l.is_empty()))
+                {
+                    state.push_line(&format!("  log: {last_log}"));
                 }
             }
             Ok(resp) => {
@@ -426,6 +440,33 @@ pub(super) fn exec_wifi(state: &mut TermState, args: &[String], bus: &mut impl T
                 state.push_line(&format!("wifi: {}", call_error_detail(&resp, err)));
             }
             Err(err) => state.push_line(&format!("wifi: {err}")),
+        },
+        "log" => match bus.call(&net_req("wifi_status", Vec::new())) {
+            Ok(resp) if resp.status.is_ok() => {
+                let log = resp
+                    .payload
+                    .get("guest_log")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let lines: Vec<&str> = log
+                    .lines()
+                    .map(str::trim_end)
+                    .filter(|l| !l.is_empty())
+                    .collect();
+                if lines.is_empty() {
+                    state.push_line("wifi log: (no Driver-Domain VM serial output yet)");
+                } else {
+                    let start = lines.len().saturating_sub(32);
+                    for l in &lines[start..] {
+                        state.push_line(l);
+                    }
+                }
+            }
+            Ok(resp) => {
+                let err = resp.status.err().unwrap_or(rustic_sdk::rbus::RBusError::Io);
+                state.push_line(&format!("wifi log: {}", call_error_detail(&resp, err)));
+            }
+            Err(err) => state.push_line(&format!("wifi log: {err}")),
         },
         "scan" => match bus.call(&net_req("wifi_scan", Vec::new())) {
             Ok(resp) if resp.status.is_ok() => {
@@ -435,7 +476,9 @@ pub(super) fn exec_wifi(state: &mut TermState, args: &[String], bus: &mut impl T
                     .and_then(Value::as_list)
                     .unwrap_or(&[]);
                 if nets.is_empty() {
-                    state.push_line("wifi scan: no access points found");
+                    state.push_line(
+                        "wifi scan: no access points found (run 'wifi log' for details)",
+                    );
                     return;
                 }
                 state.push_ansi_line(format!(
@@ -444,9 +487,10 @@ pub(super) fn exec_wifi(state: &mut TermState, args: &[String], bus: &mut impl T
                 ));
                 for ap in nets.iter().take(20) {
                     let ssid = ap.get("ssid").and_then(Value::as_str).unwrap_or("<hidden>");
-                    let rssi = ap.get("rssi").and_then(Value::as_u64).unwrap_or(0);
+                    let ch = ap.get("channel").and_then(Value::as_u64).unwrap_or(0);
+                    let rssi = ap.get("rssi_dbm").and_then(Value::as_str).unwrap_or("0");
                     let sec = ap.get("security").and_then(Value::as_str).unwrap_or("WPA2");
-                    state.push_line(&format!("  {ssid:<24} signal={rssi}  sec={sec}"));
+                    state.push_line(&format!("  {ssid:<24} ch={ch:<3} {rssi:>4} dBm  {sec}"));
                 }
             }
             Ok(resp) => {
@@ -490,7 +534,7 @@ pub(super) fn exec_wifi(state: &mut TermState, args: &[String], bus: &mut impl T
             }
             Err(err) => state.push_line(&format!("wifi disconnect: {err}")),
         },
-        _ => state.push_line("usage: wifi <status|scan|connect <ssid> [pass]|disconnect>"),
+        _ => state.push_line("usage: wifi <status|log|scan|connect <ssid> [pass]|disconnect>"),
     }
 }
 

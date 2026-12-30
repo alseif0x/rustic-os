@@ -451,7 +451,17 @@ int main(int argc, char **argv) {
     audio_bridge_init(&st.aud, &st.paths);
     input_bridge_init(&st.inp, &st.paths);
 
-    console_log("RUSTIC-DD:READY\n");
+    {
+        char ready_msg[256];
+        (void)snprintf(ready_msg, sizeof(ready_msg),
+                       "RUSTIC-DD:READY mods=%d virtio=%s nic=%s(%s) wifi=%d\n",
+                       st.modules_loaded_initial,
+                       st.net.has_virtio ? st.net.virtio_if : "none",
+                       st.net.has_nic ? st.net.nic_if : "none",
+                       st.net.has_nic ? st.net.nic_mac : "none",
+                       st.net.nic_is_wireless ? 1 : 0);
+        console_log(ready_msg);
+    }
 
     st.hvc_fd = open_hvc_device(hvc_path);
     if (st.hvc_fd >= 0) {
@@ -462,6 +472,8 @@ int main(int argc, char **argv) {
     while (!g_shutdown) {
         if (g_sigchld) {
             g_sigchld = 0;
+            /* Check wpa_supplicant first so its exit is logged cleanly before reaping others. */
+            net_bridge_poll_wpa(&st.net);
             while (waitpid(-1, NULL, WNOHANG) > 0) {
             }
         }
@@ -530,6 +542,9 @@ int main(int argc, char **argv) {
             /* Async firmware drivers (e.g. Intel iwlwifi AX211) register wlan0 after init. */
             if (is_pid1 && !st.net.has_nic) {
                 net_bridge_refresh_nic(&st.net, &st.paths, true);
+            }
+            if (is_pid1) {
+                net_bridge_poll_wpa(&st.net);
             }
             continue;
         }

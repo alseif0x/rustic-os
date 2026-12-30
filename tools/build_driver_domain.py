@@ -68,6 +68,12 @@ VIRTIO_MODULE_PATTERNS: tuple[str, ...] = (
 )
 
 WIFI_INTEL_MODULE_PATTERNS: tuple[str, ...] = (
+    # WPA2-CCMP (AES-CCM), WPA3-SAE/PMF (AES-CMAC), TKIP fallback, and AES-NI/GHASH offload.
+    "crypto/ccm.ko*",
+    "crypto/cmac.ko*",
+    "crypto/michael_mic.ko*",
+    "arch/x86/crypto/aesni-intel.ko*",
+    "arch/x86/crypto/ghash-clmulni-intel.ko*",
     "net/rfkill/rfkill.ko*",
     "net/wireless/cfg80211.ko*",
     "net/mac80211/mac80211.ko*",

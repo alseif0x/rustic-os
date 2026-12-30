@@ -548,6 +548,14 @@ impl<F: BrokerFs> BrokerEngine<F> {
         if let Some(vm) = self.driver_vm.as_mut() {
             vm.wifi_connect(&ssid, passphrase)
                 .map_err(|e| ExecFailure::with_detail(e.rbus_error, e.detail))?;
+            // Automatically renew DHCP when the interface is still on default fallback
+            // `10.0.2.15` or already DHCP-managed (never overwriting an explicit LAN static IP).
+            if let Some(net) = self.net.as_deref_mut()
+                && let Ok(cur) = net.info()
+                && (cur.dhcp_acquired || cur.ip == [10, 0, 2, 15])
+            {
+                let _ = net.dhcp_renew();
+            }
         }
 
         self.wifi.connected = true;

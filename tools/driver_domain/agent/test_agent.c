@@ -458,6 +458,90 @@ static void test_sysfs_enumeration_mock_tree(void) {
     assert(system(rm_cmd) == 0);
 }
 
+static void test_l2_wifi_mac_nat_arp_dhcp_and_eapol(void) {
+    uint8_t guest_mac[6];
+    uint8_t nic_mac[6];
+    assert(net_bridge_parse_mac("02:52:55:53:44:01", guest_mac));
+    assert(net_bridge_parse_mac("aa:bb:cc:dd:ee:ff", nic_mac));
+    assert(!net_bridge_parse_mac("00:00:00:00:00:00", guest_mac));
+    assert(!net_bridge_parse_mac("invalid", guest_mac));
+
+    /* 1. ARP Request TX: Ethernet src + ARP SHA rewritten from guest_mac -> nic_mac. */
+    uint8_t arp[42];
+    memset(arp, 0, sizeof(arp));
+    memset(arp, 0xFF, 6u);
+    memcpy(arp + 6u, guest_mac, 6u);
+    arp[12] = 0x08u;
+    arp[13] = 0x06u;
+    arp[14] = 0x00u; arp[15] = 0x01u; /* HTYPE=Ethernet */
+    arp[16] = 0x08u; arp[17] = 0x00u; /* PTYPE=IPv4 */
+    arp[18] = 6u;    arp[19] = 4u;
+    arp[20] = 0x00u; arp[21] = 0x01u; /* OP=request */
+    memcpy(arp + 22u, guest_mac, 6u); /* SHA */
+    net_bridge_rewrite_tx(arp, sizeof(arp), guest_mac, nic_mac);
+    assert(memcmp(arp + 6u, nic_mac, 6u) == 0);
+    assert(memcmp(arp + 22u, nic_mac, 6u) == 0);
+
+    /* 2. ARP Reply RX: Ethernet dst + ARP THA rewritten from nic_mac -> guest_mac. */
+    uint8_t router_mac[6] = { 0xdcu, 0x08u, 0xdau, 0xc9u, 0x83u, 0x30u };
+    memcpy(arp, nic_mac, 6u);
+    memcpy(arp + 6u, router_mac, 6u);
+    arp[21] = 0x02u; /* OP=reply */
+    memcpy(arp + 22u, router_mac, 6u);
+    memcpy(arp + 32u, nic_mac, 6u); /* THA */
+    assert(net_bridge_rewrite_rx(arp, sizeof(arp), nic_mac, guest_mac));
+    assert(memcmp(arp, guest_mac, 6u) == 0);
+    assert(memcmp(arp + 32u, guest_mac, 6u) == 0);
+
+    /* 3. DHCP Discover TX + Offer RX: chaddr & Option 61 translated + valid UDP checksum. */
+    uint8_t dhcp[14u + 20u + 8u + 256u];
+    memset(dhcp, 0, sizeof(dhcp));
+    memset(dhcp, 0xFF, 6u);
+    memcpy(dhcp + 6u, guest_mac, 6u);
+    dhcp[12] = 0x08u; dhcp[13] = 0x00u;
+    uint8_t *ip = dhcp + 14u;
+    ip[0] = 0x45u;
+    uint16_t tot = (uint16_t)(20u + 8u + 256u);
+    ip[2] = (uint8_t)(tot >> 8); ip[3] = (uint8_t)(tot & 0xFFu);
+    ip[9] = 17u; /* UDP */
+    memset(ip + 16u, 0xFF, 4u); /* 255.255.255.255 */
+    uint8_t *udp = ip + 20u;
+    udp[0] = 0u; udp[1] = 68u; /* sport 68 */
+    udp[2] = 0u; udp[3] = 67u; /* dport 67 */
+    uint16_t ulen = (uint16_t)(8u + 256u);
+    udp[4] = (uint8_t)(ulen >> 8); udp[5] = (uint8_t)(ulen & 0xFFu);
+    uint8_t *bootp = udp + 8u;
+    bootp[0] = 1u; bootp[1] = 1u; bootp[2] = 6u;
+    memcpy(bootp + 28u, guest_mac, 6u);
+    bootp[236] = 0x63u; bootp[237] = 0x82u; bootp[238] = 0x53u; bootp[239] = 0x63u;
+    bootp[240] = 61u; bootp[241] = 7u; bootp[242] = 1u;
+    memcpy(bootp + 243u, guest_mac, 6u);
+    bootp[250] = 255u;
+
+    net_bridge_rewrite_tx(dhcp, sizeof(dhcp), guest_mac, nic_mac);
+    assert(memcmp(dhcp + 6u, nic_mac, 6u) == 0);
+    assert(memcmp(bootp + 28u, nic_mac, 6u) == 0);
+    assert(memcmp(bootp + 243u, nic_mac, 6u) == 0);
+    assert(!(udp[6] == 0u && udp[7] == 0u));
+
+    /* Turn into DHCP Offer RX (67->68, op=2) to nic_mac -> restored to guest_mac. */
+    memcpy(dhcp, nic_mac, 6u);
+    memcpy(dhcp + 6u, router_mac, 6u);
+    udp[1] = 67u; udp[3] = 68u;
+    bootp[0] = 2u;
+    assert(net_bridge_rewrite_rx(dhcp, sizeof(dhcp), nic_mac, guest_mac));
+    assert(memcmp(dhcp, guest_mac, 6u) == 0);
+    assert(memcmp(bootp + 28u, guest_mac, 6u) == 0);
+    assert(memcmp(bootp + 243u, guest_mac, 6u) == 0);
+
+    /* 4. EAPOL (0x888E) frames must be dropped on RX before reaching RusticOS. */
+    uint8_t eapol[32];
+    memset(eapol, 0, sizeof(eapol));
+    memcpy(eapol, nic_mac, 6u);
+    eapol[12] = 0x88u; eapol[13] = 0x8Eu;
+    assert(!net_bridge_rewrite_rx(eapol, sizeof(eapol), nic_mac, guest_mac));
+}
+
 static void test_iw_scan_parser(void) {
     const char *sample =
         "BSS aa:bb:cc:dd:ee:01(on wlan0)\n"
@@ -802,6 +886,7 @@ int main(int argc, char **argv) {
     RUN_TEST(test_dd_ctrl_stream_fragmentation_and_resync);
     RUN_TEST(test_rdrv_ethernet_codec);
     RUN_TEST(test_sysfs_enumeration_mock_tree);
+    RUN_TEST(test_l2_wifi_mac_nat_arp_dhcp_and_eapol);
     RUN_TEST(test_iw_scan_parser);
     RUN_TEST(test_blk_bridge_rw_flush_discard_and_bounds);
     RUN_TEST(test_audio_bridge_pcm_volume_and_loopback_capture);
