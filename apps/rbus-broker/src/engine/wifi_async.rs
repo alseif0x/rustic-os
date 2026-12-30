@@ -858,6 +858,7 @@ impl<F: BrokerFs> BrokerEngine<F> {
                             let parsed = parse_bt_device_lines(&poll.payload, &self.bt.paired_addr);
                             if !parsed.is_empty() {
                                 self.bt.devices = parsed;
+                                self.mark_bt_driver_vm_ready(None);
                             }
                             self.wifi_async.bt_scan.running = false;
                             self.wifi_async.bt_scan.done = true;

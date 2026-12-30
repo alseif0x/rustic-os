@@ -458,6 +458,7 @@ impl<F: BrokerFs> BrokerEngine<F> {
         if !self.wifi.saved_profiles_loaded {
             self.load_wifi_profiles_from_fs();
         }
+        let mut bt_ready_addr: Option<Option<String>> = None;
         if let Some(vm) = self.driver_vm.as_mut() {
             if let Ok(live) = vm.live_status() {
                 self.wifi.vm_running = live.vm_running;
@@ -481,6 +482,9 @@ impl<F: BrokerFs> BrokerEngine<F> {
                 if let Some(log) = live.guest_log
                     && !log.is_empty()
                 {
+                    if let Some(addr_opt) = super::bt_ops::parse_bt_ready_log(&log) {
+                        bt_ready_addr = Some(addr_opt);
+                    }
                     self.wifi.guest_log = log;
                 }
                 if let Some(kver) = live.dd_kernel_ver
@@ -514,6 +518,9 @@ impl<F: BrokerFs> BrokerEngine<F> {
                     self.wifi.security = String::from("none");
                 }
             }
+        }
+        if let Some(addr_opt) = bt_ready_addr {
+            self.mark_bt_driver_vm_ready(addr_opt.as_deref());
         }
         Ok((
             None,
@@ -721,6 +728,9 @@ impl<F: BrokerFs> BrokerEngine<F> {
         }
         if let Some(v) = req.arg("bt_enabled").and_then(Value::as_bool) {
             self.wifi.bt_enabled = v;
+            if v {
+                self.mark_bt_driver_vm_ready(None);
+            }
         }
         if let Some(v) = req.arg("guest_exits").and_then(Value::as_u64) {
             self.wifi.guest_exits = v;

@@ -197,6 +197,38 @@ impl SshBus for MockDaemonBus {
                 ok(Value::Map(vec![kv("path", Value::Str(String::from(path)))]))
             }
             ("vfs", "mkdir") => ok(Value::Map(vec![kv("ino", Value::U64(1))])),
+            ("net", "wifi_status") => ok(Value::Map(vec![
+                kv("vm_running", Value::Bool(true)),
+                kv("guest_log", Value::Str(String::from("line1\nBT-OK\n"))),
+            ])),
+            ("net", "list_egress") => ok(Value::Map(vec![
+                kv("profile", Value::Str(String::from("public_web"))),
+                kv("count", Value::U64(1)),
+                kv(
+                    "rules",
+                    Value::List(vec![Value::Str(String::from("https *:443"))]),
+                ),
+                kv("dns_cache_entries", Value::U64(1)),
+                kv("dns_cache_hits", Value::U64(2)),
+            ])),
+            ("sys", "telemetry") => ok(Value::Map(vec![
+                kv("free_frames", Value::U64(512)),
+                kv("total_frames", Value::U64(1024)),
+                kv("heap_pages", Value::U64(16)),
+                kv("ipc_channels", Value::U64(6)),
+                kv("cpu_usage_pct", Value::U64(5)),
+                kv("cpu_cores", Value::U64(4)),
+                kv(
+                    "procs",
+                    Value::List(vec![Value::Map(vec![
+                        kv("pid", Value::U64(1)),
+                        kv("name", Value::Str(String::from("supervisor"))),
+                        kv("role", Value::Str(String::from("System"))),
+                        kv("killable", Value::Bool(false)),
+                        kv("cpu_pct", Value::U64(1)),
+                    ])]),
+                ),
+            ])),
             _ => err(RBusError::NotFound),
         }
     }
@@ -577,5 +609,62 @@ fn daemon_interactive_shell_with_password_auth_and_ctrl_c() {
     assert!(collected.contains("^C\r\n"));
     assert!(collected.contains("/\r\n"));
     assert!(saw_close);
+    daemon.shutdown(&mut bus);
+}
+
+#[test]
+fn daemon_exec_runs_remote_net_wifi_and_ps_diagnostics_over_ssh() {
+    let mut bus = MockDaemonBus::new();
+    let mut daemon = SshDaemon::start(&mut bus, 22).unwrap();
+    let mut client = TestSshClient::new();
+    client.handshake(&mut daemon, &mut bus, 19);
+
+    let mut pw = SshWriter::new();
+    pw.write_u8(50);
+    pw.write_str("joe");
+    pw.write_str("ssh-connection");
+    pw.write_str("password");
+    pw.write_bool(false);
+    pw.write_str("rustic-admin-pw");
+
+    let mut open = SshWriter::new();
+    open.write_u8(90);
+    open.write_str("session");
+    open.write_u32(0);
+    open.write_u32(65536);
+    open.write_u32(32768);
+
+    let mut exec_req = SshWriter::new();
+    exec_req.write_u8(98);
+    exec_req.write_u32(0);
+    exec_req.write_str("exec");
+    exec_req.write_bool(true);
+    exec_req.write_str("wifi log 1 && net rules && ps");
+
+    let mut batch = client.send_pkt(pw.as_slice());
+    batch.extend_from_slice(&client.send_pkt(open.as_slice()));
+    batch.extend_from_slice(&client.send_pkt(exec_req.as_slice()));
+    bus.conns
+        .get_mut(&19)
+        .unwrap()
+        .c2s
+        .extend_from_slice(&batch);
+
+    daemon.step(&mut bus);
+    daemon.step(&mut bus);
+    client.rx_buf.extend_from_slice(&bus.take_s2c(19));
+
+    assert_eq!(client.recv_pkt(), [52]);
+    assert_eq!(client.recv_pkt()[0], 91);
+    assert_eq!(client.recv_pkt()[0], 99);
+    let data_pkt = client.recv_pkt();
+    assert_eq!(data_pkt[0], 94);
+    let mut dr = SshReader::new(&data_pkt[1..]);
+    let _peer_ch = dr.read_u32().unwrap();
+    let stdout = core::str::from_utf8(dr.read_string().unwrap()).unwrap();
+    assert!(stdout.contains("BT-OK"));
+    assert!(stdout.contains("https *:443"));
+    assert!(stdout.contains("cpu=5% cores=4"));
+    assert!(stdout.contains("supervisor"));
     daemon.shutdown(&mut bus);
 }

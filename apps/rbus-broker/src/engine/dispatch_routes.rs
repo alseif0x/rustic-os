@@ -638,19 +638,6 @@ pub(super) fn should_skip_idle_audit(
             ("net", "tcp_accept") => {
                 payload.get("conn_id").and_then(Value::as_u64).unwrap_or(0) == 0
             }
-            ("net", "tcp_io") => {
-                payload.get("rx_len").and_then(Value::as_u64).unwrap_or(0) == 0
-                    && payload
-                        .get("tx_accepted")
-                        .and_then(Value::as_u64)
-                        .unwrap_or(0)
-                        == 0
-                    && payload
-                        .get("state_code")
-                        .and_then(Value::as_u64)
-                        .unwrap_or(3)
-                        == 0
-            }
             ("ssh", "poll_control") => payload
                 .get("action")
                 .and_then(Value::as_str)
@@ -686,7 +673,9 @@ pub(super) fn should_skip_idle_audit(
                         .unwrap_or(0)
                         == 0
             }
-            ("net", "info")
+            ("approval", "list")
+            | ("net", "tcp_io")
+            | ("net", "info")
             | ("net", "wifi_status")
             | ("net", "bt_status")
             | ("sys", "install_status")
@@ -713,4 +702,71 @@ pub(super) fn should_skip_idle_audit(
             | ("session", "status") => true,
             _ => false,
         }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloc::vec;
+    use alloc::vec::Vec;
+
+    use super::super::mock_fs::MockFs;
+    use super::super::tests_core::ADMIN;
+
+    fn req(service: &str, action: &str, resource: &str) -> CallRequest {
+        CallRequest {
+            service: String::from(service),
+            action: String::from(action),
+            resource: String::from(resource),
+            args: Vec::new(),
+            expected_version: None,
+            idempotency_key: None,
+            confirmed: false,
+        }
+    }
+
+    #[test]
+    fn skips_audit_for_approval_list_and_steady_state_tcp_io_but_audits_lifecycle() {
+        let approval_list = req("approval", "list", "service:approval");
+        let empty_list = Value::Map(vec![(String::from("entries"), Value::List(Vec::new()))]);
+        assert!(should_skip_idle_audit(None, &approval_list, &empty_list));
+        assert!(!should_skip_idle_audit(
+            Some(42),
+            &approval_list,
+            &empty_list
+        ));
+
+        let tcp_io = req("net", "tcp_io", "service:net_listen");
+        let active_io_payload = Value::Map(vec![
+            (String::from("rx_len"), Value::U64(128)),
+            (String::from("tx_accepted"), Value::U64(64)),
+            (String::from("state_code"), Value::U64(0)),
+        ]);
+        assert!(should_skip_idle_audit(None, &tcp_io, &active_io_payload));
+
+        let tcp_accept = req("net", "tcp_accept", "service:net_listen");
+        assert!(should_skip_idle_audit(
+            None,
+            &tcp_accept,
+            &Value::Map(vec![(String::from("conn_id"), Value::U64(0))])
+        ));
+        assert!(!should_skip_idle_audit(
+            None,
+            &tcp_accept,
+            &Value::Map(vec![(String::from("conn_id"), Value::U64(7))])
+        ));
+
+        let tcp_listen = req("net", "tcp_listen", "service:net_listen");
+        let tcp_close = req("net", "tcp_close", "service:net_listen");
+        assert!(!should_skip_idle_audit(None, &tcp_listen, &Value::Null));
+        assert!(!should_skip_idle_audit(None, &tcp_close, &Value::Null));
+
+        // End-to-end check: `approval.list` never writes an audit entry.
+        let mut engine = BrokerEngine::new(MockFs::new());
+        let before = engine.audit_log().entries().len();
+        let resp = engine.handle_call(ADMIN, &approval_list, 5);
+        assert_eq!(resp.status, Ok(()));
+        assert_eq!(resp.audit_seq, 0);
+        assert_eq!(engine.audit_log().entries().len(), before);
+    }
 }

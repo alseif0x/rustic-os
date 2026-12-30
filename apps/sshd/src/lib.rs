@@ -14,6 +14,7 @@ extern crate alloc;
 
 pub mod daemon;
 pub mod exec;
+pub mod exec_net;
 
 use alloc::string::String;
 

@@ -7,6 +7,8 @@ use rustic_rbus::{ActionDesc, ActionMask, CallRequest, ParamDesc, ParamType, RBu
 use super::{BrokerEngine, BrokerFs, ExecFailure, ExecSuccess, require_str_arg};
 
 const STANDBY_PROFILE: &str = "standby";
+const DRIVER_VM_BT_BACKEND: &str = "driver-vm-hci";
+const ZERO_BD_ADDR: &str = "00:00:00:00:00:00";
 
 /// One discovered Bluetooth LE / Audio peripheral reported by `driver-vm-srv`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -205,8 +207,78 @@ pub(super) fn parse_bt_device_lines(raw: &str, paired_addr: &str) -> Vec<BtDevic
     out
 }
 
+pub(super) fn parse_bt_ready_log(log: &str) -> Option<Option<String>> {
+    let mut found: Option<Option<String>> = None;
+    for line in log.lines() {
+        let Some(idx) = line.find("RUSTIC-DD:BT-READY") else {
+            continue;
+        };
+        let mut addr = None;
+        for tok in line[idx..].split_whitespace() {
+            if let Some(raw_addr) = tok.strip_prefix("addr=")
+                && let Ok(valid) = validate_bd_addr(raw_addr)
+                && valid != ZERO_BD_ADDR
+            {
+                addr = Some(valid);
+            }
+        }
+        found = Some(addr);
+    }
+    found
+}
+
 impl<F: BrokerFs> BrokerEngine<F> {
-    pub(super) fn exec_net_bt_status(&self) -> Result<ExecSuccess, ExecFailure> {
+    pub(super) fn mark_bt_driver_vm_ready(&mut self, controller_addr: Option<&str>) {
+        self.bt.enabled = true;
+        self.wifi.bt_enabled = true;
+        if self.bt.backend.is_empty() || self.bt.backend == "hci-standby" {
+            self.bt.backend = String::from(DRIVER_VM_BT_BACKEND);
+        }
+        if let Some(raw) = controller_addr
+            && let Ok(valid) = validate_bd_addr(raw)
+            && valid != ZERO_BD_ADDR
+        {
+            self.bt.controller_addr = valid;
+        }
+    }
+
+    fn sync_bt_from_driver_vm(&mut self) {
+        if let Some(addr_opt) = parse_bt_ready_log(&self.wifi.guest_log) {
+            self.mark_bt_driver_vm_ready(addr_opt.as_deref());
+        } else if self.wifi.bt_enabled {
+            self.mark_bt_driver_vm_ready(None);
+        }
+
+        let live = self.driver_vm.as_mut().and_then(|vm| vm.live_status().ok());
+        if let Some(live) = live {
+            self.wifi.vm_running = live.vm_running;
+            self.wifi.dd_agent_ready = live.dd_agent_ready;
+            if let Some(log) = live.guest_log
+                && !log.is_empty()
+            {
+                if let Some(addr_opt) = parse_bt_ready_log(&log) {
+                    self.mark_bt_driver_vm_ready(addr_opt.as_deref());
+                }
+                self.wifi.guest_log = log;
+            }
+        }
+
+        if (!self.bt.enabled || self.bt.devices.is_empty())
+            && let Some(raw) = self
+                .driver_vm
+                .as_mut()
+                .and_then(|vm| vm.bt_scan_cached().ok())
+        {
+            let parsed = parse_bt_device_lines(&raw, &self.bt.paired_addr);
+            if !parsed.is_empty() {
+                self.bt.devices = parsed;
+                self.mark_bt_driver_vm_ready(None);
+            }
+        }
+    }
+
+    pub(super) fn exec_net_bt_status(&mut self) -> Result<ExecSuccess, ExecFailure> {
+        self.sync_bt_from_driver_vm();
         ok_net(self.bt.status_payload())
     }
 
@@ -215,6 +287,7 @@ impl<F: BrokerFs> BrokerEngine<F> {
         req: &CallRequest,
     ) -> Result<ExecSuccess, ExecFailure> {
         let cached_only = req.arg("cached").and_then(Value::as_bool).unwrap_or(true);
+        let mut discovered = false;
         if let Some(vm) = self.driver_vm.as_mut() {
             let scan_res = if cached_only {
                 vm.bt_scan_cached()
@@ -225,8 +298,14 @@ impl<F: BrokerFs> BrokerEngine<F> {
                 let parsed = parse_bt_device_lines(&raw, &self.bt.paired_addr);
                 if !parsed.is_empty() {
                     self.bt.devices = parsed;
+                    discovered = true;
                 }
             }
+        }
+        if discovered {
+            self.mark_bt_driver_vm_ready(None);
+        } else if !self.bt.enabled {
+            self.sync_bt_from_driver_vm();
         }
         ok_net(Value::Map(vec![
             kv("enabled", Value::Bool(self.bt.enabled)),
@@ -317,6 +396,7 @@ impl<F: BrokerFs> BrokerEngine<F> {
     ) -> Result<ExecSuccess, ExecFailure> {
         if let Some(v) = req.arg("enabled").and_then(Value::as_bool) {
             self.bt.enabled = v;
+            self.wifi.bt_enabled = v;
         }
         if let Some(s) = bounded_str(req, "backend", 64) {
             self.bt.backend = String::from(s);
@@ -450,5 +530,102 @@ mod tests {
         assert_eq!(r.status, Ok(()));
         assert_eq!(sf(&r.payload, "paired_addr"), Some(""));
         assert_eq!(sf(&r.payload, "audio_profile"), Some("standby"));
+    }
+
+    struct MockBtDriverVm {
+        guest_log: Option<String>,
+        bt_rows: String,
+    }
+
+    impl crate::driver_vm_client::DriverVmBackend for MockBtDriverVm {
+        fn wifi_scan(&mut self) -> Result<String, crate::driver_vm_client::DriverVmCallError> {
+            Ok(String::new())
+        }
+        fn wifi_connect(
+            &mut self,
+            _ssid: &str,
+            _passphrase: &str,
+        ) -> Result<(), crate::driver_vm_client::DriverVmCallError> {
+            Ok(())
+        }
+        fn wifi_disconnect(&mut self) -> Result<(), crate::driver_vm_client::DriverVmCallError> {
+            Ok(())
+        }
+        fn bt_scan(&mut self) -> Result<String, crate::driver_vm_client::DriverVmCallError> {
+            Ok(self.bt_rows.clone())
+        }
+        fn bt_pair(
+            &mut self,
+            _addr: &str,
+        ) -> Result<(), crate::driver_vm_client::DriverVmCallError> {
+            Ok(())
+        }
+        fn bt_disconnect(
+            &mut self,
+            _addr: Option<&str>,
+        ) -> Result<(), crate::driver_vm_client::DriverVmCallError> {
+            Ok(())
+        }
+        fn restart_domain(
+            &mut self,
+        ) -> Result<(u64, bool), crate::driver_vm_client::DriverVmCallError> {
+            Ok((1, false))
+        }
+        fn live_status(
+            &mut self,
+        ) -> Result<
+            crate::driver_vm_client::DriverVmLiveStatus,
+            crate::driver_vm_client::DriverVmCallError,
+        > {
+            Ok(crate::driver_vm_client::DriverVmLiveStatus {
+                vm_running: true,
+                dd_agent_ready: true,
+                guest_log: self.guest_log.clone(),
+                ..Default::default()
+            })
+        }
+    }
+
+    #[test]
+    fn bt_status_surfaces_async_driver_vm_hci_ready_and_cached_devices() {
+        let mut e = BrokerEngine::new(MockFs::new());
+        // 1. Standby when Driver Domain reports neither BT-READY nor cached devices.
+        e.attach_driver_vm(alloc::boxed::Box::new(MockBtDriverVm {
+            guest_log: Some(String::from("RUSTIC-DD:READY kernel=6.12\n")),
+            bt_rows: String::new(),
+        }));
+        let standby = call(&mut e, ADMIN, "bt_status", Vec::new());
+        assert_eq!(standby.status, Ok(()));
+        assert_eq!(standby.payload.get("enabled"), Some(&Value::Bool(false)));
+        assert_eq!(sf(&standby.payload, "backend"), Some("hci-standby"));
+
+        // 2. Async `hci0` bring-up logged by `dd-agent` promotes `bt_status` to `driver-vm-hci`
+        //    with controller BD_ADDR automatically.
+        e.attach_driver_vm(alloc::boxed::Box::new(MockBtDriverVm {
+            guest_log: Some(String::from(
+                "RUSTIC-DD:READY kernel=6.12\nRUSTIC-DD:BT-READY dev=hci0 addr=40:ec:99:11:22:33\n",
+            )),
+            bt_rows: String::new(),
+        }));
+        let ready = call(&mut e, ADMIN, "bt_status", Vec::new());
+        assert_eq!(ready.status, Ok(()));
+        assert_eq!(ready.payload.get("enabled"), Some(&Value::Bool(true)));
+        assert_eq!(sf(&ready.payload, "backend"), Some("driver-vm-hci"));
+        assert_eq!(
+            sf(&ready.payload, "controller_addr"),
+            Some("40:EC:99:11:22:33")
+        );
+
+        // 3. Cached BT scan rows alone also promote `enabled=true` + `backend="driver-vm-hci"`.
+        let mut e2 = BrokerEngine::new(MockFs::new());
+        e2.attach_driver_vm(alloc::boxed::Box::new(MockBtDriverVm {
+            guest_log: None,
+            bt_rows: String::from("11:22:33:44:55:66|Headphones|-42|Audio\n"),
+        }));
+        let from_scan = call(&mut e2, ADMIN, "bt_status", Vec::new());
+        assert_eq!(from_scan.status, Ok(()));
+        assert_eq!(from_scan.payload.get("enabled"), Some(&Value::Bool(true)));
+        assert_eq!(sf(&from_scan.payload, "backend"), Some("driver-vm-hci"));
+        assert_eq!(from_scan.payload.get("devices_count"), Some(&Value::U64(1)));
     }
 }

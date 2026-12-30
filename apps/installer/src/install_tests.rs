@@ -470,3 +470,107 @@ fn installer_entropy_produces_distinct_vault_and_shadow_salts() {
     let e2 = ShadowEntry::create("joe", "mi-clave-segura!", &s2).unwrap();
     assert_ne!(e1.salt, e2.salt);
 }
+
+#[test]
+fn installs_lib_ld_rustic_and_app_domain_core_binaries_on_full_and_custom_plans() {
+    let total_sectors = 327_680u64; // 160 MiB blank disk
+    let raw = MemoryTargetDisk::new(total_sectors);
+    let mut disk = CachedTargetDisk::new(raw);
+    let mut src = MockLiveSource::sample();
+
+    let extra_bins = [
+        "app-vm-srv.elf",
+        "linux-run.elf",
+        "rbus-inspector.elf",
+        "rcc.elf",
+        "demo3d.elf",
+        "std-smoke.elf",
+        "hwdiag.elf",
+        "sysmon.elf",
+        "approvals.elf",
+        "assistant.elf",
+        "browser-tab.elf",
+        "edit.elf",
+        "wasm-run.elf",
+        "install-gui.elf",
+    ];
+    for (idx, name) in extra_bins.iter().enumerate() {
+        src.files
+            .insert(format!("/bin/{name}"), vec![0xA0 + (idx as u8); 1024]);
+        src.dirs.get_mut("/bin").unwrap().push(LiveEntry {
+            name: String::from(*name),
+            kind: LiveKind::File,
+        });
+    }
+    let ld_bytes = vec![0x7F, b'E', b'L', b'F', 0x02, 0x01, 0x01, 0x00];
+    src.files
+        .insert(String::from("/lib/ld-rustic.so"), ld_bytes.clone());
+    src.dirs.insert(
+        String::from("/lib"),
+        vec![LiveEntry {
+            name: String::from("ld-rustic.so"),
+            kind: LiveKind::File,
+        }],
+    );
+
+    // Full GUI wizard plan populates `apps` with wizard selections; core runtime, compat,
+    // diagnostics, `/lib/ld-rustic.so`, and all full-profile apps must still be copied.
+    let full_plan = InstallPlan {
+        profile: String::from("full"),
+        apps: vec![
+            String::from("browser-tab"),
+            String::from("assistant"),
+            String::from("approvals"),
+            String::from("wasm-run"),
+            String::from("sysmon"),
+            String::from("hwdiag"),
+            String::from("edit"),
+        ],
+        vault_passphrase: String::from("ParityPass2026!"),
+        ..InstallPlan::default()
+    };
+
+    let mut log = VecLog(Vec::new());
+    let report = install_rusticos_with_plan(&mut disk, &mut src, &full_plan, &mut log).unwrap();
+    let root_view = disk
+        .block_partition(report.layout.rootfs_first_lba, report.layout.rootfs_blocks)
+        .unwrap();
+    let rfs = RusticFs::mount(root_view).unwrap();
+
+    assert_eq!(read_all_rfs(&rfs, "/lib/ld-rustic.so"), ld_bytes);
+    for expected in [
+        "/bin/app-vm-srv.elf",
+        "/bin/linux-run.elf",
+        "/bin/rbus-inspector.elf",
+        "/bin/rcc.elf",
+        "/bin/demo3d.elf",
+        "/bin/std-smoke.elf",
+        "/bin/hwdiag.elf",
+        "/bin/sysmon.elf",
+        "/bin/approvals.elf",
+        "/bin/assistant.elf",
+        "/bin/browser-tab.elf",
+        "/bin/edit.elf",
+        "/bin/wasm-run.elf",
+    ] {
+        assert!(rfs.stat(expected).is_ok(), "missing {expected} on full SSD");
+    }
+    assert!(rfs.stat("/bin/install-gui.elf").is_err());
+
+    // Minimal and custom plans still include core runtime/compat binaries while respecting
+    // optional app exclusions (`wasm-run.elf`, `assistant.elf`, `install-gui.elf`).
+    let minimal_plan = InstallPlan {
+        profile: String::from("minimal"),
+        ..InstallPlan::default()
+    };
+    assert!(minimal_plan.should_install_bin("app-vm-srv.elf"));
+    assert!(minimal_plan.should_install_bin("linux-run.elf"));
+    assert!(minimal_plan.should_install_bin("rbus-inspector.elf"));
+    assert!(minimal_plan.should_install_bin("rcc.elf"));
+    assert!(minimal_plan.should_install_bin("demo3d.elf"));
+    assert!(minimal_plan.should_install_bin("std-smoke.elf"));
+    assert!(minimal_plan.should_install_bin("hwdiag.elf"));
+    assert!(minimal_plan.should_install_bin("sysmon.elf"));
+    assert!(!minimal_plan.should_install_bin("wasm-run.elf"));
+    assert!(!minimal_plan.should_install_bin("install-gui.elf"));
+}

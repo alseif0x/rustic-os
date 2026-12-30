@@ -336,6 +336,9 @@ impl InstallPlan {
         if filename == "install-gui.elf" {
             return false;
         }
+        // Core desktop, App-Domain runtime, compatibility, and diagnostics binaries are
+        // always installed so the SSD matches the Live ISO (including `/bin/app-vm-srv.elf`,
+        // `/bin/linux-run.elf`, and `/bin/sshd.elf`).
         if matches!(
             filename,
             "desktop-term.elf"
@@ -348,10 +351,21 @@ impl InstallPlan {
                 | "viewer.elf"
                 | "launcher.elf"
                 | "sshd.elf"
+                | "app-vm-srv.elf"
+                | "linux-run.elf"
+                | "rbus-inspector.elf"
+                | "rcc.elf"
+                | "demo3d.elf"
+                | "std-smoke.elf"
+                | "hwdiag.elf"
+                | "sysmon.elf"
         ) {
             return true;
         }
-        if self.profile == "full" && self.apps.is_empty() {
+        // Full installs copy all remaining Live ISO binaries (including `approvals.elf`,
+        // `assistant.elf`, `browser-tab.elf`, `edit.elf`, `wasm-run.elf`), even when the
+        // GUI wizard passes an explicit component list in `self.apps`.
+        if self.profile == "full" {
             return true;
         }
         if self.profile == "minimal" && self.apps.is_empty() {
@@ -846,7 +860,7 @@ pub(crate) fn format_and_populate_rootfs<T: RawBlockTarget, S: LiveSource>(
         rfs_ensure_dir(&mut rfs, dir, &mut tick)?;
     }
 
-    let copy_roots = ["/bin", "/etc", "/work", "/var/pkg"];
+    let copy_roots = ["/bin", "/lib", "/etc", "/work", "/var/pkg"];
     let total_bytes: u64 = copy_roots
         .iter()
         .map(|top| measure_dir_bytes(source, plan, top))

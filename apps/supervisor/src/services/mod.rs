@@ -767,11 +767,22 @@ pub fn run() -> u64 {
     let mut audio_started = rbus
         .as_mut()
         .and_then(|broker| start_native_audio_driver(me, broker));
+    let virtio_input_active = input_drvs
+        .iter()
+        .any(|d| d.driver_id == abi::VIRTIO_INPUT_DRV);
+    if xhci_aux.is_none() && virtio_input_active && vfs.is_some() && rbus.is_some() {
+        usb_storage = start_usb_storage_driver(me);
+    }
+    let is_live_ramdisk = vfs
+        .as_ref()
+        .is_some_and(|stack| stack.root_driver_id == abi::RAMDISK_DRV);
+    let native_usb_claimed = xhci_aux.is_some() || usb_storage.is_some() || is_live_ramdisk;
     let dd_policy = driver_vm::load_driver_domain_policy(vfs.as_mut());
     let dd_aux_flags = driver_vm::compute_driver_vm_aux_flags(
         &dd_policy,
         audio_started.is_some(),
         touchpad_exit,
+        native_usb_claimed,
         driver_vm::estimate_total_ram_mib(),
     );
     let mut driver_vm = rbus

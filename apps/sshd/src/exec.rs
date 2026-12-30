@@ -13,6 +13,7 @@ use alloc::vec::Vec;
 use rustic_sdk::rbus::{CallRequest, CallResponse, RBusError, Value, normalize_workspace_path};
 
 use crate::daemon::SshBus;
+use crate::exec_net::{cmd_bt, cmd_https, cmd_net, cmd_ping, cmd_ps, cmd_wifi};
 
 /// Per-channel execution context for remote SSH sessions.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -253,7 +254,7 @@ pub fn resolve_path(cwd: &str, raw: &str) -> Result<String, String> {
     normalize_workspace_path(&normalized_raw).map_err(|_| String::from("invalid path"))
 }
 
-fn rbus_call(
+pub(crate) fn rbus_call(
     bus: &mut impl SshBus,
     service: &str,
     action: &str,
@@ -292,22 +293,22 @@ const fn rbus_err_name(err: RBusError) -> &'static str {
     err.as_str()
 }
 
-fn kv(k: &str, v: Value) -> (String, Value) {
+pub(crate) fn kv(k: &str, v: Value) -> (String, Value) {
     (String::from(k), v)
 }
 
-fn s_or<'a>(v: &'a Value, key: &str, fallback: &'a str) -> &'a str {
+pub(crate) fn s_or<'a>(v: &'a Value, key: &str, fallback: &'a str) -> &'a str {
     v.get(key)
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
         .unwrap_or(fallback)
 }
 
-fn b_flag(v: &Value, key: &str) -> u8 {
+pub(crate) fn b_flag(v: &Value, key: &str) -> u8 {
     u8::from(v.get(key).and_then(Value::as_bool).unwrap_or(false))
 }
 
-fn u_or(v: &Value, key: &str) -> u64 {
+pub(crate) fn u_or(v: &Value, key: &str) -> u64 {
     v.get(key).and_then(Value::as_u64).unwrap_or(0)
 }
 
@@ -439,7 +440,7 @@ fn execute_single_segment(
     res
 }
 
-fn ok_out(stdout: String) -> ExecOutput {
+pub(crate) fn ok_out(stdout: String) -> ExecOutput {
     ExecOutput {
         stdout,
         exit_code: 0,
@@ -447,7 +448,7 @@ fn ok_out(stdout: String) -> ExecOutput {
     }
 }
 
-fn err_out(stdout: String, exit_code: u32) -> ExecOutput {
+pub(crate) fn err_out(stdout: String, exit_code: u32) -> ExecOutput {
     ExecOutput {
         stdout,
         exit_code,
@@ -475,11 +476,14 @@ fn dispatch_command(
         "echo" => ok_out(format!("{}\n", args.join(" "))),
         "dmesg" => cmd_dmesg(args, bus),
         "lspci" => cmd_lspci(args, bus),
+        "ps" => cmd_ps(args, bus),
         "power" => cmd_power(bus),
         "tpm" => cmd_tpm(bus),
         "net" => cmd_net(args, bus),
         "wifi" => cmd_wifi(args, bus),
         "bt" => cmd_bt(args, bus),
+        "ping" => cmd_ping(args, bus),
+        "https" => cmd_https(args, bus),
         "pkg" => cmd_pkg(args, bus),
         "ai" => cmd_ai(args, bus),
         "audit" => cmd_audit(args, bus),
@@ -524,12 +528,15 @@ fn cmd_help() -> ExecOutput {
          \x20 whoami | id | pwd    Session user and working directory\n\
          \x20 cd [path]            Change working directory\n\
          \x20 uptime               Kernel monotonic tick uptime\n\
+         \x20 ps                   Live CPU, RAM, and process telemetry\n\
          \x20 dmesg [N]            Kernel diagnostic log tail\n\
          \x20 lspci                PCIe bus device inventory\n\
          \x20 power | tpm          ACPI power and TPM 2.0 telemetry\n\
-         \x20 net [info]           IPv4/IPv6 network configuration\n\
-         \x20 wifi [status]        Wi-Fi Driver Domain VM status\n\
+         \x20 net [info|rules]     IPv4/IPv6 config and egress firewall rules\n\
+         \x20 wifi [status|scan|log [N]] Wi-Fi Driver Domain status, APs, and guest log\n\
          \x20 bt [status]          Bluetooth HCI status\n\
+         \x20 ping <host|ip> [N]   ICMP Echo probe (default 4, max 8)\n\
+         \x20 https <url>          TLS 1.3 HTTPS GET status and preview\n\
          \x20 pkg [list|slots]     Installed packages and A/B update slots\n\
          \x20 ai [info|infer ...]  On-device quantized Q8 local AI\n\
          \x20 audit [N]            Recent RBus audit log entries\n\
@@ -646,69 +653,6 @@ fn cmd_tpm(bus: &mut impl SshBus) -> ExecOutput {
             s_or(&p, "pcr0_hex", ""),
         )),
         Err(err) => err_out(format!("tpm: {err}\n"), 1),
-    }
-}
-
-fn cmd_net(args: &[String], bus: &mut impl SshBus) -> ExecOutput {
-    let sub = args.first().map(String::as_str).unwrap_or("info");
-    if sub != "info" || args.len() > 1 {
-        return err_out(String::from("usage: net [info]\n"), 2);
-    }
-    match rbus_call(bus, "net", "info", "service:net", Vec::new()) {
-        Ok(p) => ok_out(format!(
-            "net ip={} mask={} gw={} dns={} mac={} dhcp={} profile={} rules={} anchors={}\n",
-            s_or(&p, "ip", "0.0.0.0"),
-            s_or(&p, "netmask", "0.0.0.0"),
-            s_or(&p, "gateway", "0.0.0.0"),
-            s_or(&p, "dns", "0.0.0.0"),
-            s_or(&p, "mac", "00:00:00:00:00:00"),
-            b_flag(&p, "dhcp"),
-            s_or(&p, "profile", "offline"),
-            u_or(&p, "rules"),
-            u_or(&p, "anchors"),
-        )),
-        Err(err) => err_out(format!("net: {err}\n"), 1),
-    }
-}
-
-fn cmd_wifi(args: &[String], bus: &mut impl SshBus) -> ExecOutput {
-    let sub = args.first().map(String::as_str).unwrap_or("status");
-    if sub != "status" || args.len() > 1 {
-        return err_out(String::from("usage: wifi [status]\n"), 2);
-    }
-    match rbus_call(bus, "net", "wifi_status", "service:net", Vec::new()) {
-        Ok(p) => ok_out(format!(
-            "wifi vm={} backend={} connected={} ssid={} security={} pci={} networks={}\n",
-            b_flag(&p, "vm_running"),
-            s_or(&p, "backend", "standby"),
-            b_flag(&p, "connected"),
-            s_or(&p, "ssid", "none"),
-            s_or(&p, "security", "none"),
-            s_or(&p, "pci_device", "none"),
-            u_or(&p, "networks_count"),
-        )),
-        Err(err) => err_out(format!("wifi: {err}\n"), 1),
-    }
-}
-
-fn cmd_bt(args: &[String], bus: &mut impl SshBus) -> ExecOutput {
-    let sub = args.first().map(String::as_str).unwrap_or("status");
-    if sub != "status" || args.len() > 1 {
-        return err_out(String::from("usage: bt [status]\n"), 2);
-    }
-    // Bluetooth HCI is served by `net.bt_status` on `service:net` in `rbus-broker`.
-    match rbus_call(bus, "net", "bt_status", "service:net", Vec::new()) {
-        Ok(p) => ok_out(format!(
-            "bt={} backend={} addr={} audio={} paired={} name={} devices={}\n",
-            b_flag(&p, "enabled"),
-            s_or(&p, "backend", "hci-standby"),
-            s_or(&p, "controller_addr", "00:00:00:00:00:00"),
-            s_or(&p, "audio_profile", "standby"),
-            s_or(&p, "paired_addr", "none"),
-            s_or(&p, "paired_name", "none"),
-            u_or(&p, "devices_count"),
-        )),
-        Err(err) => err_out(format!("bt: {err}\n"), 1),
     }
 }
 

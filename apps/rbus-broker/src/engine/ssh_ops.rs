@@ -1089,6 +1089,7 @@ mod tests {
             9,
         );
         assert_eq!(io.status, Ok(()));
+        assert_eq!(io.audit_seq, 0);
         assert_eq!(
             io.payload.get("rx"),
             Some(&Value::Bytes(b"SSH-2.0-Client\r\n".to_vec()))
@@ -1106,6 +1107,7 @@ mod tests {
             10,
         );
         assert_eq!(close.status, Ok(()));
+        assert!(close.audit_seq > 0);
 
         let unlisten = call(
             &mut engine,
