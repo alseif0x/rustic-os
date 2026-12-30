@@ -9,10 +9,14 @@ Disk layout (512-byte sectors, 1 MiB aligned partitions):
 - LBA 133120..:     Partition 2 — 64 MiB populated `RusticFS` root volume (`/bin/*.elf`, `/work/welcome.txt`, `/etc/ssl/*`)
 - Final 33 LBAs:    Backup GPT Partition Entry Array + Backup GPT Header
 """
+import argparse
 import hashlib
 import json
+import os
 from pathlib import Path
+import re
 import shutil
+import socket
 import struct
 import subprocess
 import tarfile
@@ -339,6 +343,14 @@ def verify_bootable_iso(iso_path):
 
 LIVE_ROOTFS_SIZE_MIB = 16
 MAX_LIVE_ROOTFS_SIZE_MIB = 120
+DEFAULT_OTA_KEYS_DIR = ROOT / "artifacts/ota-keys"
+DEFAULT_OTA_PUBLIC_URL = "https://github.com/alseif0x/rustic-os/releases/latest/download/index.sig"
+DEFAULT_OTA_LAN_URL = "https://ota.rustic.local:8443/repo/index.sig"
+MAX_OTA_CA_BUNDLE_BYTES = 120_000
+_PEM_CERT_BLOCK_RE = re.compile(
+    r"-----BEGIN CERTIFICATE-----.*?-----END CERTIFICATE-----\s*",
+    re.DOTALL,
+)
 WIFI_DOMAIN_STAGE_FILES = (
     "bzImage",
     "initramfs.cpio.gz",
@@ -361,6 +373,133 @@ def _compute_live_rootfs_size_mib(staging_dir):
             f"{MAX_LIVE_ROOTFS_SIZE_MIB} MiB kernel live_rootfs ceiling"
         )
     return size_mib
+
+
+def _detect_host_lan_ip():
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.connect(("192.0.2.1", 80))
+            cand = s.getsockname()[0]
+            if cand and cand != "0.0.0.0":
+                return cand
+    except OSError:
+        pass
+    return "127.0.0.1"
+
+
+def _merge_ca_bundle_with_ota_ca(base_pem, ota_ca_pem, max_bytes=MAX_OTA_CA_BUNDLE_BYTES):
+    """Append `ota_ca_pem` to `base_pem` strictly within `max_bytes` (never copying private keys)."""
+    if image_profiles.PRIVATE_KEY_PEM_RE.search(ota_ca_pem.encode("utf-8")):
+        raise ValueError("refusing to stage PEM private key inside ca-bundle.pem")
+    ota_blocks = _PEM_CERT_BLOCK_RE.findall(ota_ca_pem)
+    if not ota_blocks:
+        return base_pem, False
+    ota_clean = "".join(b.strip() + "\n" for b in ota_blocks)
+    ota_bytes = len(ota_clean.encode("utf-8"))
+    if ota_bytes > max_bytes:
+        raise ValueError(f"ota-ca.pem ({ota_bytes} bytes) exceeds max_bytes ({max_bytes})")
+
+    base_blocks = _PEM_CERT_BLOCK_RE.findall(base_pem)
+    if any(b.strip() == ota_blocks[0].strip() for b in base_blocks):
+        merged = "".join(b.strip() + "\n" for b in base_blocks)
+        if len(merged.encode("utf-8")) <= max_bytes:
+            return merged, True
+
+    kept = []
+    used = 0
+    budget = max_bytes - ota_bytes
+    for block in base_blocks:
+        clean = block.strip() + "\n"
+        blen = len(clean.encode("utf-8"))
+        if used + blen <= budget:
+            kept.append(clean)
+            used += blen
+    merged = "".join(kept) + ota_clean
+    if len(merged.encode("utf-8")) > max_bytes:
+        merged = ota_clean
+    return merged, True
+
+
+def _seed_ota_trust_and_config(
+    staging,
+    ca_bundle_pem,
+    *,
+    ota_keys_dir=None,
+    lan_ip=None,
+    max_ca_bundle_bytes=MAX_OTA_CA_BUNDLE_BYTES,
+):
+    """Seed `/etc/pkg/ota.conf`, optional `/etc/pkg/trusted.pub`, and optional OTA CA into `ca-bundle.pem`.
+
+    Never copies `.key` or private key material into the staged rootfs tree.
+    """
+    staging_root = Path(staging)
+    pkg_dir = staging_root / "etc/pkg"
+    pkg_dir.mkdir(parents=True, exist_ok=True)
+    ssl_dir = staging_root / "etc/ssl"
+    ssl_dir.mkdir(parents=True, exist_ok=True)
+
+    resolved_lan_ip = str(lan_ip).strip() if lan_ip else _detect_host_lan_ip()
+    ota_conf_text = (
+        "channel=public\n"
+        f"repo_url={DEFAULT_OTA_PUBLIC_URL}\n"
+        f"lan_url={DEFAULT_OTA_LAN_URL}\n"
+        f"lan_ip={resolved_lan_ip}\n"
+        "auto_check=1\n"
+        "auto_confirm=1\n"
+    )
+    ota_conf_path = pkg_dir / "ota.conf"
+    ota_conf_path.write_text(ota_conf_text, encoding="utf-8")
+
+    if ota_keys_dir is not None:
+        keys_path = Path(ota_keys_dir).resolve()
+    else:
+        env_dir = os.environ.get("RUSTIC_OTA_KEYS_DIR", "").strip()
+        keys_path = Path(env_dir).resolve() if env_dir else DEFAULT_OTA_KEYS_DIR
+
+    trusted_pub_seeded = False
+    trusted_pub_src = keys_path / "ota-trusted.pub"
+    if trusted_pub_src.is_file():
+        pub_bytes = trusted_pub_src.read_bytes()
+        if len(pub_bytes) == 32:
+            (pkg_dir / "trusted.pub").write_bytes(pub_bytes)
+            trusted_pub_seeded = True
+
+    if isinstance(ca_bundle_pem, Path):
+        ca_text = ca_bundle_pem.read_text(encoding="utf-8") if ca_bundle_pem.is_file() else ""
+    else:
+        ca_text = str(ca_bundle_pem)
+
+    ota_ca_appended = False
+    ota_ca_src = keys_path / "ota-ca.pem"
+    if ota_ca_src.is_file():
+        ca_text, ota_ca_appended = _merge_ca_bundle_with_ota_ca(
+            ca_text,
+            ota_ca_src.read_text(encoding="utf-8"),
+            max_bytes=max_ca_bundle_bytes,
+        )
+    elif len(ca_text.encode("utf-8")) > max_ca_bundle_bytes:
+        blocks = _PEM_CERT_BLOCK_RE.findall(ca_text)
+        kept = []
+        used = 0
+        for b in blocks:
+            clean = b.strip() + "\n"
+            blen = len(clean.encode("utf-8"))
+            if used + blen <= max_ca_bundle_bytes:
+                kept.append(clean)
+                used += blen
+        ca_text = "".join(kept)
+
+    ca_bundle_out = ssl_dir / "ca-bundle.pem"
+    ca_bundle_out.write_text(ca_text, encoding="utf-8")
+    return {
+        "ota_conf": str(ota_conf_path),
+        "ca_bundle_path": str(ca_bundle_out),
+        "ca_bundle_pem": ca_text,
+        "ca_bundle_bytes": len(ca_text.encode("utf-8")),
+        "trusted_pub_seeded": trusted_pub_seeded,
+        "ota_ca_appended": ota_ca_appended,
+        "lan_ip": resolved_lan_ip,
+    }
 
 
 def _stage_wifi_domain_bundle(wifi_domain_dir, staging_dir):
@@ -522,6 +661,8 @@ def build_bootable_iso(
     secure_boot_keys_dir=None,
     shim_dir="/usr/lib/shim",
     profile=None,
+    ota_keys_dir=None,
+    lan_ip=None,
 ):
     """Build a real UEFI bootable ISO-9660 + El Torito Live & Installer CD/USB image (`rustic-os.iso`)."""
     xorriso = shutil.which("xorriso")
@@ -567,7 +708,12 @@ def build_bootable_iso(
         shutil.copyfile(pki["ca_der"], ssl_dir / "ca.der")
         (ssl_dir / "epoch.txt").write_text(f"{pki['epoch_secs']}\n", encoding="utf-8")
         ca_bundle = gui_launcher.build_public_web_ca_bundle(pki["ca_bundle_pem"])
-        (ssl_dir / "ca-bundle.pem").write_text(ca_bundle, encoding="utf-8")
+        _seed_ota_trust_and_config(
+            staging,
+            ca_bundle,
+            ota_keys_dir=ota_keys_dir,
+            lan_ip=lan_ip,
+        )
 
         sys_dir = staging / "etc/sys"
         sys_dir.mkdir(parents=True, exist_ok=True)
@@ -735,7 +881,7 @@ def build_bootable_iso(
     return output_path
 
 
-def build_live_image(mode="desktop", output_path=None, profile=None):
+def build_live_image(mode="desktop", output_path=None, profile=None, ota_keys_dir=None, lan_ip=None):
     """Build a complete standalone flashable UEFI GPT live USB/disk image (`rustic-os-live.img`)."""
     profile_obj = image_profiles.load_profile(profile, root=ROOT) if profile is not None else None
     esp_image = Path(image.build(mode, image.DEFAULT_MEMORY_MIB, profile=profile_obj)).resolve()
@@ -810,7 +956,12 @@ def build_live_image(mode="desktop", output_path=None, profile=None):
         shutil.copyfile(pki["ca_der"], staging / "etc/ssl/ca.der")
         (staging / "etc/ssl/epoch.txt").write_text(f"{pki['epoch_secs']}\n", encoding="utf-8")
         ca_bundle = gui_launcher.build_public_web_ca_bundle(pki["ca_bundle_pem"])
-        ca_out.write_text(ca_bundle, encoding="utf-8")
+        _seed_ota_trust_and_config(
+            staging,
+            ca_bundle,
+            ota_keys_dir=ota_keys_dir,
+            lan_ip=lan_ip,
+        )
         sys_dir = staging / "etc/sys"
         sys_dir.mkdir(parents=True, exist_ok=True)
         (sys_dir / "boot-ab.txt").write_text(
@@ -922,7 +1073,14 @@ def verify_release_checksums(checksums_path):
     return verified
 
 
-def build_release_kit(version="v1.0", mode="desktop", output_dir=None, profile=None):
+def build_release_kit(
+    version="v1.0",
+    mode="desktop",
+    output_dir=None,
+    profile=None,
+    ota_keys_dir=None,
+    lan_ip=None,
+):
     """Build and verify the reproducible bare-metal Release Kit (`.iso`, `.img`, `SHA256SUMS`)."""
     clean_ver = "".join(
         ch for ch in str(version).strip() if ch.isalnum() or ch in (".", "-", "_")
@@ -938,8 +1096,20 @@ def build_release_kit(version="v1.0", mode="desktop", output_dir=None, profile=N
     iso_path = out_dir / f"rustic-os-{clean_ver}{suffix}-x86_64.iso"
     img_path = out_dir / f"rustic-os-{clean_ver}{suffix}-x86_64.img"
 
-    build_bootable_iso(mode=mode, output_path=iso_path, profile=profile_obj)
-    build_live_image(mode=mode, output_path=img_path, profile=profile_obj)
+    build_bootable_iso(
+        mode=mode,
+        output_path=iso_path,
+        profile=profile_obj,
+        ota_keys_dir=ota_keys_dir,
+        lan_ip=lan_ip,
+    )
+    build_live_image(
+        mode=mode,
+        output_path=img_path,
+        profile=profile_obj,
+        ota_keys_dir=ota_keys_dir,
+        lan_ip=lan_ip,
+    )
 
     iso_info = verify_bootable_iso(iso_path)
     img_info = verify_gpt_image(img_path)
@@ -1003,3 +1173,49 @@ def build_release_kit(version="v1.0", mode="desktop", output_dir=None, profile=N
         "manifest": str(manifest_path),
         "sha256": {iso_path.name: iso_sha, img_path.name: img_sha},
     }
+
+
+def build_cli_parser():
+    ap = argparse.ArgumentParser(description="Build RusticOS UEFI Live ISO or GPT Disk Image")
+    ap.add_argument("--format", choices=("iso", "img"), default="iso")
+    ap.add_argument("--mode", default="desktop")
+    ap.add_argument("--output", type=Path, default=None)
+    ap.add_argument("--profile", default=None)
+    ap.add_argument("--wifi-domain", type=Path, default=None)
+    ap.add_argument("--secure-boot-keys", type=Path, default=None)
+    ap.add_argument("--shim-dir", default="/usr/lib/shim")
+    ap.add_argument(
+        "--ota-keys-dir",
+        type=Path,
+        default=DEFAULT_OTA_KEYS_DIR,
+        help=f"OTA keys dir for trusted.pub + ota-ca.pem (default: {DEFAULT_OTA_KEYS_DIR})",
+    )
+    ap.add_argument("--lan-ip", default=None, help="Override lan_ip written to /etc/pkg/ota.conf")
+    return ap
+
+
+if __name__ == "__main__":
+    cli_args = build_cli_parser().parse_args()
+    if cli_args.format == "img":
+        print(
+            build_live_image(
+                mode=cli_args.mode,
+                output_path=cli_args.output,
+                profile=cli_args.profile,
+                ota_keys_dir=cli_args.ota_keys_dir,
+                lan_ip=cli_args.lan_ip,
+            )
+        )
+    else:
+        print(
+            build_bootable_iso(
+                mode=cli_args.mode,
+                output_path=cli_args.output,
+                wifi_domain_dir=cli_args.wifi_domain,
+                secure_boot_keys_dir=cli_args.secure_boot_keys,
+                shim_dir=cli_args.shim_dir,
+                profile=cli_args.profile,
+                ota_keys_dir=cli_args.ota_keys_dir,
+                lan_ip=cli_args.lan_ip,
+            )
+        )

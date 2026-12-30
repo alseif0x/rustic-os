@@ -13,9 +13,14 @@ struct MockStoreBus {
     esp_mounted: bool,
     health_confirmed: bool,
     shell_config: Option<Value>,
+    ota_conf: Option<String>,
     calls: Vec<String>,
+    allow_egress_calls: Vec<(String, String, u64, Option<String>)>,
+    check_update_calls: Vec<(String, u64, String, Option<String>)>,
+    power_actions: Vec<String>,
     seen_statuses: Vec<String>,
     last_cmds: Vec<Value>,
+    last_nodes: Vec<Value>,
 }
 
 fn sv(k: &str, v: &str) -> (String, Value) {
@@ -60,6 +65,7 @@ impl StoreBus for MockStoreBus {
                     panic!("missing cmds");
                 }
                 if let Some(Value::List(nodes)) = req.arg("nodes") {
+                    self.last_nodes = nodes.clone();
                     for n in nodes {
                         if n.get("id").and_then(Value::as_u64) == Some(NODE_STATUS)
                             && let Some(txt) = n.get("text").and_then(Value::as_str)
@@ -69,6 +75,42 @@ impl StoreBus for MockStoreBus {
                     }
                 }
                 Ok(ok_resp(Value::Null))
+            }
+            ("vfs", "read") => {
+                if req.arg("path").and_then(Value::as_str) == Some(OTA_CONF_PATH) {
+                    if let Some(ref conf) = self.ota_conf {
+                        return Ok(ok_resp(Value::Map(vec![sv("content", conf)])));
+                    }
+                    return Err(RBusError::NotFound);
+                }
+                Err(RBusError::NotFound)
+            }
+            ("net", "allow_egress") => {
+                let proto = req
+                    .arg("protocol")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .into();
+                let host = req.arg("host").and_then(Value::as_str).unwrap_or("").into();
+                let port = req.arg("port").and_then(Value::as_u64).unwrap_or(0);
+                let ip = req.arg("ip").and_then(Value::as_str).map(String::from);
+                self.allow_egress_calls.push((proto, host, port, ip));
+                Ok(ok_resp(Value::Map(vec![
+                    bv("allowed", true),
+                    uv("rules", 1),
+                ])))
+            }
+            ("sys", "power") => {
+                let act = req
+                    .arg("action")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .into();
+                self.power_actions.push(act);
+                Ok(ok_resp(Value::Map(vec![
+                    bv("accepted", true),
+                    sv("action", "reboot"),
+                ])))
             }
             ("session", "status") => Ok(ok_resp(Value::Map(vec![sv("theme", "light")]))),
             ("pkg", "list") => {
@@ -125,16 +167,15 @@ impl StoreBus for MockStoreBus {
                 sv("os_version", self.active_version),
             ]))),
             ("pkg", "check_update") => {
-                assert_eq!(
-                    req.arg("host").and_then(Value::as_str),
-                    Some("ota.rustic.local")
-                );
-                assert_eq!(req.arg("port").and_then(Value::as_u64), Some(8443));
-                assert_eq!(
-                    req.arg("index_path").and_then(Value::as_str),
-                    Some("/repo/index.sig")
-                );
-                assert_eq!(req.arg("ip").and_then(Value::as_str), Some("10.0.2.2"));
+                let host = req.arg("host").and_then(Value::as_str).unwrap_or("").into();
+                let port = req.arg("port").and_then(Value::as_u64).unwrap_or(0);
+                let index_path = req
+                    .arg("index_path")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .into();
+                let ip = req.arg("ip").and_then(Value::as_str).map(String::from);
+                self.check_update_calls.push((host, port, index_path, ip));
                 Ok(ok_resp(Value::Map(vec![
                     bv("update_available", true),
                     sv("current_version", self.active_version),
@@ -247,9 +288,14 @@ fn store_fetches_signed_repo_installs_launches_and_drives_ab_slots() {
         esp_mounted: false,
         health_confirmed: true,
         shell_config: None,
+        ota_conf: None,
         calls: Vec::new(),
+        allow_egress_calls: Vec::new(),
+        check_update_calls: Vec::new(),
+        power_actions: Vec::new(),
         seen_statuses: Vec::new(),
         last_cmds: Vec::new(),
+        last_nodes: Vec::new(),
     };
     execute(&mut bus, &StoreConfig::default()).unwrap();
     assert!(bus.installed);
@@ -291,13 +337,27 @@ fn store_ota_check_update_and_install_ota_drive_sys_upgrade() {
         esp_mounted: true,
         health_confirmed: true,
         shell_config: Some(Value::Map(vec![sv("theme", "dark"), sv("accent", "azure")])),
+        ota_conf: None,
         calls: Vec::new(),
+        allow_egress_calls: Vec::new(),
+        check_update_calls: Vec::new(),
+        power_actions: Vec::new(),
         seen_statuses: Vec::new(),
         last_cmds: Vec::new(),
+        last_nodes: Vec::new(),
     };
     execute(&mut bus, &cfg).unwrap();
     assert_eq!(bus.active_slot, "B");
     assert_eq!(bus.active_version, "4.1.1");
+    assert_eq!(
+        bus.check_update_calls,
+        vec![(
+            String::from("ota.rustic.local"),
+            8443,
+            String::from("/repo/index.sig"),
+            Some(String::from("10.0.2.2")),
+        )]
+    );
     assert!(bus.calls.iter().any(|c| c == "pkg.check_update"));
     assert!(bus.calls.iter().any(|c| c == "pkg.sys_upgrade"));
     assert!(
@@ -403,5 +463,160 @@ fn system_ab_scene_has_non_overlapping_bounds_and_esp_metadata() {
             .iter()
             .filter_map(|c| c.get("text").and_then(Value::as_str))
             .any(|t| t.contains("Not mounted (Live RAM)"))
+    );
+
+    // When a reboot is pending/required, Reboot Now appears without overlapping any sibling node.
+    state.slots.reboot_required = true;
+    state.slots.boot_pending_slot = String::from("B");
+    for (w, h) in [(680u64, 480u64), (600u64, 400u64)] {
+        let (nodes, cmds) = build_scene(&state, w, h);
+        let cw = w.saturating_sub(4).max(480);
+        let ch = h.saturating_sub(28).max(360);
+        assert!(cmds.len() < 160, "expected < 160 cmds, got {}", cmds.len());
+        let mut rects = Vec::new();
+        let mut has_channel = false;
+        let mut has_reboot = false;
+        for n in &nodes {
+            let id = n.get("id").and_then(Value::as_u64).unwrap();
+            if id == NODE_WINDOW {
+                continue;
+            }
+            if id == NODE_BTN_CHANNEL_TOGGLE {
+                has_channel = true;
+            }
+            if id == NODE_BTN_REBOOT_NOW {
+                assert_eq!(n.get("name").and_then(Value::as_str), Some("RebootNow"));
+                has_reboot = true;
+            }
+            let x = n.get("x").and_then(Value::as_u64).unwrap();
+            let y = n.get("y").and_then(Value::as_u64).unwrap();
+            let nw = n.get("w").and_then(Value::as_u64).unwrap();
+            let nh = n.get("h").and_then(Value::as_u64).unwrap();
+            assert!(x + nw <= cw && y + nh <= ch);
+            rects.push((id, x, y, nw, nh));
+        }
+        assert!(has_channel && has_reboot);
+        for i in 0..rects.len() {
+            for j in (i + 1)..rects.len() {
+                let (id_a, ax, ay, aw, ah) = rects[i];
+                let (id_b, bx, by, bw, bh) = rects[j];
+                let overlaps = ax < bx + bw && bx < ax + aw && ay < by + bh && by < ay + ah;
+                assert!(
+                    !overlaps,
+                    "nodes {id_a} and {id_b} overlap at {w}x{h}: {:?} vs {:?}",
+                    rects[i], rects[j]
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn store_loads_ota_conf_toggles_public_lan_allows_custom_egress_and_reboots() {
+    let default_cfg = StoreConfig::default();
+    assert_eq!(
+        default_cfg.repo_url,
+        "https://github.com/alseif0x/rustic-os/releases/latest/download/index.sig"
+    );
+    let parsed_override =
+        StoreConfig::parse("repo=https://custom.example/repo/index.sig ip=1.2.3.4");
+    assert!(parsed_override.repo_overridden);
+    assert_eq!(
+        parsed_override.repo_url,
+        "https://custom.example/repo/index.sig"
+    );
+    assert_eq!(parsed_override.repo_ip, "1.2.3.4");
+
+    let conf_text = "\
+# RusticOS OTA configuration
+channel=public
+repo_url=https://github.com/alseif0x/rustic-os/releases/latest/download/index.sig
+lan_url=https://ota.rustic.local:8443/repo/index.sig
+lan_ip=192.168.1.50
+auto_check=1
+auto_confirm=1
+";
+    let parsed_conf = ota_config::parse_ota_conf(conf_text);
+    assert_eq!(parsed_conf.channel, "public");
+    assert_eq!(parsed_conf.lan_repo_ip, "192.168.1.50");
+    assert!(parsed_conf.auto_check);
+    assert!(parsed_conf.auto_confirm);
+
+    let mut bus = MockStoreBus {
+        events: VecDeque::from(vec![
+            (NODE_BTN_TAB_SYSTEM, "click", ""),
+            // 1. Check OTA on Public channel (port 443, no explicit IP -> no net.allow_egress).
+            (NODE_BTN_CHECK_OTA, "click", ""),
+            // 2. Toggle to LAN Dev channel (:8443 + lan_ip=192.168.1.50 -> triggers net.allow_egress).
+            (NODE_BTN_CHANNEL_TOGGLE, "click", ""),
+            (NODE_BTN_CHECK_OTA, "click", ""),
+            // 3. Toggle back to Public channel and verify repo_ip clears.
+            (NODE_BTN_CHANNEL_TOGGLE, "click", ""),
+            (NODE_BTN_CHECK_OTA, "click", ""),
+            // 4. Click Reboot Now -> invokes sys.power(action="reboot").
+            (NODE_BTN_REBOOT_NOW, "click", ""),
+            (0, "idle", ""),
+            (0, "close", ""),
+        ]),
+        installed: false,
+        active_slot: "A",
+        active_version: "4.1.0",
+        esp_mounted: true,
+        health_confirmed: true,
+        shell_config: None,
+        ota_conf: Some(String::from(conf_text)),
+        calls: Vec::new(),
+        allow_egress_calls: Vec::new(),
+        check_update_calls: Vec::new(),
+        power_actions: Vec::new(),
+        seen_statuses: Vec::new(),
+        last_cmds: Vec::new(),
+        last_nodes: Vec::new(),
+    };
+
+    execute(&mut bus, &StoreConfig::default()).unwrap();
+
+    assert_eq!(bus.check_update_calls.len(), 3);
+    assert_eq!(
+        bus.check_update_calls[0],
+        (
+            String::from("github.com"),
+            443,
+            String::from("/alseif0x/rustic-os/releases/latest/download/index.sig"),
+            None,
+        )
+    );
+    assert_eq!(
+        bus.check_update_calls[1],
+        (
+            String::from("ota.rustic.local"),
+            8443,
+            String::from("/repo/index.sig"),
+            Some(String::from("192.168.1.50")),
+        )
+    );
+    assert_eq!(
+        bus.check_update_calls[2],
+        (
+            String::from("github.com"),
+            443,
+            String::from("/alseif0x/rustic-os/releases/latest/download/index.sig"),
+            None,
+        )
+    );
+    assert_eq!(
+        bus.allow_egress_calls,
+        vec![(
+            String::from("https"),
+            String::from("ota.rustic.local"),
+            8443,
+            Some(String::from("192.168.1.50")),
+        )]
+    );
+    assert_eq!(bus.power_actions, vec![String::from("reboot")]);
+    assert!(
+        bus.seen_statuses
+            .iter()
+            .any(|s| s.contains("Rebooting into updated A/B slot"))
     );
 }

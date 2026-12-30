@@ -574,3 +574,77 @@ fn installs_lib_ld_rustic_and_app_domain_core_binaries_on_full_and_custom_plans(
     assert!(!minimal_plan.should_install_bin("wasm-run.elf"));
     assert!(!minimal_plan.should_install_bin("install-gui.elf"));
 }
+
+#[test]
+fn preserves_etc_pkg_ota_trust_and_config_verbatim() {
+    let total_sectors = 327_680u64; // 160 MiB blank disk
+    let raw = MemoryTargetDisk::new(total_sectors);
+    let mut disk = CachedTargetDisk::new(raw);
+    let mut src = MockLiveSource::sample();
+
+    let trusted_pub: Vec<u8> = (0..32u8)
+        .map(|i| i.wrapping_mul(7).wrapping_add(3))
+        .collect();
+    let ota_conf = b"\
+channel=public
+repo_url=https://github.com/alseif0x/rustic-os/releases/latest/download/index.sig
+lan_url=https://ota.rustic.local:8443/repo/index.sig
+lan_ip=192.168.1.42
+auto_check=1
+auto_confirm=1
+"
+    .to_vec();
+    let ca_bundle = b"-----BEGIN CERTIFICATE-----\nTESTCA\n-----END CERTIFICATE-----\n".to_vec();
+
+    src.files
+        .insert(String::from("/etc/pkg/trusted.pub"), trusted_pub.clone());
+    src.files
+        .insert(String::from("/etc/pkg/ota.conf"), ota_conf.clone());
+    src.files
+        .insert(String::from("/etc/ssl/ca-bundle.pem"), ca_bundle.clone());
+    src.dirs.get_mut("/etc").unwrap().extend([
+        LiveEntry {
+            name: String::from("pkg"),
+            kind: LiveKind::Directory,
+        },
+        LiveEntry {
+            name: String::from("ssl"),
+            kind: LiveKind::Directory,
+        },
+    ]);
+    src.dirs.insert(
+        String::from("/etc/pkg"),
+        vec![
+            LiveEntry {
+                name: String::from("trusted.pub"),
+                kind: LiveKind::File,
+            },
+            LiveEntry {
+                name: String::from("ota.conf"),
+                kind: LiveKind::File,
+            },
+        ],
+    );
+    src.dirs.insert(
+        String::from("/etc/ssl"),
+        vec![LiveEntry {
+            name: String::from("ca-bundle.pem"),
+            kind: LiveKind::File,
+        }],
+    );
+
+    let plan = InstallPlan {
+        vault_passphrase: String::from("OtaPreservePass2026!"),
+        ..InstallPlan::default()
+    };
+    let mut log = VecLog(Vec::new());
+    let report = install_rusticos_with_plan(&mut disk, &mut src, &plan, &mut log).unwrap();
+
+    let root_view = disk
+        .block_partition(report.layout.rootfs_first_lba, report.layout.rootfs_blocks)
+        .unwrap();
+    let rfs = RusticFs::mount(root_view).unwrap();
+    assert_eq!(read_all_rfs(&rfs, "/etc/pkg/trusted.pub"), trusted_pub);
+    assert_eq!(read_all_rfs(&rfs, "/etc/pkg/ota.conf"), ota_conf);
+    assert_eq!(read_all_rfs(&rfs, "/etc/ssl/ca-bundle.pem"), ca_bundle);
+}

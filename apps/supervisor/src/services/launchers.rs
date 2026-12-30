@@ -1016,10 +1016,14 @@ pub(super) fn launch_store_app(
     extra_args: &str,
 ) {
     let (_, _, is_admin) = query_active_session(rbus);
-    let pkg_mask = if is_admin {
-        ActionMask::READ | ActionMask::ADMIN | ActionMask::ROLLBACK
+    let (pkg_mask, net_mask, sys_mask) = if is_admin {
+        (
+            ActionMask::READ | ActionMask::ADMIN | ActionMask::ROLLBACK,
+            ActionMask::READ | ActionMask::WRITE | ActionMask::ADMIN,
+            LAUNCH_SURFACE_SYS | ActionMask::ADMIN,
+        )
     } else {
-        ActionMask::READ
+        (ActionMask::READ, ActionMask::READ, LAUNCH_SURFACE_SYS)
     };
     let args = if extra_args.is_empty() {
         String::from("win_x=180 win_y=64 win_w=680 win_h=480")
@@ -1039,7 +1043,7 @@ pub(super) fn launch_store_app(
         ),
         (
             ResourceScope::Service(String::from("net")),
-            ActionMask::READ,
+            net_mask,
             ConfirmationPolicy::None,
         ),
         (
@@ -1049,7 +1053,7 @@ pub(super) fn launch_store_app(
         ),
         (
             ResourceScope::Service(String::from("sys")),
-            LAUNCH_SURFACE_SYS,
+            sys_mask,
             ConfirmationPolicy::None,
         ),
         (

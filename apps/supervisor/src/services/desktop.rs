@@ -2,6 +2,7 @@
 //! Desktop session management, autostart, system control polling, and GUI launch loop.
 
 use alloc::{format, string::String, vec, vec::Vec};
+use core::sync::atomic::{AtomicBool, Ordering};
 
 use crate::control::{ServiceEndpoints, ShutdownAction};
 use rustic_sdk::{
@@ -884,6 +885,104 @@ pub(super) fn restore_persisted_system_settings(vfs: &mut VfsStack, rbus: &mut R
     }
 }
 
+static OTA_AUTO_CONFIRM_DONE: AtomicBool = AtomicBool::new(false);
+
+fn ota_conf_enables_auto_confirm(raw: &[u8]) -> bool {
+    let Ok(text) = core::str::from_utf8(raw) else {
+        return false;
+    };
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if let Some((k, v)) = trimmed.split_once('=')
+            && k.trim() == "auto_confirm"
+        {
+            return v.trim() == "1";
+        }
+    }
+    false
+}
+
+/// Automatically confirms pending A/B boot slot health once per clean desktop boot
+/// when `/etc/pkg/ota.conf` explicitly enables `auto_confirm=1`.
+fn maybe_auto_confirm_ota_health(vfs: &mut VfsStack, rbus: &mut RBusStack) {
+    if OTA_AUTO_CONFIRM_DONE.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let Ok(raw) = vfs.client.read_to_vec("/etc/pkg/ota.conf") else {
+        return;
+    };
+    if !ota_conf_enables_auto_confirm(&raw) {
+        return;
+    }
+    let Ok(resp) = rbus.client.call(&CallRequest {
+        service: String::from("pkg"),
+        action: String::from("slots"),
+        resource: String::from("service:pkg"),
+        args: Vec::new(),
+        expected_version: None,
+        idempotency_key: None,
+        confirmed: false,
+    }) else {
+        return;
+    };
+    if resp.status.is_err() {
+        return;
+    }
+    let health_confirmed = resp
+        .payload
+        .get("health_confirmed")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let boot_pending = resp
+        .payload
+        .get("boot_pending_slot")
+        .and_then(Value::as_str)
+        .unwrap_or("-");
+    if health_confirmed && !matches!(boot_pending, "A" | "B") {
+        return;
+    }
+    if let Ok(confirm_resp) = rbus.client.call(&CallRequest {
+        service: String::from("pkg"),
+        action: String::from("health_confirm"),
+        resource: String::from("service:pkg"),
+        args: Vec::new(),
+        expected_version: None,
+        idempotency_key: None,
+        confirmed: false,
+    }) && confirm_resp.status.is_ok()
+    {
+        let slot = confirm_resp
+            .payload
+            .get("boot_active_slot")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                confirm_resp
+                    .payload
+                    .get("active_slot")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+            })
+            .or_else(|| {
+                resp.payload
+                    .get("boot_active_slot")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+            })
+            .unwrap_or("A");
+        let log_line = format!("RUSTIC OTA auto_health_confirm=1 slot={slot}\n");
+        let _ = runtime::console_write(log_line.as_bytes());
+        notify_desktop_toast(
+            rbus,
+            "System Update Confirmed",
+            &format!("Slot {slot} verified healthy"),
+        );
+    }
+}
+
 pub(super) fn run_autostart(
     me: u64,
     vfs: &mut VfsStack,
@@ -893,6 +992,7 @@ pub(super) fn run_autostart(
     desktop_session: &mut DesktopSessionState,
 ) {
     restore_persisted_system_settings(vfs, rbus);
+    maybe_auto_confirm_ota_health(vfs, rbus);
     let is_installed = vfs.client.stat("/etc/sys/installed.txt").is_ok();
     let mut require_login = is_installed;
     let mut apps = Vec::new();

@@ -7,6 +7,11 @@ use rustic_sdk::ui_kit::{ShellThemeSnapshot, parse_shell_config, query_shell_con
 
 use crate::scene::build_scene;
 
+#[path = "ota_config.rs"]
+pub mod ota_config;
+
+pub use ota_config::{DEFAULT_LAN_REPO_URL, DEFAULT_PUBLIC_REPO_URL, OTA_CONF_PATH, OtaConfig};
+
 pub const NODE_WINDOW: u64 = 0;
 pub const NODE_HEADING: u64 = 1;
 pub const NODE_BTN_TAB_APPS: u64 = 2;
@@ -22,6 +27,8 @@ pub const NODE_BTN_CHECK_OTA: u64 = 11;
 pub const NODE_BTN_SYS_UPGRADE: u64 = 12;
 pub const NODE_BTN_TAB_INSTALLED: u64 = 13;
 pub const NODE_BTN_TAB_REPOS: u64 = 14;
+pub const NODE_BTN_CHANNEL_TOGGLE: u64 = 15;
+pub const NODE_BTN_REBOOT_NOW: u64 = 16;
 pub const NODE_ROW_ACTION_BASE: u64 = 40;
 pub const NODE_ROW_LAUNCH_BASE: u64 = 80;
 pub const MAX_VISIBLE_ROWS: usize = 6;
@@ -65,6 +72,8 @@ pub struct SlotInfo {
     pub esp_mounted: bool,
     pub boot_active_slot: String,
     pub boot_healthy_slot: String,
+    pub boot_pending_slot: String,
+    pub reboot_required: bool,
     pub os_version: String,
     pub available_version: String,
     pub update_available: bool,
@@ -82,6 +91,8 @@ impl Default for SlotInfo {
             esp_mounted: false,
             boot_active_slot: String::from("A"),
             boot_healthy_slot: String::from("A"),
+            boot_pending_slot: String::from("-"),
+            reboot_required: false,
             os_version: String::from("0.1.0"),
             available_version: String::new(),
             update_available: false,
@@ -97,6 +108,7 @@ pub struct StoreConfig {
     pub h: u64,
     pub repo_url: String,
     pub repo_ip: String,
+    pub repo_overridden: bool,
     pub initial_pkg: Option<String>,
     pub max_idle_polls: u64,
 }
@@ -108,8 +120,9 @@ impl Default for StoreConfig {
             y: 68,
             w: 680,
             h: 480,
-            repo_url: String::from("https://repo.rustic.test:443/repo/index.sig"),
+            repo_url: String::from(DEFAULT_PUBLIC_REPO_URL),
             repo_ip: String::new(),
+            repo_overridden: false,
             initial_pkg: None,
             max_idle_polls: 0,
         }
@@ -122,8 +135,14 @@ impl StoreConfig {
         for tok in raw.split_whitespace() {
             if let Some((k, v)) = tok.split_once('=') {
                 match k {
-                    "repo" if !v.is_empty() => cfg.repo_url = String::from(v),
-                    "ip" if !v.is_empty() => cfg.repo_ip = String::from(v),
+                    "repo" if !v.is_empty() => {
+                        cfg.repo_url = String::from(v);
+                        cfg.repo_overridden = true;
+                    }
+                    "ip" if !v.is_empty() => {
+                        cfg.repo_ip = String::from(v);
+                        cfg.repo_overridden = true;
+                    }
                     "pkg" if !v.is_empty() => cfg.initial_pkg = Some(String::from(v)),
                     _ => {
                         if let Ok(n) = v.parse::<u64>() {
@@ -155,6 +174,12 @@ pub struct StoreState {
     pub tab: StoreTab,
     pub repo_url: String,
     pub repo_ip: String,
+    pub ota_channel: String,
+    pub public_repo_url: String,
+    pub lan_repo_url: String,
+    pub lan_repo_ip: String,
+    pub auto_check: bool,
+    pub auto_confirm: bool,
     pub upgrade_path: String,
     pub focused_input: u64,
     pub items: Vec<StoreItem>,
@@ -169,11 +194,34 @@ impl StoreState {
             .initial_pkg
             .clone()
             .unwrap_or_else(|| String::from("/packages/sys-update.rpkg"));
+        let explicit_repo = cfg.repo_overridden
+            || cfg.repo_url != DEFAULT_PUBLIC_REPO_URL
+            || !cfg.repo_ip.is_empty();
+        let mut ota_channel = String::from("public");
+        let mut public_repo_url = String::from(DEFAULT_PUBLIC_REPO_URL);
+        let mut lan_repo_url = String::from(DEFAULT_LAN_REPO_URL);
+        let mut lan_repo_ip = String::new();
+        if explicit_repo {
+            let inferred = ota_config::infer_channel_for_explicit_repo(&cfg.repo_url, &cfg.repo_ip);
+            ota_channel = String::from(inferred);
+            if inferred == "lan" {
+                lan_repo_url = cfg.repo_url.clone();
+                lan_repo_ip = cfg.repo_ip.clone();
+            } else {
+                public_repo_url = cfg.repo_url.clone();
+            }
+        }
         Self {
             theme: ShellThemeSnapshot::default(),
             tab: StoreTab::Apps,
             repo_url: cfg.repo_url.clone(),
             repo_ip: cfg.repo_ip.clone(),
+            ota_channel,
+            public_repo_url,
+            lan_repo_url,
+            lan_repo_ip,
+            auto_check: false,
+            auto_confirm: false,
             upgrade_path,
             focused_input: 0,
             items: Vec::new(),
@@ -182,9 +230,25 @@ impl StoreState {
             status_is_error: false,
         }
     }
+
+    fn apply_ota_config(&mut self, ota: OtaConfig) {
+        self.ota_channel = ota.channel;
+        self.public_repo_url = ota.public_repo_url;
+        self.lan_repo_url = ota.lan_repo_url;
+        self.lan_repo_ip = ota.lan_repo_ip;
+        self.auto_check = ota.auto_check;
+        self.auto_confirm = ota.auto_confirm;
+        if self.ota_channel == "lan" {
+            self.repo_url = self.lan_repo_url.clone();
+            self.repo_ip = self.lan_repo_ip.clone();
+        } else {
+            self.repo_url = self.public_repo_url.clone();
+            self.repo_ip.clear();
+        }
+    }
 }
 
-fn rbus_req(
+pub(crate) fn rbus_req(
     service: &str,
     action: &str,
     resource: &str,
@@ -376,6 +440,16 @@ fn apply_slots_payload(payload: &Value, slots: &mut SlotInfo) {
         .filter(|s| !s.is_empty())
     {
         slots.boot_healthy_slot = String::from(bh);
+    }
+    if let Some(bp) = payload
+        .get("boot_pending_slot")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        slots.boot_pending_slot = String::from(bp);
+    }
+    if let Some(rr) = payload.get("reboot_required").and_then(Value::as_bool) {
+        slots.reboot_required = rr;
     }
     if let Some(ov) = payload
         .get("os_version")
@@ -777,12 +851,62 @@ fn build_ota_args(state: &StoreState) -> Option<Vec<(String, Value)>> {
     Some(args)
 }
 
+fn toggle_ota_channel(state: &mut StoreState) {
+    if state.ota_channel == "lan" {
+        state.ota_channel = String::from("public");
+        state.repo_url = state.public_repo_url.clone();
+        state.repo_ip.clear();
+        state.status_line = format!("OTA channel: Public ({})", state.repo_url);
+    } else {
+        state.ota_channel = String::from("lan");
+        state.repo_url = state.lan_repo_url.clone();
+        state.repo_ip = state.lan_repo_ip.clone();
+        state.status_line = if state.repo_ip.is_empty() {
+            format!("OTA channel: LAN Dev ({})", state.repo_url)
+        } else {
+            format!(
+                "OTA channel: LAN Dev ({} @ {})",
+                state.repo_url, state.repo_ip
+            )
+        };
+    }
+    state.slots.update_available = false;
+    state.slots.available_version.clear();
+    state.status_is_error = false;
+}
+
+fn request_system_reboot(bus: &mut impl StoreBus, state: &mut StoreState) {
+    match bus.call(&rbus_req(
+        "sys",
+        "power",
+        "service:sys",
+        vec![(String::from("action"), Value::Str(String::from("reboot")))],
+    )) {
+        Ok(resp) if resp.status.is_ok() => {
+            state.status_is_error = false;
+            state.status_line = String::from("Rebooting into updated A/B slot...");
+        }
+        Ok(resp) => {
+            state.status_is_error = true;
+            state.status_line = format!(
+                "Reboot failed: {}",
+                err_detail(&resp, resp.status.err().unwrap_or(RBusError::Denied))
+            );
+        }
+        Err(_) => {
+            state.status_is_error = true;
+            state.status_line = String::from("Reboot IPC error");
+        }
+    }
+}
+
 fn check_ota_update(bus: &mut impl StoreBus, state: &mut StoreState) {
     let Some(args) = build_ota_args(state) else {
         state.status_is_error = true;
         state.status_line = String::from("Invalid HTTPS OTA repository URL");
         return;
     };
+    ota_config::ensure_custom_ota_egress(bus, &state.repo_url, &state.repo_ip);
     match bus.call(&rbus_req("pkg", "check_update", "service:pkg", args)) {
         Ok(resp) if resp.status.is_ok() => {
             let update_available = resp
@@ -852,6 +976,7 @@ fn install_ota_upgrade(
     state.status_line = String::from("Installing signed OTA update over TLS 1.3...");
     let _ = push_scene(bus, window_id, state, w, h);
 
+    ota_config::ensure_custom_ota_egress(bus, &state.repo_url, &state.repo_ip);
     match bus.call(&rbus_req("pkg", "sys_upgrade", "service:pkg", args)) {
         Ok(resp) if resp.status.is_ok() => {
             apply_slots_payload(&resp.payload, &mut state.slots);
@@ -879,6 +1004,9 @@ fn install_ota_upgrade(
                 .map(String::from)
                 .unwrap_or_else(|| state.slots.active_slot.clone());
             refresh_slots(bus, state);
+            if reboot_required || esp_flashed {
+                state.slots.reboot_required = true;
+            }
             state.slots.update_available = false;
             state.status_is_error = false;
             if reboot_required || esp_flashed {
@@ -936,6 +1064,11 @@ fn push_scene(
 /// Runs the interactive RusticOS Graphical App Store & A/B System Updater loop.
 pub fn execute(bus: &mut impl StoreBus, cfg: &StoreConfig) -> Result<(), &'static str> {
     let mut state = StoreState::new(cfg);
+    let explicit_repo =
+        cfg.repo_overridden || cfg.repo_url != DEFAULT_PUBLIC_REPO_URL || !cfg.repo_ip.is_empty();
+    if !explicit_repo && let Some(ota) = ota_config::load_ota_conf(bus) {
+        state.apply_ota_config(ota);
+    }
     refresh_theme(bus, &mut state);
     refresh_slots(bus, &mut state);
     refresh_catalog(bus, &mut state, false);
@@ -1080,6 +1213,12 @@ pub fn execute(bus: &mut impl StoreBus, cfg: &StoreConfig) -> Result<(), &'stati
                 }
                 (NODE_BTN_SYS_UPGRADE, "click") => {
                     install_ota_upgrade(bus, window_id, w, h, &mut state);
+                }
+                (NODE_BTN_CHANNEL_TOGGLE, "click") => {
+                    toggle_ota_channel(&mut state);
+                }
+                (NODE_BTN_REBOOT_NOW, "click") => {
+                    request_system_reboot(bus, &mut state);
                 }
                 (id, "click")
                     if (NODE_ROW_ACTION_BASE..NODE_ROW_ACTION_BASE + MAX_VISIBLE_ROWS as u64)
