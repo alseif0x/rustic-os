@@ -54,7 +54,16 @@ static void console_log(const char *msg) {
         return;
     }
     const size_t len = strlen(msg);
-    int fd = open("/dev/console", O_WRONLY | O_NOCTTY | O_NONBLOCK | O_CLOEXEC);
+    /* Write to /dev/kmsg first so messages go through Linux printk -> earlycon (ttyS0)
+     * reliably even without legacy COM1 IRQ 4 emulation; fall back to /dev/console. */
+    int fd = open("/dev/kmsg", O_WRONLY | O_NOCTTY | O_CLOEXEC);
+    if (fd >= 0) {
+        ssize_t w = write(fd, msg, len);
+        (void)w;
+        close(fd);
+        return;
+    }
+    fd = open("/dev/console", O_WRONLY | O_NOCTTY | O_NONBLOCK | O_CLOEXEC);
     if (fd >= 0) {
         ssize_t w = write(fd, msg, len);
         (void)w;
@@ -452,14 +461,24 @@ int main(int argc, char **argv) {
     input_bridge_init(&st.inp, &st.paths);
 
     {
-        char ready_msg[256];
+        char pci_buf[512];
+        int pci_n = 0;
+        (void)sys_list_pci(&st.paths, pci_buf, sizeof(pci_buf), &pci_n);
+        for (char *p = pci_buf; *p != '\0'; p++) {
+            if (*p == '\n') {
+                *p = ';';
+            }
+        }
+        char ready_msg[768];
         (void)snprintf(ready_msg, sizeof(ready_msg),
-                       "RUSTIC-DD:READY mods=%d virtio=%s nic=%s(%s) wifi=%d\n",
+                       "RUSTIC-DD:READY mods=%d pci=%d virtio=%s nic=%s(%s) wifi=%d [%s]\n",
                        st.modules_loaded_initial,
+                       pci_n,
                        st.net.has_virtio ? st.net.virtio_if : "none",
                        st.net.has_nic ? st.net.nic_if : "none",
                        st.net.has_nic ? st.net.nic_mac : "none",
-                       st.net.nic_is_wireless ? 1 : 0);
+                       st.net.nic_is_wireless ? 1 : 0,
+                       pci_buf[0] ? pci_buf : "no_pci");
         console_log(ready_msg);
     }
 

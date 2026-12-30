@@ -595,6 +595,94 @@ impl Desktop {
         self.dock_launcher_rect_by_id(id)
     }
 
+    fn try_partial_repaint(&self) -> Option<(Rect, bool, bool)> {
+        if self.full_dirty
+            || self.full_renders == 0
+            || self.a11y.high_contrast
+            || self.a11y.screen_reader
+            || self.a11y.magnifier_pct > 100
+            || self.wallpaper_cache.is_none()
+            || self.m92.active_overlay != ShellOverlayKind::None
+            || self.m92.drawer_slide_q16() > 0
+            || self.m92.perf_hud_enabled
+            || self.alt_tab.is_some()
+            || self.context_menu.is_some()
+            || self.tray_popup.is_some()
+            || self.snap_preview.is_some()
+            || !self.notifications.is_empty()
+            || self.has_trusted_prompt()
+            || matches!(self.drag, Some(DragMode::FileDrop { active: true, .. }))
+            || self.snap_assist_rect().is_some()
+            || self.top_snap_bar_rect().is_some()
+        {
+            return None;
+        }
+        let screen = self.surface.bounds();
+        let mut repaint = damage_render::damage_union(&self.last_damage)?.intersect(screen)?;
+        let scale = u32::from(self.scale_pct);
+        let pad = shell_theme::dp(48, scale) as i32;
+        let top_band = if self.shell_config.layout_mode == ShellLayoutMode::FloatingDock
+            && !shell_bar::top_bar_is_hidden(self)
+        {
+            Rect::new(0, 0, screen.w, shell_theme::dp(80, scale).min(screen.h))
+        } else {
+            Rect::default()
+        };
+        let bot_h = shell_theme::dp(128, scale).min(screen.h);
+        let bottom_band = Rect::new(0, (screen.h - bot_h) as i32, screen.w, bot_h);
+
+        let win_boxes: Vec<Rect> = self
+            .windows
+            .iter()
+            .filter(|w| w.visible && w.workspace == self.active_workspace)
+            .filter_map(|w| {
+                Rect::new(
+                    w.bounds.x.saturating_sub(pad),
+                    w.bounds.y.saturating_sub(pad),
+                    w.bounds.w.saturating_add((pad as u32).saturating_mul(2)),
+                    w.bounds.h.saturating_add((pad as u32).saturating_mul(2)),
+                )
+                .intersect(screen)
+            })
+            .collect();
+
+        let mut redraw_top = false;
+        let mut redraw_bottom = false;
+        for _ in 0..(win_boxes.len() + 3) {
+            let mut changed = false;
+            for &wb in &win_boxes {
+                if wb.intersect(repaint).is_some() && !repaint.contains_rect(wb) {
+                    repaint = repaint.union(wb);
+                    changed = true;
+                }
+            }
+            if !top_band.is_empty() && top_band.intersect(repaint).is_some() {
+                redraw_top = true;
+                if !repaint.contains_rect(top_band) {
+                    repaint = repaint.union(top_band);
+                    changed = true;
+                }
+            }
+            if !bottom_band.is_empty() && bottom_band.intersect(repaint).is_some() {
+                redraw_bottom = true;
+                if !repaint.contains_rect(bottom_band) {
+                    repaint = repaint.union(bottom_band);
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+
+        let repaint_area = u64::from(repaint.w) * u64::from(repaint.h);
+        let screen_area = u64::from(screen.w) * u64::from(screen.h);
+        if screen_area == 0 || repaint_area.saturating_mul(4) >= screen_area.saturating_mul(3) {
+            return None;
+        }
+        Some((repaint, redraw_top, redraw_bottom))
+    }
+
     /// Composites pending changes onto the desktop surface and returns the surface alongside
     /// the drained dirty rectangles from this render pass.
     pub fn render(&mut self) -> (&Surface, &[Rect]) {
@@ -610,9 +698,82 @@ impl Desktop {
             return (&self.surface, &self.last_damage);
         }
 
-        self.cursor_save.clear();
         self.ensure_wallpaper_cache();
         let palette = self.shell_palette();
+
+        if let Some((repaint, redraw_top, redraw_bottom)) = self.try_partial_repaint() {
+            let _ = self.cursor_save.restore(&mut self.surface);
+            if let Some(ref wp) = self.wallpaper_cache {
+                let stride = self.surface.width() as usize;
+                let x0 = repaint.x as usize;
+                let cols = repaint.w as usize;
+                let y0 = repaint.y as usize;
+                let rows = repaint.h as usize;
+                let src = wp.pixels();
+                let dst = self.surface.pixels_mut();
+                for row in y0..(y0 + rows) {
+                    let start = row * stride + x0;
+                    dst[start..start + cols].copy_from_slice(&src[start..start + cols]);
+                }
+            }
+            let a11y = self.a11y;
+            let scale_pct = self.scale_pct;
+            let controls_side = self.shell_config.controls_side;
+            let hovered = self.hovered_chrome_btn;
+            let pad = shell_theme::dp(48, u32::from(scale_pct)) as i32;
+            let screen = self.surface.bounds();
+            let modes: Vec<WindowCornerMode> = self
+                .windows
+                .iter()
+                .map(|w| self.window_corner_mode(w))
+                .collect();
+            for (win, corner_mode) in self.windows.iter().zip(modes) {
+                if !win.visible || win.workspace != self.active_workspace {
+                    continue;
+                }
+                let wb = Rect::new(
+                    win.bounds.x.saturating_sub(pad),
+                    win.bounds.y.saturating_sub(pad),
+                    win.bounds.w.saturating_add((pad as u32).saturating_mul(2)),
+                    win.bounds.h.saturating_add((pad as u32).saturating_mul(2)),
+                )
+                .intersect(screen);
+                if wb.is_none_or(|b| b.intersect(repaint).is_none()) {
+                    continue;
+                }
+                let hovered_btn = hovered.and_then(|(wid, b)| (wid == win.id).then_some(b));
+                let ring_a11y = A11yConfig {
+                    focus_ring: a11y.focus_ring && (self.focus_visible || a11y.high_contrast),
+                    ..a11y
+                };
+                render_v5_window_complete(
+                    &mut self.surface,
+                    &mut self.typography,
+                    &mut self.icon_atlas,
+                    &mut self.shadow_cache,
+                    &palette,
+                    win,
+                    corner_mode,
+                    controls_side,
+                    hovered_btn,
+                    ring_a11y,
+                    scale_pct,
+                );
+            }
+            if redraw_top && self.shell_config.layout_mode == ShellLayoutMode::FloatingDock {
+                shell_bar::render_top_bar(self);
+            }
+            if redraw_bottom {
+                match self.shell_config.layout_mode {
+                    ShellLayoutMode::FloatingDock => shell_bar::render_floating_dock(self),
+                    ShellLayoutMode::FullTaskbar => shell_bar::render_full_taskbar(self),
+                }
+            }
+            self.finish_full_render_cursor();
+            return (&self.surface, &self.last_damage);
+        }
+
+        self.cursor_save.clear();
         if self.a11y.high_contrast {
             self.surface.clear(palette.canvas_bg);
         } else if let Some(ref wp) = self.wallpaper_cache {

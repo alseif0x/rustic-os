@@ -61,6 +61,8 @@ pub trait BlitSink {
     fn pixel_format(&self) -> PixelFormat;
     fn write_row_u32(&mut self, byte_offset: usize, pixels: &[u32]);
     fn write_row_bytes(&mut self, byte_offset: usize, bytes: &[u8]);
+    /// Drains write-combining framebuffer buffers once after all dirty rects in a frame are written.
+    fn flush_frame(&mut self) {}
     /// Optional 2D hardware-accelerated present path (e.g. `virtio-gpu-drv`).
     /// Returns `Some(true)` if the dirty rectangle was presented via GPU 2D acceleration,
     /// `Some(false)` if rejected, or `None` to fall back to row-wise linear framebuffer blitting.
@@ -392,22 +394,39 @@ impl<S: BlitSink> CompositorService<S> {
             let x0 = vis.x as usize;
 
             if bpp == 4 {
-                self.row_u32.clear();
-                self.row_u32.reserve(cols);
-                for row in 0..(vis.h as usize) {
-                    let y = vis.y as usize + row;
-                    let src_start = y * surf_w + x0;
-                    self.row_u32.clear();
-                    for &argb in &pixels[src_start..src_start + cols] {
-                        self.row_u32.push(fmt.pack_u32(Color::from_argb_u32(argb)));
+                let is_native_bgrx =
+                    fmt.red_shift == 16 && fmt.green_shift == 8 && fmt.blue_shift == 0;
+                if is_native_bgrx {
+                    for row in 0..(vis.h as usize) {
+                        let y = vis.y as usize + row;
+                        let src_start = y * surf_w + x0;
+                        let Some(byte_off) = y
+                            .checked_mul(pitch)
+                            .and_then(|r| x0.checked_mul(4).and_then(|x| r.checked_add(x)))
+                        else {
+                            break;
+                        };
+                        self.sink
+                            .write_row_u32(byte_off, &pixels[src_start..src_start + cols]);
                     }
-                    let Some(byte_off) = y
-                        .checked_mul(pitch)
-                        .and_then(|r| x0.checked_mul(4).and_then(|x| r.checked_add(x)))
-                    else {
-                        break;
-                    };
-                    self.sink.write_row_u32(byte_off, &self.row_u32);
+                } else {
+                    self.row_u32.clear();
+                    self.row_u32.reserve(cols);
+                    for row in 0..(vis.h as usize) {
+                        let y = vis.y as usize + row;
+                        let src_start = y * surf_w + x0;
+                        self.row_u32.clear();
+                        for &argb in &pixels[src_start..src_start + cols] {
+                            self.row_u32.push(fmt.pack_u32(Color::from_argb_u32(argb)));
+                        }
+                        let Some(byte_off) = y
+                            .checked_mul(pitch)
+                            .and_then(|r| x0.checked_mul(4).and_then(|x| r.checked_add(x)))
+                        else {
+                            break;
+                        };
+                        self.sink.write_row_u32(byte_off, &self.row_u32);
+                    }
                 }
                 blitted_any = true;
             } else if bpp == 3 {
@@ -434,6 +453,7 @@ impl<S: BlitSink> CompositorService<S> {
         }
 
         if blitted_any {
+            self.sink.flush_frame();
             self.blits = self.blits.saturating_add(1);
         }
     }

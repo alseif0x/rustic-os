@@ -517,9 +517,26 @@ mod guest {
             self.len == 0
         }
 
-        /// Writes a contiguous row of 32-bit pixels at 4-byte-aligned `byte_offset`
-        /// using volatile stores into the write-combining framebuffer (zero Rust references).
-        pub fn write_row_u32(&self, byte_offset: usize, pixels: &[u32]) -> Result<(), Error> {
+        /// Drains CPU write-combining buffers so previously written framebuffer rows become
+        /// visible to the display scanout engine without stalling after every scanline.
+        pub fn flush(&self) {
+            #[cfg(target_arch = "x86_64")]
+            // SAFETY: `sfence` is a non-privileged SSE2 ordering instruction present on all x86_64 CPUs.
+            unsafe {
+                core::arch::asm!("sfence", options(nostack, preserves_flags));
+            }
+            #[cfg(not(target_arch = "x86_64"))]
+            core::sync::atomic::fence(core::sync::atomic::Ordering::Release);
+        }
+
+        /// Writes a contiguous row of 32-bit pixels at 4-byte-aligned `byte_offset` into the
+        /// write-combining framebuffer using a contiguous burst copy (caller invokes [`Self::flush`]
+        /// once per frame).
+        pub fn write_row_u32_unflushed(
+            &self,
+            byte_offset: usize,
+            pixels: &[u32],
+        ) -> Result<(), Error> {
             if !byte_offset.is_multiple_of(4) {
                 return Err(Error::Address);
             }
@@ -533,23 +550,31 @@ mod guest {
             if pixels.is_empty() {
                 return Ok(());
             }
-            // SAFETY: `byte_offset + pixels.len() * 4 <= self.len` stays within the kernel-mapped
-            // framebuffer; `self.base` is 4 KiB-aligned and `byte_offset` is 4-byte aligned, so
-            // `dst` is naturally aligned for `u32`.
-            let dst = unsafe { self.ptr.as_ptr().add(byte_offset) }.cast::<u32>();
-            for (i, &pixel) in pixels.iter().enumerate() {
-                // SAFETY: `i < pixels.len()`, so `dst.add(i)` is within the bounds-checked range;
-                // volatile store creates no Rust reference to framebuffer memory.
-                unsafe { dst.add(i).write_volatile(pixel) };
+            // SAFETY: `byte_offset + pixels.len() * 4 <= self.len` stays strictly within the
+            // kernel-mapped WC framebuffer; `self.ptr` is 4 KiB-aligned and `byte_offset` is
+            // 4-byte aligned, disjoint from the caller's RAM slice `pixels`.
+            unsafe {
+                let dst = self.ptr.as_ptr().add(byte_offset).cast::<u32>();
+                core::ptr::copy_nonoverlapping(pixels.as_ptr(), dst, pixels.len());
             }
-            // Drain write-combining buffers so the row reaches the display promptly.
-            core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        }
+
+        /// Writes a contiguous row of 32-bit pixels at 4-byte-aligned `byte_offset`
+        /// into the write-combining framebuffer and drains write-combining buffers.
+        pub fn write_row_u32(&self, byte_offset: usize, pixels: &[u32]) -> Result<(), Error> {
+            self.write_row_u32_unflushed(byte_offset, pixels)?;
+            self.flush();
             Ok(())
         }
 
         /// Writes a contiguous row of raw bytes (e.g. 24-bpp packed pixels) at `byte_offset`
-        /// using volatile byte stores.
-        pub fn write_row_bytes(&self, byte_offset: usize, bytes: &[u8]) -> Result<(), Error> {
+        /// without per-row WC fencing (caller invokes [`Self::flush`] once per frame).
+        pub fn write_row_bytes_unflushed(
+            &self,
+            byte_offset: usize,
+            bytes: &[u8],
+        ) -> Result<(), Error> {
             if byte_offset
                 .checked_add(bytes.len())
                 .is_none_or(|end| end > self.len)
@@ -559,15 +584,20 @@ mod guest {
             if bytes.is_empty() {
                 return Ok(());
             }
-            // SAFETY: `byte_offset + bytes.len() <= self.len` stays within the mapped framebuffer.
-            let dst = unsafe { self.ptr.as_ptr().add(byte_offset) };
-            for (i, &byte) in bytes.iter().enumerate() {
-                // SAFETY: `i < bytes.len()`, so `dst.add(i)` is within the bounds-checked range;
-                // volatile byte store creates no Rust reference to framebuffer memory.
-                unsafe { dst.add(i).write_volatile(byte) };
+            // SAFETY: `byte_offset + bytes.len() <= self.len` stays strictly within the mapped
+            // WC framebuffer and is disjoint from the caller's RAM slice `bytes`.
+            unsafe {
+                let dst = self.ptr.as_ptr().add(byte_offset);
+                core::ptr::copy_nonoverlapping(bytes.as_ptr(), dst, bytes.len());
             }
-            // Drain write-combining buffers so the row reaches the display promptly.
-            core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        }
+
+        /// Writes a contiguous row of raw bytes (e.g. 24-bpp packed pixels) at `byte_offset`
+        /// and drains write-combining buffers.
+        pub fn write_row_bytes(&self, byte_offset: usize, bytes: &[u8]) -> Result<(), Error> {
+            self.write_row_bytes_unflushed(byte_offset, bytes)?;
+            self.flush();
             Ok(())
         }
     }

@@ -33,7 +33,14 @@ static void net_klog(const char *msg) {
         return;
     }
     const size_t len = strlen(msg);
-    int fd = open("/dev/console", O_WRONLY | O_NOCTTY | O_NONBLOCK | O_CLOEXEC);
+    int fd = open("/dev/kmsg", O_WRONLY | O_NOCTTY | O_CLOEXEC);
+    if (fd >= 0) {
+        ssize_t w = write(fd, msg, len);
+        (void)w;
+        close(fd);
+        return;
+    }
+    fd = open("/dev/console", O_WRONLY | O_NOCTTY | O_NONBLOCK | O_CLOEXEC);
     if (fd >= 0) {
         ssize_t w = write(fd, msg, len);
         (void)w;

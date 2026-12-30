@@ -11,11 +11,11 @@ use rustic_sdk::{
 };
 
 const IDLE_WAIT_TICKS: u64 = 50;
-const INPUT_WAIT_TICKS: u64 = 4;
+const INPUT_WAIT_TICKS: u64 = 1;
 /// While the user is interacting, drivers are polled every tick so motion stays smooth.
 const INPUT_ACTIVE_WAIT_TICKS: u64 = 1;
 const INPUT_ACTIVE_WINDOW_TICKS: u64 = 50;
-const ANIM_WAIT_TICKS: u64 = 2;
+const ANIM_WAIT_TICKS: u64 = 1;
 const INPUT_OP_INFO: u64 = 2;
 const INPUT_OP_POLL: u64 = 3;
 const INPUT_OP_EXIT: u64 = 4;
@@ -31,8 +31,8 @@ const GPU_STATUS_OK: u64 = 0;
 /// 256 pages = 1 MiB staging VMO (4x fewer IPC strips per 1920x1080 full-frame present).
 const GPU_STAGING_PAGES: u64 = 256;
 const GPU_RPC_TIMEOUT_TICKS: u64 = 250;
-/// Cooperative VSync pacing cadence (~60 Hz at 100 Hz kernel tick -> 1-2 ticks per frame).
-const VSYNC_PACING_TICKS: u64 = 2;
+/// Cooperative VSync pacing cadence (100 Hz kernel tick -> 1 tick = 10 ms for 90-100 Hz OLED smoothness).
+const VSYNC_PACING_TICKS: u64 = 1;
 
 struct InputClient {
     endpoint: Endpoint,
@@ -440,13 +440,19 @@ impl BlitSink for GuestSink {
 
     fn write_row_u32(&mut self, byte_offset: usize, pixels: &[u32]) {
         if let Self::Gop(fb) = self {
-            let _ = fb.write_row_u32(byte_offset, pixels);
+            let _ = fb.write_row_u32_unflushed(byte_offset, pixels);
         }
     }
 
     fn write_row_bytes(&mut self, byte_offset: usize, bytes: &[u8]) {
         if let Self::Gop(fb) = self {
-            let _ = fb.write_row_bytes(byte_offset, bytes);
+            let _ = fb.write_row_bytes_unflushed(byte_offset, bytes);
+        }
+    }
+
+    fn flush_frame(&mut self) {
+        if let Self::Gop(fb) = self {
+            fb.flush();
         }
     }
 

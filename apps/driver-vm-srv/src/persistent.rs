@@ -78,8 +78,8 @@ mod guest {
 
     const INITIAL_BOOT_SLICE_STEPS: u32 = 256;
     const INITIAL_BOOT_SLICE_EXT_INTR: u32 = 15;
-    const PERSISTENT_SLICE_MAX_STEPS: u32 = 1_024;
-    const PERSISTENT_SLICE_MAX_EXT_INTR: u32 = 2;
+    const PERSISTENT_SLICE_MAX_STEPS: u32 = 2_048;
+    const PERSISTENT_SLICE_MAX_EXT_INTR: u32 = 32;
     const GRACEFUL_SHUTDOWN_STEPS: u32 = 64;
 
     /// Live bootstrap IPC endpoints owned by persistent `driver-vm-srv`.
@@ -821,11 +821,10 @@ mod guest {
 
             // Deliver any guest L2 frame produced during this vCPU slice without waiting.
             net_server.poll_pending(rt, sdk_runtime::clock());
-            rt.sync_report_snapshot();
 
             // Periodically yield 1 tick when guest runs continuously unhalted so single-core
             // systems keep supervisor/compositor/IPC crisp while waking immediately on any IPC.
-            if !rt.halted && busy_slices >= 8 {
+            if !rt.halted && busy_slices >= 16 {
                 busy_slices = 0;
                 wait_tokens.clear();
                 wait_tokens.push(ctrl_ep.token());

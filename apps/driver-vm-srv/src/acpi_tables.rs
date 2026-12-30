@@ -2,6 +2,8 @@
 //! Pure-Rust ACPI 2.0+ firmware table builder (`RSDP v2`, `XSDT`, `FADT`, `MADT`, `MCFG`)
 //! placed at guest low reserved RAM (`0x000E_0000`) for Linux Driver-Domain guests (`M95`).
 
+use alloc::vec::Vec;
+
 use crate::{
     apic::{IOAPIC_BASE, LAPIC_BASE},
     guest_mem::GuestMem,
@@ -20,14 +22,13 @@ const FADT_OFFSET: u64 = 0x0080;
 const MADT_OFFSET: u64 = 0x01A0;
 const MCFG_OFFSET: u64 = 0x0200;
 const DSDT_OFFSET: u64 = 0x0240;
-const FACS_OFFSET: u64 = 0x0280;
+const FACS_OFFSET: u64 = 0x0400;
 
 const RSDP_LEN: usize = 36;
 const XSDT_LEN: usize = 36 + 3 * 8;
 const FADT_LEN: usize = 276;
 const MADT_LEN: usize = 44 + 8 + 12 + 10;
 const MCFG_LEN: usize = 44 + 16;
-const DSDT_LEN: usize = 36;
 const FACS_LEN: usize = 64;
 
 const PM1A_EVT_PORT: u32 = 0x0600;
@@ -108,10 +109,105 @@ fn build_xsdt(entries: [u64; 3]) -> [u8; XSDT_LEN] {
     buf
 }
 
-fn build_dsdt() -> [u8; DSDT_LEN] {
-    let mut buf = [0u8; DSDT_LEN];
+fn push_aml_pkg_length(out: &mut Vec<u8>, body_len: usize) {
+    let total_1 = body_len + 1;
+    if total_1 < 64 {
+        out.push(total_1 as u8);
+    } else {
+        let total_2 = body_len + 2;
+        debug_assert!(total_2 < 4096);
+        out.push(0x40 | ((total_2 & 0x0F) as u8));
+        out.push(((total_2 >> 4) & 0xFF) as u8);
+    }
+}
+
+fn build_pci0_crs_resource_template() -> Vec<u8> {
+    let mut r = Vec::with_capacity(112);
+
+    // 1. WordBusNumber: Bus 0x0000..=0x0000 (len 1), ResourceProducer, MinFixed, MaxFixed, PosDecode.
+    r.extend_from_slice(&[0x88, 0x0D, 0x00, 0x02, 0x0C, 0x00]);
+    for v in [0x0000u16, 0x0000, 0x0000, 0x0000, 0x0001] {
+        r.extend_from_slice(&v.to_le_bytes());
+    }
+
+    // 2. IO Port Descriptor (Decode16): PCI Type-1 config ports 0x0CF8..0x0CFF (align 1, len 8).
+    r.extend_from_slice(&[0x47, 0x01, 0xF8, 0x0C, 0xF8, 0x0C, 0x01, 0x08]);
+
+    // 3. DWordMemory: 32-bit PCI MMIO window 0xE000_0000..=0xFEBF_FFFF (ReadWrite, NonCacheable).
+    //    Covers BAR32 fallback (0xE000_0000) and primary BAR0 window (0xFE00_0000) below IOAPIC.
+    r.extend_from_slice(&[0x87, 0x17, 0x00, 0x00, 0x0C, 0x01]);
+    for v in [
+        0x0000_0000u32,
+        0xE000_0000,
+        0xFEBF_FFFF,
+        0x0000_0000,
+        0x1EC0_0000,
+    ] {
+        r.extend_from_slice(&v.to_le_bytes());
+    }
+
+    // 4. QWordMemory: 64-bit PCI MMIO window 0x0000_0001_0000_0000..=0x0000_003F_FFFF_FFFF.
+    r.extend_from_slice(&[0x8A, 0x2B, 0x00, 0x00, 0x0C, 0x01]);
+    for v in [
+        0x0000_0000_0000_0000u64,
+        0x0000_0001_0000_0000,
+        0x0000_003F_FFFF_FFFF,
+        0x0000_0000_0000_0000,
+        0x0000_003F_0000_0000,
+    ] {
+        r.extend_from_slice(&v.to_le_bytes());
+    }
+
+    // 5. EndTag (checksum 0x00 = ignore/valid per ACPI 6.4 §6.4.2.9).
+    r.extend_from_slice(&[0x79, 0x00]);
+    r
+}
+
+/// Builds an ACPI 2.0+ `DSDT` defining `Scope (\_SB) { Device (PCI0) }` (`PNP0A08` PCIe Root
+/// Bridge / `PNP0A03` compatible, Segment 0, Bus 0, 32-bit + 64-bit MMIO `_CRS`) so Linux
+/// `acpi_pci_root_init()` enumerates passthrough PCIe devices on Bus 0 via ECAM & Type-1 config.
+fn build_dsdt() -> Vec<u8> {
+    let crs = build_pci0_crs_resource_template();
+    debug_assert!(crs.len() <= 255);
+
+    // BufferOp (0x11) + PkgLength + BytePrefix (0x0A) + len + crs bytes
+    let mut crs_buf_body = Vec::with_capacity(2 + crs.len());
+    crs_buf_body.push(0x0A); // BytePrefix
+    crs_buf_body.push(crs.len() as u8);
+    crs_buf_body.extend_from_slice(&crs);
+
+    let mut pci0_body = Vec::with_capacity(160);
+    pci0_body.extend_from_slice(b"PCI0");
+    // Name (_HID, EisaId ("PNP0A08")) -> 0x080AD041 LE
+    pci0_body.extend_from_slice(&[0x08, b'_', b'H', b'I', b'D', 0x0C, 0x41, 0xD0, 0x0A, 0x08]);
+    // Name (_CID, EisaId ("PNP0A03")) -> 0x030AD041 LE
+    pci0_body.extend_from_slice(&[0x08, b'_', b'C', b'I', b'D', 0x0C, 0x41, 0xD0, 0x0A, 0x03]);
+    // Name (_SEG, Zero) / Name (_BBN, Zero) / Name (_ADR, Zero)
+    pci0_body.extend_from_slice(&[0x08, b'_', b'S', b'E', b'G', 0x00]);
+    pci0_body.extend_from_slice(&[0x08, b'_', b'B', b'B', b'N', 0x00]);
+    pci0_body.extend_from_slice(&[0x08, b'_', b'A', b'D', b'R', 0x00]);
+    // Name (_CRS, ResourceTemplate() { ... })
+    pci0_body.extend_from_slice(&[0x08, b'_', b'C', b'R', b'S', 0x11]);
+    push_aml_pkg_length(&mut pci0_body, crs_buf_body.len());
+    pci0_body.extend_from_slice(&crs_buf_body);
+
+    // Scope (\_SB) { Device (PCI0) { ... } }
+    let mut sb_body = Vec::with_capacity(16 + pci0_body.len());
+    sb_body.extend_from_slice(&[0x5C, b'_', b'S', b'B', b'_']); // \_SB_
+    sb_body.extend_from_slice(&[0x5B, 0x82]); // ExtOpPrefix + DeviceOp
+    push_aml_pkg_length(&mut sb_body, pci0_body.len());
+    sb_body.extend_from_slice(&pci0_body);
+
+    let mut aml = Vec::with_capacity(8 + sb_body.len());
+    aml.push(0x10); // ScopeOp
+    push_aml_pkg_length(&mut aml, sb_body.len());
+    aml.extend_from_slice(&sb_body);
+
+    let mut buf = alloc::vec![0u8; 36 + aml.len()];
+    buf[36..].copy_from_slice(&aml);
     write_sdt_header(&mut buf, b"DSDT", 2, b"RVMMDSDT");
     finalize_checksum(&mut buf, 9);
+    debug_assert!(DSDT_OFFSET + (buf.len() as u64) <= FACS_OFFSET);
     buf
 }
 
@@ -309,11 +405,21 @@ mod tests {
         assert_eq!(flags & (1 << 20), 0); // HW_REDUCED_ACPI clear for IOAPIC GSI 5..=11
         assert_ne!(flags & (1 << 8), 0); // TMR_VAL_EXT
 
-        // Verify minimal DSDT header and checksum.
-        let mut dsdt = [0u8; DSDT_LEN];
+        // Verify DSDT header, AML Scope(\_SB) Device(PCI0) PNP0A08/PNP0A03, and checksum.
+        let mut dsdt_hdr = [0u8; 36];
+        assert!(mem.read_bytes(layout.dsdt_gpa, &mut dsdt_hdr));
+        assert_eq!(&dsdt_hdr[0..4], b"DSDT");
+        let dsdt_len = u32::from_le_bytes(dsdt_hdr[4..8].try_into().unwrap()) as usize;
+        assert!(dsdt_len > 36 && dsdt_len <= (FACS_OFFSET - DSDT_OFFSET) as usize);
+        let mut dsdt = vec![0u8; dsdt_len];
         assert!(mem.read_bytes(layout.dsdt_gpa, &mut dsdt));
-        assert_eq!(&dsdt[0..4], b"DSDT");
         assert_eq!(acpi_checksum(&dsdt), 0);
+        // Must expose \_SB_ Scope, PCI0 Device, PNP0A08 (_HID), PNP0A03 (_CID), and _CRS.
+        assert!(dsdt.windows(5).any(|w| w == b"\\_SB_"));
+        assert!(dsdt.windows(4).any(|w| w == b"PCI0"));
+        assert!(dsdt.windows(4).any(|w| w == [0x41, 0xD0, 0x0A, 0x08]));
+        assert!(dsdt.windows(4).any(|w| w == [0x41, 0xD0, 0x0A, 0x03]));
+        assert!(dsdt.windows(4).any(|w| w == b"_CRS"));
 
         // Verify MADT (APIC) signature, LAPIC, IOAPIC, IRQ0->GSI2 ISO, and checksum.
         let mut madt = [0u8; MADT_LEN];

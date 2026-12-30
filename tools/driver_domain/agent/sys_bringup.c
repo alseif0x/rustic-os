@@ -185,9 +185,13 @@ static void sys_klog_mod_err(const char *path, int err) {
     if (n <= 0) {
         return;
     }
-    int cfd = open("/dev/console", O_WRONLY | O_NOCTTY | O_NONBLOCK | O_CLOEXEC);
+    size_t len = (size_t)n < sizeof(msg) ? (size_t)n : sizeof(msg) - 1u;
+    int cfd = open("/dev/kmsg", O_WRONLY | O_NOCTTY | O_CLOEXEC);
+    if (cfd < 0) {
+        cfd = open("/dev/console", O_WRONLY | O_NOCTTY | O_NONBLOCK | O_CLOEXEC);
+    }
     if (cfd >= 0) {
-        ssize_t w = write(cfd, msg, (size_t)n < sizeof(msg) ? (size_t)n : sizeof(msg) - 1u);
+        ssize_t w = write(cfd, msg, len);
         (void)w;
         close(cfd);
     }
@@ -271,6 +275,108 @@ static int try_load_module_variants(const char *kernel_mod_dir, const char *rel_
     return 0;
 }
 
+typedef struct pci_class_mask {
+    bool probed;
+    bool has_storage;
+    bool has_wifi;
+    bool has_eth;
+    bool has_audio;
+    bool has_input;
+    bool has_bt;
+} pci_class_mask_t;
+
+static void detect_pci_classes(const sys_paths_t *paths, pci_class_mask_t *m) {
+    memset(m, 0, sizeof(*m));
+    if (!paths || !paths->sys_root) {
+        return;
+    }
+    char dir_path[PATH_MAX];
+    int n = snprintf(dir_path, sizeof(dir_path), "%s/bus/pci/devices", paths->sys_root);
+    if (n <= 0 || (size_t)n >= sizeof(dir_path)) {
+        return;
+    }
+    DIR *d = opendir(dir_path);
+    if (!d) {
+        return;
+    }
+    struct dirent *ent;
+    while ((ent = readdir(d)) != NULL) {
+        if (ent->d_name[0] == '.') {
+            continue;
+        }
+        char p[PATH_MAX];
+        char raw_cls[32];
+        if (!join_path(p, sizeof(p), dir_path, ent->d_name, "class") ||
+            !read_small_file(p, raw_cls, sizeof(raw_cls))) {
+            continue;
+        }
+        unsigned long cls = strtoul(raw_cls, NULL, 16);
+        unsigned long base = (cls >> 16) & 0xFFul;
+        unsigned long sub = (cls >> 8) & 0xFFul;
+        if (base == 0x06ul) {
+            /* Ignore host/PCI bridges when deciding if any passthrough endpoints exist. */
+            continue;
+        }
+        m->probed = true;
+        if (base == 0x01ul) {
+            m->has_storage = true;
+        } else if (base == 0x02ul && sub == 0x80ul) {
+            m->has_wifi = true;
+        } else if (base == 0x02ul) {
+            m->has_eth = true;
+        } else if (base == 0x04ul) {
+            m->has_audio = true;
+        } else if (base == 0x0Cul && sub == 0x03ul) {
+            m->has_input = true;
+            m->has_bt = true;
+        } else if (base == 0x0Cul) {
+            m->has_input = true;
+        } else if (base == 0x0Dul || base == 0xE0ul) {
+            m->has_bt = true;
+        }
+    }
+    closedir(d);
+}
+
+static bool should_load_module_for_pci(const char *rel, const pci_class_mask_t *m) {
+    if (!m || !m->probed) {
+        /* No passthrough PCI endpoints detected: only load VirtIO + Wi-Fi/crypto core to boot fast. */
+        if (strstr(rel, "/sound/") || strstr(rel, "sound/") == rel ||
+            strstr(rel, "cirrus/") || strstr(rel, "soundwire/") ||
+            strstr(rel, "/nvme/") || strstr(rel, "vmd") ||
+            strstr(rel, "/bluetooth/") || strstr(rel, "bluetooth/") ||
+            strstr(rel, "/hid/") || strstr(rel, "intel-lpss") || strstr(rel, "i2c-designware")) {
+            return false;
+        }
+        return true;
+    }
+    if (strstr(rel, "/sound/") || strstr(rel, "sound/") == rel ||
+        strstr(rel, "cirrus/") || strstr(rel, "soundwire/") || strstr(rel, "crc8")) {
+        return m->has_audio;
+    }
+    if (strstr(rel, "/virtio/") || strstr(rel, "virtio_")) {
+        return true;
+    }
+    if (strstr(rel, "/nvme/") || strstr(rel, "vmd") || strstr(rel, "hkdf")) {
+        return m->has_storage;
+    }
+    if (strstr(rel, "/bluetooth/") || strstr(rel, "bluetooth/")) {
+        return m->has_bt;
+    }
+    if (strstr(rel, "/hid/") || strstr(rel, "intel-lpss") ||
+        strstr(rel, "i2c-designware") || strstr(rel, "i2c-ccgx") || strstr(rel, "xhci")) {
+        return m->has_input;
+    }
+    if (strstr(rel, "/wireless/") || strstr(rel, "/mac80211/") ||
+        strstr(rel, "/crypto/") || strstr(rel, "rfkill")) {
+        return m->has_wifi;
+    }
+    if (strstr(rel, "/ethernet/")) {
+        return m->has_eth;
+    }
+    return true;
+}
+
 int sys_load_modules(const sys_paths_t *paths) {
     if (!paths || !paths->modules_root) {
         return 0;
@@ -295,10 +401,12 @@ int sys_load_modules(const sys_paths_t *paths) {
         return 0;
     }
 
+    pci_class_mask_t pci_mask;
+    detect_pci_classes(paths, &pci_mask);
     int loaded = 0;
 
     /* First load topological dependency order emitted by `build_driver_domain.py` from
-     * `modules.dep` (`/etc/rustic-dd-modules.order`) when running on a live initramfs. */
+     * `modules.dep` (`/etc/rustic-dd-modules.order`) filtered to present PCI device classes. */
     if (strcmp(paths->modules_root, "/lib/modules") == 0) {
         FILE *fp = fopen("/etc/rustic-dd-modules.order", "r");
         if (fp) {
@@ -306,6 +414,9 @@ int sys_load_modules(const sys_paths_t *paths) {
             while (fgets(line, sizeof(line), fp)) {
                 trim_whitespace(line);
                 if (line[0] == '\0' || line[0] == '#' || strstr(line, "..") != NULL) {
+                    continue;
+                }
+                if (!should_load_module_for_pci(line, &pci_mask)) {
                     continue;
                 }
                 char full[PATH_MAX];
@@ -380,6 +491,9 @@ int sys_load_modules(const sys_paths_t *paths) {
     };
 
     for (size_t i = 0; i < sizeof(ordered_mods) / sizeof(ordered_mods[0]); i++) {
+        if (!should_load_module_for_pci(ordered_mods[i], &pci_mask)) {
+            continue;
+        }
         int r = try_load_module_variants(kernel_mod_dir, ordered_mods[i]);
         if (r > 0) {
             loaded += r;
