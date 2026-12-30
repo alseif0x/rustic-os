@@ -61,6 +61,7 @@ pub(crate) struct WifiDomainState {
     pub networks: Vec<WifiAp>,
     pub saved_ssids: Vec<String>,
     pub saved_profiles: Vec<SavedWifiProfile>,
+    pub saved_profiles_loaded: bool,
 }
 
 impl WifiDomainState {
@@ -454,7 +455,7 @@ impl<F: BrokerFs> BrokerEngine<F> {
     }
 
     pub(super) fn exec_net_wifi_status(&mut self) -> Result<ExecSuccess, ExecFailure> {
-        if self.wifi.saved_profiles.is_empty() {
+        if !self.wifi.saved_profiles_loaded {
             self.load_wifi_profiles_from_fs();
         }
         if let Some(vm) = self.driver_vm.as_mut() {

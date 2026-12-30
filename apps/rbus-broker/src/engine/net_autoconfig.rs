@@ -232,6 +232,7 @@ pub(super) fn remove_egress_action_desc() -> ActionDesc {
 impl<F: BrokerFs> BrokerEngine<F> {
     /// Loads known Wi-Fi profiles from `/etc/net/wifi.cfg` into `self.wifi.saved_profiles`.
     pub(crate) fn load_wifi_profiles_from_fs(&mut self) {
+        self.wifi.saved_profiles_loaded = true;
         let Ok(raw) = self.fs.read_file(WIFI_CFG_PATH) else {
             return;
         };

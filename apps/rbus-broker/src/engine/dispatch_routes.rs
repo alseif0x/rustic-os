@@ -686,7 +686,10 @@ pub(super) fn should_skip_idle_audit(
                         .unwrap_or(0)
                         == 0
             }
-            ("sys", "install_status")
+            ("net", "info")
+            | ("net", "wifi_status")
+            | ("net", "bt_status")
+            | ("sys", "install_status")
             | ("sys", "telemetry")
             | ("sys", "set_telemetry")
             | ("sys", "power_info")
