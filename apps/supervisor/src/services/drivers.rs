@@ -148,25 +148,22 @@ pub(super) fn try_mount_secondary_fat32(me: u64, stack: &mut VfsStack, driver_id
 }
 
 pub(super) fn start_vfs_stack(me: u64) -> Option<VfsStack> {
-    let candidates = [abi::VIRTIO_BLK_DRV, abi::NVME_DRV, abi::AHCI_DRV];
-    let mut primary_idx = None;
-    let mut stack = None;
-    for (idx, &driver_id) in candidates.iter().enumerate() {
-        if let Some(s) = try_start_primary_vfs(me, driver_id) {
-            primary_idx = Some(idx);
-            stack = Some(s);
-            break;
+    let (root_driver_id, mut stack) = crate::control::select_primary_rootfs_driver(|driver_id| {
+        if driver_id == abi::RAMDISK_DRV {
+            try_start_ramdisk_vfs(me)
+        } else {
+            try_start_primary_vfs(me, driver_id)
         }
+    })?;
+    if root_driver_id == abi::RAMDISK_DRV {
+        // Live ISO/USB session: mount `/` from the Limine-loaded RAM disk module and
+        // leave all physical/virtual disks unclaimed so `/bin/installer.elf` and
+        // `/bin/install-gui.elf` can inspect or reinstall onto them even when an older
+        // RusticOS installation already exists on NVMe/AHCI/VirtIO.
+        return Some(stack);
     }
-    if stack.is_none() {
-        // Live ISO fallback: mount `/` from the Limine-loaded RAM disk module and leave
-        // all physical/virtual disks unclaimed so `/bin/installer.elf` can partition them.
-        return try_start_ramdisk_vfs(me);
-    }
-    let mut stack = stack?;
-    let primary_idx = primary_idx?;
-    for (idx, &driver_id) in candidates.iter().enumerate() {
-        if idx == primary_idx {
+    for driver_id in crate::control::DISK_BLOCK_CANDIDATES {
+        if driver_id == root_driver_id {
             continue;
         }
         try_mount_secondary_fat32(me, &mut stack, driver_id);

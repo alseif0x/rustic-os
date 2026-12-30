@@ -94,6 +94,47 @@ pub struct ProtectedPids {
     pub llm_drv_pid: Option<u64>,
 }
 
+/// Ordered primary rootfs block-driver probe sequence.
+///
+/// [`rustic_sdk::abi::runtime::RAMDISK_DRV`] MUST be probed first: when Limine
+/// loaded a Live ISO/USB RAM disk module (`/live/rootfs.rfs`), booting that
+/// Live medium on a PC that already has RusticOS installed on internal
+/// NVMe/AHCI/VirtIO storage must mount the Live RAM disk and leave all
+/// physical disks unclaimed so `/bin/installer.elf` and `/bin/install-gui.elf`
+/// can inspect or reinstall onto them. On installed boots, Limine provides no
+/// module, so the RAM disk probe returns `None` immediately via `abi::DEVICE`
+/// without spawning a driver, and probing continues through
+/// [`DISK_BLOCK_CANDIDATES`].
+pub const PRIMARY_ROOTFS_PROBE_ORDER: [u64; 4] = [
+    rustic_sdk::abi::runtime::RAMDISK_DRV,
+    rustic_sdk::abi::runtime::VIRTIO_BLK_DRV,
+    rustic_sdk::abi::runtime::NVME_DRV,
+    rustic_sdk::abi::runtime::AHCI_DRV,
+];
+
+/// Physical/virtual block drivers probed for an installed primary rootfs (after
+/// any Live RAM disk) and for optional secondary FAT32 mounts.
+pub const DISK_BLOCK_CANDIDATES: [u64; 3] = [
+    rustic_sdk::abi::runtime::VIRTIO_BLK_DRV,
+    rustic_sdk::abi::runtime::NVME_DRV,
+    rustic_sdk::abi::runtime::AHCI_DRV,
+];
+
+/// Selects the primary rootfs driver using the canonical probe order so a
+/// Limine-loaded Live RAM disk always takes precedence over already-installed
+/// physical disks.
+pub fn select_primary_rootfs_driver<T, F>(mut probe: F) -> Option<(u64, T)>
+where
+    F: FnMut(u64) -> Option<T>,
+{
+    for driver_id in PRIMARY_ROOTFS_PROBE_ORDER {
+        if let Some(stack) = probe(driver_id) {
+            return Some((driver_id, stack));
+        }
+    }
+    None
+}
+
 /// Failure returned by a supervisor control operation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ControlError {
@@ -812,6 +853,45 @@ mod tests {
                 reply: status(supervisor::INVALID),
                 shutdown: None,
             }
+        );
+    }
+
+    #[test]
+    fn live_ramdisk_takes_precedence_over_already_installed_physical_disks() {
+        use rustic_sdk::abi::runtime;
+        let mut probed = alloc::vec::Vec::new();
+        let selected = select_primary_rootfs_driver(|driver_id| {
+            probed.push(driver_id);
+            match driver_id {
+                runtime::RAMDISK_DRV => Some("live-ramdisk"),
+                runtime::NVME_DRV => Some("installed-nvme"),
+                _ => None,
+            }
+        });
+        assert_eq!(selected, Some((runtime::RAMDISK_DRV, "live-ramdisk")));
+        assert_eq!(
+            probed,
+            alloc::vec![runtime::RAMDISK_DRV],
+            "physical disks must not be probed or claimed when a Live RAM disk is present"
+        );
+    }
+
+    #[test]
+    fn installed_boot_without_ramdisk_falls_through_to_disk_drivers() {
+        use rustic_sdk::abi::runtime;
+        let mut probed = alloc::vec::Vec::new();
+        let selected = select_primary_rootfs_driver(|driver_id| {
+            probed.push(driver_id);
+            (driver_id == runtime::NVME_DRV).then_some("installed-nvme")
+        });
+        assert_eq!(selected, Some((runtime::NVME_DRV, "installed-nvme")));
+        assert_eq!(
+            probed,
+            alloc::vec![
+                runtime::RAMDISK_DRV,
+                runtime::VIRTIO_BLK_DRV,
+                runtime::NVME_DRV,
+            ]
         );
     }
 }
