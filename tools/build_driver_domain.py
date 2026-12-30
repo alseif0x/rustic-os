@@ -136,6 +136,7 @@ INPUT_MODULE_PATTERNS: tuple[str, ...] = (
 FW_INTEL_AX211: tuple[str, ...] = (
     "regulatory.db",
     "iwlwifi-so-a0-gf-a0",
+    "iwlwifi-so-a0-gf4-a0",
     "iwlwifi-so-a0-hr-b0",
     "iwlwifi-so-a0-jf-b0",
     "iwlwifi-ty-a0-gf-a0",

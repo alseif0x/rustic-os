@@ -911,7 +911,6 @@ impl Desktop {
 
     pub(super) fn mark_clamped_dirty(&mut self, rect: Rect) {
         if let Some(clamped) = rect.intersect(self.surface.bounds()) {
-            self.full_dirty = true;
             self.damage.mark_dirty(clamped);
         }
     }

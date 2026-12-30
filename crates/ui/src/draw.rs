@@ -625,8 +625,17 @@ pub fn blit_rounded(
         |dst_span, lx0, ly, _, _| {
             let n = dst_span.len();
             let s0 = (ly as usize) * src_stride + lx0 as usize;
-            for (d, &s) in dst_span.iter_mut().zip(&src_px[s0..s0 + n]) {
-                *d = blend_argb(s, *d);
+            let src_span = &src_px[s0..s0 + n];
+            if src_span.iter().all(|&p| (p >> 24) == 0xFF) {
+                dst_span.copy_from_slice(src_span);
+            } else {
+                for (d, &s) in dst_span.iter_mut().zip(src_span) {
+                    if (s >> 24) == 0xFF {
+                        *d = s;
+                    } else if (s >> 24) != 0 {
+                        *d = blend_argb(s, *d);
+                    }
+                }
             }
         },
         |dst_px, lx, ly, _, _, cov| {

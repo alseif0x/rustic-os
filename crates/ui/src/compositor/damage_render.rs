@@ -322,11 +322,7 @@ impl Desktop {
         corner_radius: u32,
         elevation: ShadowElevation,
     ) -> &ShadowCache {
-        if self.shadow_cache.elevation() != elevation
-            || self.shadow_cache.corner_radius() != corner_radius.min(64)
-        {
-            self.shadow_cache = ShadowCache::new(corner_radius, elevation);
-        }
+        self.shadow_cache.select_or_bake(corner_radius, elevation);
         &self.shadow_cache
     }
 

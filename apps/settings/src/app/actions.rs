@@ -681,7 +681,11 @@ pub(super) fn renew_dhcp_net(bus: &mut impl SettingsBus, state: &mut SettingsSta
             state.net_gw_input.clear();
             state.net_dns_input.clear();
             refresh_network(bus, state);
-            state.status_line = format!("DHCP active: IP {}", state.net_ip);
+            state.status_line = if state.net_dhcp {
+                format!("DHCP active: IP {}", state.net_ip)
+            } else {
+                String::from("DHCP timed out (no router lease — check Wi-Fi or set Static IP)")
+            };
         }
         Ok(r) => {
             let detail = r
@@ -815,10 +819,22 @@ pub(super) fn wifi_connect(bus: &mut impl SettingsBus, state: &mut SettingsState
     match resp {
         Ok(r) if r.status.is_ok() => {
             refresh_wifi(bus, state);
-            state.status_line = format!(
-                "Connected to Wi-Fi '{}' ({})",
-                state.wifi_ssid, state.wifi_security
-            );
+            state.net_ip_input.clear();
+            state.net_mask_input.clear();
+            state.net_gw_input.clear();
+            state.net_dns_input.clear();
+            refresh_network(bus, state);
+            state.status_line = if state.net_dhcp {
+                format!(
+                    "Connected to Wi-Fi '{}' ({}) | DHCP {}",
+                    state.wifi_ssid, state.wifi_security, state.net_ip
+                )
+            } else {
+                format!(
+                    "Connected to Wi-Fi '{}' ({})",
+                    state.wifi_ssid, state.wifi_security
+                )
+            };
         }
         Ok(r) => {
             let detail = r

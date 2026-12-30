@@ -114,10 +114,10 @@ impl ShadowElevation {
     }
 }
 
-/// Compact pre-baked 8-bit alpha shadow lookup table (one symmetric corner quadrant + one 1D
-/// straight-edge strip) for zero-allocation per-frame shadow compositing.
+const MAX_SHADOW_BANK_ENTRIES: usize = 8;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ShadowCache {
+struct BakedShadow {
     elevation: ShadowElevation,
     corner_radius: u32,
     quad_size: u32,
@@ -125,9 +125,21 @@ pub struct ShadowCache {
     edge_strip: Vec<u8>,
 }
 
+/// Compact pre-baked 8-bit alpha shadow lookup table (one symmetric corner quadrant + one 1D
+/// straight-edge strip) with an internal multi-slot variant bank for zero-allocation per-frame
+/// shadow compositing across windows, top bar, dock, and cards.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ShadowCache {
+    elevation: ShadowElevation,
+    corner_radius: u32,
+    quad_size: u32,
+    quadrant: Vec<u8>,
+    edge_strip: Vec<u8>,
+    bank: Vec<BakedShadow>,
+}
+
 impl ShadowCache {
-    /// Pre-bakes a compact 8-bit corner quadrant and 1D edge strip for `(corner_radius, elevation)`.
-    pub fn new(corner_radius: u32, elevation: ShadowElevation) -> Self {
+    fn bake(corner_radius: u32, elevation: ShadowElevation) -> BakedShadow {
         let spec = elevation.spec();
         let blur = spec.blur_radius;
         let r = corner_radius.min(MAX_CACHED_CORNER_RADIUS);
@@ -162,13 +174,58 @@ impl ShadowCache {
             }
             edge_strip[y] = div255_round(mask[src_row + (side - 1)] as u32 * max_a);
         }
-        Self {
+        BakedShadow {
             elevation,
             corner_radius: r,
             quad_size: q,
             quadrant,
             edge_strip,
         }
+    }
+
+    /// Pre-bakes a compact 8-bit corner quadrant and 1D edge strip for `(corner_radius, elevation)`.
+    pub fn new(corner_radius: u32, elevation: ShadowElevation) -> Self {
+        let baked = Self::bake(corner_radius, elevation);
+        Self {
+            elevation: baked.elevation,
+            corner_radius: baked.corner_radius,
+            quad_size: baked.quad_size,
+            quadrant: baked.quadrant,
+            edge_strip: baked.edge_strip,
+            bank: Vec::new(),
+        }
+    }
+
+    /// Switches the active shadow table to `(corner_radius, elevation)` in O(1) from the
+    /// internal variant bank, baking and caching a new table only on first miss.
+    pub fn select_or_bake(&mut self, corner_radius: u32, elevation: ShadowElevation) {
+        let r = corner_radius.min(MAX_CACHED_CORNER_RADIUS);
+        if self.elevation == elevation && self.corner_radius == r {
+            return;
+        }
+        let next = if let Some(idx) = self
+            .bank
+            .iter()
+            .position(|b| b.elevation == elevation && b.corner_radius == r)
+        {
+            self.bank.swap_remove(idx)
+        } else {
+            Self::bake(r, elevation)
+        };
+        let prev = BakedShadow {
+            elevation: self.elevation,
+            corner_radius: self.corner_radius,
+            quad_size: self.quad_size,
+            quadrant: core::mem::replace(&mut self.quadrant, next.quadrant),
+            edge_strip: core::mem::replace(&mut self.edge_strip, next.edge_strip),
+        };
+        self.elevation = next.elevation;
+        self.corner_radius = next.corner_radius;
+        self.quad_size = next.quad_size;
+        if self.bank.len() >= MAX_SHADOW_BANK_ENTRIES {
+            let _ = self.bank.remove(0);
+        }
+        self.bank.push(prev);
     }
 
     pub const fn elevation(&self) -> ShadowElevation {

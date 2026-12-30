@@ -187,7 +187,9 @@ fn composite_blurred_glass(
     let lx1 = lx0 + vis.w;
     let ly0 = (vis.y as i64 - rect.y as i64) as u32;
     let tint_argb = tint.to_argb_u32();
-    let s2 = (src.scale.max(1) as i64) * 2;
+    let scale_u32 = src.scale.max(1);
+    let s2 = (scale_u32 as i64) * 2;
+    let exact_u_step = (256 % scale_u32 == 0).then_some((256 / scale_u32) as i32);
 
     for row in 0..vis.h {
         let ly = ly0 + row;
@@ -195,8 +197,18 @@ fn composite_blurred_glass(
         let row_base = (dy as usize) * stride;
         let v_q8 = ((((dy - src.origin_y) as i64 * 2 + 1) << 8) / s2 - 128) as i32;
         let (lr, ldy, rr, rdy) = row_corners(ly, rect.h, clamped);
+        let dx0 = rect.x + lx0 as i32;
+        let mut u_q8_acc = ((((dx0 - src.origin_x) as i64 * 2 + 1) << 8) / s2 - 128) as i32;
 
         for lx in lx0..lx1 {
+            let u_q8 = if let Some(step) = exact_u_step {
+                let cur = u_q8_acc;
+                u_q8_acc = u_q8_acc.wrapping_add(step);
+                cur
+            } else {
+                let dx = rect.x + lx as i32;
+                ((((dx - src.origin_x) as i64 * 2 + 1) << 8) / s2 - 128) as i32
+            };
             let cov = if lx < lr {
                 corner_coverage(2 * (lr - 1 - lx) + 1, ldy, lr)
             } else if rr > 0 && lx >= rect.w - rr {
@@ -208,7 +220,6 @@ fn composite_blurred_glass(
                 continue;
             }
             let dx = rect.x + lx as i32;
-            let u_q8 = ((((dx - src.origin_x) as i64 * 2 + 1) << 8) / s2 - 128) as i32;
             let blurred = sample_bilinear_q8(src.buf, bw_u, bh_u, u_q8, v_q8);
             let tinted = if tint.a == 0 {
                 blurred

@@ -363,6 +363,10 @@ static bool should_load_module_for_pci(const char *rel, const pci_class_mask_t *
     if (strstr(rel, "/bluetooth/") || strstr(rel, "bluetooth/")) {
         return m->has_bt;
     }
+    if (strstr(rel, "/hid/hid.ko") != NULL) {
+        /* Linux 7.0 `snd-soc-sdca` (Intel SOF/SoundWire audio) depends on core `hid.ko`. */
+        return m->has_input || m->has_audio;
+    }
     if (strstr(rel, "/hid/") || strstr(rel, "intel-lpss") ||
         strstr(rel, "i2c-designware") || strstr(rel, "i2c-ccgx") || strstr(rel, "xhci")) {
         return m->has_input;

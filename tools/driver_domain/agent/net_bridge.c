@@ -941,6 +941,16 @@ static void unblock_wifi_rfkill(void) {
         if (!net_read_file(p, rtype, sizeof(rtype)) || strcmp(rtype, "wlan") != 0) {
             continue;
         }
+        if (snprintf(p, sizeof(p), "/sys/class/rfkill/%s/hard", ent->d_name) < (int)sizeof(p)) {
+            char hval[16];
+            if (net_read_file(p, hval, sizeof(hval)) && hval[0] == '1') {
+                char lmsg[160];
+                (void)snprintf(lmsg, sizeof(lmsg),
+                               "RUSTIC-DD:RFKILL %.32s hard=1 (hardware wireless kill switch active)\n",
+                               ent->d_name);
+                net_klog(lmsg);
+            }
+        }
         if (snprintf(p, sizeof(p), "/sys/class/rfkill/%s/soft", ent->d_name) < (int)sizeof(p)) {
             int fd = open(p, O_WRONLY | O_CLOEXEC);
             if (fd >= 0) {
@@ -1200,7 +1210,7 @@ void net_bridge_connect(net_bridge_t *net,
         bool link_up = false;
         bool exited = false;
         int wstatus = 0;
-        for (int iter = 0; iter < 75; iter++) {
+        for (int iter = 0; iter < 120; iter++) {
             struct timespec ts = { 0, 100 * 1000 * 1000 };
             (void)nanosleep(&ts, NULL);
             if (waitpid(pid, &wstatus, WNOHANG) == pid) {
@@ -1268,12 +1278,27 @@ void net_bridge_connect(net_bridge_t *net,
     int st = 0;
     (void)waitpid(pid, &st, 0);
     if (WIFEXITED(st) && WEXITSTATUS(st) == 0) {
+        /* Wait up to 5 s for 802.11 open auth+assoc carrier before host runs DHCP. */
+        bool link_up = false;
+        for (int iter = 0; iter < 50; iter++) {
+            if (nic_carrier_up(net->nic_if)) {
+                link_up = true;
+                break;
+            }
+            struct timespec ts = { 0, 100 * 1000 * 1000 };
+            (void)nanosleep(&ts, NULL);
+        }
         net->connected = true;
+        net->wpa_link_up = link_up;
         net_copy_str(net->connected_ssid, sizeof(net->connected_ssid), ssid);
         if (status_out) {
             *status_out = 1u;
         }
-        net_copy_str(detail, detail_cap, "associated");
+        net_copy_str(detail, detail_cap, link_up ? "associated" : "open_associating");
+        char lmsg[192];
+        (void)snprintf(lmsg, sizeof(lmsg), "RUSTIC-DD:CONNECT OK if=%s ssid=%s state=%s\n",
+                       net->nic_if, ssid, link_up ? "associated" : "open_associating");
+        net_klog(lmsg);
     } else {
         net_copy_str(detail, detail_cap, "iw_connect_failed");
     }

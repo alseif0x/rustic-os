@@ -303,6 +303,18 @@ impl<F: BrokerFs> BrokerEngine<F> {
         Ok((None, payload, String::from("service:net")))
     }
 
+    /// Permits UDP:53 egress to `dns` whenever the active network firewall profile allows DNS
+    /// (`strict` or `public_web`), ensuring newly leased DHCP or static DNS servers are never
+    /// blocked by stale boot-time `10.0.2.3` egress rules.
+    pub(super) fn sync_dns_egress_for_current_profile(&mut self, dns: [u8; 4]) {
+        if matches!(self.net_profile.as_str(), "strict" | "public_web")
+            && dns != [0, 0, 0, 0]
+            && let Some(net) = self.net.as_deref_mut()
+        {
+            let _ = net.allow_egress(None, Protocol::Udp, 53, Some(dns));
+        }
+    }
+
     pub(super) fn exec_net_set_static(
         &mut self,
         req: &CallRequest,
@@ -340,9 +352,7 @@ impl<F: BrokerFs> BrokerEngine<F> {
         let info = net
             .set_static(ip, netmask, gateway, dns)
             .map_err(ExecFailure::from_net)?;
-        if matches!(self.net_profile.as_str(), "strict" | "public_web") && dns != [0, 0, 0, 0] {
-            let _ = net.allow_egress(None, Protocol::Udp, 53, Some(dns));
-        }
+        self.sync_dns_egress_for_current_profile(dns);
 
         let fmt_ip = |a: [u8; 4]| format!("{}.{}.{}.{}", a[0], a[1], a[2], a[3]);
         let ip_s = fmt_ip(info.ip);
@@ -375,11 +385,20 @@ impl<F: BrokerFs> BrokerEngine<F> {
     }
 
     pub(super) fn exec_net_dhcp(&mut self) -> Result<ExecSuccess, ExecFailure> {
-        let net = self
-            .net
-            .as_deref_mut()
-            .ok_or_else(|| ExecFailure::with_detail(RBusError::Unsupported, "net_unavailable"))?;
-        let info = net.dhcp_renew().map_err(ExecFailure::from_net)?;
+        let info = {
+            let net = self.net.as_deref_mut().ok_or_else(|| {
+                ExecFailure::with_detail(RBusError::Unsupported, "net_unavailable")
+            })?;
+            net.dhcp_renew().map_err(ExecFailure::from_net)?
+        };
+        if info.dhcp_acquired {
+            let dns = if info.dns_server != [0, 0, 0, 0] {
+                info.dns_server
+            } else {
+                info.gateway
+            };
+            self.sync_dns_egress_for_current_profile(dns);
+        }
         self.update_net_config_file(&[("mode", "dhcp")]);
         let fmt_ip = |a: [u8; 4]| format!("{}.{}.{}.{}", a[0], a[1], a[2], a[3]);
         let payload = Value::Map(vec![

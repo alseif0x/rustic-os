@@ -88,9 +88,7 @@ pub(super) fn draw_frosted_card(
     let pal = desktop.shell_palette();
     let r = radius.min(64);
     if !desktop.a11y.high_contrast {
-        if desktop.shadow_cache.elevation() != elev || desktop.shadow_cache.corner_radius() != r {
-            desktop.shadow_cache = ShadowCache::new(r, elev);
-        }
+        desktop.shadow_cache.select_or_bake(r, elev);
         desktop.shadow_cache.draw(&mut desktop.surface, rect, clip);
         if let Some(ref blur) = desktop.wallpaper_blur {
             blur.blit_glass_region(

@@ -357,12 +357,16 @@ impl Drop for VirtioGpuClient {
 enum GuestSink {
     VirtioGpu(VirtioGpuClient),
     Gop(Framebuffer),
+    GopHiDpi2x(Framebuffer),
     Headless,
 }
 
 impl BlitSink for GuestSink {
     fn is_gop(&self) -> bool {
-        matches!(self, Self::Gop(_) | Self::VirtioGpu(_))
+        matches!(
+            self,
+            Self::Gop(_) | Self::GopHiDpi2x(_) | Self::VirtioGpu(_)
+        )
     }
 
     fn is_gpu_accel(&self) -> bool {
@@ -372,28 +376,28 @@ impl BlitSink for GuestSink {
     fn is_virgl(&self) -> bool {
         match self {
             Self::VirtioGpu(gpu) => gpu.virgl,
-            Self::Gop(_) | Self::Headless => false,
+            Self::Gop(_) | Self::GopHiDpi2x(_) | Self::Headless => false,
         }
     }
 
     fn vsync_hz(&self) -> u32 {
         match self {
             Self::VirtioGpu(gpu) => gpu.vsync_hz,
-            Self::Gop(_) | Self::Headless => 60,
+            Self::Gop(_) | Self::GopHiDpi2x(_) | Self::Headless => 60,
         }
     }
 
     fn set_display_mode(&mut self, width: u32, height: u32) -> Result<(u32, u32), u64> {
         match self {
             Self::VirtioGpu(gpu) => gpu.set_mode(width, height),
-            Self::Gop(_) | Self::Headless => Err(UI_STATUS_UNSUPPORTED),
+            Self::Gop(_) | Self::GopHiDpi2x(_) | Self::Headless => Err(UI_STATUS_UNSUPPORTED),
         }
     }
 
     fn bpp(&self) -> u8 {
         match self {
             Self::VirtioGpu(_) => 32,
-            Self::Gop(fb) => fb.info().bpp,
+            Self::Gop(fb) | Self::GopHiDpi2x(fb) => fb.info().bpp,
             Self::Headless => 32,
         }
     }
@@ -401,7 +405,7 @@ impl BlitSink for GuestSink {
     fn pitch(&self) -> u32 {
         match self {
             Self::VirtioGpu(gpu) => gpu.stride,
-            Self::Gop(fb) => fb.info().pitch,
+            Self::Gop(fb) | Self::GopHiDpi2x(fb) => fb.info().pitch,
             Self::Headless => 0,
         }
     }
@@ -410,6 +414,7 @@ impl BlitSink for GuestSink {
         match self {
             Self::VirtioGpu(gpu) => gpu.width,
             Self::Gop(fb) => fb.info().width,
+            Self::GopHiDpi2x(fb) => fb.info().width / 2,
             Self::Headless => 0,
         }
     }
@@ -418,6 +423,7 @@ impl BlitSink for GuestSink {
         match self {
             Self::VirtioGpu(gpu) => gpu.height,
             Self::Gop(fb) => fb.info().height,
+            Self::GopHiDpi2x(fb) => fb.info().height / 2,
             Self::Headless => 0,
         }
     }
@@ -425,7 +431,7 @@ impl BlitSink for GuestSink {
     fn pixel_format(&self) -> PixelFormat {
         match self {
             Self::VirtioGpu(_) => PixelFormat::BGRX32,
-            Self::Gop(fb) => {
+            Self::Gop(fb) | Self::GopHiDpi2x(fb) => {
                 let info = fb.info();
                 PixelFormat {
                     bytes_per_pixel: info.bpp / 8,
@@ -451,7 +457,7 @@ impl BlitSink for GuestSink {
     }
 
     fn flush_frame(&mut self) {
-        if let Self::Gop(fb) = self {
+        if let Self::Gop(fb) | Self::GopHiDpi2x(fb) = self {
             fb.flush();
         }
     }
@@ -459,6 +465,25 @@ impl BlitSink for GuestSink {
     fn present_rect(&mut self, rect: Rect, surface: &Surface) -> Option<bool> {
         match self {
             Self::VirtioGpu(gpu) => Some(gpu.present_rect(rect, surface)),
+            Self::GopHiDpi2x(fb) => {
+                let pitch = fb.info().pitch as usize;
+                let surf_w = surface.width() as usize;
+                let pixels = surface.pixels();
+                let x0 = rect.x as usize;
+                let cols = rect.w as usize;
+                let dst_x_bytes = x0.checked_mul(8)?;
+                for row in 0..(rect.h as usize) {
+                    let y = rect.y as usize + row;
+                    let src_start = y * surf_w + x0;
+                    let slice = &pixels[src_start..src_start + cols];
+                    let y2 = y.checked_mul(2)?;
+                    let off0 = y2.checked_mul(pitch)?.checked_add(dst_x_bytes)?;
+                    let off1 = (y2 + 1).checked_mul(pitch)?.checked_add(dst_x_bytes)?;
+                    let _ = fb.write_row_u32_2x_unflushed(off0, slice);
+                    let _ = fb.write_row_u32_2x_unflushed(off1, slice);
+                }
+                Some(true)
+            }
             Self::Gop(_) | Self::Headless => None,
         }
     }
@@ -586,11 +611,23 @@ pub fn run(client_ep: u64, expected_pid: u64, packed_driver_eps: u64) -> u64 {
         match Framebuffer::open() {
             Ok(fb) => {
                 let info = fb.info();
-                (
-                    info.width.min(MAX_DESKTOP_WIDTH),
-                    info.height.min(MAX_DESKTOP_HEIGHT),
-                    GuestSink::Gop(fb),
-                )
+                let is_bgrx32 = info.bpp == 32
+                    && info.red_shift == 16
+                    && info.green_shift == 8
+                    && info.blue_shift == 0;
+                if is_bgrx32 && info.width >= 2200 && info.height >= 1200 {
+                    (
+                        (info.width / 2).min(MAX_DESKTOP_WIDTH),
+                        (info.height / 2).min(MAX_DESKTOP_HEIGHT),
+                        GuestSink::GopHiDpi2x(fb),
+                    )
+                } else {
+                    (
+                        info.width.min(MAX_DESKTOP_WIDTH),
+                        info.height.min(MAX_DESKTOP_HEIGHT),
+                        GuestSink::Gop(fb),
+                    )
+                }
             }
             Err(_) => (640, 480, GuestSink::Headless),
         }

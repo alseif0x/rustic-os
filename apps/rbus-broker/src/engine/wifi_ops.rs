@@ -549,12 +549,24 @@ impl<F: BrokerFs> BrokerEngine<F> {
             vm.wifi_connect(&ssid, passphrase)
                 .map_err(|e| ExecFailure::with_detail(e.rbus_error, e.detail))?;
             // Automatically renew DHCP when the interface is still on default fallback
-            // `10.0.2.15` or already DHCP-managed (never overwriting an explicit LAN static IP).
-            if let Some(net) = self.net.as_deref_mut()
+            // `10.0.2.15` or already DHCP-managed (never overwriting an explicit LAN static IP),
+            // and allow UDP:53 egress to the newly leased DNS server under active firewall profiles.
+            let leased_dns = if let Some(net) = self.net.as_deref_mut()
                 && let Ok(cur) = net.info()
-                && (cur.dhcp_acquired || cur.ip == [10, 0, 2, 15])
+                && (cur.dhcp_acquired || cur.ip == [10, 0, 2, 15] || cur.ip == [0, 0, 0, 0])
+                && let Ok(info) = net.dhcp_renew()
+                && info.dhcp_acquired
             {
-                let _ = net.dhcp_renew();
+                Some(if info.dns_server != [0, 0, 0, 0] {
+                    info.dns_server
+                } else {
+                    info.gateway
+                })
+            } else {
+                None
+            };
+            if let Some(dns) = leased_dns {
+                self.sync_dns_egress_for_current_profile(dns);
             }
         }
 

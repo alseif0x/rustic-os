@@ -206,10 +206,7 @@ fn draw_cached_shadow(
     elevation: ShadowElevation,
     clip: Rect,
 ) {
-    let clamped = corner_radius.min(64);
-    if cache.elevation() != elevation || cache.corner_radius() != clamped {
-        *cache = ShadowCache::new(clamped, elevation);
-    }
+    cache.select_or_bake(corner_radius, elevation);
     cache.draw(surface, bounds, clip);
 }
 
@@ -532,8 +529,17 @@ fn blit_client_rounded(
             }
             let n = dst_span.len().min((src_w - lx0) as usize);
             let s0 = (ly as usize) * src_stride + lx0 as usize;
-            for (d, &s) in dst_span[..n].iter_mut().zip(&src_px[s0..s0 + n]) {
-                *d = blend_argb(s, *d);
+            let src_span = &src_px[s0..s0 + n];
+            if src_span.iter().all(|&p| (p >> 24) == 0xFF) {
+                dst_span[..n].copy_from_slice(src_span);
+            } else {
+                for (d, &s) in dst_span[..n].iter_mut().zip(src_span) {
+                    if (s >> 24) == 0xFF {
+                        *d = s;
+                    } else if (s >> 24) != 0 {
+                        *d = blend_argb(s, *d);
+                    }
+                }
             }
         },
         |dst_px, lx, ly, _, _, cov| {

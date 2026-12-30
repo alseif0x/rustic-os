@@ -415,8 +415,8 @@ mod guest {
     const SCAN_PUMP_MAX_EXT_INTR: u32 = 256;
     /// Real-time ceiling (~8.0 s at 100 Hz) for a live Linux `iw dev <if> scan` across 2.4/5/6 GHz.
     const SCAN_WAIT_DEADLINE_TICKS: u64 = 800;
-    /// Real-time ceiling (~8.5 s at 100 Hz) for `wpa_supplicant` WPA2/WPA3 association response.
-    const CONNECT_WAIT_DEADLINE_TICKS: u64 = 850;
+    /// Real-time ceiling (~14.5 s at 100 Hz) for `wpa_supplicant` WPA2/WPA3 association response.
+    const CONNECT_WAIT_DEADLINE_TICKS: u64 = 1450;
 
     struct AttachedVmo {
         vmo: Vmo,
@@ -715,7 +715,7 @@ mod guest {
                                         rt.halted = false;
                                     }
                                 }
-                                if rt.wifi_connect_seq != before_seq && !rt.wifi_connect_ok {
+                                if rt.wifi_connect_seq == before_seq || !rt.wifi_connect_ok {
                                     reply = status_reply(DRV_RPC_STATUS_IO);
                                 }
                             }

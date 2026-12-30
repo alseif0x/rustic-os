@@ -125,7 +125,11 @@ pub(crate) fn initialize(info: AcpiPowerInfo) {
         S3_SLP_TYPA.store(0, Ordering::Relaxed);
         HAS_S3.store(false, Ordering::Release);
     }
-    HWP_SUPPORTED.store(detect_hwp(), Ordering::Release);
+    let hwp = detect_hwp();
+    HWP_SUPPORTED.store(hwp, Ordering::Release);
+    if hwp {
+        let _ = set_power_mode(POWER_MODE_BALANCED);
+    }
     RESET_IO_PORT.store(info.reset_io_port.unwrap_or(0), Ordering::Relaxed);
     RESET_VALUE.store(info.reset_value, Ordering::Relaxed);
 }
@@ -146,7 +150,11 @@ pub(crate) fn initialize_telemetry(t: AcpiPlatformTelemetry) {
         | (u64::from(t.ec_cmd_port) << 16)
         | (u64::from(t.ec_data_port) << 32);
     AML_OBJECTS.store(t.aml_objects, Ordering::Relaxed);
-    HWP_SUPPORTED.store(detect_hwp(), Ordering::Release);
+    let hwp = detect_hwp();
+    HWP_SUPPORTED.store(hwp, Ordering::Release);
+    if hwp {
+        let _ = set_power_mode(POWER_MODE_BALANCED);
+    }
     TELEMETRY_COUNTS.store(counts, Ordering::Relaxed);
     TELEMETRY_PORTS.store(ports, Ordering::Relaxed);
     TELEMETRY_EC_MAP.store(pack_ec_map(t.ec_map), Ordering::Relaxed);

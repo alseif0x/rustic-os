@@ -12,7 +12,7 @@ use crate::draw::{
 };
 use crate::glyph_atlas::{FontFamily, FontWeight};
 use crate::icons::{IconId, MAX_ICON_SIZE_PX, MIN_ICON_SIZE_PX};
-use crate::shadow::{ShadowCache, ShadowElevation};
+use crate::shadow::ShadowElevation;
 use crate::surface::Rect;
 
 use super::render::{month_short_name, split_status_clock};
@@ -53,9 +53,7 @@ pub(super) fn draw_glass_surface(
         && !desktop.a11y.high_contrast
     {
         let r = radii[0].min(64);
-        if desktop.shadow_cache.elevation() != elev || desktop.shadow_cache.corner_radius() != r {
-            desktop.shadow_cache = ShadowCache::new(r, elev);
-        }
+        desktop.shadow_cache.select_or_bake(r, elev);
         desktop.shadow_cache.draw(&mut desktop.surface, rect, clip);
     }
     if !desktop.a11y.high_contrast

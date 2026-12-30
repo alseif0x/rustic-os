@@ -290,12 +290,16 @@ pub(super) fn build_network_scene(
     // Card 1 (y = 32..112): Interface & Firewall Profile.
     sb.card(&pal, x, 32, cw, 80, 10);
     let iface_line = if state.net_available {
+        let mode_label = if state.net_dhcp {
+            "DHCP"
+        } else if state.net_ip == "10.0.2.15" {
+            "FALLBACK"
+        } else {
+            "STATIC"
+        };
         format!(
             "IP: {}  GW: {}  DNS: {}  [{}]",
-            state.net_ip,
-            state.net_gateway,
-            state.net_dns,
-            if state.net_dhcp { "DHCP" } else { "STATIC" }
+            state.net_ip, state.net_gateway, state.net_dns, mode_label
         )
     } else {
         String::from("Network stack unavailable (no active NIC / USB-Ethernet)")

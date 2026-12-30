@@ -849,9 +849,16 @@ pub fn refresh_network(bus: &mut impl SettingsBus, state: &mut SettingsState) {
         && resp.status.is_ok()
     {
         state.net_available = true;
-        if let Some(ip) = resp.payload.get("ip").and_then(Value::as_str) {
+        state.net_dhcp = resp
+            .payload
+            .get("dhcp")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let ip_str = resp.payload.get("ip").and_then(Value::as_str);
+        let is_unconfigured_fallback = !state.net_dhcp && ip_str == Some("10.0.2.15");
+        if let Some(ip) = ip_str {
             state.net_ip = String::from(ip);
-            if state.net_ip_input.is_empty() {
+            if state.net_ip_input.is_empty() && !is_unconfigured_fallback {
                 state.net_ip_input = String::from(ip);
             }
         }
@@ -865,13 +872,13 @@ pub fn refresh_network(bus: &mut impl SettingsBus, state: &mut SettingsState) {
         }
         if let Some(gw) = resp.payload.get("gateway").and_then(Value::as_str) {
             state.net_gateway = String::from(gw);
-            if state.net_gw_input.is_empty() {
+            if state.net_gw_input.is_empty() && !is_unconfigured_fallback {
                 state.net_gw_input = String::from(gw);
             }
         }
         if let Some(dns) = resp.payload.get("dns").and_then(Value::as_str) {
             state.net_dns = String::from(dns);
-            if state.net_dns_input.is_empty() {
+            if state.net_dns_input.is_empty() && !is_unconfigured_fallback {
                 state.net_dns_input = String::from(dns);
             }
         }
@@ -887,11 +894,6 @@ pub fn refresh_network(bus: &mut impl SettingsBus, state: &mut SettingsState) {
             .and_then(Value::as_str)
             .map(String::from)
             .unwrap_or_default();
-        state.net_dhcp = resp
-            .payload
-            .get("dhcp")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
         state.net_ntp_synced = resp
             .payload
             .get("ntp_synced")

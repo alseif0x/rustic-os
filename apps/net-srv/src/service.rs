@@ -45,6 +45,8 @@ pub(crate) const POLL_STEP_TICKS: u64 = 2;
 
 const DHCP_PHASE_TIMEOUT_TICKS: u64 = 40;
 const DHCP_RETRY_TICKS: u64 = 20;
+const DHCP_RENEW_PHASE_TIMEOUT_TICKS: u64 = 800;
+const DHCP_RENEW_RETRY_TICKS: u64 = 100;
 const SLAAC_TIMEOUT_TICKS: u64 = 35;
 const SLAAC_RETRY_TICKS: u64 = 15;
 
@@ -134,6 +136,16 @@ impl<N: NicTransport, R: RngTransport, C: ClockSource> NetService<N, R, C> {
     /// restoring static `GUEST_IP`/`GUEST_NETMASK`/`GUEST_GATEWAY` fallback if no DHCP
     /// server responds within bounded startup ticks.
     pub fn acquire_dhcp_lease(&mut self) -> Option<DhcpLease> {
+        self.acquire_dhcp_lease_with_timeout(DHCP_PHASE_TIMEOUT_TICKS, DHCP_RETRY_TICKS)
+    }
+
+    /// Runs an RFC 2131 DHCPv4 handshake with explicit per-phase timeout and retry cadence
+    /// (used with multi-second timeouts on explicit `DhcpRenew` / post-Wi-Fi association).
+    pub fn acquire_dhcp_lease_with_timeout(
+        &mut self,
+        phase_timeout_ticks: u64,
+        retry_ticks: u64,
+    ) -> Option<DhcpLease> {
         let mac = self.nic.mac();
         let fallback = self.stack.config();
         let mut xid_bytes = [0u8; 4];
@@ -152,14 +164,28 @@ impl<N: NicTransport, R: RngTransport, C: ClockSource> NetService<N, R, C> {
         });
 
         let discover = build_dhcp_discover(xid, mac);
-        let offer = self.dhcp_exchange(&discover, xid, mac, DHCP_OFFER);
+        let offer = self.dhcp_exchange(
+            &discover,
+            xid,
+            mac,
+            DHCP_OFFER,
+            phase_timeout_ticks,
+            retry_ticks,
+        );
         let Some(offer_lease) = offer else {
             self.stack.reconfigure(fallback);
             return None;
         };
 
         let request = build_dhcp_request(xid, mac, offer_lease.ip, offer_lease.server_id);
-        let ack = self.dhcp_exchange(&request, xid, mac, DHCP_ACK);
+        let ack = self.dhcp_exchange(
+            &request,
+            xid,
+            mac,
+            DHCP_ACK,
+            phase_timeout_ticks,
+            retry_ticks,
+        );
         let Some(ack_lease) = ack else {
             self.stack.reconfigure(fallback);
             return None;
@@ -215,9 +241,11 @@ impl<N: NicTransport, R: RngTransport, C: ClockSource> NetService<N, R, C> {
         xid: u32,
         mac: [u8; 6],
         expected_type: u8,
+        phase_timeout_ticks: u64,
+        retry_ticks: u64,
     ) -> Option<DhcpLease> {
         let start = self.clock.now_ticks();
-        let deadline = start.saturating_add(DHCP_PHASE_TIMEOUT_TICKS);
+        let deadline = start.saturating_add(phase_timeout_ticks);
         let mut next_send = start;
 
         loop {
@@ -231,7 +259,7 @@ impl<N: NicTransport, R: RngTransport, C: ClockSource> NetService<N, R, C> {
                 {
                     return None;
                 }
-                next_send = now.saturating_add(DHCP_RETRY_TICKS);
+                next_send = now.saturating_add(retry_ticks);
             }
 
             if self.pump(POLL_STEP_TICKS).is_err() {
@@ -600,7 +628,10 @@ impl<N: NicTransport, R: RngTransport, C: ClockSource> NetService<N, R, C> {
                 self.dns_aaaa_cache.clear();
                 let now = self.clock.now_ticks();
                 self.pool.clear(now, &mut self.stack);
-                let _ = self.acquire_dhcp_lease();
+                let _ = self.acquire_dhcp_lease_with_timeout(
+                    DHCP_RENEW_PHASE_TIMEOUT_TICKS,
+                    DHCP_RENEW_RETRY_TICKS,
+                );
                 let _ = self.acquire_ipv6_slaac();
                 self.build_info_reply()
             }

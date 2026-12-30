@@ -530,8 +530,8 @@ mod guest {
         }
 
         /// Writes a contiguous row of 32-bit pixels at 4-byte-aligned `byte_offset` into the
-        /// write-combining framebuffer using a contiguous burst copy (caller invokes [`Self::flush`]
-        /// once per frame).
+        /// write-combining framebuffer using SSE2 non-temporal streaming bursts (caller invokes
+        /// [`Self::flush`] once per frame).
         pub fn write_row_u32_unflushed(
             &self,
             byte_offset: usize,
@@ -555,7 +555,48 @@ mod guest {
             // 4-byte aligned, disjoint from the caller's RAM slice `pixels`.
             unsafe {
                 let dst = self.ptr.as_ptr().add(byte_offset).cast::<u32>();
+                #[cfg(target_arch = "x86_64")]
+                super::wc_blit::copy_u32_wc_sse2(pixels.as_ptr(), dst, pixels.len());
+                #[cfg(not(target_arch = "x86_64"))]
                 core::ptr::copy_nonoverlapping(pixels.as_ptr(), dst, pixels.len());
+            }
+            Ok(())
+        }
+
+        /// Writes a 2x horizontally pixel-doubled row of 32-bit pixels at 4-byte-aligned
+        /// `byte_offset` into the write-combining framebuffer using SSE2 streaming bursts
+        /// (for crisp 2:1 integer HiDPI scanout on `>= 2200px` panels; caller invokes
+        /// [`Self::flush`] once per frame).
+        pub fn write_row_u32_2x_unflushed(
+            &self,
+            byte_offset: usize,
+            pixels: &[u32],
+        ) -> Result<(), Error> {
+            if !byte_offset.is_multiple_of(4) {
+                return Err(Error::Address);
+            }
+            let byte_len = pixels.len().checked_mul(8).ok_or(Error::Size)?;
+            if byte_offset
+                .checked_add(byte_len)
+                .is_none_or(|end| end > self.len)
+            {
+                return Err(Error::Address);
+            }
+            if pixels.is_empty() {
+                return Ok(());
+            }
+            // SAFETY: `byte_offset + pixels.len() * 8 <= self.len` stays strictly within the
+            // kernel-mapped WC framebuffer; `self.ptr` is 4 KiB-aligned and `byte_offset` is
+            // 4-byte aligned, disjoint from `pixels`.
+            unsafe {
+                let dst = self.ptr.as_ptr().add(byte_offset).cast::<u32>();
+                #[cfg(target_arch = "x86_64")]
+                super::wc_blit::copy_u32_wc_2x_sse2(pixels.as_ptr(), dst, pixels.len());
+                #[cfg(not(target_arch = "x86_64"))]
+                for (i, &px) in pixels.iter().enumerate() {
+                    dst.add(i * 2).write(px);
+                    dst.add(i * 2 + 1).write(px);
+                }
             }
             Ok(())
         }
@@ -703,6 +744,196 @@ mod guest {
     }
 }
 
+#[cfg(all(target_arch = "x86_64", any(target_os = "none", test)))]
+mod wc_blit {
+    /// Copies `count` 32-bit pixels using 128-bit SSE2 non-temporal (`movntdq`) write-combining
+    /// bursts. Preserves `xmm0..xmm3` in a caller stack buffer so the asm compiles cleanly on
+    /// `x86_64-unknown-none` (`-sse,-sse2,+soft-float`) without XMM register constraints and is
+    /// also red-zone/ABI-safe on host x86_64 tests.
+    ///
+    /// # Safety
+    /// Caller guarantees `src` and `dst` are valid for `count` `u32` elements, 4-byte aligned,
+    /// non-overlapping, and SSE2 is enabled (`CR4.OSFXSR=1`, `CR0.EM=0` — set by RusticOS kernel
+    /// on every CPU and guaranteed on all x86_64 hosts).
+    pub(super) unsafe fn copy_u32_wc_sse2(
+        mut src: *const u32,
+        mut dst: *mut u32,
+        mut count: usize,
+    ) {
+        // SAFETY: Caller guarantees `src` and `dst` are valid for `count` `u32` elements,
+        // 4-byte aligned, non-overlapping, and SSE2 is enabled on the executing x86_64 CPU.
+        unsafe {
+            while count > 0 && !(dst as usize).is_multiple_of(16) {
+                dst.write(*src);
+                src = src.add(1);
+                dst = dst.add(1);
+                count -= 1;
+            }
+            if count >= 4 && (dst as usize).is_multiple_of(16) {
+                let mut xmm_save = [0u8; 64];
+                let chunks16 = count / 16;
+                if chunks16 > 0 {
+                    core::arch::asm!(
+                        "movdqu [{save}], xmm0",
+                        "movdqu [{save} + 16], xmm1",
+                        "movdqu [{save} + 32], xmm2",
+                        "movdqu [{save} + 48], xmm3",
+                        "2:",
+                        "movdqu xmm0, [{src}]",
+                        "movdqu xmm1, [{src} + 16]",
+                        "movdqu xmm2, [{src} + 32]",
+                        "movdqu xmm3, [{src} + 48]",
+                        "movntdq [{dst}], xmm0",
+                        "movntdq [{dst} + 16], xmm1",
+                        "movntdq [{dst} + 32], xmm2",
+                        "movntdq [{dst} + 48], xmm3",
+                        "add {src}, 64",
+                        "add {dst}, 64",
+                        "dec {n}",
+                        "jnz 2b",
+                        "movdqu xmm0, [{save}]",
+                        "movdqu xmm1, [{save} + 16]",
+                        "movdqu xmm2, [{save} + 32]",
+                        "movdqu xmm3, [{save} + 48]",
+                        save = in(reg) xmm_save.as_mut_ptr(),
+                        src = inout(reg) src,
+                        dst = inout(reg) dst,
+                        n = inout(reg) chunks16 => _,
+                        options(nostack),
+                    );
+                    count -= chunks16 * 16;
+                }
+                let chunks4 = count / 4;
+                if chunks4 > 0 {
+                    core::arch::asm!(
+                        "movdqu [{save}], xmm0",
+                        "2:",
+                        "movdqu xmm0, [{src}]",
+                        "movntdq [{dst}], xmm0",
+                        "add {src}, 16",
+                        "add {dst}, 16",
+                        "dec {n}",
+                        "jnz 2b",
+                        "movdqu xmm0, [{save}]",
+                        save = in(reg) xmm_save.as_mut_ptr(),
+                        src = inout(reg) src,
+                        dst = inout(reg) dst,
+                        n = inout(reg) chunks4 => _,
+                        options(nostack),
+                    );
+                    count -= chunks4 * 4;
+                }
+            }
+            while count > 0 {
+                dst.write(*src);
+                src = src.add(1);
+                dst = dst.add(1);
+                count -= 1;
+            }
+        }
+    }
+
+    /// Writes `src_count` 32-bit pixels horizontally pixel-doubled (`src_count * 2` output pixels)
+    /// using SSE2 `punpckldq`/`punpckhdq` + `movntdq` streaming bursts.
+    ///
+    /// # Safety
+    /// Caller guarantees `src` is valid for `src_count` `u32` elements and `dst` is valid for
+    /// `src_count * 2` `u32` elements, 4-byte aligned, non-overlapping, and SSE2 is enabled.
+    pub(super) unsafe fn copy_u32_wc_2x_sse2(
+        mut src: *const u32,
+        mut dst: *mut u32,
+        mut src_count: usize,
+    ) {
+        // SAFETY: Caller guarantees `src` is valid for `src_count` `u32`s and `dst` is valid
+        // for `src_count * 2` `u32`s, 4-byte aligned, non-overlapping, and SSE2 is enabled.
+        unsafe {
+            if (dst as usize).is_multiple_of(8) {
+                while src_count > 0 && !(dst as usize).is_multiple_of(16) {
+                    let px = *src;
+                    dst.write(px);
+                    dst.add(1).write(px);
+                    src = src.add(1);
+                    dst = dst.add(2);
+                    src_count -= 1;
+                }
+            }
+            if src_count >= 4 && (dst as usize).is_multiple_of(16) {
+                let mut xmm_save = [0u8; 64];
+                let chunks8 = src_count / 8;
+                if chunks8 > 0 {
+                    core::arch::asm!(
+                        "movdqu [{save}], xmm0",
+                        "movdqu [{save} + 16], xmm1",
+                        "movdqu [{save} + 32], xmm2",
+                        "movdqu [{save} + 48], xmm3",
+                        "2:",
+                        "movdqu xmm0, [{src}]",
+                        "movdqa xmm1, xmm0",
+                        "punpckldq xmm0, xmm0",
+                        "punpckhdq xmm1, xmm1",
+                        "movdqu xmm2, [{src} + 16]",
+                        "movdqa xmm3, xmm2",
+                        "punpckldq xmm2, xmm2",
+                        "punpckhdq xmm3, xmm3",
+                        "movntdq [{dst}], xmm0",
+                        "movntdq [{dst} + 16], xmm1",
+                        "movntdq [{dst} + 32], xmm2",
+                        "movntdq [{dst} + 48], xmm3",
+                        "add {src}, 32",
+                        "add {dst}, 64",
+                        "dec {n}",
+                        "jnz 2b",
+                        "movdqu xmm0, [{save}]",
+                        "movdqu xmm1, [{save} + 16]",
+                        "movdqu xmm2, [{save} + 32]",
+                        "movdqu xmm3, [{save} + 48]",
+                        save = in(reg) xmm_save.as_mut_ptr(),
+                        src = inout(reg) src,
+                        dst = inout(reg) dst,
+                        n = inout(reg) chunks8 => _,
+                        options(nostack),
+                    );
+                    src_count -= chunks8 * 8;
+                }
+                let chunks4 = src_count / 4;
+                if chunks4 > 0 {
+                    core::arch::asm!(
+                        "movdqu [{save}], xmm0",
+                        "movdqu [{save} + 16], xmm1",
+                        "2:",
+                        "movdqu xmm0, [{src}]",
+                        "movdqa xmm1, xmm0",
+                        "punpckldq xmm0, xmm0",
+                        "punpckhdq xmm1, xmm1",
+                        "movntdq [{dst}], xmm0",
+                        "movntdq [{dst} + 16], xmm1",
+                        "add {src}, 16",
+                        "add {dst}, 32",
+                        "dec {n}",
+                        "jnz 2b",
+                        "movdqu xmm0, [{save}]",
+                        "movdqu xmm1, [{save} + 16]",
+                        save = in(reg) xmm_save.as_mut_ptr(),
+                        src = inout(reg) src,
+                        dst = inout(reg) dst,
+                        n = inout(reg) chunks4 => _,
+                        options(nostack),
+                    );
+                    src_count -= chunks4 * 4;
+                }
+            }
+            while src_count > 0 {
+                let px = *src;
+                dst.write(px);
+                dst.add(1).write(px);
+                src = src.add(1);
+                dst = dst.add(2);
+                src_count -= 1;
+            }
+        }
+    }
+}
+
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
 pub use guest::{
     DmaBuffer, Framebuffer, IrqHandle, MmioBar, PciDevice, list_pci_devices, port_in8, port_out8,
@@ -736,5 +967,39 @@ mod tests {
             bar0_size: 0x20000,
         };
         assert_eq!(PciListEntry::decode(&entry.encode()), Ok(entry));
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn sse2_wc_blit_1x_and_2x_handle_all_alignments_and_lengths() {
+        let src: alloc::vec::Vec<u32> = (0..73u32)
+            .map(|i| 0xFF00_0000 | (i * 0x0102_0305))
+            .collect();
+        for dst_off in 0..4usize {
+            for len in [0usize, 1, 3, 4, 7, 8, 15, 16, 17, 37, 64, 73] {
+                let mut dst = alloc::vec![0xDEAD_BEEFu32; dst_off + len + 4];
+                // SAFETY: `src[..len]` and `dst[dst_off..dst_off+len]` are valid, aligned, disjoint.
+                unsafe {
+                    wc_blit::copy_u32_wc_sse2(src.as_ptr(), dst.as_mut_ptr().add(dst_off), len);
+                    core::arch::asm!("sfence", options(nostack, preserves_flags));
+                }
+                assert_eq!(&dst[dst_off..dst_off + len], &src[..len]);
+                assert!(dst[..dst_off].iter().all(|&v| v == 0xDEAD_BEEF));
+                assert!(dst[dst_off + len..].iter().all(|&v| v == 0xDEAD_BEEF));
+
+                let mut dst2 = alloc::vec![0xCAFE_BABEu32; dst_off + len * 2 + 4];
+                // SAFETY: `src[..len]` and `dst2[dst_off..dst_off+len*2]` are valid, aligned, disjoint.
+                unsafe {
+                    wc_blit::copy_u32_wc_2x_sse2(src.as_ptr(), dst2.as_mut_ptr().add(dst_off), len);
+                    core::arch::asm!("sfence", options(nostack, preserves_flags));
+                }
+                for i in 0..len {
+                    assert_eq!(dst2[dst_off + i * 2], src[i]);
+                    assert_eq!(dst2[dst_off + i * 2 + 1], src[i]);
+                }
+                assert!(dst2[..dst_off].iter().all(|&v| v == 0xCAFE_BABE));
+                assert!(dst2[dst_off + len * 2..].iter().all(|&v| v == 0xCAFE_BABE));
+            }
+        }
     }
 }
