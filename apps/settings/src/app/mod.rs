@@ -536,6 +536,14 @@ pub fn refresh_state(bus: &mut impl SettingsBus, state: &mut SettingsState) {
 }
 
 pub fn refresh_wifi(bus: &mut impl SettingsBus, state: &mut SettingsState) {
+    refresh_wifi_with_scan(bus, state, true);
+}
+
+pub(super) fn refresh_wifi_with_scan(
+    bus: &mut impl SettingsBus,
+    state: &mut SettingsState,
+    cached_scan: bool,
+) {
     if let Ok(resp) = bus.call(&rbus_req("net", "wifi_status", "service:net", Vec::new()))
         && resp.status.is_ok()
     {
@@ -669,12 +677,13 @@ pub fn refresh_wifi(bus: &mut impl SettingsBus, state: &mut SettingsState) {
             .map(String::from)
             .unwrap_or_else(|| String::from("none"));
     }
-    if let Ok(resp) = bus.call(&rbus_req(
-        "net",
-        "wifi_scan",
-        "service:net",
-        vec![(String::from("cached"), Value::Bool(true))],
-    )) && resp.status.is_ok()
+    let scan_args = if cached_scan {
+        vec![(String::from("cached"), Value::Bool(true))]
+    } else {
+        Vec::new()
+    };
+    if let Ok(resp) = bus.call(&rbus_req("net", "wifi_scan", "service:net", scan_args))
+        && resp.status.is_ok()
     {
         let mut aps = Vec::new();
         if let Some(Value::List(items)) = resp.payload.get("networks") {

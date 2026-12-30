@@ -45,8 +45,11 @@ pub(crate) const POLL_STEP_TICKS: u64 = 2;
 
 const DHCP_PHASE_TIMEOUT_TICKS: u64 = 40;
 const DHCP_RETRY_TICKS: u64 = 20;
-const DHCP_RENEW_PHASE_TIMEOUT_TICKS: u64 = 800;
-const DHCP_RENEW_RETRY_TICKS: u64 = 100;
+// Keep worst-case 2-phase DHCP + SLAAC (`2 * 500 + 35 = 1035 ticks`) strictly below
+// `rbus-broker::NetSrvClient::RPC_TIMEOUT_TICKS` (`1500 ticks`) to prevent IPC desync,
+// while retrying every 500 ms (10 attempts/phase) for crisp post-Wi-Fi DHCP acquisition.
+const DHCP_RENEW_PHASE_TIMEOUT_TICKS: u64 = 500;
+const DHCP_RENEW_RETRY_TICKS: u64 = 50;
 const SLAAC_TIMEOUT_TICKS: u64 = 35;
 const SLAAC_RETRY_TICKS: u64 = 15;
 

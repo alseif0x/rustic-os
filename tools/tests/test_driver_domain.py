@@ -317,7 +317,7 @@ class DriverDomainTests(unittest.TestCase):
                 0,
                 f"make all test failed:\nSTDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}",
             )
-            self.assertIn("ALL 11 C AGENT UNIT TESTS PASSED", res.stdout)
+            self.assertIn("ALL 12 C AGENT UNIT TESTS PASSED", res.stdout)
 
             agent_bin = build_dir / "rustic-dd-agent"
             test_bin = build_dir / "test_agent"

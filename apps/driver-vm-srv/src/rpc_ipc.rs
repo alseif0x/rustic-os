@@ -648,6 +648,9 @@ mod guest {
                                         }
                                         if matches!(slice, RunSliceResult::Halted { .. }) {
                                             wait_tokens.clear();
+                                            if let Some(ep) = self.endpoint.as_ref() {
+                                                wait_tokens.push(ep.token());
+                                            }
                                             forwarder.append_wait_tokens(&mut wait_tokens);
                                             let _ = sdk_runtime::wait_set(&wait_tokens, 2);
                                         }
@@ -712,6 +715,9 @@ mod guest {
                                     }
                                     if matches!(slice, RunSliceResult::Halted { .. }) {
                                         wait_tokens.clear();
+                                        if let Some(ep) = self.endpoint.as_ref() {
+                                            wait_tokens.push(ep.token());
+                                        }
                                         forwarder.append_wait_tokens(&mut wait_tokens);
                                         let _ = sdk_runtime::wait_set(&wait_tokens, 2);
                                     }

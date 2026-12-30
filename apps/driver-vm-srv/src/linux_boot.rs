@@ -41,8 +41,8 @@ pub const E820_RAM: u32 = 1;
 pub const E820_RESERVED: u32 = 2;
 
 /// Default kernel command line advertising COM1 UART, all five VirtIO-MMIO slots,
-/// and passthrough-safe Intel Wi-Fi power management defaults (disabling CNVi/MVM sleep stalls).
-pub const DEFAULT_CMDLINE: &str = "console=ttyS0 earlycon=uart,io,0x3f8 no_timer_check tsc=reliable iwlwifi.power_save=0 iwlmvm.power_scheme=1 virtio_mmio.device=4K@0xd0000000:5 virtio_mmio.device=4K@0xd0001000:6 virtio_mmio.device=4K@0xd0002000:7 virtio_mmio.device=4K@0xd0003000:14 virtio_mmio.device=4K@0xd0004000:15 panic=0";
+/// and passthrough-safe Intel Wi-Fi power management defaults (disabling CNVi/MVM/MLD sleep stalls).
+pub const DEFAULT_CMDLINE: &str = "console=ttyS0 earlycon=uart,io,0x3f8 no_timer_check tsc=reliable iwlwifi.power_save=0 iwlmvm.power_scheme=1 iwlmld.power_scheme=1 virtio_mmio.device=4K@0xd0000000:5 virtio_mmio.device=4K@0xd0001000:6 virtio_mmio.device=4K@0xd0002000:7 virtio_mmio.device=4K@0xd0003000:14 virtio_mmio.device=4K@0xd0004000:15 panic=0";
 
 /// App-Domain kernel command line extending [`DEFAULT_CMDLINE`] with `virtio-fs`
 /// (`0xD000_5000`, GSI 10) and `virtio-vsock` (`0xD000_6000`, GSI 11).

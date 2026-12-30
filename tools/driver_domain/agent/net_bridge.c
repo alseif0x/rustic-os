@@ -548,7 +548,25 @@ static int bring_interface_up_promisc(const char *ifname) {
     return ifindex;
 }
 
+static void disable_interface_ipv6(const char *ifname) {
+    if (!ifname || ifname[0] == '\0' || getpid() != 1) {
+        return;
+    }
+    char p[PATH_MAX];
+    int n = snprintf(p, sizeof(p), "/proc/sys/net/ipv6/conf/%.32s/disable_ipv6", ifname);
+    if (n <= 0 || (size_t)n >= sizeof(p)) {
+        return;
+    }
+    int fd = open(p, O_WRONLY | O_CLOEXEC);
+    if (fd >= 0) {
+        ssize_t w = write(fd, "1\n", 2);
+        (void)w;
+        close(fd);
+    }
+}
+
 static int open_raw_packet_socket(const char *ifname, int *ifindex_out) {
+    disable_interface_ipv6(ifname);
     int ifindex = bring_interface_up_promisc(ifname);
     if (ifindex <= 0) {
         return -1;
@@ -570,6 +588,25 @@ static int open_raw_packet_socket(const char *ifname, int *ifindex_out) {
         *ifindex_out = ifindex;
     }
     return fd;
+}
+
+static void refresh_nic_mac_and_socket(net_bridge_t *net) {
+    if (!net || !net->has_nic || net->nic_if[0] == '\0') {
+        return;
+    }
+    char mac_path[PATH_MAX];
+    char mac[24];
+    if (net_join_path(mac_path, sizeof(mac_path), "/sys/class/net", net->nic_if, "address") &&
+        net_read_file(mac_path, mac, sizeof(mac)) &&
+        net_bridge_parse_mac(mac, net->nic_mac_bytes)) {
+        net_copy_str(net->nic_mac, sizeof(net->nic_mac), mac);
+        net->has_nic_mac = true;
+    }
+    if (net->nic_fd < 0 && getpid() == 1) {
+        net->nic_fd = open_raw_packet_socket(net->nic_if, &net->nic_ifindex);
+    } else if (net->nic_ifindex <= 0) {
+        net->nic_ifindex = (int)if_nametoindex(net->nic_if);
+    }
 }
 
 void net_bridge_init(net_bridge_t *net, const sys_paths_t *paths, bool open_sockets) {
@@ -644,9 +681,9 @@ void net_bridge_close(net_bridge_t *net) {
     }
 }
 
-static void send_raw_l2(int fd, int ifindex, const uint8_t *frame, size_t len) {
+static int send_raw_l2(int fd, int ifindex, const uint8_t *frame, size_t len) {
     if (fd < 0 || ifindex <= 0 || !frame || len < ETH_HDR_LEN) {
-        return;
+        return EBADF;
     }
     struct sockaddr_ll sll;
     memset(&sll, 0, sizeof(sll));
@@ -655,7 +692,23 @@ static void send_raw_l2(int fd, int ifindex, const uint8_t *frame, size_t len) {
     sll.sll_ifindex = ifindex;
     sll.sll_halen = 6u;
     memcpy(sll.sll_addr, frame, 6u);
-    (void)sendto(fd, frame, len, MSG_DONTWAIT, (struct sockaddr *)&sll, sizeof(sll));
+    ssize_t sent = sendto(fd, frame, len, MSG_DONTWAIT, (struct sockaddr *)&sll, sizeof(sll));
+    if (sent < 0) {
+        return errno ? errno : EIO;
+    }
+    return 0;
+}
+
+static void log_l2_send_err(const char *dir, const char *ifname, int ifindex,
+                            size_t len, int err, uint64_t total_errs) {
+    if (total_errs <= 5u || (total_errs & 63u) == 0u) {
+        char lmsg[192];
+        (void)snprintf(lmsg, sizeof(lmsg),
+                       "RUSTIC-DD:L2-ERR dir=%.8s if=%.16s idx=%d len=%zu errno=%d errs=%llu\n",
+                       dir, ifname ? ifname : "?", ifindex, len, err,
+                       (unsigned long long)total_errs);
+        net_klog(lmsg);
+    }
 }
 
 static void dispatch_rdrv_control(net_bridge_t *net, bt_bridge_t *bt, const rdrv_msg_t *msg) {
@@ -753,15 +806,21 @@ void net_bridge_handle_virtio_rx(net_bridge_t *net, bt_bridge_t *bt) {
             continue;
         }
         if (net->nic_fd >= 0) {
-            if (mac_is_unicast_nonzero(buf + 6u)) {
+            if (!net->has_guest_mac && mac_is_unicast_nonzero(buf + 6u)) {
                 memcpy(net->guest_mac_bytes, buf + 6u, 6u);
                 net->has_guest_mac = true;
             }
             if (net->has_nic_mac && net->has_guest_mac) {
                 net_bridge_rewrite_tx(buf, (size_t)n, net->guest_mac_bytes, net->nic_mac_bytes);
             }
-            send_raw_l2(net->nic_fd, net->nic_ifindex, buf, (size_t)n);
-            net->l2_v2n_frames++;
+            int serr = send_raw_l2(net->nic_fd, net->nic_ifindex, buf, (size_t)n);
+            if (serr == 0) {
+                net->l2_v2n_frames++;
+            } else {
+                net->l2_tx_errors++;
+                log_l2_send_err("v2n", net->nic_if, net->nic_ifindex, (size_t)n, serr,
+                                net->l2_tx_errors);
+            }
         }
     }
 }
@@ -788,8 +847,14 @@ void net_bridge_handle_nic_rx(net_bridge_t *net) {
             }
         }
         if (net->virtio_fd >= 0) {
-            send_raw_l2(net->virtio_fd, net->virtio_ifindex, buf, (size_t)n);
-            net->l2_n2v_frames++;
+            int serr = send_raw_l2(net->virtio_fd, net->virtio_ifindex, buf, (size_t)n);
+            if (serr == 0) {
+                net->l2_n2v_frames++;
+            } else {
+                net->l2_rx_errors++;
+                log_l2_send_err("n2v", net->virtio_if, net->virtio_ifindex, (size_t)n, serr,
+                                net->l2_rx_errors);
+            }
         }
     }
 }
@@ -963,21 +1028,126 @@ static void unblock_wifi_rfkill(void) {
     closedir(d);
 }
 
+bool net_bridge_operstate_is_up(const char *sys_root, const char *ifname) {
+    if (!ifname || ifname[0] == '\0') {
+        return false;
+    }
+    const char *root = (sys_root && sys_root[0] != '\0') ? sys_root : "/sys";
+    char p[PATH_MAX];
+    char val[32];
+    if (snprintf(p, sizeof(p), "%.256s/class/net/%.32s/operstate", root, ifname) < (int)sizeof(p) &&
+        net_read_file(p, val, sizeof(val)) && strcmp(val, "up") == 0) {
+        return true;
+    }
+    return false;
+}
+
 static bool nic_carrier_up(const char *ifname) {
+    if (net_bridge_operstate_is_up("/sys", ifname)) {
+        return true;
+    }
     if (!ifname || ifname[0] == '\0') {
         return false;
     }
     char p[PATH_MAX];
     char val[32];
-    if (snprintf(p, sizeof(p), "/sys/class/net/%s/operstate", ifname) < (int)sizeof(p) &&
-        net_read_file(p, val, sizeof(val)) && strcmp(val, "up") == 0) {
-        return true;
-    }
-    if (snprintf(p, sizeof(p), "/sys/class/net/%s/carrier", ifname) < (int)sizeof(p) &&
+    if (snprintf(p, sizeof(p), "/sys/class/net/%.32s/carrier", ifname) < (int)sizeof(p) &&
         net_read_file(p, val, sizeof(val)) && val[0] == '1') {
         return true;
     }
     return false;
+}
+
+size_t net_bridge_format_wpa_conf(const char *ssid, const char *psk, char *out, size_t cap) {
+    if (!ssid || !psk || !out || cap == 0u || ssid[0] == '\0' || psk[0] == '\0') {
+        if (out && cap > 0u) {
+            out[0] = '\0';
+        }
+        return 0u;
+    }
+    /* Global `sae_pwe=2` enables both SAE Hash-to-Element (H2E, required by Wi-Fi 6/6E
+     * WPA3 routers with Intel AX211) and hunting-and-pecking fallback. */
+    int n = snprintf(
+        out, cap,
+        "sae_pwe=2\nnetwork={\n\tssid=\"%s\"\n\tscan_ssid=1\n\tpsk=\"%s\"\n\tkey_mgmt=WPA-PSK WPA-PSK-SHA256 SAE\n\tieee80211w=1\n}\n",
+        ssid, psk);
+    if (n <= 0 || (size_t)n >= cap) {
+        out[0] = '\0';
+        return 0u;
+    }
+    return (size_t)n;
+}
+
+static const char *find_last_substr(const char *haystack, const char *needle) {
+    const char *last = NULL;
+    const char *p = haystack;
+    while ((p = strstr(p, needle)) != NULL) {
+        last = p;
+        p++;
+    }
+    return last;
+}
+
+int net_bridge_parse_wpa_log_status(const char *log_text, char *err_out, size_t err_cap) {
+    if (err_out && err_cap > 0u) {
+        err_out[0] = '\0';
+    }
+    if (!log_text || log_text[0] == '\0') {
+        return 0;
+    }
+    const char *last_conn = find_last_substr(log_text, "CTRL-EVENT-CONNECTED");
+    static const struct {
+        const char *needle;
+        const char *tag;
+    } fatal_markers[] = {
+        { "WRONG_KEY", "wrong_passphrase" },
+        { "pre-shared key may be incorrect", "wrong_passphrase" },
+        { "CTRL-EVENT-AUTH-REJECT", "auth_rejected" },
+        { "CTRL-EVENT-ASSOC-REJECT", "assoc_rejected" },
+        { "Failed to initialize driver interface", "driver_init_failed" },
+        { "Could not read interface", "interface_missing" },
+    };
+    const char *latest_err_pos = NULL;
+    const char *latest_err_tag = NULL;
+    for (size_t i = 0u; i < sizeof(fatal_markers) / sizeof(fatal_markers[0]); i++) {
+        const char *pos = find_last_substr(log_text, fatal_markers[i].needle);
+        if (pos && (!latest_err_pos || pos > latest_err_pos)) {
+            latest_err_pos = pos;
+            latest_err_tag = fatal_markers[i].tag;
+        }
+    }
+    if (latest_err_pos && (!last_conn || latest_err_pos > last_conn)) {
+        net_copy_str(err_out, err_cap, latest_err_tag);
+        return -1;
+    }
+    const char *last_disc = find_last_substr(log_text, "CTRL-EVENT-DISCONNECTED");
+    if (last_conn && (!last_disc || last_conn > last_disc)) {
+        return 1;
+    }
+    return 0;
+}
+
+static bool read_full_log_tail(const char *path, char *out, size_t cap) {
+    if (!out || cap == 0u) {
+        return false;
+    }
+    out[0] = '\0';
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) {
+        return false;
+    }
+    struct stat st;
+    if (fstat(fd, &st) == 0 && st.st_size > (off_t)(cap - 1u)) {
+        (void)lseek(fd, st.st_size - (off_t)(cap - 1u), SEEK_SET);
+    }
+    ssize_t n = read(fd, out, cap - 1u);
+    close(fd);
+    if (n <= 0) {
+        out[0] = '\0';
+        return false;
+    }
+    out[n] = '\0';
+    return true;
 }
 
 static void read_last_log_line(const char *path, char *out, size_t cap) {
@@ -985,18 +1155,12 @@ static void read_last_log_line(const char *path, char *out, size_t cap) {
         return;
     }
     out[0] = '\0';
-    int fd = open(path, O_RDONLY | O_CLOEXEC);
-    if (fd < 0) {
-        return;
-    }
     char buf[1024];
-    ssize_t n = read(fd, buf, sizeof(buf) - 1u);
-    close(fd);
-    if (n <= 0) {
+    if (!read_full_log_tail(path, buf, sizeof(buf))) {
         return;
     }
-    buf[n] = '\0';
-    while (n > 0 && (buf[n - 1] == '\n' || buf[n - 1] == '\r' || buf[n - 1] == ' ')) {
+    size_t n = strlen(buf);
+    while (n > 0u && (buf[n - 1u] == '\n' || buf[n - 1u] == '\r' || buf[n - 1u] == ' ')) {
         buf[--n] = '\0';
     }
     const char *last = strrchr(buf, '\n');
@@ -1167,6 +1331,7 @@ void net_bridge_connect(net_bridge_t *net,
     net_bridge_disconnect(net);
     unblock_wifi_rfkill();
     (void)bring_interface_up_promisc(net->nic_if);
+    refresh_nic_mac_and_socket(net);
 
     if (psk && psk[0] != '\0') {
         static const char *const wpa_paths[] = {
@@ -1184,12 +1349,9 @@ void net_bridge_connect(net_bridge_t *net,
             net_copy_str(detail, detail_cap, "wpa_conf_write_failed");
             return;
         }
-        char cfg[448];
-        int n = snprintf(
-            cfg, sizeof(cfg),
-            "network={\n\tssid=\"%s\"\n\tscan_ssid=1\n\tpsk=\"%s\"\n\tkey_mgmt=WPA-PSK WPA-PSK-SHA256 SAE\n\tieee80211w=1\n}\n",
-            ssid, psk);
-        if (n <= 0 || (size_t)n >= sizeof(cfg) || write(fd, cfg, (size_t)n) != n) {
+        char cfg[512];
+        size_t n = net_bridge_format_wpa_conf(ssid, psk, cfg, sizeof(cfg));
+        if (n == 0u || write(fd, cfg, n) != (ssize_t)n) {
             close(fd);
             net_copy_str(detail, detail_cap, "wpa_conf_write_failed");
             return;
@@ -1217,8 +1379,13 @@ void net_bridge_connect(net_bridge_t *net,
         net->wpa_pid = pid;
         net->wpa_link_up = false;
 
+        /* Wait for genuine `operstate == "up"` (802.11 + 4-way PTK/GTK handshake complete,
+         * NOT `operstate == "dormant"` with `carrier == 1`) before returning success so the
+         * host's immediate DHCPDISCOVER is never dropped by an unauthorized mac80211 port. */
         bool link_up = false;
         bool exited = false;
+        char wpa_err[64];
+        wpa_err[0] = '\0';
         int wstatus = 0;
         for (int iter = 0; iter < 120; iter++) {
             struct timespec ts = { 0, 100 * 1000 * 1000 };
@@ -1228,42 +1395,58 @@ void net_bridge_connect(net_bridge_t *net,
                 net->wpa_pid = -1;
                 break;
             }
-            if (nic_carrier_up(net->nic_if)) {
+            char log_buf[2048];
+            int wpa_rc = 0;
+            if (read_full_log_tail("/run/wpa.log", log_buf, sizeof(log_buf))) {
+                wpa_rc = net_bridge_parse_wpa_log_status(log_buf, wpa_err, sizeof(wpa_err));
+            }
+            if (wpa_rc < 0) {
+                break;
+            }
+            if (net_bridge_operstate_is_up("/sys", net->nic_if)) {
                 link_up = true;
                 net->wpa_link_up = true;
                 break;
             }
         }
-        if (exited) {
-            char werr[128];
-            read_last_log_line("/run/wpa.log", werr, sizeof(werr));
+        if (exited || !link_up) {
+            if (net->wpa_pid > 0) {
+                (void)kill(net->wpa_pid, SIGTERM);
+                (void)waitpid(net->wpa_pid, NULL, WNOHANG);
+                net->wpa_pid = -1;
+            }
+            char wlast[96];
+            read_last_log_line("/run/wpa.log", wlast, sizeof(wlast));
             net->connected = false;
+            net->wpa_link_up = false;
             net->connected_ssid[0] = '\0';
             if (status_out) {
                 *status_out = 0u;
             }
-            (void)snprintf(detail, detail_cap, "wpa_exited:%s", werr[0] ? werr : "error");
+            const char *reason = wpa_err[0] ? wpa_err : (exited ? "wpa_exited" : "wpa_timeout");
+            (void)snprintf(detail, detail_cap, "%.32s:%.80s", reason,
+                           wlast[0] ? wlast : "no_operstate_up");
             char lmsg[256];
-            (void)snprintf(lmsg, sizeof(lmsg), "RUSTIC-DD:CONNECT FAIL if=%s ssid=%s err=%s\n",
-                           net->nic_if, ssid, werr[0] ? werr : "wpa_exited");
+            (void)snprintf(lmsg, sizeof(lmsg),
+                           "RUSTIC-DD:CONNECT FAIL if=%.16s ssid=%.32s reason=%.32s log=%.96s\n",
+                           net->nic_if, ssid, reason, wlast[0] ? wlast : "none");
             net_klog(lmsg);
             return;
         }
+        refresh_nic_mac_and_socket(net);
         net->connected = true;
         net_copy_str(net->connected_ssid, sizeof(net->connected_ssid), ssid);
         if (status_out) {
             *status_out = 1u;
         }
-        net_copy_str(detail, detail_cap, link_up ? "associated" : "wpa_handshaking");
-        char wlog[96];
-        wlog[0] = '\0';
-        if (!link_up) {
-            read_last_log_line("/run/wpa.log", wlog, sizeof(wlog));
-        }
+        net_copy_str(detail, detail_cap, "associated");
         char lmsg[256];
-        (void)snprintf(lmsg, sizeof(lmsg), "RUSTIC-DD:CONNECT OK if=%s ssid=%s state=%s%s%s\n",
-                       net->nic_if, ssid, link_up ? "associated" : "handshaking",
-                       wlog[0] ? " log=" : "", wlog);
+        (void)snprintf(
+            lmsg, sizeof(lmsg),
+            "RUSTIC-DD:CONNECT OK if=%.16s ssid=%.32s operstate=up nic=%.20s guest=%02x:%02x:%02x:%02x:%02x:%02x\n",
+            net->nic_if, ssid, net->nic_mac[0] ? net->nic_mac : "none",
+            net->guest_mac_bytes[0], net->guest_mac_bytes[1], net->guest_mac_bytes[2],
+            net->guest_mac_bytes[3], net->guest_mac_bytes[4], net->guest_mac_bytes[5]);
         net_klog(lmsg);
         return;
     }
@@ -1331,11 +1514,28 @@ void net_bridge_poll_wpa(net_bridge_t *net) {
         net->wpa_link_up = false;
         return;
     }
-    if (!net->wpa_link_up && net->has_nic && nic_carrier_up(net->nic_if)) {
+    bool up_now = net->has_nic && net_bridge_operstate_is_up("/sys", net->nic_if);
+    if (!net->wpa_link_up && up_now) {
         net->wpa_link_up = true;
-        char lmsg[160];
-        (void)snprintf(lmsg, sizeof(lmsg), "RUSTIC-DD:LINK-UP if=%s ssid=%s\n",
-                       net->nic_if, net->connected_ssid);
+        char lmsg[192];
+        (void)snprintf(lmsg, sizeof(lmsg),
+                       "RUSTIC-DD:LINK-UP if=%.16s ssid=%.32s v2n=%llu n2v=%llu\n",
+                       net->nic_if, net->connected_ssid,
+                       (unsigned long long)net->l2_v2n_frames,
+                       (unsigned long long)net->l2_n2v_frames);
+        net_klog(lmsg);
+    } else if (net->wpa_link_up && !up_now) {
+        net->wpa_link_up = false;
+        char wlast[80];
+        read_last_log_line("/run/wpa.log", wlast, sizeof(wlast));
+        char lmsg[256];
+        (void)snprintf(lmsg, sizeof(lmsg),
+                       "RUSTIC-DD:LINK-DOWN if=%.16s ssid=%.32s v2n=%llu n2v=%llu txerr=%llu log=%.64s\n",
+                       net->nic_if, net->connected_ssid,
+                       (unsigned long long)net->l2_v2n_frames,
+                       (unsigned long long)net->l2_n2v_frames,
+                       (unsigned long long)net->l2_tx_errors,
+                       wlast[0] ? wlast : "none");
         net_klog(lmsg);
     }
 }

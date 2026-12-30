@@ -279,6 +279,8 @@ typedef struct net_bridge {
     pid_t wpa_pid;
     uint64_t l2_v2n_frames;
     uint64_t l2_n2v_frames;
+    uint64_t l2_tx_errors;
+    uint64_t l2_rx_errors;
     uint64_t rdrv_ctrl_frames;
 } net_bridge_t;
 
@@ -291,6 +293,9 @@ bool net_bridge_rewrite_rx(uint8_t *frame,
                            size_t len,
                            const uint8_t nic_mac[6],
                            const uint8_t guest_mac[6]);
+size_t net_bridge_format_wpa_conf(const char *ssid, const char *psk, char *out, size_t cap);
+int net_bridge_parse_wpa_log_status(const char *log_text, char *err_out, size_t err_cap);
+bool net_bridge_operstate_is_up(const char *sys_root, const char *ifname);
 
 void net_bridge_discover(net_bridge_t *net, const sys_paths_t *paths);
 void net_bridge_init(net_bridge_t *net, const sys_paths_t *paths, bool open_sockets);

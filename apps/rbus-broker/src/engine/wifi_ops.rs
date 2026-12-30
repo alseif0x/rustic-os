@@ -450,6 +450,12 @@ impl<F: BrokerFs> BrokerEngine<F> {
             self.wifi.restart_count = live.restart_count;
             self.wifi.l2_bridged_tx = live.l2_bridged_tx;
             self.wifi.l2_bridged_rx = live.l2_bridged_rx;
+            if live.l2_bridged_tx > self.wifi.tx_frames {
+                self.wifi.tx_frames = live.l2_bridged_tx;
+            }
+            if live.l2_bridged_rx > self.wifi.rx_frames {
+                self.wifi.rx_frames = live.l2_bridged_rx;
+            }
             self.wifi.vmresume_count = live.vmresume_count;
             if live.guest_exits > 0 {
                 self.wifi.guest_exits = live.guest_exits;

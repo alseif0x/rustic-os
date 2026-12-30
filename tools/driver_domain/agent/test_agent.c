@@ -853,6 +853,69 @@ static void test_input_bridge_evdev_packing_and_queue(void) {
     (void)rmdir(dir);
 }
 
+static void test_wpa3_conf_operstate_and_log_parser(void) {
+    /* 1. WPA config must include global `sae_pwe=2` for WPA3-SAE H2E + HnP compatibility. */
+    char cfg[512];
+    size_t n = net_bridge_format_wpa_conf("HEMMET_AJ", "supersecret123", cfg, sizeof(cfg));
+    assert(n > 0u);
+    assert(strstr(cfg, "sae_pwe=2\n") == cfg);
+    assert(strstr(cfg, "ssid=\"HEMMET_AJ\"") != NULL);
+    assert(strstr(cfg, "key_mgmt=WPA-PSK WPA-PSK-SHA256 SAE") != NULL);
+    assert(strstr(cfg, "ieee80211w=1") != NULL);
+    /* Empty SSID/PSK or tiny output buffer rejected cleanly. */
+    assert(net_bridge_format_wpa_conf("", "supersecret123", cfg, sizeof(cfg)) == 0u);
+    assert(net_bridge_format_wpa_conf("HEMMET_AJ", "", cfg, sizeof(cfg)) == 0u);
+    assert(net_bridge_format_wpa_conf("HEMMET_AJ", "supersecret123", cfg, 16u) == 0u);
+
+    /* 2. wpa_supplicant log parser: handshaking vs connected vs wrong key vs reconnect. */
+    char err[64];
+    assert(net_bridge_parse_wpa_log_status("wlan0: Trying to associate with SSID 'HEMMET_AJ'\n",
+                                           err, sizeof(err)) == 0);
+    assert(net_bridge_parse_wpa_log_status(
+        "wlan0: Associated with dc:08:da:c9:83:30\n"
+        "wlan0: CTRL-EVENT-CONNECTED - Connection to dc:08:da:c9:83:30 completed\n",
+        err, sizeof(err)) == 1);
+    assert(net_bridge_parse_wpa_log_status(
+        "wlan0: WPA: 4-Way Handshake failed - pre-shared key may be incorrect\n"
+        "wlan0: CTRL-EVENT-SSID-TEMP-DISABLED reason=WRONG_KEY\n",
+        err, sizeof(err)) == -1);
+    assert(strcmp(err, "wrong_passphrase") == 0);
+    assert(net_bridge_parse_wpa_log_status(
+        "wlan0: CTRL-EVENT-AUTH-REJECT bssid=dc:08:da:c9:83:30 status_code=1\n",
+        err, sizeof(err)) == -1);
+    assert(strcmp(err, "auth_rejected") == 0);
+    /* Disconnect after earlier connect returns 0 (no longer connected). */
+    assert(net_bridge_parse_wpa_log_status(
+        "wlan0: CTRL-EVENT-CONNECTED\nwlan0: CTRL-EVENT-DISCONNECTED reason=3\n",
+        err, sizeof(err)) == 0);
+
+    /* 3. Strict operstate check: "dormant" (carrier=1 pre-4-way) MUST return false; only "up" is true. */
+    char tmpl[] = "/tmp/rustic-dd-oper-XXXXXX";
+    char *root = mkdtemp(tmpl);
+    assert(root != NULL);
+    char if_dir[PATH_MAX];
+    char oper_path[PATH_MAX];
+    (void)snprintf(if_dir, sizeof(if_dir), "%s/class/net/wlan0", root);
+    mkdir_p(if_dir);
+    (void)snprintf(oper_path, sizeof(oper_path), "%s/class/net/wlan0/operstate", root);
+    write_file_str(oper_path, "dormant\n");
+    assert(!net_bridge_operstate_is_up(root, "wlan0"));
+    write_file_str(oper_path, "down\n");
+    assert(!net_bridge_operstate_is_up(root, "wlan0"));
+    write_file_str(oper_path, "up\n");
+    assert(net_bridge_operstate_is_up(root, "wlan0"));
+    assert(!net_bridge_operstate_is_up(root, "wlan1"));
+
+    (void)unlink(oper_path);
+    (void)rmdir(if_dir);
+    char d1[PATH_MAX], d2[PATH_MAX];
+    (void)snprintf(d1, sizeof(d1), "%s/class/net", root);
+    (void)snprintf(d2, sizeof(d2), "%s/class", root);
+    (void)rmdir(d1);
+    (void)rmdir(d2);
+    (void)rmdir(root);
+}
+
 static int verify_dd_ctrl_stdin(void) {
     dd_stream_t s;
     dd_stream_init(&s);
@@ -887,6 +950,7 @@ int main(int argc, char **argv) {
     RUN_TEST(test_rdrv_ethernet_codec);
     RUN_TEST(test_sysfs_enumeration_mock_tree);
     RUN_TEST(test_l2_wifi_mac_nat_arp_dhcp_and_eapol);
+    RUN_TEST(test_wpa3_conf_operstate_and_log_parser);
     RUN_TEST(test_iw_scan_parser);
     RUN_TEST(test_blk_bridge_rw_flush_discard_and_bounds);
     RUN_TEST(test_audio_bridge_pcm_volume_and_loopback_capture);

@@ -785,7 +785,7 @@ pub(super) fn toggle_ssh(bus: &mut impl SettingsBus, state: &mut SettingsState) 
 }
 
 pub(super) fn wifi_scan(bus: &mut impl SettingsBus, state: &mut SettingsState) {
-    refresh_wifi(bus, state);
+    super::refresh_wifi_with_scan(bus, state, false);
     if state.wifi_aps.is_empty() {
         state.status_line = format!(
             "Wi-Fi scan complete: 0 APs (Driver VM: {})",
