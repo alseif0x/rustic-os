@@ -19,6 +19,7 @@ mod dispatch_routes;
 pub(crate) mod driver_domain_ops;
 #[cfg(feature = "ai-local")]
 mod local_ai_ops;
+mod net_autoconfig;
 mod net_ops;
 mod net_policy;
 mod ota_ops;
@@ -31,6 +32,7 @@ mod ui_ops;
 mod ui_shell_ops;
 mod ui_surface_ops;
 mod vfs_ops;
+mod wifi_async;
 mod wifi_ops;
 
 #[cfg(test)]
@@ -65,6 +67,8 @@ mod tests_security_review;
 mod tests_security_round3;
 #[cfg(test)]
 mod tests_ui;
+#[cfg(test)]
+mod tests_wifi_async;
 
 pub(crate) use call_requirements::sandbox_scope_arg;
 pub use schema::default_schema_registry;
@@ -353,6 +357,7 @@ pub struct BrokerEngine<F: BrokerFs> {
     pub(crate) last_tick: u64,
     pub(crate) net_stream_owners: BTreeMap<u64, SubjectId>,
     pub(crate) wifi: wifi_ops::WifiDomainState,
+    pub(crate) wifi_async: wifi_async::WifiAsyncState,
     pub(crate) bt: bt_ops::BtDomainState,
     #[cfg(feature = "ai-local")]
     pub(crate) ai_stats: local_ai_ops::LocalAiStats,
@@ -379,7 +384,7 @@ impl<F: BrokerFs> BrokerEngine<F> {
         }
         let mut missions = MissionRegistry::new();
         let _ = missions.load_and_reconcile(&mut fs, ReconcileTrigger::Boot, 0);
-        Self {
+        let mut engine = Self {
             fs,
             schema: default_schema_registry(),
             dynamic_services: DynamicServiceRegistry::new(),
@@ -427,6 +432,7 @@ impl<F: BrokerFs> BrokerEngine<F> {
             last_tick: 0,
             net_stream_owners: BTreeMap::new(),
             wifi: wifi_ops::WifiDomainState::new(),
+            wifi_async: wifi_async::WifiAsyncState::new(),
             bt: bt_ops::BtDomainState::new(),
             #[cfg(feature = "ai-local")]
             ai_stats: local_ai_ops::LocalAiStats::new(),
@@ -439,7 +445,9 @@ impl<F: BrokerFs> BrokerEngine<F> {
             ),
             trust_center: crate::trust_center_ops::TrustCenterState::new(),
             contracts: crate::contract_schema::ContractRuntimeState::new(),
-        }
+        };
+        engine.load_wifi_profiles_from_fs();
+        engine
     }
 
     /// Borrows the underlying filesystem backend (primarily for host tests).

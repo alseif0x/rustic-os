@@ -697,6 +697,7 @@ pub(super) fn launch_settings_app(
     rbus: &mut RBusStack,
     jobs: &mut Vec<TrackedJob>,
     pending_rbus: &[PendingRBusChild],
+    initial_tab: Option<&str>,
 ) {
     let (_, _, is_admin) = query_active_session(rbus);
     let session_mask = if is_admin {
@@ -772,6 +773,10 @@ pub(super) fn launch_settings_app(
             ConfirmationPolicy::None,
         ),
     ];
+    let args_owned = match initial_tab.map(str::trim).filter(|t| !t.is_empty()) {
+        Some(tab) => format!("win_x=180 win_y=44 win_w=720 win_h=580 tab={tab}"),
+        None => String::from("win_x=180 win_y=44 win_w=720 win_h=580"),
+    };
     let _ = spawn_launcher_elf(
         me,
         vfs,
@@ -780,7 +785,7 @@ pub(super) fn launch_settings_app(
         pending_rbus,
         LauncherSpec {
             elf_path: "/bin/settings.elf",
-            args: "win_x=220 win_y=44 win_w=600 win_h=548",
+            args: &args_owned,
             grants: &grants,
             admin_rbus: false,
             expires_tick: None,
@@ -1444,7 +1449,15 @@ pub(super) fn dispatch_desktop_app_launch(
         "browser-fallback" => {
             app_domain::launch_default_browser_app(me, vfs, rbus, jobs, pending_rbus, true, None)
         }
-        "settings" => launch_settings_app(me, vfs, rbus, jobs, pending_rbus),
+        "settings" => launch_settings_app(me, vfs, rbus, jobs, pending_rbus, None),
+        s if s.starts_with("settings:") => launch_settings_app(
+            me,
+            vfs,
+            rbus,
+            jobs,
+            pending_rbus,
+            s.strip_prefix("settings:"),
+        ),
         "sysmon" => launch_sysmon_app(me, vfs, rbus, jobs, pending_rbus, desktop_session),
         "hwdiag" => launch_hwdiag_app(me, vfs, rbus, jobs, pending_rbus),
         "inspector" => {

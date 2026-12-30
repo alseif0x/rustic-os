@@ -566,7 +566,33 @@ impl Desktop {
                     outcomes.push(DesktopOutcome::LaunchRequested(String::from("approvals")));
                 }
             }
-            1 | 3 => {
+            1 => {
+                self.dismiss_tray_popup();
+                self.set_shell_overlay(ShellOverlayKind::None);
+                let prev_len = outcomes.len();
+                if let Some(pin_idx) = dock_launcher_id_to_index("settings") {
+                    self.trigger_pinned_app(pin_idx, "settings:wifi", false, outcomes);
+                    if let Some(wid) = outcomes[prev_len..].iter().find_map(|o| match *o {
+                        DesktopOutcome::WindowActivated(id) => Some(id),
+                        _ => None,
+                    }) && self
+                        .window(wid)
+                        .is_some_and(|w| w.tree.nodes.iter().any(|n| n.id == 70))
+                    {
+                        outcomes.push(DesktopOutcome::Action(ActionEvent {
+                            window_id: wid,
+                            node_id: 70,
+                            action: String::from("click"),
+                            arg: String::new(),
+                        }));
+                    }
+                } else {
+                    outcomes.push(DesktopOutcome::LaunchRequested(String::from(
+                        "settings:wifi",
+                    )));
+                }
+            }
+            3 => {
                 self.dismiss_tray_popup();
                 self.set_shell_overlay(ShellOverlayKind::None);
                 if let Some(pin_idx) = dock_launcher_id_to_index("settings") {

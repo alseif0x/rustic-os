@@ -118,7 +118,17 @@ pub(super) fn bt_action_descs() -> Vec<ActionDesc> {
     use ParamType::{Bool, Str, U64};
     vec![
         act("bt_status", "Query BT HCI status", M::READ, &[]),
-        act("bt_scan", "List BT LE/Audio devices", M::READ, &[]),
+        act(
+            "bt_scan",
+            "List BT LE/Audio devices",
+            M::READ,
+            &[(
+                "cached",
+                Bool,
+                false,
+                "Return cached BT rows without triggering a live scan (default true)",
+            )],
+        ),
         act(
             "bt_pair",
             "Pair BT device by BD_ADDR",
@@ -167,7 +177,7 @@ fn bounded_str<'a>(req: &'a CallRequest, key: &str, max: usize) -> Option<&'a st
         .filter(|s| !s.is_empty() && s.len() <= max)
 }
 
-fn parse_bt_device_lines(raw: &str, paired_addr: &str) -> Vec<BtDevice> {
+pub(super) fn parse_bt_device_lines(raw: &str, paired_addr: &str) -> Vec<BtDevice> {
     let mut out = Vec::new();
     for line in raw.lines().map(str::trim).filter(|l| !l.is_empty()) {
         let mut p = line.split('|');
@@ -200,13 +210,22 @@ impl<F: BrokerFs> BrokerEngine<F> {
         ok_net(self.bt.status_payload())
     }
 
-    pub(super) fn exec_net_bt_scan(&mut self) -> Result<ExecSuccess, ExecFailure> {
-        if let Some(vm) = self.driver_vm.as_mut()
-            && let Ok(raw) = vm.bt_scan()
-        {
-            let parsed = parse_bt_device_lines(&raw, &self.bt.paired_addr);
-            if !parsed.is_empty() {
-                self.bt.devices = parsed;
+    pub(super) fn exec_net_bt_scan(
+        &mut self,
+        req: &CallRequest,
+    ) -> Result<ExecSuccess, ExecFailure> {
+        let cached_only = req.arg("cached").and_then(Value::as_bool).unwrap_or(true);
+        if let Some(vm) = self.driver_vm.as_mut() {
+            let scan_res = if cached_only {
+                vm.bt_scan_cached()
+            } else {
+                vm.bt_scan()
+            };
+            if let Ok(raw) = scan_res {
+                let parsed = parse_bt_device_lines(&raw, &self.bt.paired_addr);
+                if !parsed.is_empty() {
+                    self.bt.devices = parsed;
+                }
             }
         }
         ok_net(Value::Map(vec![

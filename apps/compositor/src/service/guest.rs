@@ -34,6 +34,12 @@ const GPU_RPC_TIMEOUT_TICKS: u64 = 250;
 /// Cooperative VSync pacing cadence (100 Hz kernel tick -> 1 tick = 10 ms for 90-100 Hz OLED smoothness).
 const VSYNC_PACING_TICKS: u64 = 1;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum InputRpcError {
+    Timeout,
+    Closed,
+}
+
 struct InputClient {
     endpoint: Endpoint,
     next_corr: u64,
@@ -47,11 +53,11 @@ impl InputClient {
         }
     }
 
-    fn rpc(&mut self, words: [u64; 8]) -> Result<[u64; 8], ()> {
+    fn rpc(&mut self, words: [u64; 8]) -> Result<[u64; 8], InputRpcError> {
         let corr = self.next_corr;
         self.next_corr = corr.wrapping_add(1).max(1);
         let encoded = rt_abi::encode(words);
-        let msg = Message::new(corr, &encoded).map_err(|_| ())?;
+        let msg = Message::new(corr, &encoded).map_err(|_| InputRpcError::Closed)?;
         let deadline = sdk_runtime::clock().saturating_add(INPUT_RPC_TIMEOUT_TICKS);
 
         loop {
@@ -59,29 +65,35 @@ impl InputClient {
                 Ok(()) => break,
                 Err(rustic_sdk::Error::Ipc(ipc_abi::Error::WouldBlock)) => {
                     if sdk_runtime::clock() >= deadline {
-                        return Err(());
+                        return Err(InputRpcError::Timeout);
                     }
-                    sdk_runtime::wait_set(&[self.endpoint.token()], 2).map_err(|_| ())?;
+                    sdk_runtime::wait_set(&[self.endpoint.token()], 2)
+                        .map_err(|_| InputRpcError::Closed)?;
                 }
-                Err(_) => return Err(()),
+                Err(_) => return Err(InputRpcError::Closed),
             }
         }
 
         loop {
             match self.endpoint.receive() {
                 Ok(reply) => {
-                    if reply.correlation() != corr {
-                        return Err(());
+                    if reply.correlation() < corr {
+                        // Discard stale reply from an earlier timed-out poll and keep waiting.
+                        continue;
                     }
-                    return rt_abi::decode(reply.payload()).map_err(|_| ());
+                    if reply.correlation() != corr {
+                        return Err(InputRpcError::Timeout);
+                    }
+                    return rt_abi::decode(reply.payload()).map_err(|_| InputRpcError::Closed);
                 }
                 Err(rustic_sdk::Error::Ipc(ipc_abi::Error::WouldBlock)) => {
                     if sdk_runtime::clock() >= deadline {
-                        return Err(());
+                        return Err(InputRpcError::Timeout);
                     }
-                    sdk_runtime::wait_set(&[self.endpoint.token()], 2).map_err(|_| ())?;
+                    sdk_runtime::wait_set(&[self.endpoint.token()], 2)
+                        .map_err(|_| InputRpcError::Closed)?;
                 }
-                Err(_) => return Err(()),
+                Err(_) => return Err(InputRpcError::Closed),
             }
         }
     }
@@ -91,10 +103,10 @@ impl InputClient {
         (reply[0] == INPUT_STATUS_OK).then_some(reply[1])
     }
 
-    fn poll(&mut self) -> Result<(usize, [u64; 6]), ()> {
+    fn poll(&mut self) -> Result<(usize, [u64; 6]), InputRpcError> {
         let reply = self.rpc([INPUT_OP_POLL, 0, 0, 0, 0, 0, 0, 0])?;
         if reply[0] != INPUT_STATUS_OK {
-            return Err(());
+            return Err(InputRpcError::Timeout);
         }
         let count = (reply[1] as usize).min(6);
         Ok((
@@ -687,7 +699,11 @@ pub fn run(client_ep: u64, expected_pid: u64, packed_driver_eps: u64) -> u64 {
                                 break;
                             }
                         }
-                        Err(()) => {
+                        Err(InputRpcError::Timeout) => {
+                            // Never close/drop the I2C touchpad or input client on transient timeout!
+                            break;
+                        }
+                        Err(InputRpcError::Closed) => {
                             input_dead = true;
                             break;
                         }

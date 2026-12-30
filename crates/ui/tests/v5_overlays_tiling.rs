@@ -312,6 +312,8 @@ fn quick_access_drawer_animation_reduced_motion_tabs_dnd_and_mini_perf_hud() {
         cow_healthy: true,
         net_online: true,
         bt_enabled: false,
+        wifi_connected: false,
+        wifi_rssi: 0,
     });
     let _ = desktop.render();
     for (id, prof, action) in [
@@ -934,4 +936,56 @@ fn multi_resolution_bounds_and_rendering_parity_dark_and_light() {
             desktop.set_shell_overlay(ShellOverlayKind::None);
         }
     }
+}
+
+#[test]
+fn wifi_tray_renders_three_distinct_states_and_clicks_settings_wifi() {
+    let mut desktop = Desktop::new(1280, 800);
+    let tray_rect = desktop.tray_icon_rect(1).expect("wifi tray rect");
+
+    let snap = |d: &mut Desktop, net_online: bool, wifi_connected: bool| -> Vec<Color> {
+        d.set_shell_telemetry(ShellTelemetry {
+            net_online,
+            wifi_connected,
+            wifi_rssi: if wifi_connected { -50 } else { 0 },
+            ..ShellTelemetry::default()
+        });
+        let _ = d.render();
+        let mut pixels = Vec::new();
+        for y in tray_rect.y..tray_rect.bottom() {
+            for x in tray_rect.x..tray_rect.right() {
+                if let Some(c) = d.surface().get_pixel(x, y) {
+                    pixels.push(c);
+                }
+            }
+        }
+        pixels
+    };
+
+    let online_px = snap(&mut desktop, true, true);
+    let linked_offline_px = snap(&mut desktop, false, true);
+    let disconnected_px = snap(&mut desktop, false, false);
+    assert_ne!(
+        online_px, linked_offline_px,
+        "online green dot must differ from amber linked-offline dot"
+    );
+    assert_ne!(
+        linked_offline_px, disconnected_px,
+        "amber linked-offline must differ from muted disconnected"
+    );
+    assert_ne!(
+        online_px, disconnected_px,
+        "online must differ from disconnected"
+    );
+
+    // Clicking Top Bar Wi-Fi tray icon launches/focuses "settings:wifi".
+    let cx = tray_rect.x + tray_rect.w as i32 / 2;
+    let cy = tray_rect.y + tray_rect.h as i32 / 2;
+    let outcomes = click_at(&mut desktop, cx, cy);
+    assert!(
+        outcomes
+            .iter()
+            .any(|o| matches!(o, DesktopOutcome::LaunchRequested(app) if app == "settings:wifi")),
+        "expected LaunchRequested(settings:wifi), got {outcomes:?}"
+    );
 }

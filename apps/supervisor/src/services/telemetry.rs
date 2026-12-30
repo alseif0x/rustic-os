@@ -795,6 +795,113 @@ fn count_pending_approvals(rbus: &mut RBusStack) -> u64 {
     (count as u64).min(255)
 }
 
+fn query_shell_net_telemetry(
+    rbus: &mut RBusStack,
+    desktop_session: &DesktopSessionState,
+) -> (bool, bool, bool, i8) {
+    let mut wifi_connected = false;
+    let mut wifi_rssi: i8 = 0;
+    let mut bt_enabled = false;
+    let mut wifi_active_nic = false;
+
+    // Query cached status ONLY — never trigger live Wi-Fi or Bluetooth scans.
+    if let Ok(resp) = rbus.client.call(&CallRequest {
+        service: String::from("net"),
+        action: String::from("wifi_status"),
+        resource: String::from("service:net"),
+        args: Vec::new(),
+        expected_version: None,
+        idempotency_key: None,
+        confirmed: false,
+    }) && resp.status.is_ok()
+    {
+        wifi_connected = resp
+            .payload
+            .get("connected")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        if let Some(raw_rssi) = resp.payload.get("rssi_dbm").and_then(Value::as_str)
+            && let Ok(parsed) = raw_rssi.trim().parse::<i64>()
+        {
+            wifi_rssi = parsed.clamp(-127, 0) as i8;
+        }
+        bt_enabled = resp
+            .payload
+            .get("bt_enabled")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let vm_running = resp
+            .payload
+            .get("vm_running")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let net_kind = resp
+            .payload
+            .get("net_kind")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        wifi_active_nic = vm_running || net_kind == "wifi";
+    }
+
+    if !bt_enabled
+        && let Ok(resp) = rbus.client.call(&CallRequest {
+            service: String::from("net"),
+            action: String::from("bt_status"),
+            resource: String::from("service:net"),
+            args: Vec::new(),
+            expected_version: None,
+            idempotency_key: None,
+            confirmed: false,
+        })
+        && resp.status.is_ok()
+    {
+        bt_enabled = resp
+            .payload
+            .get("enabled")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+    }
+
+    let has_nic =
+        !desktop_session.nic_driver_label.is_empty() && desktop_session.nic_driver_label != "none";
+    let mut net_online = false;
+    if let Ok(resp) = rbus.client.call(&CallRequest {
+        service: String::from("net"),
+        action: String::from("info"),
+        resource: String::from("service:net"),
+        args: Vec::new(),
+        expected_version: None,
+        idempotency_key: None,
+        confirmed: false,
+    }) && resp.status.is_ok()
+    {
+        let profile = resp
+            .payload
+            .get("profile")
+            .and_then(Value::as_str)
+            .unwrap_or("offline");
+        let dhcp = resp
+            .payload
+            .get("dhcp")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let ip = resp
+            .payload
+            .get("ip")
+            .and_then(Value::as_str)
+            .unwrap_or("0.0.0.0");
+        let has_ip = dhcp || (!ip.is_empty() && ip != "0.0.0.0" && ip != "10.0.2.15");
+        let link_up = if wifi_active_nic {
+            wifi_connected
+        } else {
+            has_nic
+        };
+        net_online = link_up && has_ip && profile != "offline";
+    }
+
+    (net_online, bt_enabled, wifi_connected, wifi_rssi)
+}
+
 fn publish_ui_shell_telemetry(
     rbus: &mut RBusStack,
     jobs: &[TrackedJob],
@@ -808,8 +915,8 @@ fn publish_ui_shell_telemetry(
         desktop_session.power_profile
     };
     let pending_approvals = count_pending_approvals(rbus);
-    let net_online =
-        !desktop_session.nic_driver_label.is_empty() && desktop_session.nic_driver_label != "none";
+    let (net_online, bt_enabled, wifi_connected, wifi_rssi) =
+        query_shell_net_telemetry(rbus, desktop_session);
     let _ = rbus.client.call(&CallRequest {
         service: String::from("ui"),
         action: String::from("set_telemetry"),
@@ -832,7 +939,12 @@ fn publish_ui_shell_telemetry(
             (String::from("ssh_active"), Value::Bool(ssh_active)),
             (String::from("cow_healthy"), Value::Bool(true)),
             (String::from("net_online"), Value::Bool(net_online)),
-            (String::from("bt_enabled"), Value::Bool(false)),
+            (String::from("bt_enabled"), Value::Bool(bt_enabled)),
+            (String::from("wifi_connected"), Value::Bool(wifi_connected)),
+            (
+                String::from("wifi_rssi"),
+                Value::Str(format!("{wifi_rssi}")),
+            ),
         ],
         expected_version: None,
         idempotency_key: None,

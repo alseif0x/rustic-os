@@ -129,3 +129,127 @@ fn sync_clock_ms_expires_desktop_notifications_via_compositor_service() {
     assert!(svc.sync_clock_ms(500 + rustic_ui::NOTIFICATION_TOAST_LIFETIME_MS));
     assert!(svc.desktop().notifications().is_empty());
 }
+
+#[test]
+fn explicit_focus_request_transfers_focus_after_row_click_and_redacts_password_tree() {
+    let mut svc = CompositorService::new(640, 480, MockGopSink::new(640, 480));
+    let win = svc
+        .desktop
+        .open_window(42, String::from("WiFi"), Rect::new(20, 20, 400, 240))
+        .unwrap();
+    let mut vmo = vec![0u8; 8192];
+
+    let push_scene = |svc: &mut CompositorService<MockGopSink>,
+                      vmo: &mut [u8],
+                      pass_val: &str,
+                      request_pass_focus: bool| {
+        let mut root = SemanticNode::new(0, Role::Window, "WiFi", Rect::new(0, 0, 396, 212));
+        root.children = vec![80, 74];
+        let mut row = SemanticNode::new(80, Role::Button, "WifiRow0", Rect::new(10, 10, 200, 24));
+        row.actions = vec![String::from("focus"), String::from("click")];
+        let mut pass = SemanticNode::new(
+            74,
+            Role::TextInput,
+            "WifiPassphrase",
+            Rect::new(10, 44, 200, 24),
+        );
+        pass.value = String::from(pass_val);
+        pass.focused = true;
+        pass.actions = vec![
+            String::from("focus"),
+            String::from("click"),
+            String::from("set_value"),
+            String::from("submit"),
+            String::from("password"),
+        ];
+        if request_pass_focus {
+            pass.actions.push(String::from("focus_request"));
+        }
+        let scene = encode_scene(&[root, row, pass], &[]).unwrap();
+        vmo[..scene.len()].copy_from_slice(&scene);
+        let rep = svc.dispatch(
+            Request::SetScene {
+                window_id: win,
+                caller_pid: 42,
+                is_admin: false,
+                in_offset: 0,
+                in_len: scene.len() as u64,
+            },
+            Some(vmo),
+        );
+        assert_eq!(rep.status, UI_STATUS_OK);
+    };
+
+    // Initial scene declares focus on password input (74).
+    push_scene(&mut svc, &mut vmo, "", false);
+    assert_eq!(
+        svc.desktop().window(win).unwrap().tree.focused_node(),
+        Some(74)
+    );
+
+    // User clicks AP row (80) -> compositor moves real keyboard focus to row 80.
+    let _ = svc.desktop.dispatch_action(win, 80, "focus", "").unwrap();
+    assert_eq!(
+        svc.desktop().window(win).unwrap().tree.focused_node(),
+        Some(80)
+    );
+    svc.events.remove(&win);
+
+    // App responds to the AP row click by setting `focus_request` on password input (74)
+    // EVEN THOUGH previously_declared was already Some(74)! Focus MUST transfer to 74.
+    push_scene(&mut svc, &mut vmo, "", true);
+    assert_eq!(
+        svc.desktop().window(win).unwrap().tree.focused_node(),
+        Some(74),
+        "explicit focus_request must transfer keyboard focus from clicked AP row to password field"
+    );
+
+    // Type multi-character password 'a', 'b', 'c' (EV_KEY codes 30, 48, 46) into focused field 74.
+    for key in [30u16, 48, 46] {
+        svc.handle_raw_evdev(rustic_ui::EV_KEY, key, 1);
+        svc.handle_raw_evdev(rustic_ui::EV_KEY, key, 0);
+    }
+    assert_eq!(
+        svc.desktop()
+            .window(win)
+            .unwrap()
+            .tree
+            .get(74)
+            .unwrap()
+            .value,
+        "abc"
+    );
+
+    // Ctrl+C and Ctrl+X on password field MUST NOT copy secret into clipboard!
+    svc.desktop.set_clipboard("previous-safe-clip");
+    // Left Ctrl down (29), 'c' (46), 'x' (45), Left Ctrl up.
+    svc.handle_raw_evdev(rustic_ui::EV_KEY, 29, 1);
+    svc.handle_raw_evdev(rustic_ui::EV_KEY, 46, 1);
+    svc.handle_raw_evdev(rustic_ui::EV_KEY, 46, 0);
+    svc.handle_raw_evdev(rustic_ui::EV_KEY, 45, 1);
+    svc.handle_raw_evdev(rustic_ui::EV_KEY, 45, 0);
+    svc.handle_raw_evdev(rustic_ui::EV_KEY, 29, 0);
+    assert_eq!(svc.desktop().clipboard(), "previous-safe-clip");
+
+    // GetTree (ui.tree) MUST redact password value!
+    let rep = svc.dispatch(
+        Request::GetTree {
+            window_id: win,
+            out_offset: 0,
+            out_cap: vmo.len() as u64,
+        },
+        Some(&mut vmo),
+    );
+    assert_eq!(rep.status, UI_STATUS_OK);
+    let raw_tree = &vmo[..rep.w1 as usize];
+    assert!(
+        raw_tree
+            .windows(b"[REDACTED]".len())
+            .any(|w| w == b"[REDACTED]"),
+        "expected [REDACTED] in GetTree output for private password field"
+    );
+    assert!(
+        !raw_tree.windows(3).any(|w| w == b"abc"),
+        "plaintext password leaked into GetTree output"
+    );
+}

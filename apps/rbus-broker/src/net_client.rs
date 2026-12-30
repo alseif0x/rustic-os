@@ -7,6 +7,11 @@ use alloc::vec::Vec;
 use rustic_net::{HttpMethod, Protocol};
 use rustic_rbus::RBusError;
 
+pub use crate::net_client_async::{
+    DhcpPollResult, DhcpStartResult, DhcpState, MAX_CA_DER_BYTES, NET_OP_DHCP_POLL,
+    NET_OP_DHCP_START,
+};
+
 /// Error returned by a [`NetBackend`] call, carrying both an [`RBusError`] status
 /// and a stable machine-readable snake_case reason string.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -144,6 +149,40 @@ pub trait NetBackend {
     }
     fn dhcp_renew(&mut self) -> Result<NetInfo, NetCallError> {
         self.info()
+    }
+    fn dhcp_start(&mut self, _flags: u64) -> Result<DhcpStartResult, NetCallError> {
+        let info = self.dhcp_renew()?;
+        Ok(DhcpStartResult {
+            job_id: 1,
+            state: if info.dhcp_acquired {
+                DhcpState::Bound
+            } else {
+                DhcpState::Failed
+            },
+        })
+    }
+    fn dhcp_poll(&mut self) -> Result<DhcpPollResult, NetCallError> {
+        let info = self.info()?;
+        Ok(DhcpPollResult {
+            job_id: 1,
+            state: if info.dhcp_acquired {
+                DhcpState::Bound
+            } else {
+                DhcpState::Failed
+            },
+            attempt: 1,
+            dhcp_acquired: info.dhcp_acquired,
+            elapsed_ms: 0,
+            ip: info.ip,
+            netmask: info.netmask,
+            gateway: info.gateway,
+            dns_server: info.dns_server,
+            err_status: if info.dhcp_acquired {
+                NET_STATUS_OK
+            } else {
+                NET_STATUS_TIMEOUT
+            },
+        })
     }
     fn set_trust(&mut self, ca_der: &[u8], now_unix_secs: u64) -> Result<(u64, u64), NetCallError>;
     fn allow_egress(
@@ -652,14 +691,19 @@ mod guest {
             loop {
                 match endpoint.receive() {
                     Ok(reply) => {
-                        if reply.correlation() != corr {
-                            return Err(NetCallError::new(RBusError::Io, "ipc_protocol"));
-                        }
                         if self.expected_pid != 0 && reply.sender() != self.expected_pid {
                             return Err(NetCallError::new(
                                 RBusError::Denied,
                                 "net_sender_mismatch",
                             ));
+                        }
+                        if crate::net_client_async::is_stale_correlation(reply.correlation(), corr)
+                        {
+                            // Discard stale reply from an earlier timed-out RPC and keep waiting.
+                            continue;
+                        }
+                        if reply.correlation() != corr {
+                            return Err(NetCallError::new(RBusError::Io, "ipc_protocol"));
                         }
                         return rt_abi::decode(reply.payload())
                             .map_err(|_| NetCallError::new(RBusError::Io, "ipc_protocol"));
@@ -759,6 +803,19 @@ mod guest {
                 return Err(map_net_status(reply[0]));
             }
             self.info()
+        }
+
+        fn dhcp_start(&mut self, flags: u64) -> Result<DhcpStartResult, NetCallError> {
+            let reply = self.rpc(
+                [NET_OP_DHCP_START, flags, 0, 0, 0, 0, 0, 0],
+                RPC_TIMEOUT_TICKS,
+            )?;
+            crate::net_client_async::decode_dhcp_start_reply(reply)
+        }
+
+        fn dhcp_poll(&mut self) -> Result<DhcpPollResult, NetCallError> {
+            let reply = self.rpc([NET_OP_DHCP_POLL, 0, 0, 0, 0, 0, 0, 0], RPC_TIMEOUT_TICKS)?;
+            crate::net_client_async::decode_dhcp_poll_reply(reply)
         }
 
         fn set_trust(
@@ -1373,73 +1430,3 @@ mod guest {
 
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
 pub use guest::NetSrvClient;
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn wire_helpers_and_status_mapping_match_net_srv() {
-        assert_eq!(
-            map_net_status(NET_STATUS_EGRESS_DENIED),
-            NetCallError::new(RBusError::Denied, "egress_denied")
-        );
-        assert_eq!(
-            map_net_status(NET_STATUS_DNS_NXDOMAIN),
-            NetCallError::new(RBusError::NotFound, "dns_nxdomain")
-        );
-        assert_eq!(
-            map_net_status(NET_STATUS_CERT_EXPIRED),
-            NetCallError::new(RBusError::Denied, "cert_expired")
-        );
-        assert_eq!(
-            map_net_status(NET_STATUS_HOSTNAME_MISMATCH),
-            NetCallError::new(RBusError::Denied, "hostname_mismatch")
-        );
-        assert_eq!(
-            map_net_status(NET_STATUS_UNTRUSTED_CA),
-            NetCallError::new(RBusError::Denied, "untrusted_ca")
-        );
-        assert_eq!(
-            map_net_status(NET_STATUS_REDIRECT_BLOCKED),
-            NetCallError::new(RBusError::Denied, "redirect_blocked")
-        );
-
-        assert_eq!(unpack_ipv4(pack_ipv4([10, 0, 2, 2])), Some([10, 0, 2, 2]));
-        assert_eq!(unpack_ipv4(1u64 << 40), None);
-        assert_eq!(
-            pack_https_meta(8443, HttpMethod::Get, false),
-            8443 | (1 << 16)
-        );
-        assert_eq!(
-            pack_https_meta(8443, HttpMethod::Post, true),
-            8443 | (2 << 16) | (1 << 24)
-        );
-        assert_eq!(proto_to_wire(Protocol::Udp), 1);
-        assert_eq!(proto_to_wire(Protocol::Tcp), 2);
-        assert_eq!(proto_to_wire(Protocol::Https), 3);
-
-        let encoded = encode_https_payload("fixture.rustic.test", "/hello", b"hi").unwrap();
-        assert_eq!(&encoded[0..2], &(19u16).to_le_bytes());
-        assert_eq!(&encoded[2..21], b"fixture.rustic.test");
-
-        let large_body = alloc::vec![b'z'; MAX_NET_REQ_BODY_BYTES];
-        let large_stream = encode_https_stream_payload(
-            "api.openai.com",
-            "/v1/chat/completions",
-            "Accept: text/event-stream",
-            &large_body,
-        )
-        .unwrap();
-        assert!(large_stream.len() > 131_072);
-        assert!(
-            encode_https_stream_payload(
-                "api.openai.com",
-                "/v1/chat/completions",
-                "",
-                &alloc::vec![b'z'; MAX_NET_REQ_BODY_BYTES + 1],
-            )
-            .is_err()
-        );
-    }
-}

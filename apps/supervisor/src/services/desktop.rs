@@ -1180,6 +1180,124 @@ pub(super) fn poll_and_launch_gui_app(
             };
             notify_desktop_toast(rbus, "CoW Snapshot", &body);
         }
+        "toggle_net" => {
+            let cur_profile = rbus
+                .client
+                .call(&CallRequest {
+                    service: String::from("net"),
+                    action: String::from("info"),
+                    resource: String::from("service:net"),
+                    args: Vec::new(),
+                    expected_version: None,
+                    idempotency_key: None,
+                    confirmed: false,
+                })
+                .ok()
+                .filter(|r| r.status.is_ok())
+                .and_then(|r| {
+                    r.payload
+                        .get("profile")
+                        .and_then(Value::as_str)
+                        .map(String::from)
+                })
+                .unwrap_or_else(|| String::from("offline"));
+            let (next_profile, toast) = if cur_profile == "offline" {
+                ("public_web", "Firewall: Public Web enabled")
+            } else {
+                ("offline", "Firewall: Offline (egress blocked)")
+            };
+            let ok = rbus
+                .client
+                .call(&CallRequest {
+                    service: String::from("net"),
+                    action: String::from("set_profile"),
+                    resource: String::from("service:net"),
+                    args: vec![(
+                        String::from("profile"),
+                        Value::Str(String::from(next_profile)),
+                    )],
+                    expected_version: None,
+                    idempotency_key: None,
+                    confirmed: false,
+                })
+                .is_ok_and(|r| r.status.is_ok());
+            notify_desktop_toast(
+                rbus,
+                "Network",
+                if ok {
+                    toast
+                } else {
+                    "Network profile change failed"
+                },
+            );
+            update_taskbar_status(rbus, desktop_session, true);
+        }
+        "toggle_bt" => {
+            let bt_resp = rbus
+                .client
+                .call(&CallRequest {
+                    service: String::from("net"),
+                    action: String::from("bt_status"),
+                    resource: String::from("service:net"),
+                    args: Vec::new(),
+                    expected_version: None,
+                    idempotency_key: None,
+                    confirmed: false,
+                })
+                .ok()
+                .filter(|r| r.status.is_ok());
+            let paired_addr = bt_resp
+                .as_ref()
+                .and_then(|r| r.payload.get("paired_addr").and_then(Value::as_str))
+                .map(String::from)
+                .unwrap_or_default();
+            let paired_name = bt_resp
+                .as_ref()
+                .and_then(|r| r.payload.get("paired_name").and_then(Value::as_str))
+                .map(String::from)
+                .unwrap_or_default();
+            let bt_enabled = bt_resp
+                .as_ref()
+                .and_then(|r| r.payload.get("enabled").and_then(Value::as_bool))
+                .unwrap_or(false);
+            if !paired_addr.is_empty() {
+                let _ = rbus.client.call(&CallRequest {
+                    service: String::from("net"),
+                    action: String::from("bt_disconnect"),
+                    resource: String::from("service:net"),
+                    args: vec![(String::from("addr"), Value::Str(paired_addr.clone()))],
+                    expected_version: None,
+                    idempotency_key: None,
+                    confirmed: false,
+                });
+                let label = if paired_name.is_empty() {
+                    paired_addr.as_str()
+                } else {
+                    paired_name.as_str()
+                };
+                notify_desktop_toast(rbus, "Bluetooth", &format!("Disconnected '{label}'"));
+            } else {
+                notify_desktop_toast(
+                    rbus,
+                    "Bluetooth",
+                    if bt_enabled {
+                        "Opening Bluetooth Settings"
+                    } else {
+                        "Bluetooth standby — opening Settings"
+                    },
+                );
+                dispatch_desktop_launch(
+                    me,
+                    vfs,
+                    rbus,
+                    jobs,
+                    pending_rbus,
+                    desktop_session,
+                    "settings:bluetooth",
+                );
+            }
+            update_taskbar_status(rbus, desktop_session, true);
+        }
         "toggle_ssh" => {
             let ssh_enabled = rbus
                 .client

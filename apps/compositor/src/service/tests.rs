@@ -1328,6 +1328,8 @@ fn compositor_service_m92_telemetry_shell_control_and_animations() {
         cow_healthy: true,
         net_online: true,
         bt_enabled: false,
+        wifi_connected: false,
+        wifi_rssi: 0,
     };
     let rep_t1 = svc.dispatch(Request::Ext(ExtRequest::SetTelemetry(t1.pack_u64())), None);
     assert_eq!((rep_t1.status, rep_t1.w1), (UI_STATUS_OK, t1.pack_u64()));

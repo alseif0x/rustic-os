@@ -62,6 +62,8 @@ pub(super) fn ui_m92_action_descs() -> Vec<ActionDesc> {
                 ("cow_healthy", Bool, "Whether RusticFS CoW is healthy"),
                 ("net_online", Bool, "Whether network stack is online"),
                 ("bt_enabled", Bool, "Whether Bluetooth is enabled"),
+                ("wifi_connected", Bool, "Whether Wi-Fi link is associated"),
+                ("wifi_rssi", Str, "Signed Wi-Fi RSSI in dBm (e.g. '-52')"),
             ],
         ),
         m92_act(
@@ -304,6 +306,16 @@ impl<F: BrokerFs> BrokerEngine<F> {
         }
         if let Some(b) = opt_bool_arg(req, "bt_enabled", "invalid_bt_enabled")? {
             t.bt_enabled = b;
+        }
+        if let Some(b) = opt_bool_arg(req, "wifi_connected", "invalid_wifi_connected")? {
+            t.wifi_connected = b;
+        }
+        if let Some(raw) = optional_str_arg(req, "wifi_rssi")? {
+            let parsed = raw
+                .trim()
+                .parse::<i64>()
+                .map_err(|_| ExecFailure::with_detail(RBusError::Invalid, "invalid_wifi_rssi"))?;
+            t.wifi_rssi = parsed.clamp(-127, 0) as i8;
         }
         let ui = self
             .ui
@@ -654,6 +666,14 @@ fn shell_telemetry_payload(t: UiShellTelemetry) -> Value {
         (String::from("cow_healthy"), Value::Bool(t.cow_healthy)),
         (String::from("net_online"), Value::Bool(t.net_online)),
         (String::from("bt_enabled"), Value::Bool(t.bt_enabled)),
+        (
+            String::from("wifi_connected"),
+            Value::Bool(t.wifi_connected),
+        ),
+        (
+            String::from("wifi_rssi"),
+            Value::Str(alloc::format!("{}", t.wifi_rssi)),
+        ),
     ])
 }
 

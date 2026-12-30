@@ -414,6 +414,8 @@ pub struct UiShellTelemetry {
     pub cow_healthy: bool,
     pub net_online: bool,
     pub bt_enabled: bool,
+    pub wifi_connected: bool,
+    pub wifi_rssi: i8,
 }
 
 impl Default for UiShellTelemetry {
@@ -428,6 +430,8 @@ impl Default for UiShellTelemetry {
             cow_healthy: true,
             net_online: true,
             bt_enabled: false,
+            wifi_connected: false,
+            wifi_rssi: 0,
         }
     }
 }
@@ -465,7 +469,22 @@ impl UiShellTelemetry {
         if self.bt_enabled {
             flags |= 1 << 5;
         }
-        (1u64 << 63) | cpu | (ram << 8) | (appr << 16) | (fps << 24) | (flags << 32)
+        if self.wifi_connected {
+            flags |= 1 << 6;
+        }
+        let rssi_abs: u64 = if self.wifi_rssi < 0 {
+            let neg = -(self.wifi_rssi as i16);
+            if neg > 127 { 127 } else { neg as u64 }
+        } else {
+            0
+        };
+        (1u64 << 63)
+            | cpu
+            | (ram << 8)
+            | (appr << 16)
+            | (fps << 24)
+            | (flags << 32)
+            | (rssi_abs << 40)
     }
 
     /// Unpacks and validates a packed telemetry wire word.
@@ -477,10 +496,22 @@ impl UiShellTelemetry {
         let fps = ((word >> 24) & 0xFF) as u8;
         let flags = (word >> 32) & 0xFF;
         let power_profile = (flags & 0x3) as u8;
-        let reserved = word & 0x7FFF_FFC0_0000_0000;
-        if !valid || cpu_pct > 100 || ram_pct > 100 || power_profile > 2 || reserved != 0 {
+        let rssi_abs = ((word >> 40) & 0xFF) as u8;
+        let reserved = word & 0x7FFF_0080_0000_0000;
+        if !valid
+            || cpu_pct > 100
+            || ram_pct > 100
+            || power_profile > 2
+            || rssi_abs > 127
+            || reserved != 0
+        {
             return Err(UiCallError::new(RBusError::Invalid, "invalid_telemetry"));
         }
+        let wifi_rssi = if rssi_abs == 0 {
+            0i8
+        } else {
+            -(rssi_abs as i8)
+        };
         Ok(Self {
             cpu_pct,
             ram_pct,
@@ -491,6 +522,8 @@ impl UiShellTelemetry {
             cow_healthy: (flags & (1 << 3)) != 0,
             net_online: (flags & (1 << 4)) != 0,
             bt_enabled: (flags & (1 << 5)) != 0,
+            wifi_connected: (flags & (1 << 6)) != 0,
+            wifi_rssi,
         })
     }
 
@@ -896,6 +929,8 @@ mod tests {
             cow_healthy: true,
             net_online: true,
             bt_enabled: false,
+            wifi_connected: true,
+            wifi_rssi: -52,
         };
         let packed = tel.pack_u64();
         assert_eq!(UiShellTelemetry::unpack_u64(packed), Ok(tel));

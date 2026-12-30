@@ -2,7 +2,26 @@
 //! M84 compositor handlers for accessibility (`A11yConfig`, screen-reader log, focus cycle),
 //! multi-monitor scanout queries, HiDPI scaling, and zero-copy shared-VMO surface present.
 
-use rustic_ui::{QuickDrawerTab, ShellOverlayKind, ShellTelemetry, UiError, WindowId};
+use alloc::string::String;
+use rustic_ui::{
+    QuickDrawerTab, SemanticTree, ShellOverlayKind, ShellTelemetry, UiError, WindowId,
+};
+
+/// Encodes `tree` for `ui.tree`, redacting values on private/password semantic nodes.
+pub(super) fn encode_redacted_tree(
+    tree: &SemanticTree,
+) -> Result<(alloc::vec::Vec<u8>, usize), u64> {
+    if !tree.nodes.iter().any(rustic_ui::is_private_semantic_node) {
+        return crate::wire::encode_tree(tree);
+    }
+    let mut redacted = tree.clone();
+    for node in &mut redacted.nodes {
+        if rustic_ui::is_private_semantic_node(node) && !node.value.is_empty() {
+            node.value = String::from("[REDACTED]");
+        }
+    }
+    crate::wire::encode_tree(&redacted)
+}
 
 use crate::wire::{
     ExtRequest, PresentZcArgs, Reply, SHELL_CTRL_QUERY, SHELL_CTRL_SET_DND, SHELL_CTRL_SET_OVERLAY,

@@ -310,15 +310,35 @@ pub(super) fn draw_tray_icons_clipped(
             4 => IconId::Sliders,
             _ => IconId::MoreDots,
         };
+        let t = desktop.m92.telemetry;
         let fg = if is_open {
             pal.accent
+        } else if idx == 1 {
+            if hovered || t.net_online || t.wifi_connected {
+                pal.text_primary
+            } else {
+                pal.text_muted
+            }
         } else if idx == 0 || hovered {
             pal.text_primary
         } else {
             pal.text_secondary
         };
         draw_centered_icon_clipped(desktop, rect, icon, sz, fg, clip);
-        if idx == 0 {
+        let dot_color = if idx == 0 {
+            Some(pal.success)
+        } else if idx == 1 {
+            if t.net_online {
+                Some(pal.success)
+            } else if t.wifi_connected {
+                Some(pal.warn)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let Some(dot) = dot_color {
             let r = dp(2, s).max(2);
             let clamped = sz.clamp(MIN_ICON_SIZE_PX, MAX_ICON_SIZE_PX);
             let ix = rect.x + (rect.w.saturating_sub(clamped) / 2) as i32;
@@ -328,7 +348,7 @@ pub(super) fn draw_tray_icons_clipped(
                 ix + clamped as i32 - r as i32 / 2,
                 iy + clamped as i32 - r as i32 / 2,
                 r,
-                pal.success,
+                dot,
                 clip,
             );
         }

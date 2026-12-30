@@ -12,6 +12,7 @@ use rustic_sdk::{
 };
 
 use super::scene_appearance::build_appearance_scene;
+use super::scene_bt::build_bluetooth_scene;
 use super::scene_compat::build_compat_scene;
 use super::scene_hardware::build_hardware_scene;
 use super::scene_tabs::{build_network_scene, build_users_scene};
@@ -87,6 +88,39 @@ pub(super) fn draw_input(
     focused: bool,
     bounds: (u64, u64, u64, u64),
 ) {
+    draw_input_opts(
+        sb,
+        pal,
+        id,
+        name,
+        role,
+        node_text,
+        node_value,
+        display_text,
+        is_placeholder,
+        focused,
+        false,
+        false,
+        bounds,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn draw_input_opts(
+    sb: &mut SceneBuilder,
+    pal: &ThemePalette,
+    id: u64,
+    name: &str,
+    role: &str,
+    node_text: &str,
+    node_value: &str,
+    display_text: &str,
+    is_placeholder: bool,
+    focused: bool,
+    is_password: bool,
+    request_focus: bool,
+    bounds: (u64, u64, u64, u64),
+) {
     let (x, y, w, h) = bounds;
     sb.rounded_rect(x, y, w, h, 8, pal.bg_input);
     let (border, thick) = if focused {
@@ -110,15 +144,21 @@ pub(super) fn draw_input(
         fg,
         &shown,
     );
+    let actions: &[&str] = match (is_password, request_focus) {
+        (true, true) => &[
+            "focus",
+            "click",
+            "set_value",
+            "submit",
+            "password",
+            "focus_request",
+        ],
+        (true, false) => &["focus", "click", "set_value", "submit", "password"],
+        (false, true) => &["focus", "click", "set_value", "submit", "focus_request"],
+        (false, false) => &["focus", "click", "set_value", "submit"],
+    };
     sb.push_node(
-        id,
-        role,
-        name,
-        node_text,
-        node_value,
-        focused,
-        bounds,
-        &["focus", "click", "set_value", "submit"],
+        id, role, name, node_text, node_value, focused, bounds, actions,
     );
 }
 
@@ -157,7 +197,7 @@ pub(super) fn begin_settings_shell(
     // Translucent sidebar navigation with vector icons.
     let item_x = 10u64;
     let item_w = lay.sidebar_w.saturating_sub(20);
-    let nav_items: [(u64, &str, u16, &str, SettingsTab); 7] = [
+    let nav_items: [(u64, &str, u16, &str, SettingsTab); 8] = [
         (
             NODE_TAB_APPEARANCE,
             "TabAppearance",
@@ -196,6 +236,17 @@ pub(super) fn begin_settings_shell(
             icon::WIFI,
             "Wi-Fi",
             SettingsTab::Wifi,
+        ),
+        (
+            NODE_TAB_BLUETOOTH,
+            "TabBluetooth",
+            icon::BLUETOOTH,
+            if lay.sidebar_w >= 160 {
+                "Bluetooth"
+            } else {
+                "BT"
+            },
+            SettingsTab::Bluetooth,
         ),
         (
             NODE_TAB_HARDWARE,
@@ -337,6 +388,7 @@ pub fn build_scene(state: &SettingsState, w: u64, h: u64) -> (Vec<Value>, Vec<Va
         SettingsTab::Users => build_users_scene(state, w, h),
         SettingsTab::Network => build_network_scene(state, w, h),
         SettingsTab::Wifi => build_wifi_scene(state, w, h),
+        SettingsTab::Bluetooth => build_bluetooth_scene(state, w, h),
         SettingsTab::Hardware => build_hardware_scene(state, w, h),
         SettingsTab::Compat => build_compat_scene(state, w, h),
     }

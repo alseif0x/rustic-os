@@ -48,6 +48,7 @@ pub mod mission_ops;
 mod mission_schema;
 pub mod mixer;
 pub mod net_client;
+pub mod net_client_async;
 pub mod open_file_ops;
 pub mod permission_ops;
 pub mod portability_ops;

@@ -155,6 +155,7 @@ const APP_SPECS: &[AppSpec] = &[
 pub fn lookup_app_spec(app: &str) -> Option<&'static AppSpec> {
     let canonical = match app.trim() {
         "settings" => "settings",
+        s if s.starts_with("settings:") => "settings",
         "terminal" => "terminal",
         "new_terminal" => "new_terminal",
         "browser" | "firefox" | "browser-fallback" => "browser",
@@ -172,6 +173,23 @@ pub fn lookup_app_spec(app: &str) -> Option<&'static AppSpec> {
         _ => return None,
     };
     APP_SPECS.iter().find(|s| s.canonical_id == canonical)
+}
+
+/// Returns the Settings sidebar tab node ID when launching `"settings:<tab>"`
+/// so an already-open Settings window switches directly to the requested tab.
+pub fn settings_tab_node_id(app: &str) -> Option<u64> {
+    let tab = app.trim().strip_prefix("settings:")?.trim();
+    match tab {
+        "appearance" => Some(110),
+        "general" => Some(24),
+        "users" => Some(25),
+        "network" | "net" => Some(35),
+        "wifi" | "wi-fi" => Some(70),
+        "bluetooth" | "bt" => Some(220),
+        "hardware" | "hw" => Some(130),
+        "compat" => Some(150),
+        _ => None,
+    }
 }
 
 /// Maps an exited `TrackedJob.name` back to its canonical app ID for debounce cleanup.
@@ -364,6 +382,22 @@ mod guest {
         ) {
             LaunchDecision::ActivateWindow(wid) => {
                 activate_window(rbus, wid);
+                if let Some(node_id) = super::settings_tab_node_id(app) {
+                    let _ = rbus.client.call(&CallRequest {
+                        service: String::from("ui"),
+                        action: String::from("action"),
+                        resource: String::from("service:ui"),
+                        args: vec![
+                            (String::from("window_id"), Value::U64(wid)),
+                            (String::from("node_id"), Value::U64(node_id)),
+                            (String::from("action"), Value::Str(String::from("click"))),
+                            (String::from("arg"), Value::Str(String::new())),
+                        ],
+                        expected_version: None,
+                        idempotency_key: None,
+                        confirmed: false,
+                    });
+                }
                 true
             }
             LaunchDecision::DebounceExisting => true,
@@ -498,5 +532,25 @@ mod tests {
             decide_launch("apps", &windows, &[], &[], 200),
             LaunchDecision::ActivateWindow(4)
         );
+    }
+
+    #[test]
+    fn settings_tab_aliases_activate_existing_and_map_tab_nodes() {
+        let windows = vec![win(2, 21, "RusticOS Settings")];
+        let jobs = [(21, "settings")];
+        assert_eq!(
+            decide_launch("settings:wifi", &windows, &jobs, &[], 300),
+            LaunchDecision::ActivateWindow(2)
+        );
+        assert_eq!(
+            decide_launch("settings:wifi", &[], &[], &[], 300),
+            LaunchDecision::AllowSpawn {
+                canonical_id: Some("settings")
+            }
+        );
+        assert_eq!(settings_tab_node_id("settings:wifi"), Some(70));
+        assert_eq!(settings_tab_node_id("settings:bluetooth"), Some(220));
+        assert_eq!(settings_tab_node_id("settings:network"), Some(35));
+        assert_eq!(settings_tab_node_id("settings"), None);
     }
 }

@@ -174,11 +174,14 @@ impl<F: BrokerFs> BrokerEngine<F> {
             ("net", "info") => self.exec_net_info(),
             ("net", "load_trust") => self.exec_net_load_trust(req),
             ("net", "allow_egress") => self.exec_net_allow_egress(req),
+            ("net", "remove_egress") => self.exec_net_remove_egress(req),
             ("net", "clear_egress") => self.exec_net_clear_egress(),
             ("net", "list_egress") => self.exec_net_list_egress(),
             ("net", "set_profile") => self.exec_net_set_profile(req),
             ("net", "set_static") => self.exec_net_set_static(req),
             ("net", "dhcp") => self.exec_net_dhcp(),
+            ("net", "dhcp_start") => self.exec_net_dhcp_start(req),
+            ("net", "dhcp_poll") => self.exec_net_dhcp_poll(),
             ("net", "dns") => self.exec_net_dns(caller, req, tick),
             ("net", "https_get") => self.exec_net_https(caller, HttpMethod::Get, req, tick),
             ("net", "https_post") => self.exec_net_https(caller, HttpMethod::Post, req, tick),
@@ -196,12 +199,19 @@ impl<F: BrokerFs> BrokerEngine<F> {
             ("net", "https_stream_poll") => self.exec_net_https_stream_poll(caller, req),
             ("net", "wifi_status") => self.exec_net_wifi_status(),
             ("net", "wifi_scan") => self.exec_net_wifi_scan(req),
+            ("net", "wifi_scan_start") => self.exec_net_wifi_scan_start(),
+            ("net", "wifi_scan_poll") => self.exec_net_wifi_scan_poll(),
             ("net", "wifi_connect") => self.exec_net_wifi_connect(req),
+            ("net", "wifi_connect_start") => self.exec_net_wifi_connect_start(req),
+            ("net", "wifi_connect_poll") => self.exec_net_wifi_connect_poll(),
+            ("net", "wifi_connect_cancel") => self.exec_net_wifi_connect_cancel(),
             ("net", "wifi_disconnect") => self.exec_net_wifi_disconnect(),
             ("net", "wifi_restart") => self.exec_net_wifi_restart(),
             ("net", "set_wifi_domain") => self.exec_net_set_wifi_domain(req),
             ("net", "bt_status") => self.exec_net_bt_status(),
-            ("net", "bt_scan") => self.exec_net_bt_scan(),
+            ("net", "bt_scan") => self.exec_net_bt_scan(req),
+            ("net", "bt_scan_start") => self.exec_net_bt_scan_start(),
+            ("net", "bt_scan_poll") => self.exec_net_bt_scan_poll(),
             ("net", "bt_pair") => self.exec_net_bt_pair(req),
             ("net", "bt_disconnect") => self.exec_net_bt_disconnect(req),
             ("net", "set_bt_domain") => self.exec_net_set_bt_domain(req),
@@ -618,6 +628,13 @@ pub(super) fn should_skip_idle_audit(
                     .is_none_or(str::is_empty)
                     && payload.get("done").and_then(Value::as_bool) != Some(true)
             }
+            ("net", "wifi_scan_poll") | ("net", "bt_scan_poll") | ("net", "dhcp_poll") => {
+                payload.get("done").and_then(Value::as_bool) != Some(true)
+            }
+            ("net", "wifi_connect_poll") => !matches!(
+                payload.get("stage").and_then(Value::as_str),
+                Some("connected" | "failed")
+            ),
             ("net", "tcp_accept") => {
                 payload.get("conn_id").and_then(Value::as_u64).unwrap_or(0) == 0
             }

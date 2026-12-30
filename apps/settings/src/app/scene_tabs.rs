@@ -287,15 +287,15 @@ pub(super) fn build_network_scene(
     let inner_x = x + 12;
     let inner_w = cw.saturating_sub(24);
 
-    // Card 1 (y = 32..112): Interface & Firewall Profile.
-    sb.card(&pal, x, 32, cw, 80, 10);
+    // Card 1 (y = 32..106): Interface & Firewall Profile.
+    sb.card(&pal, x, 32, cw, 74, 10);
     let iface_line = if state.net_available {
         if state.net_dhcp {
             format!(
                 "IP: {}  GW: {}  DNS: {}  [DHCP]",
                 state.net_ip, state.net_gateway, state.net_dns
             )
-        } else if state.net_ip == "10.0.2.15" {
+        } else if state.net_ip == "10.0.2.15" || state.net_ip == "0.0.0.0" {
             String::from("IP: Waiting for router DHCP (auto) — connect Wi-Fi or Ethernet")
         } else {
             format!(
@@ -321,7 +321,7 @@ pub(super) fn build_network_scene(
     );
     sb.text_px(
         inner_x,
-        38,
+        37,
         12,
         WEIGHT_BOLD,
         FAMILY_SANS,
@@ -330,7 +330,7 @@ pub(super) fn build_network_scene(
     );
     sb.text_px(
         inner_x,
-        56,
+        54,
         11,
         WEIGHT_REGULAR,
         FAMILY_SANS,
@@ -345,9 +345,9 @@ pub(super) fn build_network_scene(
         "Offline",
         choice_style(state.net_profile == "offline"),
         inner_x,
-        78,
+        75,
         p_bw,
-        26,
+        24,
         &pal,
     );
     sb.button(
@@ -356,9 +356,9 @@ pub(super) fn build_network_scene(
         "Strict",
         choice_style(state.net_profile == "strict"),
         inner_x + p_bw + 8,
-        78,
+        75,
         p_bw,
-        26,
+        24,
         &pal,
     );
     sb.button(
@@ -367,9 +367,9 @@ pub(super) fn build_network_scene(
         "Public Web",
         choice_style(state.net_profile == "public_web"),
         inner_x + 2 * (p_bw + 8),
-        78,
+        75,
         p_bw,
-        26,
+        24,
         &pal,
     );
     sb.button(
@@ -378,44 +378,44 @@ pub(super) fn build_network_scene(
         "Refresh",
         ButtonStyle::Secondary,
         inner_x + 3 * (p_bw + 8),
-        78,
+        75,
         p_bw,
-        26,
+        24,
         &pal,
     );
 
-    // Card 2 (y = 118..204): Static IPv4 / Mask / Gateway / DNS & SNTP.
-    sb.card(&pal, x, 118, cw, 86, 10);
+    // Card 2 (y = 112..220): Static IPv4 / Mask / Gateway / DNS (2x2 Grid) & Mode.
+    sb.card(&pal, x, 112, cw, 108, 10);
     sb.text_px(
         inner_x,
-        124,
+        117,
         12,
         WEIGHT_BOLD,
         FAMILY_SANS,
         pal.text_primary,
-        &fit_line("Static IPv4 / Mask / Gateway / DNS & SNTP Clock:", inner_w),
+        &fit_line("IPv4 Address (Static 2x2) & DHCP / SNTP Mode:", inner_w),
     );
     let ip_disp = if state.net_ip_input.is_empty() {
-        String::from("(IP)")
+        String::from("IPv4 (e.g. 192.168.1.50)")
     } else {
         state.net_ip_input.clone()
     };
     let mask_disp = if state.net_mask_input.is_empty() {
-        String::from("(Mask)")
+        String::from("Mask (255.255.255.0)")
     } else {
         state.net_mask_input.clone()
     };
     let gw_disp = if state.net_gw_input.is_empty() {
-        String::from("(GW)")
+        String::from("Gateway (192.168.1.1)")
     } else {
         state.net_gw_input.clone()
     };
     let dns_disp = if state.net_dns_input.is_empty() {
-        String::from("(DNS)")
+        String::from("DNS (1.1.1.1)")
     } else {
         state.net_dns_input.clone()
     };
-    let col4 = (inner_w.saturating_sub(24)) / 4;
+    let col2 = (inner_w.saturating_sub(8)) / 2;
     for (idx, (nid, name, raw, disp)) in [
         (
             NODE_NET_IP_INPUT,
@@ -445,7 +445,10 @@ pub(super) fn build_network_scene(
     .into_iter()
     .enumerate()
     {
-        let ix = inner_x + (idx as u64) * (col4 + 8);
+        let col = (idx % 2) as u64;
+        let row = (idx / 2) as u64;
+        let ix = inner_x + col * (col2 + 8);
+        let iy = 136 + row * 26;
         draw_input(
             &mut sb,
             &pal,
@@ -457,18 +460,22 @@ pub(super) fn build_network_scene(
             disp,
             raw.is_empty(),
             state.focused_input == nid,
-            (ix, 144, col4, 24),
+            (ix, iy, col2, 22),
         );
     }
 
+    let is_static_active = state.net_available
+        && !state.net_dhcp
+        && state.net_ip != "10.0.2.15"
+        && state.net_ip != "0.0.0.0";
     let n_bw = (inner_w.saturating_sub(16)) / 3;
     sb.button(
         NODE_BTN_NET_APPLY_STATIC,
         "NetApplyStatic",
         "Apply Static",
-        ButtonStyle::Primary,
+        choice_style(is_static_active),
         inner_x,
-        174,
+        190,
         n_bw,
         24,
         &pal,
@@ -476,10 +483,14 @@ pub(super) fn build_network_scene(
     sb.button(
         NODE_BTN_NET_DHCP,
         "NetUseDhcp",
-        "Use DHCP",
-        ButtonStyle::Secondary,
+        if state.wifi_flow.dhcp_running {
+            "DHCP..."
+        } else {
+            "Use DHCP"
+        },
+        choice_style(state.net_dhcp),
         inner_x + n_bw + 8,
-        174,
+        190,
         n_bw,
         24,
         &pal,
@@ -490,32 +501,86 @@ pub(super) fn build_network_scene(
         "Sync NTP",
         ButtonStyle::Warning,
         inner_x + 2 * (n_bw + 8),
-        174,
+        190,
         n_bw,
         24,
         &pal,
     );
 
-    // Card 3 (y = 210..324): Active Egress Firewall Rules.
-    sb.card(&pal, x, 210, cw, 114, 10);
-    let rules_hdr = format!(
-        "Egress Firewall Rules ({} active | TLS anchors: {}):",
-        state.net_rules.len(),
-        state.net_anchors
-    );
+    // Card 3 (y = 226..328): Paginated Active Egress Firewall Rules with per-rule Delete.
+    sb.card(&pal, x, 226, cw, 102, 10);
+    let per_page = MAX_VISIBLE_NET_RULES;
+    let total_rule_pages = super::wifi_flow::total_pages(state.net_rules.len(), per_page);
+    let rule_page = state
+        .wifi_flow
+        .net_rules_page
+        .min(total_rule_pages.saturating_sub(1));
+    let show_rule_pager = total_rule_pages > 1;
+    let rules_hdr = if show_rule_pager {
+        format!(
+            "Egress Rules ({} | TLS: {}) — P.{}/{}",
+            state.net_rules.len(),
+            state.net_anchors,
+            rule_page + 1,
+            total_rule_pages
+        )
+    } else {
+        format!(
+            "Egress Firewall Rules ({} active | TLS anchors: {}):",
+            state.net_rules.len(),
+            state.net_anchors
+        )
+    };
+    let rules_hdr_w = if show_rule_pager {
+        inner_w.saturating_sub(108)
+    } else {
+        inner_w
+    };
     sb.text_px(
         inner_x,
-        216,
+        232,
         12,
         WEIGHT_BOLD,
         FAMILY_SANS,
         pal.text_primary,
-        &fit_line(&rules_hdr, inner_w),
+        &fit_line(&rules_hdr, rules_hdr_w),
     );
+    if show_rule_pager {
+        sb.button(
+            NODE_BTN_NET_RULES_PREV,
+            "NetRulesPrev",
+            "Prev",
+            if rule_page > 0 {
+                ButtonStyle::Secondary
+            } else {
+                ButtonStyle::Ghost
+            },
+            inner_x + inner_w.saturating_sub(102),
+            230,
+            48,
+            19,
+            &pal,
+        );
+        sb.button(
+            NODE_BTN_NET_RULES_NEXT,
+            "NetRulesNext",
+            "Next",
+            if rule_page + 1 < total_rule_pages {
+                ButtonStyle::Secondary
+            } else {
+                ButtonStyle::Ghost
+            },
+            inner_x + inner_w.saturating_sub(48),
+            230,
+            48,
+            19,
+            &pal,
+        );
+    }
     if state.net_rules.is_empty() {
         sb.text_px(
             inner_x,
-            254,
+            262,
             12,
             WEIGHT_REGULAR,
             FAMILY_SANS,
@@ -526,15 +591,19 @@ pub(super) fn build_network_scene(
             ),
         );
     } else {
-        for (idx, rule) in state
+        let start = rule_page * per_page;
+        let del_w = 48u64;
+        let rule_w = inner_w.saturating_sub(del_w + 6);
+        for (slot, rule) in state
             .net_rules
             .iter()
-            .take(MAX_VISIBLE_NET_RULES)
+            .skip(start)
+            .take(per_page)
             .enumerate()
         {
-            let row_y = 236 + (idx as u64) * 21;
-            let row_text = format!("{}. {rule}", idx + 1);
-            sb.rounded_rect(inner_x, row_y, inner_w, 19, 5, pal.bg_elevated);
+            let row_y = 254 + (slot as u64) * 23;
+            let row_text = format!("{}. {rule}", start + slot + 1);
+            sb.rounded_rect(inner_x, row_y, rule_w, 20, 5, pal.bg_elevated);
             sb.text_px(
                 inner_x + 8,
                 row_y + 2,
@@ -542,21 +611,32 @@ pub(super) fn build_network_scene(
                 WEIGHT_REGULAR,
                 FAMILY_SANS,
                 pal.text_primary,
-                &fit_line(&row_text, inner_w.saturating_sub(16)),
+                &fit_line(&row_text, rule_w.saturating_sub(16)),
+            );
+            sb.button(
+                NODE_BTN_NET_DEL_RULE_BASE + slot as u64,
+                &format!("NetDelRule{slot}"),
+                "Del",
+                ButtonStyle::Danger,
+                inner_x + rule_w + 6,
+                row_y,
+                del_w,
+                20,
+                &pal,
             );
         }
     }
 
-    // Card 4 (y = 330..404): Add Custom Egress Rule / Clear.
-    sb.card(&pal, x, 330, cw, 74, 10);
+    // Card 4 (y = 334..410): Add Custom Egress Rule in 2 clean rows (zero right-edge overflow).
+    sb.card(&pal, x, 334, cw, 76, 10);
     let add_hdr = if state.is_admin {
-        "Add Egress Rule (host, IP, or * + port + protocol):"
+        "Add Egress Rule (host/IP/* + port + protocol):"
     } else {
         "Firewall Rules (Read-Only — Administrator role required):"
     };
     sb.text_px(
         inner_x,
-        336,
+        339,
         12,
         WEIGHT_BOLD,
         FAMILY_SANS,
@@ -564,24 +644,19 @@ pub(super) fn build_network_scene(
         &fit_line(add_hdr, inner_w),
     );
     let host_disp = if state.net_host_input.is_empty() {
-        String::from("(host or *)")
+        String::from("Host, IPv4, or * (e.g. api.example.com)")
     } else {
         state.net_host_input.clone()
     };
     let port_disp = if state.net_port_input.is_empty() {
-        String::from("(443)")
+        String::from("443")
     } else {
         state.net_port_input.clone()
     };
     let proto_label = format!("Proto:{}", state.net_proto);
 
-    let clear_w = 72u64;
-    let allow_w = 78u64;
-    let proto_w = 96u64;
-    let port_w = 62u64;
-    let host_w = inner_w
-        .saturating_sub(clear_w + allow_w + proto_w + port_w + 32)
-        .max(96);
+    let port_w = 78u64;
+    let host_w = inner_w.saturating_sub(port_w + 8);
     draw_input(
         &mut sb,
         &pal,
@@ -593,9 +668,8 @@ pub(super) fn build_network_scene(
         &host_disp,
         state.net_host_input.is_empty(),
         state.focused_input == NODE_NET_HOST_INPUT,
-        (inner_x, 356, host_w, 24),
+        (inner_x, 357, host_w, 22),
     );
-    let px = inner_x + host_w + 8;
     draw_input(
         &mut sb,
         &pal,
@@ -607,58 +681,45 @@ pub(super) fn build_network_scene(
         &port_disp,
         state.net_port_input.is_empty(),
         state.focused_input == NODE_NET_PORT_INPUT,
-        (px, 356, port_w, 24),
+        (inner_x + host_w + 8, 357, port_w, 22),
     );
-    let prx = px + port_w + 8;
+    let act_bw = (inner_w.saturating_sub(16)) / 3;
     sb.button(
         NODE_BTN_NET_PROTO,
         "NetProtoToggle",
         &proto_label,
         ButtonStyle::Secondary,
-        prx,
-        356,
-        proto_w,
-        24,
+        inner_x,
+        383,
+        act_bw,
+        22,
         &pal,
     );
-    let alx = prx + proto_w + 8;
     sb.button(
         NODE_BTN_NET_ADD_RULE,
         "NetAddRule",
         "+ Allow",
         ButtonStyle::Success,
-        alx,
-        356,
-        allow_w,
-        24,
+        inner_x + act_bw + 8,
+        383,
+        act_bw,
+        22,
         &pal,
     );
     sb.button(
         NODE_BTN_NET_CLEAR,
         "NetClearRules",
-        "Clear",
+        "Clear All",
         ButtonStyle::Danger,
-        alx + allow_w + 8,
-        356,
-        clear_w,
-        24,
+        inner_x + 2 * (act_bw + 8),
+        383,
+        act_bw,
+        22,
         &pal,
     );
-    sb.text_px(
-        inner_x,
-        384,
-        11,
-        WEIGHT_REGULAR,
-        FAMILY_SANS,
-        pal.text_muted,
-        &fit_line(
-            "TLS 1.3: X25519 + secp256r1 (P-256) | RFC 1035 TTL DNS + SNTPv4",
-            inner_w,
-        ),
-    );
 
-    // Card 5 (y = 410..474): SSH Remote Access.
-    sb.card(&pal, x, 410, cw, 64, 10);
+    // Card 5 (y = 416..472): SSH Remote Access.
+    sb.card(&pal, x, 416, cw, 56, 10);
     let ssh_port = if state.ssh_port > 0 {
         state.ssh_port
     } else {
@@ -699,7 +760,7 @@ pub(super) fn build_network_scene(
     };
     sb.text_px(
         inner_x,
-        416,
+        421,
         12,
         WEIGHT_BOLD,
         FAMILY_SANS,
@@ -717,7 +778,7 @@ pub(super) fn build_network_scene(
         &ssh_status_text,
         "",
         false,
-        (inner_x, 416, inner_w, 18),
+        (inner_x, 421, inner_w, 18),
         &[],
     );
     sb.button(
@@ -726,14 +787,14 @@ pub(super) fn build_network_scene(
         ssh_btn_label,
         ssh_btn_style,
         inner_x,
-        442,
+        444,
         124,
-        24,
+        22,
         &pal,
     );
     sb.text_px(
         inner_x + 134,
-        446,
+        447,
         11,
         WEIGHT_REGULAR,
         FAMILY_SANS,

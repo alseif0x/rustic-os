@@ -61,8 +61,9 @@ pub const fn is_valid_shell_telemetry_packed(packed: u64) -> bool {
     let cpu = (packed & 0xFF) as u8;
     let ram = ((packed >> 8) & 0xFF) as u8;
     let profile = ((packed >> 32) & 0x3) as u8;
-    let reserved = packed & 0x7FFF_FFC0_0000_0000;
-    valid && cpu <= 100 && ram <= 100 && profile <= 2 && reserved == 0
+    let rssi_abs = ((packed >> 40) & 0xFF) as u8;
+    let reserved = packed & 0x7FFF_0080_0000_0000;
+    valid && cpu <= 100 && ram <= 100 && profile <= 2 && rssi_abs <= 127 && reserved == 0
 }
 
 /// Packs active M92 shell overlay, drawer tab, and boolean toggle flags into reply word 1.

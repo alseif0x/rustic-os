@@ -21,7 +21,7 @@ use crate::wire::{
     MAX_TITLE_BYTES, PresentRectArgs, Reply, Request, SceneCmd, UI_STATUS_BOUNDS, UI_STATUS_DENIED,
     UI_STATUS_FULL, UI_STATUS_INVALID, UI_STATUS_NO_VMO, UI_STATUS_NOT_FOUND,
     UI_STATUS_OUT_OF_BOUNDS, UI_STATUS_UNAUTHORIZED, UI_STATUS_UNSUPPORTED, decode_action_payload,
-    decode_scene, encode_action_payload, encode_tree, encode_windows, pack_event_origin_flags,
+    decode_scene, encode_action_payload, encode_windows, pack_event_origin_flags,
     reply_present_rect, validate_vmo_range,
 };
 
@@ -572,7 +572,7 @@ impl<S: BlitSink> CompositorService<S> {
                 let Some(win) = self.desktop.window(window_id) else {
                     return Reply::error(UI_STATUS_NOT_FOUND);
                 };
-                let (encoded, count) = match encode_tree(&win.tree) {
+                let (encoded, count) = match a11y_display::encode_redacted_tree(&win.tree) {
                     Ok(res) => res,
                     Err(status) => return Reply::error(status),
                 };
@@ -956,10 +956,21 @@ impl<S: BlitSink> CompositorService<S> {
         //
         // Focus otherwise belongs to the user: it survives redraws unless the app declares a
         // *different* focus than in its previous scene or the focused control disappeared.
-        let declared = tree.focused_node();
+        let explicit_focus = tree
+            .nodes
+            .iter()
+            .find(|n| n.actions.iter().any(|a| a == "focus_request"))
+            .map(|n| n.id);
+        if explicit_focus.is_some() {
+            for node in &mut tree.nodes {
+                node.actions.retain(|a| a != "focus_request");
+            }
+        }
+        let declared = explicit_focus.or_else(|| tree.focused_node());
         let previously_declared = self.declared_focus.insert(window_id, declared);
         if let Some(old_win) = self.desktop.window(window_id) {
-            let mut preserve_focus = declared.is_none() || previously_declared == Some(declared);
+            let mut preserve_focus = explicit_focus.is_none()
+                && (declared.is_none() || previously_declared == Some(declared));
             for queued in self.events.get(&window_id).into_iter().flatten() {
                 let ev = &queued.event;
                 if ev.action == "focus" || ev.action == "click" {
@@ -980,10 +991,11 @@ impl<S: BlitSink> CompositorService<S> {
                 .focused_node()
                 .filter(|_| preserve_focus)
                 .is_some_and(|old_focused| tree.set_focus(old_focused));
-            // Apps may flag several nodes; exactly one control can own the keyboard.
             if !kept && let Some(id) = declared {
                 tree.set_focus(id);
             }
+        } else if let Some(id) = explicit_focus {
+            tree.set_focus(id);
         }
 
         let mut replaced_chars: u64 = 0;

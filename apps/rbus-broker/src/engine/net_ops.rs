@@ -259,36 +259,44 @@ impl<F: BrokerFs> BrokerEngine<F> {
                 "invalid_net_profile",
             ));
         }
-        let net = self
-            .net
-            .as_deref_mut()
-            .ok_or_else(|| ExecFailure::with_detail(RBusError::Unsupported, "net_unavailable"))?;
-        let dns_ip = net
-            .info()
-            .map(|i| i.dns_server)
-            .unwrap_or(DEFAULT_DNS_SERVER_IP);
-        net.clear_egress().map_err(ExecFailure::from_net)?;
-        let mut rule_count = 0u64;
-        if matches!(profile, "strict" | "public_web") {
-            if dns_ip != [0, 0, 0, 0] {
+        let (info_ip, info_gw, raw_dns) = {
+            let net = self.net.as_deref_mut().ok_or_else(|| {
+                ExecFailure::with_detail(RBusError::Unsupported, "net_unavailable")
+            })?;
+            net.info()
+                .map(|i| (i.ip, i.gateway, i.dns_server))
+                .unwrap_or(([10, 0, 2, 15], [10, 0, 2, 2], DEFAULT_DNS_SERVER_IP))
+        };
+        let dns_ip = super::net_autoconfig::effective_dns_for_lease(raw_dns, info_gw, info_ip);
+        let is_slirp = info_ip == super::net_autoconfig::QEMU_SLIRP_IP;
+        let rule_count = {
+            let net = self.net.as_deref_mut().ok_or_else(|| {
+                ExecFailure::with_detail(RBusError::Unsupported, "net_unavailable")
+            })?;
+            net.clear_egress().map_err(ExecFailure::from_net)?;
+            let mut rule_count = 0u64;
+            if matches!(profile, "strict" | "public_web") {
+                if dns_ip != [0, 0, 0, 0] {
+                    rule_count = net
+                        .allow_egress(None, Protocol::Udp, 53, Some(dns_ip))
+                        .map_err(ExecFailure::from_net)?;
+                }
+                if is_slirp && dns_ip != DEFAULT_DNS_SERVER_IP {
+                    rule_count = net
+                        .allow_egress(None, Protocol::Udp, 53, Some(DEFAULT_DNS_SERVER_IP))
+                        .map_err(ExecFailure::from_net)?;
+                }
+            }
+            if profile == "public_web" {
+                let _ = net
+                    .allow_egress(Some("*"), Protocol::Https, 443, None)
+                    .map_err(ExecFailure::from_net)?;
                 rule_count = net
-                    .allow_egress(None, Protocol::Udp, 53, Some(dns_ip))
+                    .allow_egress(Some("*"), Protocol::Udp, 123, None)
                     .map_err(ExecFailure::from_net)?;
             }
-            if dns_ip != DEFAULT_DNS_SERVER_IP {
-                rule_count = net
-                    .allow_egress(None, Protocol::Udp, 53, Some(DEFAULT_DNS_SERVER_IP))
-                    .map_err(ExecFailure::from_net)?;
-            }
-        }
-        if profile == "public_web" {
-            let _ = net
-                .allow_egress(Some("*"), Protocol::Https, 443, None)
-                .map_err(ExecFailure::from_net)?;
-            rule_count = net
-                .allow_egress(Some("*"), Protocol::Udp, 123, None)
-                .map_err(ExecFailure::from_net)?;
-        }
+            rule_count
+        };
         self.net_profile = String::from(profile);
         let persisted_profile = if profile == "public_web" {
             "public_dhcp"
@@ -296,9 +304,15 @@ impl<F: BrokerFs> BrokerEngine<F> {
             profile
         };
         self.update_net_config_file(&[("profile", persisted_profile)]);
+        let trust_anchors = if profile == "public_web" {
+            self.auto_load_public_web_trust()
+        } else {
+            0
+        };
         let payload = Value::Map(vec![
             (String::from("profile"), Value::Str(String::from(profile))),
             (String::from("rules"), Value::U64(rule_count)),
+            (String::from("trust_anchors"), Value::U64(trust_anchors)),
         ]);
         Ok((None, payload, String::from("service:net")))
     }
@@ -392,14 +406,10 @@ impl<F: BrokerFs> BrokerEngine<F> {
             net.dhcp_renew().map_err(ExecFailure::from_net)?
         };
         if info.dhcp_acquired {
-            let dns = if info.dns_server != [0, 0, 0, 0] {
-                info.dns_server
-            } else {
-                info.gateway
-            };
-            self.sync_dns_egress_for_current_profile(dns);
+            let _ =
+                self.autoconfig_firewall_after_lease(info.dns_server, info.gateway, info.ip, false);
+            self.update_net_config_file(&[("mode", "dhcp")]);
         }
-        self.update_net_config_file(&[("mode", "dhcp")]);
         let fmt_ip = |a: [u8; 4]| format!("{}.{}.{}.{}", a[0], a[1], a[2], a[3]);
         let payload = Value::Map(vec![
             (String::from("mode"), Value::Str(String::from("dhcp"))),

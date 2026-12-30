@@ -1270,7 +1270,7 @@ fn system_tray_buttons_status_text_and_ctrl_alt_l_lock_shortcut() {
 
     let expected_tray = [
         (0, "approvals"),
-        (1, "settings"),
+        (1, "settings:wifi"),
         (2, "volume"),
         (3, "settings"),
         (4, "control_center"),

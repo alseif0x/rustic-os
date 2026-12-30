@@ -280,9 +280,11 @@ impl Desktop {
                     .window(win_id)
                     .and_then(|w| w.tree.focused_node())
                     .unwrap_or(0);
-                let copied = self
-                    .window(win_id)
-                    .and_then(|w| w.tree.get(focused))
+                let focused_node = self.window(win_id).and_then(|w| w.tree.get(focused));
+                if focused_node.is_some_and(crate::a11y_boot::is_private_semantic_node) {
+                    return;
+                }
+                let copied = focused_node
                     .filter(|n| n.role == Role::TextInput)
                     .map(|n| n.value.clone());
                 if let Some(text) = copied {
@@ -308,6 +310,13 @@ impl Desktop {
                 }
             }
             KeyKind::Char(ch) if self.modifiers.ctrl && matches!(ch, 'x' | 'X') => {
+                let is_private = self
+                    .window(win_id)
+                    .and_then(|w| w.tree.focused_node().and_then(|id| w.tree.get(id)))
+                    .is_some_and(crate::a11y_boot::is_private_semantic_node);
+                if is_private {
+                    return;
+                }
                 let mut cut_text: Option<String> = None;
                 let ev = self.edit_focused_text_input(
                     win_id,

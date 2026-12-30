@@ -915,6 +915,8 @@ pub fn default_schema_registry() -> SchemaRegistry {
         },
     ];
     net_actions.extend(super::wifi_ops::wifi_action_descs());
+    net_actions.extend(super::wifi_async::wifi_async_action_descs());
+    net_actions.push(super::net_autoconfig::remove_egress_action_desc());
     net_actions.extend(super::bt_ops::bt_action_descs());
     net_actions.extend(super::ssh_ops::net_listen_action_descs());
     net_actions.extend(crate::trust_center_ops::net_isolation_action_descs());
