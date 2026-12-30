@@ -723,68 +723,85 @@ pub fn run(client_ep: u64, expected_pid: u64, packed_driver_eps: u64) -> u64 {
             last_anim_tick = now_tick;
         }
 
-        let msg = match client.receive() {
-            Ok(message) => message,
-            Err(rustic_sdk::Error::Ipc(ipc_abi::Error::WouldBlock)) => {
-                let wait_ticks = if service.has_active_animations() {
-                    ANIM_WAIT_TICKS
-                } else if last_input_tick
-                    .is_some_and(|t| now_tick.saturating_sub(t) < INPUT_ACTIVE_WINDOW_TICKS)
-                {
-                    INPUT_ACTIVE_WAIT_TICKS
-                } else if !input_clients.is_empty() {
-                    INPUT_WAIT_TICKS
-                } else {
-                    IDLE_WAIT_TICKS
-                };
-                if sdk_runtime::wait_set(&[client.token()], wait_ticks).is_ok() {
-                    continue;
+        let mut exit_requested = false;
+        let mut ipc_closed = false;
+        let mut serviced_any = false;
+        for _ in 0..8 {
+            let msg = match client.receive() {
+                Ok(message) => message,
+                Err(rustic_sdk::Error::Ipc(ipc_abi::Error::WouldBlock)) => break,
+                Err(_) => {
+                    ipc_closed = true;
+                    break;
                 }
-                break;
-            }
-            Err(_) => break,
-        };
+            };
+            serviced_any = true;
 
-        let correlation = msg.correlation();
-        if expected_pid != 0 && msg.sender() != expected_pid {
-            if send_reply(&client, correlation, Reply::error(UI_STATUS_UNAUTHORIZED)).is_err() {
-                break;
-            }
-            continue;
-        }
-
-        let request = match Request::decode(msg.payload()) {
-            Ok(req) => req,
-            Err(_) => {
-                if send_reply(&client, correlation, Reply::error(UI_STATUS_INVALID)).is_err() {
+            let correlation = msg.correlation();
+            if expected_pid != 0 && msg.sender() != expected_pid {
+                if send_reply(&client, correlation, Reply::error(UI_STATUS_UNAUTHORIZED)).is_err() {
+                    ipc_closed = true;
                     break;
                 }
                 continue;
             }
-        };
 
-        match request {
-            Request::AttachVmo { handle, bytes } => {
-                let reply = attach_vmo(&mut vmo_state, handle, bytes);
-                if send_reply(&client, correlation, reply).is_err() {
+            let request = match Request::decode(msg.payload()) {
+                Ok(req) => req,
+                Err(_) => {
+                    if send_reply(&client, correlation, Reply::error(UI_STATUS_INVALID)).is_err() {
+                        ipc_closed = true;
+                        break;
+                    }
+                    continue;
+                }
+            };
+
+            match request {
+                Request::AttachVmo { handle, bytes } => {
+                    let reply = attach_vmo(&mut vmo_state, handle, bytes);
+                    if send_reply(&client, correlation, reply).is_err() {
+                        ipc_closed = true;
+                        break;
+                    }
+                }
+                Request::Exit => {
+                    for input in input_clients.drain(..) {
+                        input.shutdown();
+                    }
+                    service.shutdown_sink();
+                    let _ = send_reply(&client, correlation, Reply::ok());
+                    exit_requested = true;
                     break;
                 }
-            }
-            Request::Exit => {
-                for input in input_clients.drain(..) {
-                    input.shutdown();
+                other => {
+                    let _ = service.sync_clock_ms(sdk_runtime::clock().saturating_mul(10));
+                    let vmo_slice = vmo_state.as_mut().and_then(AttachedVmo::slice_mut);
+                    let reply = service.dispatch(other, vmo_slice);
+                    if send_reply(&client, correlation, reply).is_err() {
+                        ipc_closed = true;
+                        break;
+                    }
                 }
-                service.shutdown_sink();
-                let _ = send_reply(&client, correlation, Reply::ok());
+            }
+        }
+        if exit_requested || ipc_closed {
+            break;
+        }
+        if !serviced_any {
+            let wait_ticks = if service.has_active_animations() {
+                ANIM_WAIT_TICKS
+            } else if last_input_tick
+                .is_some_and(|t| now_tick.saturating_sub(t) < INPUT_ACTIVE_WINDOW_TICKS)
+            {
+                INPUT_ACTIVE_WAIT_TICKS
+            } else if !input_clients.is_empty() {
+                INPUT_WAIT_TICKS
+            } else {
+                IDLE_WAIT_TICKS
+            };
+            if sdk_runtime::wait_set(&[client.token()], wait_ticks).is_err() {
                 break;
-            }
-            other => {
-                let _ = service.sync_clock_ms(sdk_runtime::clock().saturating_mul(10));
-                let vmo_slice = vmo_state.as_mut().and_then(AttachedVmo::slice_mut);
-                let reply = service.dispatch(other, vmo_slice);
-                if send_reply(&client, correlation, reply).is_err() {
-                    break;
-                }
             }
         }
     }

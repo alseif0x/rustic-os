@@ -308,9 +308,12 @@ pub(super) fn render_v5_window_complete(
     hovered_btn: Option<ChromeButton>,
     a11y: A11yConfig,
     scale_pct: u16,
+    clip: Rect,
 ) {
     let scale = u32::from(scale_pct);
-    let clip = target.bounds();
+    let Some(clip) = clip.intersect(target.bounds()) else {
+        return;
+    };
     render_v5_window_with_mode(
         target,
         typography,
@@ -339,7 +342,7 @@ pub(super) fn render_v5_window_complete(
         } else {
             WindowChrome::v5_client_rect(win.bounds, scale)
         };
-    if !client_rect.is_empty() {
+    if let Some(vis_client) = client_rect.intersect(clip) {
         if win.client_surface.is_some() {
             if win.active
                 && let Some(fid) = win.tree.focused_node()
@@ -352,7 +355,7 @@ pub(super) fn render_v5_window_complete(
                     node.bounds.w,
                     node.bounds.h,
                 );
-                if let Some(vis) = abs.intersect(client_rect) {
+                if let Some(vis) = abs.intersect(vis_client) {
                     draw_focus_ring(target, vis, palette.accent, a11y, scale_pct);
                 }
             }
@@ -376,7 +379,11 @@ pub(super) fn render_v5_window_complete(
             }
         }
     }
-    if a11y.high_contrast && win.active && (win.flags & WIN_FLAG_FULLSCREEN) == 0 {
+    if a11y.high_contrast
+        && win.active
+        && (win.flags & WIN_FLAG_FULLSCREEN) == 0
+        && win.bounds.intersect(clip).is_some()
+    {
         target.draw_rect_outline(win.bounds, 3, HC_BORDER_ACTIVE);
     }
 }

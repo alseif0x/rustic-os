@@ -90,6 +90,11 @@ pub struct DriverVmLiveStatus {
 /// in Ring 3 and deterministic mocks in host unit tests.
 pub trait DriverVmBackend {
     fn wifi_scan(&mut self) -> Result<String, DriverVmCallError>;
+    /// Non-blocking read of the most recently cached Wi-Fi scan results (populated at boot
+    /// by `EventReady` or the last explicit `wifi_scan`) without stalling `rbus-broker`.
+    fn wifi_scan_cached(&mut self) -> Result<String, DriverVmCallError> {
+        self.wifi_scan()
+    }
     fn wifi_connect(&mut self, ssid: &str, passphrase: &str) -> Result<(), DriverVmCallError>;
     fn wifi_disconnect(&mut self) -> Result<(), DriverVmCallError>;
     fn bt_scan(&mut self) -> Result<String, DriverVmCallError>;
@@ -117,7 +122,7 @@ mod guest {
 
     const RPC_TIMEOUT_TICKS: u64 = 300;
     const SCAN_TIMEOUT_TICKS: u64 = 1_000;
-    const CONNECT_TIMEOUT_TICKS: u64 = 1_000;
+    const CONNECT_TIMEOUT_TICKS: u64 = 1_600;
     const RESTART_TIMEOUT_TICKS: u64 = 2_000;
     const EXIT_TIMEOUT_TICKS: u64 = 50;
 
@@ -334,6 +339,24 @@ mod guest {
                     0,
                 ],
                 SCAN_TIMEOUT_TICKS,
+            )?;
+            map_rpc_status(reply[0])?;
+            self.read_vmo_utf8(reply[1])
+        }
+
+        fn wifi_scan_cached(&mut self) -> Result<String, DriverVmCallError> {
+            let reply = self.rpc(
+                [
+                    DRV_RPC_OP_WIFI_SCAN,
+                    0,
+                    DRV_RPC_VMO_BYTES as u64,
+                    1,
+                    0,
+                    0,
+                    0,
+                    0,
+                ],
+                RPC_TIMEOUT_TICKS,
             )?;
             map_rpc_status(reply[0])?;
             self.read_vmo_utf8(reply[1])

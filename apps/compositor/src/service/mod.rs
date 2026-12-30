@@ -983,7 +983,15 @@ impl<S: BlitSink> CompositorService<S> {
         let mut replaced_chars: u64 = 0;
         if !cmds.is_empty() {
             let bg = self.desktop.shell_palette().window_bg;
-            let mut surface = Surface::new(client_rect.w, client_rect.h, bg);
+            let mut surface = match self.desktop.take_window_surface(window_id) {
+                Some(mut existing)
+                    if existing.width() == client_rect.w && existing.height() == client_rect.h =>
+                {
+                    existing.clear(bg);
+                    existing
+                }
+                _ => Surface::new(client_rect.w, client_rect.h, bg),
+            };
             for cmd in cmds {
                 match cmd {
                     SceneCmd::FillRect { x, y, w, h, color } => {

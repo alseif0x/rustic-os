@@ -556,6 +556,15 @@ impl Desktop {
         Ok(())
     }
 
+    /// Takes the existing pre-rendered client pixel surface for window `id` so callers
+    /// can reuse its backing allocation across scene redraws without reallocating.
+    pub fn take_window_surface(&mut self, id: WindowId) -> Option<Surface> {
+        self.windows
+            .iter_mut()
+            .find(|w| w.id == id)
+            .and_then(|w| w.client_surface.take())
+    }
+
     /// Supplies or replaces the pre-rendered client pixel surface for window `id`.
     pub fn set_window_surface(&mut self, id: WindowId, surface: Surface) -> Result<(), UiError> {
         let win = self

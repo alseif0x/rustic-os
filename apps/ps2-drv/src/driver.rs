@@ -327,7 +327,7 @@ mod guest {
         runtime as sdk_runtime,
     };
 
-    const IDLE_WAIT_TICKS: u64 = 2;
+    const IDLE_WAIT_TICKS: u64 = 1;
 
     struct GuestPortIo;
 
@@ -421,6 +421,7 @@ mod guest {
                     }
                 }
                 Request::Poll => {
+                    driver.poll();
                     let (events, count) = driver.drain_events();
                     if send_reply(&endpoint, correlation, Reply::events(&events[..count])).is_err()
                     {

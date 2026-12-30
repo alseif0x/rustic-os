@@ -218,7 +218,8 @@ pub fn run(client_channel: u64, client_pid: u64, _reserved: u64) -> u64 {
     };
 
     loop {
-        driver.poll_hardware();
+        // Service queued compositor IPC first so `INPUT_OP_POLL` replies immediately from
+        // `driver.queue` without blocking the compositor behind synchronous I2C MMIO reads.
         match endpoint.receive() {
             Ok(msg) => {
                 let correlation = msg.correlation();
@@ -263,6 +264,7 @@ pub fn run(client_channel: u64, client_pid: u64, _reserved: u64) -> u64 {
                 }
             }
             Err(rustic_sdk::Error::Ipc(ipc_abi::Error::WouldBlock)) => {
+                driver.poll_hardware();
                 if sdk_runtime::wait_set(&[endpoint.token()], driver.wait_ticks()).is_err() {
                     break;
                 }

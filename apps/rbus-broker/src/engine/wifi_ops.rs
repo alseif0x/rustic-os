@@ -475,13 +475,22 @@ impl<F: BrokerFs> BrokerEngine<F> {
         ))
     }
 
-    pub(super) fn exec_net_wifi_scan(&mut self) -> Result<ExecSuccess, ExecFailure> {
-        if let Some(vm) = self.driver_vm.as_mut()
-            && let Ok(raw) = vm.wifi_scan()
-        {
-            let parsed = parse_ap_lines(&raw);
-            if !parsed.is_empty() {
-                self.wifi.networks = parsed;
+    pub(super) fn exec_net_wifi_scan(
+        &mut self,
+        req: &CallRequest,
+    ) -> Result<ExecSuccess, ExecFailure> {
+        let cached_only = req.arg("cached").and_then(Value::as_bool).unwrap_or(false);
+        if let Some(vm) = self.driver_vm.as_mut() {
+            let scan_res = if cached_only {
+                vm.wifi_scan_cached()
+            } else {
+                vm.wifi_scan()
+            };
+            if let Ok(raw) = scan_res {
+                let parsed = parse_ap_lines(&raw);
+                if !parsed.is_empty() {
+                    self.wifi.networks = parsed;
+                }
             }
         }
         let payload = Value::Map(vec![

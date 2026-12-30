@@ -1108,6 +1108,16 @@ size_t net_bridge_scan(net_bridge_t *net, char *out, size_t cap) {
         got = run_iw_scan_cmd(iw, net->nic_if, true, raw, sizeof(raw), err_msg, sizeof(err_msg));
     }
     size_t parsed = (got > 0u) ? net_bridge_parse_iw_scan(raw, out, cap) : 0u;
+    if (parsed == 0u) {
+        /* Right after `wlan0` comes up, RF/regulatory init may still be settling; retry once. */
+        struct timespec ts = { 0, 600 * 1000 * 1000 };
+        (void)nanosleep(&ts, NULL);
+        got = run_iw_scan_cmd(iw, net->nic_if, false, raw, sizeof(raw), err_msg, sizeof(err_msg));
+        if (got == 0u) {
+            got = run_iw_scan_cmd(iw, net->nic_if, true, raw, sizeof(raw), err_msg, sizeof(err_msg));
+        }
+        parsed = (got > 0u) ? net_bridge_parse_iw_scan(raw, out, cap) : 0u;
+    }
     char lmsg[256];
     (void)snprintf(lmsg, sizeof(lmsg), "RUSTIC-DD:SCAN if=%s raw=%zu parsed=%zu err=%s\n",
                    net->nic_if, got, parsed, err_msg[0] ? err_msg : "ok");

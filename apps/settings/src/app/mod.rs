@@ -669,8 +669,12 @@ pub fn refresh_wifi(bus: &mut impl SettingsBus, state: &mut SettingsState) {
             .map(String::from)
             .unwrap_or_else(|| String::from("none"));
     }
-    if let Ok(resp) = bus.call(&rbus_req("net", "wifi_scan", "service:net", Vec::new()))
-        && resp.status.is_ok()
+    if let Ok(resp) = bus.call(&rbus_req(
+        "net",
+        "wifi_scan",
+        "service:net",
+        vec![(String::from("cached"), Value::Bool(true))],
+    )) && resp.status.is_ok()
     {
         let mut aps = Vec::new();
         if let Some(Value::List(items)) = resp.payload.get("networks") {
@@ -1434,8 +1438,8 @@ pub fn execute(bus: &mut impl SettingsBus, cfg: &SettingsConfig) -> Result<(), &
         idle_polls += 1;
         if cfg.max_idle_polls == 0
             && state.active_tab == SettingsTab::Wifi
-            && (!state.wifi_dd_agent_ready || (state.wifi_aps.is_empty() && idle_polls <= 360))
-            && idle_polls.is_multiple_of(60)
+            && (!state.wifi_dd_agent_ready || (state.wifi_aps.is_empty() && idle_polls <= 1800))
+            && idle_polls.is_multiple_of(150)
         {
             refresh_wifi(bus, &mut state);
             push_scene(bus, window_id, &state, w, h)?;

@@ -209,7 +209,13 @@ impl PlatformDevices {
                 u32::from_le_bytes(*b"ineI"),
             ),
             0x0000_0001 => (0x0000_06F1, 0x0001_0800, CPUID_1_ECX, CPUID_1_EDX),
-            0x0000_0015 => (GUEST_CRYSTAL_HZ / 1_000, host_tsc_khz, GUEST_CRYSTAL_HZ, 0),
+            0x0000_0015 => {
+                // Keep `crystal_khz * ebx` strictly below `u32::MAX` (25_000 * 100_000 = 2.5e9 at
+                // 10 GHz) so Linux `arch/x86/kernel/tsc.c::native_calibrate_tsc()` never overflows
+                // 32-bit arithmetic (`(25_000 * ebx) / 250 == host_tsc_khz` to 0.1 MHz precision).
+                let ebx = (host_tsc_khz / 100).max(1_000);
+                (250, ebx, GUEST_CRYSTAL_HZ, 0)
+            }
             0x0000_0016 => {
                 let mhz = (host_tsc_khz / 1_000).max(1_000);
                 (mhz, mhz, 100, 0)
@@ -432,13 +438,21 @@ mod tests {
         assert_ne!(vcpu.rcx & (1 << 24), 0); // TSC-Deadline
         assert_ne!(vcpu.rdx & (1 << 9), 0); // Local APIC
 
-        // Leaf 0x15 exposes exact host TSC frequency calibrated via crystal clock.
-        vcpu.rax = 0x15;
-        vcpu.guest_phys_addr = 3_200_000;
-        dev.handle_cpuid(&mut vcpu);
-        assert_eq!(vcpu.rax, 25_000);
-        assert_eq!(vcpu.rbx, 3_200_000);
-        assert_eq!(vcpu.rcx, 25_000_000);
+        // Leaf 0x15 exposes exact host TSC frequency calibrated via crystal clock without
+        // overflowing Linux's 32-bit `crystal_khz * ebx / eax` calculation.
+        for host_khz in [2_100_000u64, 2_496_000, 3_200_000, 3_600_000, 5_500_000] {
+            vcpu.rax = 0x15;
+            vcpu.guest_phys_addr = host_khz;
+            dev.handle_cpuid(&mut vcpu);
+            let eax = vcpu.rax as u32;
+            let ebx = vcpu.rbx as u32;
+            let ecx = vcpu.rcx as u32;
+            let crystal_khz = ecx / 1_000;
+            let prod = crystal_khz
+                .checked_mul(ebx)
+                .expect("CPUID.15H crystal_khz * ebx must not overflow u32");
+            assert_eq!(u64::from(prod / eax), (host_khz / 100) * 100);
+        }
 
         // Leaf 0x8000_0007 advertises Invariant TSC.
         vcpu.rax = 0x8000_0007;

@@ -595,7 +595,7 @@ impl Desktop {
         self.dock_launcher_rect_by_id(id)
     }
 
-    fn try_partial_repaint(&self) -> Option<(Rect, bool, bool)> {
+    fn try_partial_repaint(&self) -> Option<(Rect, bool, bool, bool)> {
         if self.full_dirty
             || self.full_renders == 0
             || self.a11y.high_contrast
@@ -609,7 +609,6 @@ impl Desktop {
             || self.context_menu.is_some()
             || self.tray_popup.is_some()
             || self.snap_preview.is_some()
-            || !self.notifications.is_empty()
             || self.has_trusted_prompt()
             || matches!(self.drag, Some(DragMode::FileDrop { active: true, .. }))
             || self.snap_assist_rect().is_some()
@@ -620,7 +619,6 @@ impl Desktop {
         let screen = self.surface.bounds();
         let mut repaint = damage_render::damage_union(&self.last_damage)?.intersect(screen)?;
         let scale = u32::from(self.scale_pct);
-        let pad = shell_theme::dp(48, scale) as i32;
         let top_band = if self.shell_config.layout_mode == ShellLayoutMode::FloatingDock
             && !shell_bar::top_bar_is_hidden(self)
         {
@@ -631,31 +629,29 @@ impl Desktop {
         let bot_h = shell_theme::dp(128, scale).min(screen.h);
         let bottom_band = Rect::new(0, (screen.h - bot_h) as i32, screen.w, bot_h);
 
-        let win_boxes: Vec<Rect> = self
-            .windows
-            .iter()
-            .filter(|w| w.visible && w.workspace == self.active_workspace)
-            .filter_map(|w| {
-                Rect::new(
-                    w.bounds.x.saturating_sub(pad),
-                    w.bounds.y.saturating_sub(pad),
-                    w.bounds.w.saturating_add((pad as u32).saturating_mul(2)),
-                    w.bounds.h.saturating_add((pad as u32).saturating_mul(2)),
-                )
+        let notif_band = if !self.notifications.is_empty() {
+            let work = self.work_area();
+            let cw = shell_theme::dp(348, scale).min(screen.w.saturating_sub(24));
+            let ch = shell_theme::dp(56, scale);
+            let pad = shell_theme::dp(32, scale);
+            let total_h = (self.notifications.len() as u32)
+                .saturating_mul(ch.saturating_add(shell_theme::dp(8, scale)))
+                .saturating_add(pad.saturating_mul(2));
+            let nx = (screen.w.saturating_sub(cw + shell_theme::dp(12, scale)) as i32)
+                .saturating_sub(pad as i32);
+            let ny = work.y + shell_theme::dp(12, scale) as i32 - pad as i32;
+            Rect::new(nx, ny, cw.saturating_add(pad.saturating_mul(2)), total_h)
                 .intersect(screen)
-            })
-            .collect();
+                .unwrap_or_default()
+        } else {
+            Rect::default()
+        };
 
         let mut redraw_top = false;
         let mut redraw_bottom = false;
-        for _ in 0..(win_boxes.len() + 3) {
+        let mut redraw_notifs = false;
+        for _ in 0..3 {
             let mut changed = false;
-            for &wb in &win_boxes {
-                if wb.intersect(repaint).is_some() && !repaint.contains_rect(wb) {
-                    repaint = repaint.union(wb);
-                    changed = true;
-                }
-            }
             if !top_band.is_empty() && top_band.intersect(repaint).is_some() {
                 redraw_top = true;
                 if !repaint.contains_rect(top_band) {
@@ -670,6 +666,13 @@ impl Desktop {
                     changed = true;
                 }
             }
+            if !notif_band.is_empty() && notif_band.intersect(repaint).is_some() {
+                redraw_notifs = true;
+                if !repaint.contains_rect(notif_band) {
+                    repaint = repaint.union(notif_band);
+                    changed = true;
+                }
+            }
             if !changed {
                 break;
             }
@@ -680,7 +683,7 @@ impl Desktop {
         if screen_area == 0 || repaint_area.saturating_mul(4) >= screen_area.saturating_mul(3) {
             return None;
         }
-        Some((repaint, redraw_top, redraw_bottom))
+        Some((repaint, redraw_top, redraw_bottom, redraw_notifs))
     }
 
     /// Composites pending changes onto the desktop surface and returns the surface alongside
@@ -701,7 +704,9 @@ impl Desktop {
         self.ensure_wallpaper_cache();
         let palette = self.shell_palette();
 
-        if let Some((repaint, redraw_top, redraw_bottom)) = self.try_partial_repaint() {
+        if let Some((repaint, redraw_top, redraw_bottom, redraw_notifs)) =
+            self.try_partial_repaint()
+        {
             let _ = self.cursor_save.restore(&mut self.surface);
             if let Some(ref wp) = self.wallpaper_cache {
                 let stride = self.surface.width() as usize;
@@ -758,6 +763,7 @@ impl Desktop {
                     hovered_btn,
                     ring_a11y,
                     scale_pct,
+                    repaint,
                 );
             }
             if redraw_top && self.shell_config.layout_mode == ShellLayoutMode::FloatingDock {
@@ -768,6 +774,9 @@ impl Desktop {
                     ShellLayoutMode::FloatingDock => shell_bar::render_floating_dock(self),
                     ShellLayoutMode::FullTaskbar => shell_bar::render_full_taskbar(self),
                 }
+            }
+            if redraw_notifs {
+                self.render_notifications();
             }
             self.finish_full_render_cursor();
             return (&self.surface, &self.last_damage);
@@ -802,6 +811,7 @@ impl Desktop {
                         focus_ring: a11y.focus_ring && (self.focus_visible || a11y.high_contrast),
                         ..a11y
                     };
+                    let full_clip = self.surface.bounds();
                     render_v5_window_complete(
                         &mut self.surface,
                         &mut self.typography,
@@ -814,6 +824,7 @@ impl Desktop {
                         hovered_btn,
                         ring_a11y,
                         scale_pct,
+                        full_clip,
                     );
                 }
             }
@@ -886,6 +897,7 @@ impl Desktop {
             orig_bounds.w,
             orig_bounds.h,
         );
+        let iso_bounds = isolated.bounds();
         render_v5_window_complete(
             &mut isolated,
             &mut self.typography,
@@ -898,6 +910,7 @@ impl Desktop {
             None,
             a11y,
             scale_pct,
+            iso_bounds,
         );
         self.windows[win_pos].bounds = orig_bounds;
 

@@ -195,7 +195,7 @@ impl<F: BrokerFs> BrokerEngine<F> {
             ("net", "https_stream_start") => self.exec_net_https_stream_start(caller, req, tick),
             ("net", "https_stream_poll") => self.exec_net_https_stream_poll(caller, req),
             ("net", "wifi_status") => self.exec_net_wifi_status(),
-            ("net", "wifi_scan") => self.exec_net_wifi_scan(),
+            ("net", "wifi_scan") => self.exec_net_wifi_scan(req),
             ("net", "wifi_connect") => self.exec_net_wifi_connect(req),
             ("net", "wifi_disconnect") => self.exec_net_wifi_disconnect(),
             ("net", "wifi_restart") => self.exec_net_wifi_restart(),

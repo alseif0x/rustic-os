@@ -47,7 +47,7 @@ mod guest {
         fn sleep_briefly(&mut self) {
             let ep = self.client.endpoint_token();
             if ep != 0 {
-                let _ = runtime::wait_set(&[ep], 3);
+                let _ = runtime::wait_set(&[ep], 1);
             } else {
                 thread::yield_now();
             }

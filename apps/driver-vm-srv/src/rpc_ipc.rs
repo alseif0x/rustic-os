@@ -282,7 +282,9 @@ pub fn dispatch_rpc_request(
             if let Err(status) = validate_out_range(words[1], words[2], buf.len()) {
                 return RpcDispatchOutcome::Reply(status_reply(status));
             }
-            trigger_wifi_scan(rt, mem);
+            if words[3] == 0 {
+                trigger_wifi_scan(rt, mem);
+            }
             RpcDispatchOutcome::Reply(encode_wifi_scan_reply(rt, buf, words[1], words[2]))
         }
         DRV_RPC_OP_WIFI_CONNECT => {
@@ -589,10 +591,18 @@ mod guest {
                     }
                     DRV_RPC_OP_WIFI_SCAN | DRV_RPC_OP_BT_SCAN => {
                         let is_wifi = words[0] == DRV_RPC_OP_WIFI_SCAN;
+                        let cached_only = words[3] != 0;
                         let reply = match self.vmo.as_mut().and_then(AttachedVmo::slice_mut) {
                             None => status_reply(DRV_RPC_STATUS_NO_VMO),
                             Some(buf) => match validate_out_range(words[1], words[2], buf.len()) {
                                 Err(st) => status_reply(st),
+                                Ok(_) if cached_only => {
+                                    if is_wifi {
+                                        encode_wifi_scan_reply(rt, buf, words[1], words[2])
+                                    } else {
+                                        encode_bt_scan_reply(rt, buf, words[1], words[2])
+                                    }
+                                }
                                 Ok(_) => {
                                     let before_seq = if is_wifi {
                                         rt.wifi_scan_seq
