@@ -66,17 +66,17 @@ pub use compositor::{
     DesktopNotification, DesktopOutcome, DockPinnedApp, ExtendedSnapZone, FULL_TASKBAR_HEIGHT_DP,
     LAUNCHER_BUTTONS, LauncherButton, MAX_CLIPBOARD_BYTES, MAX_CLIPBOARD_HISTORY,
     MAX_INBOX_NOTIFICATIONS, MAX_NOTIFICATIONS, MAX_WINDOWS, MIN_WINDOW_HEIGHT, MIN_WINDOW_WIDTH,
-    OverviewDragState, PowerProfile, PowerStatus, QUICK_DRAWER_WIDTH_DP, QuickDrawerTab,
-    ResizeEdge, SYSTEM_TRAY_BUTTONS, ShellConfig, ShellLayoutMode, ShellOverlayKind,
-    ShellOverlayState, ShellPalette, ShellTelemetry, SnapAssistState, TOP_BAR_HEIGHT_DP,
-    TRUSTED_PROMPT_ARMING_DELAY_MS, TRUSTED_PROMPT_MAX_DETAIL_LINES, ThemeMode, TopBarMode,
-    TrayButton, TrustedPromptButton, TrustedPromptDecision, TrustedPromptKind,
-    TrustedPromptRequest, TrustedPromptState, UiError, WIN_FLAG_ALWAYS_ON_TOP, WIN_FLAG_CENTERED,
-    WIN_FLAG_FRAMELESS, WIN_FLAG_FULLSCREEN, WIN_FLAG_OVERLAY, WORKSPACE_COUNT, Window,
-    WindowChrome, WindowControlsSide, WindowCornerMode, WindowFlags, WindowSnap, WindowSummary,
-    dock_is_hidden, dock_rect, dp, render_floating_dock, render_full_taskbar, render_top_bar,
-    render_v5_window, render_v5_window_with_mode, top_bar_is_docked, top_bar_is_hidden,
-    top_bar_rect, v5_client_rect, v5_window_radii, work_area,
+    NOTIFICATION_TOAST_LIFETIME_MS, OverviewDragState, PowerProfile, PowerStatus,
+    QUICK_DRAWER_WIDTH_DP, QuickDrawerTab, ResizeEdge, SYSTEM_TRAY_BUTTONS, ShellConfig,
+    ShellLayoutMode, ShellOverlayKind, ShellOverlayState, ShellPalette, ShellTelemetry,
+    SnapAssistState, TOP_BAR_HEIGHT_DP, TRUSTED_PROMPT_ARMING_DELAY_MS,
+    TRUSTED_PROMPT_MAX_DETAIL_LINES, ThemeMode, TopBarMode, TrayButton, TrustedPromptButton,
+    TrustedPromptDecision, TrustedPromptKind, TrustedPromptRequest, TrustedPromptState, UiError,
+    WIN_FLAG_ALWAYS_ON_TOP, WIN_FLAG_CENTERED, WIN_FLAG_FRAMELESS, WIN_FLAG_FULLSCREEN,
+    WIN_FLAG_OVERLAY, WORKSPACE_COUNT, Window, WindowChrome, WindowControlsSide, WindowCornerMode,
+    WindowFlags, WindowSnap, WindowSummary, dock_is_hidden, dock_rect, dp, render_floating_dock,
+    render_full_taskbar, render_top_bar, render_v5_window, render_v5_window_with_mode,
+    top_bar_is_docked, top_bar_is_hidden, top_bar_rect, v5_client_rect, v5_window_radii, work_area,
 };
 pub use draw::{
     blit_rounded, draw_line_aa, fill_circle, fill_hexagon, fill_rounded_rect,
@@ -98,7 +98,7 @@ pub use gradient::{
     fill_linear_gradient, fill_radial_gradient, render_wallpaper,
 };
 pub use icons::{
-    CursorShape, DEFAULT_ICON_ATLAS_CAPACITY, IconAtlas, IconId, MAX_ICON_SIZE_PX,
+    CursorShape, CursorSprite, DEFAULT_ICON_ATLAS_CAPACITY, IconAtlas, IconId, MAX_ICON_SIZE_PX,
     MIN_ICON_SIZE_PX, cursor_bounds, draw_cursor_aa, rasterize_icon,
 };
 pub use input::{

@@ -49,12 +49,17 @@ use crate::surface::{CaptureResult, DamageTracker, Rect, Surface};
 use damage_render::CursorSaveUnder;
 use render::{days_in_month, render_v5_window_complete};
 
+/// Default lifetime (milliseconds) before an on-screen floating toast auto-dismisses while
+/// staying archived inside the Quick Access Drawer notification inbox.
+pub const NOTIFICATION_TOAST_LIFETIME_MS: u64 = 6_000;
+
 /// Software multi-window desktop compositor with semantic-first rendering and bounded capture.
 #[derive(Clone, Debug)]
 pub struct Desktop {
     surface: Surface,
     typography: TypographyEngine,
     windows: Vec<Window>,
+    opaque_clients: Vec<WindowId>,
     next_window_id: WindowId,
     damage: DamageTracker,
     last_damage: Vec<Rect>,
@@ -84,7 +89,9 @@ pub struct Desktop {
     clipboard: String,
     theme: ThemeMode,
     notifications: Vec<DesktopNotification>,
+    notification_deadlines: Vec<(u64, Option<u64>)>,
     next_notification_id: u64,
+    clock_ms: u64,
     status_text: String,
     alt_tab: Option<AltTabState>,
     context_menu: Option<DesktopContextMenu>,
@@ -118,6 +125,7 @@ impl Desktop {
             surface,
             typography: TypographyEngine::new(),
             windows: Vec::new(),
+            opaque_clients: Vec::new(),
             next_window_id: 1,
             damage,
             last_damage: Vec::new(),
@@ -146,7 +154,9 @@ impl Desktop {
             clipboard: String::new(),
             theme: ThemeMode::Dark,
             notifications: Vec::new(),
+            notification_deadlines: Vec::new(),
             next_notification_id: 1,
+            clock_ms: 0,
             status_text: String::new(),
             alt_tab: None,
             context_menu: None,
@@ -423,22 +433,94 @@ impl Desktop {
         self.next_notification_id = self.next_notification_id.saturating_add(1);
         let note = DesktopNotification { id, title, body };
         self.m92.record_notification(note.clone());
+        let old_bounds = self.notifications_shadow_bounds();
         if !self.m92.do_not_disturb {
             if self.notifications.len() >= MAX_NOTIFICATIONS {
-                self.notifications.remove(0);
+                let removed = self.notifications.remove(0);
+                self.notification_deadlines
+                    .retain(|&(nid, _)| nid != removed.id);
             }
             self.notifications.push(note);
+            let deadline = (self.clock_ms > 0)
+                .then(|| self.clock_ms.saturating_add(NOTIFICATION_TOAST_LIFETIME_MS));
+            self.notification_deadlines.push((id, deadline));
         }
-        self.mark_full_dirty();
+        if let Some(b) = old_bounds {
+            self.mark_clamped_dirty(b);
+        }
+        if let Some(b) = self.notifications_shadow_bounds() {
+            self.mark_clamped_dirty(b);
+        }
         id
+    }
+
+    /// Dismisses a single on-screen toast notification by `id` (keeping it in the inbox).
+    pub fn dismiss_notification(&mut self, id: u64) -> bool {
+        let Some(pos) = self.notifications.iter().position(|n| n.id == id) else {
+            return false;
+        };
+        let old_bounds = self.notifications_shadow_bounds();
+        self.notifications.remove(pos);
+        self.notification_deadlines.retain(|&(nid, _)| nid != id);
+        if let Some(b) = old_bounds {
+            self.mark_clamped_dirty(b);
+        }
+        if let Some(b) = self.notifications_shadow_bounds() {
+            self.mark_clamped_dirty(b);
+        }
+        true
     }
 
     /// Clears all active toast notifications.
     pub fn clear_notifications(&mut self) {
         if !self.notifications.is_empty() {
+            let old_bounds = self.notifications_shadow_bounds();
             self.notifications.clear();
-            self.mark_full_dirty();
+            self.notification_deadlines.clear();
+            if let Some(b) = old_bounds {
+                self.mark_clamped_dirty(b);
+            }
         }
+    }
+
+    /// Advances the desktop monotonic clock (milliseconds), arming any pending trusted prompt
+    /// and expiring aged floating toast notifications while keeping them in the drawer inbox.
+    pub fn sync_clock_ms(&mut self, now_ms: u64) -> bool {
+        let mut changed = self.set_trusted_prompt_clock_ms(now_ms);
+        self.clock_ms = now_ms;
+        if now_ms == 0 || self.notifications.is_empty() {
+            return changed;
+        }
+        for (_, deadline) in &mut self.notification_deadlines {
+            if deadline.is_none() {
+                *deadline = Some(now_ms.saturating_add(NOTIFICATION_TOAST_LIFETIME_MS));
+            }
+        }
+        let expired_any = self
+            .notification_deadlines
+            .iter()
+            .any(|&(_, d)| d.is_some_and(|exp| now_ms >= exp));
+        if expired_any {
+            let old_bounds = self.notifications_shadow_bounds();
+            let mut expired_ids: Vec<u64> = Vec::new();
+            self.notification_deadlines.retain(|&(nid, d)| {
+                if d.is_some_and(|exp| now_ms >= exp) {
+                    expired_ids.push(nid);
+                    false
+                } else {
+                    true
+                }
+            });
+            self.notifications.retain(|n| !expired_ids.contains(&n.id));
+            if let Some(b) = old_bounds {
+                self.mark_clamped_dirty(b);
+            }
+            if let Some(b) = self.notifications_shadow_bounds() {
+                self.mark_clamped_dirty(b);
+            }
+            changed = true;
+        }
+        changed
     }
 
     /// Returns the currently displayed toast notifications.
@@ -595,7 +677,84 @@ impl Desktop {
         self.dock_launcher_rect_by_id(id)
     }
 
-    fn try_partial_repaint(&self) -> Option<(Rect, bool, bool, bool)> {
+    pub(super) fn is_client_opaque(&self, id: WindowId) -> bool {
+        self.opaque_clients.contains(&id)
+    }
+
+    pub(super) fn set_client_opaque_flag(&mut self, id: WindowId, opaque: bool) {
+        if opaque {
+            if !self.opaque_clients.contains(&id) {
+                self.opaque_clients.push(id);
+            }
+        } else {
+            self.opaque_clients.retain(|&wid| wid != id);
+        }
+    }
+
+    fn window_opaque_inner_rect(
+        &self,
+        win: &Window,
+        corner_mode: WindowCornerMode,
+    ) -> Option<Rect> {
+        if !win.visible || win.workspace != self.active_workspace || !self.is_client_opaque(win.id)
+        {
+            return None;
+        }
+        let client = win.client_surface.as_ref()?;
+        let scale = u32::from(self.scale_pct);
+        if (win.flags & WIN_FLAG_FULLSCREEN) != 0 {
+            return (client.width() >= win.bounds.w && client.height() >= win.bounds.h)
+                .then_some(win.bounds);
+        }
+        if (win.flags & (WIN_FLAG_FRAMELESS | WIN_FLAG_OVERLAY)) != 0 {
+            let r = chrome::v5_window_radii(win.flags, corner_mode, scale)
+                .into_iter()
+                .max()
+                .unwrap_or(0);
+            if client.width() < win.bounds.w
+                || client.height() < win.bounds.h
+                || win.bounds.w <= 2
+                || win.bounds.h <= r.saturating_mul(2).saturating_add(2)
+            {
+                return None;
+            }
+            return Some(Rect::new(
+                win.bounds.x.saturating_add(1),
+                win.bounds.y.saturating_add_unsigned(r.saturating_add(1)),
+                win.bounds.w.saturating_sub(2),
+                win.bounds
+                    .h
+                    .saturating_sub(r.saturating_mul(2).saturating_add(2)),
+            ));
+        }
+        let title_bar = WindowChrome::v5_title_bar_rect(win.bounds, scale);
+        let client_rect = if corner_mode == WindowCornerMode::Maximized {
+            Rect::new(
+                win.bounds.x,
+                win.bounds.y.saturating_add_unsigned(title_bar.h),
+                win.bounds.w,
+                win.bounds.h.saturating_sub(title_bar.h),
+            )
+        } else {
+            WindowChrome::v5_client_rect(win.bounds, scale)
+        };
+        if client.width() < client_rect.w || client.height() < client_rect.h {
+            return None;
+        }
+        let radii = chrome::v5_window_radii(win.flags, corner_mode, scale);
+        let bot_r = radii[2].max(radii[3]);
+        if client_rect.h <= bot_r {
+            return None;
+        }
+        Some(Rect::new(
+            client_rect.x,
+            client_rect.y,
+            client_rect.w,
+            client_rect.h - bot_r,
+        ))
+    }
+
+    fn can_partial_repaint(&self) -> bool {
         if self.full_dirty
             || self.full_renders == 0
             || self.a11y.high_contrast
@@ -613,77 +772,21 @@ impl Desktop {
             || matches!(self.drag, Some(DragMode::FileDrop { active: true, .. }))
             || self.snap_assist_rect().is_some()
             || self.top_snap_bar_rect().is_some()
+            || self.last_damage.is_empty()
         {
-            return None;
+            return false;
         }
         let screen = self.surface.bounds();
-        let mut repaint = damage_render::damage_union(&self.last_damage)?.intersect(screen)?;
-        let scale = u32::from(self.scale_pct);
-        let top_band = if self.shell_config.layout_mode == ShellLayoutMode::FloatingDock
-            && !shell_bar::top_bar_is_hidden(self)
-        {
-            Rect::new(0, 0, screen.w, shell_theme::dp(80, scale).min(screen.h))
-        } else {
-            Rect::default()
-        };
-        let bot_h = shell_theme::dp(128, scale).min(screen.h);
-        let bottom_band = Rect::new(0, (screen.h - bot_h) as i32, screen.w, bot_h);
-
-        let notif_band = if !self.notifications.is_empty() {
-            let work = self.work_area();
-            let cw = shell_theme::dp(348, scale).min(screen.w.saturating_sub(24));
-            let ch = shell_theme::dp(56, scale);
-            let pad = shell_theme::dp(32, scale);
-            let total_h = (self.notifications.len() as u32)
-                .saturating_mul(ch.saturating_add(shell_theme::dp(8, scale)))
-                .saturating_add(pad.saturating_mul(2));
-            let nx = (screen.w.saturating_sub(cw + shell_theme::dp(12, scale)) as i32)
-                .saturating_sub(pad as i32);
-            let ny = work.y + shell_theme::dp(12, scale) as i32 - pad as i32;
-            Rect::new(nx, ny, cw.saturating_add(pad.saturating_mul(2)), total_h)
-                .intersect(screen)
-                .unwrap_or_default()
-        } else {
-            Rect::default()
-        };
-
-        let mut redraw_top = false;
-        let mut redraw_bottom = false;
-        let mut redraw_notifs = false;
-        for _ in 0..3 {
-            let mut changed = false;
-            if !top_band.is_empty() && top_band.intersect(repaint).is_some() {
-                redraw_top = true;
-                if !repaint.contains_rect(top_band) {
-                    repaint = repaint.union(top_band);
-                    changed = true;
-                }
-            }
-            if !bottom_band.is_empty() && bottom_band.intersect(repaint).is_some() {
-                redraw_bottom = true;
-                if !repaint.contains_rect(bottom_band) {
-                    repaint = repaint.union(bottom_band);
-                    changed = true;
-                }
-            }
-            if !notif_band.is_empty() && notif_band.intersect(repaint).is_some() {
-                redraw_notifs = true;
-                if !repaint.contains_rect(notif_band) {
-                    repaint = repaint.union(notif_band);
-                    changed = true;
-                }
-            }
-            if !changed {
-                break;
-            }
+        let screen_area = u64::from(screen.w).saturating_mul(u64::from(screen.h));
+        if screen_area == 0 {
+            return false;
         }
-
-        let repaint_area = u64::from(repaint.w) * u64::from(repaint.h);
-        let screen_area = u64::from(screen.w) * u64::from(screen.h);
-        if screen_area == 0 || repaint_area.saturating_mul(4) >= screen_area.saturating_mul(3) {
-            return None;
-        }
-        Some((repaint, redraw_top, redraw_bottom, redraw_notifs))
+        let dirty_area: u64 = self
+            .last_damage
+            .iter()
+            .map(|r| u64::from(r.w).saturating_mul(u64::from(r.h)))
+            .sum();
+        dirty_area.saturating_mul(10) < screen_area.saturating_mul(9)
     }
 
     /// Composites pending changes onto the desktop surface and returns the surface alongside
@@ -696,6 +799,16 @@ impl Desktop {
 
         self.enqueue_pending_cursor_damage();
         self.last_damage = self.damage.take_damage();
+        let screen = self.surface.bounds();
+        self.last_damage.retain_mut(|r| {
+            if let Some(clamped) = r.intersect(screen) {
+                *r = clamped;
+                true
+            } else {
+                false
+            }
+        });
+        DamageTracker::coalesce_rects(&mut self.last_damage);
         if self.last_damage.is_empty() && !self.full_dirty {
             self.cursor_only_dirty = false;
             return (&self.surface, &self.last_damage);
@@ -704,79 +817,119 @@ impl Desktop {
         self.ensure_wallpaper_cache();
         let palette = self.shell_palette();
 
-        if let Some((repaint, redraw_top, redraw_bottom, redraw_notifs)) =
-            self.try_partial_repaint()
-        {
+        if self.can_partial_repaint() {
             let _ = self.cursor_save.restore(&mut self.surface);
-            if let Some(ref wp) = self.wallpaper_cache {
-                let stride = self.surface.width() as usize;
-                let x0 = repaint.x as usize;
-                let cols = repaint.w as usize;
-                let y0 = repaint.y as usize;
-                let rows = repaint.h as usize;
-                let src = wp.pixels();
-                let dst = self.surface.pixels_mut();
-                for row in y0..(y0 + rows) {
-                    let start = row * stride + x0;
-                    dst[start..start + cols].copy_from_slice(&src[start..start + cols]);
-                }
-            }
             let a11y = self.a11y;
             let scale_pct = self.scale_pct;
             let controls_side = self.shell_config.controls_side;
             let hovered = self.hovered_chrome_btn;
+            let ring_a11y = A11yConfig {
+                focus_ring: a11y.focus_ring && (self.focus_visible || a11y.high_contrast),
+                ..a11y
+            };
             let pad = shell_theme::dp(48, u32::from(scale_pct)) as i32;
-            let screen = self.surface.bounds();
-            let modes: Vec<WindowCornerMode> = self
+            let vis_windows: Vec<(usize, WindowCornerMode, Rect, bool, Option<Rect>)> = self
                 .windows
                 .iter()
-                .map(|w| self.window_corner_mode(w))
+                .enumerate()
+                .filter_map(|(idx, win)| {
+                    if !win.visible || win.workspace != self.active_workspace {
+                        return None;
+                    }
+                    let corner_mode = self.window_corner_mode(win);
+                    let shadow_b = Rect::new(
+                        win.bounds.x.saturating_sub(pad),
+                        win.bounds.y.saturating_sub(pad),
+                        win.bounds.w.saturating_add((pad as u32).saturating_mul(2)),
+                        win.bounds.h.saturating_add((pad as u32).saturating_mul(2)),
+                    )
+                    .intersect(screen)?;
+                    let opaque = self.is_client_opaque(win.id);
+                    let inner = self.window_opaque_inner_rect(win, corner_mode);
+                    Some((idx, corner_mode, shadow_b, opaque, inner))
+                })
                 .collect();
-            for (win, corner_mode) in self.windows.iter().zip(modes) {
-                if !win.visible || win.workspace != self.active_workspace {
-                    continue;
+            let top_bounds = shell_bar::top_bar_shadow_bounds(self);
+            let dock_bounds = shell_bar::dock_shadow_bounds(self);
+            let notif_bounds = self.notifications_shadow_bounds();
+            let dirty_rects = self.last_damage.clone();
+
+            for clip in dirty_rects {
+                let start_idx =
+                    vis_windows
+                        .iter()
+                        .enumerate()
+                        .rev()
+                        .find_map(|(pos, &(_, _, _, _, inner))| {
+                            inner.is_some_and(|r| r.contains_rect(clip)).then_some(pos)
+                        });
+                if start_idx.is_none()
+                    && let Some(ref wp) = self.wallpaper_cache
+                {
+                    let stride = self.surface.width() as usize;
+                    let x0 = clip.x as usize;
+                    let cols = clip.w as usize;
+                    let y0 = clip.y as usize;
+                    let rows = clip.h as usize;
+                    let src = wp.pixels();
+                    let dst = self.surface.pixels_mut();
+                    for row in y0..(y0 + rows) {
+                        let start = row * stride + x0;
+                        dst[start..start + cols].copy_from_slice(&src[start..start + cols]);
+                    }
                 }
-                let wb = Rect::new(
-                    win.bounds.x.saturating_sub(pad),
-                    win.bounds.y.saturating_sub(pad),
-                    win.bounds.w.saturating_add((pad as u32).saturating_mul(2)),
-                    win.bounds.h.saturating_add((pad as u32).saturating_mul(2)),
-                )
-                .intersect(screen);
-                if wb.is_none_or(|b| b.intersect(repaint).is_none()) {
-                    continue;
+                let begin = start_idx.unwrap_or(0);
+                for (pos, &(win_idx, corner_mode, shadow_b, client_opaque, _)) in
+                    vis_windows.iter().enumerate().skip(begin)
+                {
+                    let Some(win_vis) = shadow_b.intersect(clip) else {
+                        continue;
+                    };
+                    let occluded =
+                        vis_windows[pos + 1..]
+                            .iter()
+                            .any(|&(_, _, _, _, higher_inner)| {
+                                higher_inner.is_some_and(|r| r.contains_rect(win_vis))
+                            });
+                    if occluded {
+                        continue;
+                    }
+                    let win = &self.windows[win_idx];
+                    let hovered_btn = hovered.and_then(|(wid, b)| (wid == win.id).then_some(b));
+                    render_v5_window_complete(
+                        &mut self.surface,
+                        &mut self.typography,
+                        &mut self.icon_atlas,
+                        &mut self.shadow_cache,
+                        &palette,
+                        win,
+                        corner_mode,
+                        controls_side,
+                        hovered_btn,
+                        ring_a11y,
+                        scale_pct,
+                        client_opaque,
+                        clip,
+                    );
                 }
-                let hovered_btn = hovered.and_then(|(wid, b)| (wid == win.id).then_some(b));
-                let ring_a11y = A11yConfig {
-                    focus_ring: a11y.focus_ring && (self.focus_visible || a11y.high_contrast),
-                    ..a11y
-                };
-                render_v5_window_complete(
-                    &mut self.surface,
-                    &mut self.typography,
-                    &mut self.icon_atlas,
-                    &mut self.shadow_cache,
-                    &palette,
-                    win,
-                    corner_mode,
-                    controls_side,
-                    hovered_btn,
-                    ring_a11y,
-                    scale_pct,
-                    repaint,
-                );
-            }
-            if redraw_top && self.shell_config.layout_mode == ShellLayoutMode::FloatingDock {
-                shell_bar::render_top_bar(self);
-            }
-            if redraw_bottom {
-                match self.shell_config.layout_mode {
-                    ShellLayoutMode::FloatingDock => shell_bar::render_floating_dock(self),
-                    ShellLayoutMode::FullTaskbar => shell_bar::render_full_taskbar(self),
+                if top_bounds.is_some_and(|b| b.intersect(clip).is_some())
+                    && self.shell_config.layout_mode == ShellLayoutMode::FloatingDock
+                {
+                    shell_bar::render_top_bar_clipped(self, clip);
                 }
-            }
-            if redraw_notifs {
-                self.render_notifications();
+                if dock_bounds.is_some_and(|b| b.intersect(clip).is_some()) {
+                    match self.shell_config.layout_mode {
+                        ShellLayoutMode::FloatingDock => {
+                            shell_bar::render_floating_dock_clipped(self, clip);
+                        }
+                        ShellLayoutMode::FullTaskbar => {
+                            shell_bar::render_full_taskbar_clipped(self, clip);
+                        }
+                    }
+                }
+                if notif_bounds.is_some_and(|b| b.intersect(clip).is_some()) {
+                    self.render_notifications_clipped(clip);
+                }
             }
             self.finish_full_render_cursor();
             return (&self.surface, &self.last_damage);
@@ -799,12 +952,12 @@ impl Desktop {
             let scale_pct = self.scale_pct;
             let controls_side = self.shell_config.controls_side;
             let hovered = self.hovered_chrome_btn;
-            let modes: Vec<WindowCornerMode> = self
+            let modes: Vec<(WindowCornerMode, bool)> = self
                 .windows
                 .iter()
-                .map(|w| self.window_corner_mode(w))
+                .map(|w| (self.window_corner_mode(w), self.is_client_opaque(w.id)))
                 .collect();
-            for (win, corner_mode) in self.windows.iter().zip(modes) {
+            for (win, (corner_mode, client_opaque)) in self.windows.iter().zip(modes) {
                 if win.visible && win.workspace == self.active_workspace {
                     let hovered_btn = hovered.and_then(|(wid, b)| (wid == win.id).then_some(b));
                     let ring_a11y = A11yConfig {
@@ -824,6 +977,7 @@ impl Desktop {
                         hovered_btn,
                         ring_a11y,
                         scale_pct,
+                        client_opaque,
                         full_clip,
                     );
                 }
@@ -898,6 +1052,7 @@ impl Desktop {
             orig_bounds.h,
         );
         let iso_bounds = isolated.bounds();
+        let client_opaque = self.is_client_opaque(window_id);
         render_v5_window_complete(
             &mut isolated,
             &mut self.typography,
@@ -910,6 +1065,7 @@ impl Desktop {
             None,
             a11y,
             scale_pct,
+            client_opaque,
             iso_bounds,
         );
         self.windows[win_pos].bounds = orig_bounds;

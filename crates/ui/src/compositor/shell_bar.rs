@@ -12,8 +12,9 @@ use crate::shadow::ShadowElevation;
 use crate::surface::Rect;
 
 use super::shell_bar_draw::{
-    draw_app_tiles, draw_centered_icon, draw_clock_pill, draw_glass_surface, draw_tiling_pill,
-    draw_tray_icons, draw_ws_dots, render_dock_tooltip,
+    draw_app_tiles_clipped, draw_centered_icon_clipped, draw_clock_pill_clipped,
+    draw_glass_surface_clipped, draw_tiling_pill_clipped, draw_tray_icons_clipped,
+    draw_ws_dots_clipped, render_dock_tooltip_clipped,
 };
 use super::shell_theme::{ShellLayoutMode, TopBarMode, dp};
 use super::{
@@ -199,6 +200,7 @@ pub fn work_area(desktop: &Desktop) -> Rect {
 pub(super) fn pinned_index_for_window(title: &str) -> Option<usize> {
     let icon = match WindowChrome::app_icon_for_title(title) {
         IconId::Shield => IconId::ShieldCheck,
+        IconId::Search => IconId::SnapGrid,
         other => other,
     };
     DOCK_PINNED_APPS.iter().position(|a| a.icon == icon)
@@ -707,8 +709,50 @@ pub(super) fn render_shell_bars_for_overview(desktop: &mut Desktop) {
     }
 }
 
+pub(super) fn top_bar_shadow_bounds(desktop: &Desktop) -> Option<Rect> {
+    let bar = top_bar_rect(desktop)?;
+    let expanded = if top_bar_is_docked(desktop) {
+        bar
+    } else {
+        ShadowElevation::Floating.expand_bounds(bar)
+    };
+    expanded.intersect(desktop.surface.bounds())
+}
+
+pub(super) fn dock_shadow_bounds(desktop: &Desktop) -> Option<Rect> {
+    let bar = dock_rect(desktop)?;
+    let mut bounds = if desktop.shell_config.layout_mode == ShellLayoutMode::FloatingDock {
+        ShadowElevation::Floating.expand_bounds(bar)
+    } else {
+        bar
+    };
+    if desktop.shell_config.layout_mode == ShellLayoutMode::FloatingDock
+        && desktop.hovered_dock_idx.is_some()
+    {
+        let s = u32::from(desktop.scale_pct);
+        let tip_h = dp(56, s);
+        let tip_band = Rect::new(
+            0,
+            bar.y.saturating_sub(tip_h as i32).max(0),
+            desktop.width(),
+            tip_h,
+        );
+        bounds = bounds.union(tip_band);
+    }
+    bounds.intersect(desktop.surface.bounds())
+}
+
 /// Renders the Aurora Forge v5 Adaptive Frosted Glass Top Bar (`FloatingDock` mode).
 pub fn render_top_bar(desktop: &mut Desktop) {
+    let clip = desktop.surface.bounds();
+    render_top_bar_clipped(desktop, clip);
+}
+
+/// Renders the Top Bar strictly clipped to `clip`.
+pub(super) fn render_top_bar_clipped(desktop: &mut Desktop, clip: Rect) {
+    let Some(clip) = clip.intersect(desktop.surface.bounds()) else {
+        return;
+    };
     let Some(layout) = compute_top_bar_layout(desktop) else {
         return;
     };
@@ -720,9 +764,11 @@ pub fn render_top_bar(desktop: &mut Desktop) {
         [dp(TOP_BAR_FLOAT_RADIUS_DP, s); 4]
     };
     let shadow = (!layout.docked).then_some(ShadowElevation::Floating);
-    draw_glass_surface(desktop, layout.bar, radii, shadow, &pal);
+    draw_glass_surface_clipped(desktop, layout.bar, radii, shadow, &pal, clip);
+    if layout.bar.intersect(clip).is_none() {
+        return;
+    }
     if desktop.m92.active_overlay == super::ShellOverlayKind::MissionControl {
-        let clip = desktop.surface.bounds();
         crate::draw::fill_rounded_rect_clipped(
             &mut desktop.surface,
             layout.overview,
@@ -731,15 +777,16 @@ pub fn render_top_bar(desktop: &mut Desktop) {
             clip,
         );
     }
-    draw_centered_icon(
+    draw_centered_icon_clipped(
         desktop,
         layout.overview,
         IconId::HexLogo,
         dp(16, s),
         pal.accent,
+        clip,
     );
 
-    if !layout.title_rect.is_empty() {
+    if let Some(tclip) = layout.title_rect.intersect(clip) {
         let title = String::from(active_app_title(desktop));
         let px = dp(13, s).min(layout.bar.h.saturating_sub(6).max(8));
         let ty = layout.title_rect.y
@@ -756,59 +803,83 @@ pub fn render_top_bar(desktop: &mut Desktop) {
             ty,
             &title,
             pal.text_primary,
-            Some(layout.title_rect),
+            Some(tclip),
         );
     }
-    draw_ws_dots(desktop, layout.ws_dots, &pal, s);
-    draw_tiling_pill(desktop, layout.tiling_pill, &pal, s);
-    draw_clock_pill(desktop, layout.clock, layout.compact_clock, &pal, s);
-    draw_tray_icons(desktop, layout.tray, &pal, s);
+    draw_ws_dots_clipped(desktop, layout.ws_dots, &pal, s, clip);
+    draw_tiling_pill_clipped(desktop, layout.tiling_pill, &pal, s, clip);
+    draw_clock_pill_clipped(desktop, layout.clock, layout.compact_clock, &pal, s, clip);
+    draw_tray_icons_clipped(desktop, layout.tray, &pal, s, clip);
 }
 
 /// Renders the Aurora Forge v5 Floating Frosted Glass Dock (`FloatingDock` mode).
 pub fn render_floating_dock(desktop: &mut Desktop) {
+    let clip = desktop.surface.bounds();
+    render_floating_dock_clipped(desktop, clip);
+}
+
+/// Renders the Floating Dock (and any active hover tooltip) strictly clipped to `clip`.
+pub(super) fn render_floating_dock_clipped(desktop: &mut Desktop, clip: Rect) {
+    let Some(clip) = clip.intersect(desktop.surface.bounds()) else {
+        return;
+    };
     let Some(layout) = compute_floating_dock_layout(desktop) else {
         return;
     };
     let s = u32::from(desktop.scale_pct);
     let pal = desktop.shell_palette();
-    draw_glass_surface(
+    draw_glass_surface_clipped(
         desktop,
         layout.bar,
         [dp(DOCK_RADIUS_DP, s); 4],
         Some(ShadowElevation::Floating),
         &pal,
+        clip,
     );
-    draw_app_tiles(desktop, &layout.tiles, layout.bar, false, &pal, s);
-    render_dock_tooltip(desktop, &layout, &pal);
+    draw_app_tiles_clipped(desktop, &layout.tiles, layout.bar, false, &pal, s, clip);
+    render_dock_tooltip_clipped(desktop, &layout, &pal, clip);
 }
 
 /// Renders the Aurora Forge v5 edge-to-edge `44dp` Full Taskbar (`FullTaskbar` mode).
 pub fn render_full_taskbar(desktop: &mut Desktop) {
+    let clip = desktop.surface.bounds();
+    render_full_taskbar_clipped(desktop, clip);
+}
+
+/// Renders the Full Taskbar strictly clipped to `clip`.
+pub(super) fn render_full_taskbar_clipped(desktop: &mut Desktop, clip: Rect) {
+    let Some(clip) = clip.intersect(desktop.surface.bounds()) else {
+        return;
+    };
     let Some(layout) = compute_full_taskbar_layout(desktop) else {
         return;
     };
+    if layout.bar.intersect(clip).is_none() {
+        return;
+    }
     let s = u32::from(desktop.scale_pct);
     let pal = desktop.shell_palette();
-    draw_glass_surface(desktop, layout.bar, [0; 4], None, &pal);
-    draw_centered_icon(
+    draw_glass_surface_clipped(desktop, layout.bar, [0; 4], None, &pal, clip);
+    draw_centered_icon_clipped(
         desktop,
         layout.overview,
         IconId::HexLogo,
         dp(16, s),
         pal.accent,
+        clip,
     );
-    draw_centered_icon(
+    draw_centered_icon_clipped(
         desktop,
         layout.search,
         IconId::Search,
         dp(16, s),
         pal.text_secondary,
+        clip,
     );
-    draw_ws_dots(desktop, layout.ws_dots, &pal, s);
-    draw_app_tiles(desktop, &layout.tiles, layout.bar, true, &pal, s);
-    draw_tray_icons(desktop, layout.tray, &pal, s);
-    draw_clock_pill(desktop, layout.clock, true, &pal, s);
+    draw_ws_dots_clipped(desktop, layout.ws_dots, &pal, s, clip);
+    draw_app_tiles_clipped(desktop, &layout.tiles, layout.bar, true, &pal, s, clip);
+    draw_tray_icons_clipped(desktop, layout.tray, &pal, s, clip);
+    draw_clock_pill_clipped(desktop, layout.clock, true, &pal, s, clip);
 }
 
 #[cfg(test)]

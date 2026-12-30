@@ -14,6 +14,9 @@ mod android_app_domain;
 #[cfg(test)]
 #[path = "services/app_domain.rs"]
 mod app_domain;
+#[cfg(test)]
+#[path = "services/app_lifecycle.rs"]
+mod app_lifecycle;
 #[cfg(all(test, feature = "assistant"))]
 #[path = "services/assistant_policy.rs"]
 mod assistant_policy;

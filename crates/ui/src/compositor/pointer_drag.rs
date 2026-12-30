@@ -166,8 +166,14 @@ impl Desktop {
             self.mark_shell_bars_dirty();
         }
 
-        // 2. Dock/Taskbar tile hover transition (repaints only on transition).
-        let next_dock_hover = hit_dock_tile_index(self, px, py);
+        // 2. Dock/Taskbar tile hover transition (repaints only on transition; skip
+        //    allocating layout vectors while pointer is well above the dock band).
+        let dock_band_top = dock_nominal_top_y(self).saturating_sub(4);
+        let next_dock_hover = if py < dock_band_top && self.hovered_dock_idx.is_none() {
+            None
+        } else {
+            hit_dock_tile_index(self, px, py)
+        };
         if next_dock_hover != self.hovered_dock_idx {
             self.hovered_dock_idx = next_dock_hover;
             if let Some(r) = dock_hover_dirty_rect(self) {
@@ -182,7 +188,7 @@ impl Desktop {
         let over_shell_bar = self
             .top_bar_rect()
             .is_some_and(|r| r.contains_point(px, py))
-            || self.dock_rect().is_some_and(|r| r.contains_point(px, py));
+            || (py >= dock_band_top && self.dock_rect().is_some_and(|r| r.contains_point(px, py)));
 
         // 3. Forge Capsules hover + dynamic 8-edge/4-corner resize CursorShape.
         let top_win = if over_shell_bar {

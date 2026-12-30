@@ -5,6 +5,7 @@
 
 mod android_app_domain;
 mod app_domain;
+mod app_lifecycle;
 #[cfg(feature = "assistant")]
 mod assistant_launch;
 #[cfg(feature = "assistant")]
@@ -201,6 +202,7 @@ pub(super) struct DesktopSessionState {
     pub(super) cow_snap_seq: u64,
     pub(super) app_domain_autostarted: bool,
     pub(super) last_app_domain_poll_tick: u64,
+    pub(super) recent_launches: Vec<(String, u64)>,
 }
 
 pub(super) enum LaunchOutcome {
@@ -1235,7 +1237,10 @@ fn serve(
                 if try_reap(shell_pid) {
                     return ShutdownAction::Exit;
                 }
-                reap_launcher_jobs(jobs, rbus);
+                let reaped = reap_launcher_jobs(jobs, rbus);
+                if !reaped.is_empty() {
+                    app_lifecycle::on_jobs_reaped(desktop_session, &reaped);
+                }
                 reap_dead_input_drivers(input_drv_pids, usb_storage, driver_vm);
                 poll_driver_watchdog(
                     me,

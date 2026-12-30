@@ -14,7 +14,7 @@ use crate::semantic::{Role, SemanticNode};
 use crate::shadow::{ShadowCache, ShadowElevation};
 use crate::surface::{Rect, Surface};
 
-use super::chrome::{WindowCornerMode, render_v5_window_with_mode};
+use super::chrome::{WindowCornerMode, render_v5_window_with_mode_opt};
 use super::shell_bar::{is_window_maximized, top_bar_is_hidden};
 use super::shell_theme::{ShellLayoutMode, ShellPalette, WindowControlsSide, dp};
 use super::*;
@@ -85,11 +85,29 @@ pub(super) fn draw_frosted_card(
     elev: ShadowElevation,
 ) {
     let clip = desktop.surface.bounds();
+    draw_frosted_card_clipped(desktop, rect, radius, elev, clip);
+}
+
+pub(super) fn draw_frosted_card_clipped(
+    desktop: &mut Desktop,
+    rect: Rect,
+    radius: u32,
+    elev: ShadowElevation,
+    clip: Rect,
+) {
+    let Some(clip) = clip.intersect(desktop.surface.bounds()) else {
+        return;
+    };
     let pal = desktop.shell_palette();
     let r = radius.min(64);
     if !desktop.a11y.high_contrast {
-        desktop.shadow_cache.select_or_bake(r, elev);
-        desktop.shadow_cache.draw(&mut desktop.surface, rect, clip);
+        if elev.expand_bounds(rect).intersect(clip).is_some() {
+            desktop.shadow_cache.select_or_bake(r, elev);
+            desktop.shadow_cache.draw(&mut desktop.surface, rect, clip);
+        }
+        if rect.intersect(clip).is_none() {
+            return;
+        }
         if let Some(ref blur) = desktop.wallpaper_blur {
             blur.blit_glass_region(
                 &mut desktop.surface,
@@ -103,6 +121,9 @@ pub(super) fn draw_frosted_card(
             fill_rounded_rect_clipped(&mut desktop.surface, rect, r, pal.window_bg, clip);
         }
     } else {
+        if rect.intersect(clip).is_none() {
+            return;
+        }
         fill_rounded_rect_clipped(&mut desktop.surface, rect, r, pal.window_bg, clip);
     }
     let bw = if desktop.a11y.high_contrast { 2 } else { 1 };
@@ -308,13 +329,14 @@ pub(super) fn render_v5_window_complete(
     hovered_btn: Option<ChromeButton>,
     a11y: A11yConfig,
     scale_pct: u16,
+    client_opaque: bool,
     clip: Rect,
 ) {
     let scale = u32::from(scale_pct);
     let Some(clip) = clip.intersect(target.bounds()) else {
         return;
     };
-    render_v5_window_with_mode(
+    render_v5_window_with_mode_opt(
         target,
         typography,
         icons,
@@ -326,6 +348,7 @@ pub(super) fn render_v5_window_complete(
         controls_side,
         hovered_btn,
         scale,
+        client_opaque,
         clip,
     );
     let client_rect =
@@ -371,6 +394,7 @@ pub(super) fn render_v5_window_complete(
                         typography,
                         node,
                         client_rect,
+                        vis_client,
                         palette,
                         a11y,
                         scale_pct,
@@ -388,11 +412,13 @@ pub(super) fn render_v5_window_complete(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_semantic_node(
     target: &mut Surface,
     typo: &mut TypographyEngine,
     node: &SemanticNode,
     client_rect: Rect,
+    vis_clip: Rect,
     pal: &ShellPalette,
     a11y: A11yConfig,
     scale_pct: u16,
@@ -407,7 +433,7 @@ fn render_semantic_node(
         node.bounds.w,
         node.bounds.h,
     );
-    let Some(vis) = abs.intersect(client_rect) else {
+    let Some(vis) = abs.intersect(vis_clip) else {
         return;
     };
     let fg_def = if a11y.high_contrast {

@@ -7,8 +7,9 @@
 
 use alloc::vec::Vec;
 
-use crate::color::Color;
-use crate::icons::{CursorShape, IconAtlas, cursor_bounds, draw_cursor_aa};
+use crate::color::{Color, blend_argb};
+use crate::draw::span_all_opaque;
+use crate::icons::{CursorShape, CursorSprite, IconAtlas, cursor_bounds};
 use crate::shadow::{ShadowCache, ShadowElevation};
 use crate::surface::{Rect, Surface};
 
@@ -22,6 +23,7 @@ use super::{
 pub struct CursorSaveUnder {
     saved_rect: Option<Rect>,
     pixels: Vec<u32>,
+    cached_sprite: Option<CursorSprite>,
 }
 
 impl CursorSaveUnder {
@@ -30,6 +32,7 @@ impl CursorSaveUnder {
         Self {
             saved_rect: None,
             pixels: Vec::new(),
+            cached_sprite: None,
         }
     }
 
@@ -119,7 +122,16 @@ impl CursorSaveUnder {
         }
         self.saved_rect = Some(vis);
 
-        draw_cursor_aa(surface, x, y, shape, scale_pct);
+        let sprite_stale = self
+            .cached_sprite
+            .as_ref()
+            .is_none_or(|s| !s.matches(shape, scale_pct));
+        if sprite_stale {
+            self.cached_sprite = Some(CursorSprite::bake(shape, scale_pct));
+        }
+        if let Some(ref sprite) = self.cached_sprite {
+            sprite.blit_onto(surface, x, y);
+        }
         // Anchor the 100% DPI arrow hotspot tip to pure black while keeping the full
         // anti-aliased vector cursor body and drop shadow intact inside `vis`.
         if shape == CursorShape::Arrow && scale_pct == 100 && vis.contains_point(x, y) {
@@ -178,14 +190,16 @@ pub fn blit_surface_clipped(dst: &mut Surface, src: &Surface, dst_x: u32, dst_y:
         let dst_start = (vis.y as usize + row) * dst_stride + dst_x0;
         let src_row = &src_pixels[src_start..src_start + vis_w];
         let dst_row = &mut dst_pixels[dst_start..dst_start + vis_w];
-        for (dst_px, &src_argb) in dst_row.iter_mut().zip(src_row.iter()) {
-            let alpha = (src_argb >> 24) & 0xFF;
-            if alpha == 255 {
-                *dst_px = src_argb;
-            } else if alpha > 0 {
-                let sc = Color::from_argb_u32(src_argb);
-                let dc = Color::from_argb_u32(*dst_px);
-                *dst_px = sc.blend_over(dc).to_argb_u32();
+        if span_all_opaque(src_row) {
+            dst_row.copy_from_slice(src_row);
+        } else {
+            for (dst_px, &src_argb) in dst_row.iter_mut().zip(src_row.iter()) {
+                let alpha = src_argb >> 24;
+                if alpha == 255 {
+                    *dst_px = src_argb;
+                } else if alpha > 0 {
+                    *dst_px = blend_argb(src_argb, *dst_px);
+                }
             }
         }
     }
@@ -373,27 +387,32 @@ impl Desktop {
     }
 
     pub(super) fn enqueue_pending_cursor_damage(&mut self) {
-        if !self.cursor_only_dirty {
-            return;
-        }
         let bounds = self.surface.bounds();
-        if let Some(prev) = self
+        let prev = self
             .cursor_save
             .saved_rect()
-            .and_then(|r| r.intersect(bounds))
-        {
-            self.damage.mark_dirty(prev);
+            .and_then(|r| r.intersect(bounds));
+        let next = self
+            .pointer
+            .visible
+            .then(|| {
+                cursor_bounds(
+                    self.pointer.x,
+                    self.pointer.y,
+                    self.cursor_shape,
+                    u32::from(self.scale_pct),
+                )
+                .intersect(bounds)
+            })
+            .flatten();
+        if !self.cursor_only_dirty && prev == next {
+            return;
         }
-        if self.pointer.visible {
-            let next = cursor_bounds(
-                self.pointer.x,
-                self.pointer.y,
-                self.cursor_shape,
-                u32::from(self.scale_pct),
-            );
-            if let Some(clamped) = next.intersect(bounds) {
-                self.damage.mark_dirty(clamped);
-            }
+        if let Some(p) = prev {
+            self.damage.mark_dirty(p);
+        }
+        if let Some(n) = next {
+            self.damage.mark_dirty(n);
         }
     }
 
@@ -477,9 +496,14 @@ impl Desktop {
             }
         }
 
+        let tile_opaque = span_all_opaque(&argb[..expected_pixels]);
         if needs_alloc {
+            self.set_client_opaque_flag(id, tile_opaque);
             self.mark_clamped_dirty(win_bounds);
         } else {
+            if !tile_opaque {
+                self.set_client_opaque_flag(id, false);
+            }
             let dirty = Rect::new(
                 client_rect.x.saturating_add(dst_x as i32),
                 client_rect.y.saturating_add(dst_y as i32),

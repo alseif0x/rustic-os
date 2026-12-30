@@ -765,7 +765,7 @@ pub struct DesktopMenuItem {
 /// Native right-click wallpaper context menu items.
 pub const DESKTOP_CONTEXT_ITEMS: [DesktopMenuItem; 6] = [
     DesktopMenuItem {
-        id: "terminal",
+        id: "new_terminal",
         label: "New Terminal",
     },
     DesktopMenuItem {

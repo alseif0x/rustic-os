@@ -6,7 +6,7 @@ use alloc::collections::BTreeMap;
 use alloc::vec;
 use alloc::vec::Vec;
 
-use crate::color::Color;
+use crate::color::{Color, blend_argb};
 use crate::surface::{Rect, Surface};
 
 /// Default LRU icon atlas capacity (cached `(IconId, size_px)` bitmaps).
@@ -793,44 +793,112 @@ pub fn cursor_bounds(x: i32, y: i32, shape: CursorShape, scale_pct: u32) -> Rect
     )
 }
 
+/// Pre-baked anti-aliased cursor sprite caching the 3-layer SDF evaluation (`shadow`, `outline`,
+/// `fill`) for a `(CursorShape, scale_pct)` pair so pointer motion avoids per-pixel SDF math.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CursorSprite {
+    shape: CursorShape,
+    scale_pct: u32,
+    size: u32,
+    /// Packed `((fill_a as u32) << 16) | ((out_a as u32) << 8) | (sh_a as u32)` per pixel.
+    layers: Vec<u32>,
+}
+
+impl CursorSprite {
+    /// Bakes a cursor sprite for `(shape, scale_pct)` matching [`draw_cursor_aa`] bit-for-bit.
+    pub fn bake(shape: CursorShape, scale_pct: u32) -> Self {
+        let clamped_scale = scale_pct.clamp(75, 400);
+        let box_px = (24 * clamped_scale + 50) / 100;
+        let scale = i64::from(clamped_scale);
+        let size_q8 = i64::from(box_px) * Q8;
+        let shapes = cursor_shapes(shape);
+
+        let outline_q8 = (280 * scale / 100).clamp(256, 512);
+        let (sh_dx, sh_dy) = ((256 * scale) / 100, (420 * scale) / 100);
+        let sh_spread = (520 * scale) / 100;
+
+        let mut layers = Vec::with_capacity((box_px as usize).saturating_mul(box_px as usize));
+        for py in 0..box_px {
+            let ly = i64::from(py) * Q8 + 128;
+            for px in 0..box_px {
+                let lx = i64::from(px) * Q8 + 128;
+                let sd = eval_shapes_sd(lx, ly, shapes, size_q8);
+                let sd_sh = eval_shapes_sd(lx - sh_dx, ly - sh_dy, shapes, size_q8) - outline_q8;
+
+                let sh_a = if sd_sh < sh_spread {
+                    let sh_cov = (sh_spread - sd_sh).clamp(0, sh_spread * 2);
+                    ((sh_cov * 84) / (sh_spread * 2)).min(84) as u8
+                } else {
+                    0
+                };
+                let out_a = sd_to_alpha(sd - outline_q8);
+                let fill_a = sd_to_alpha(sd);
+                layers.push((u32::from(fill_a) << 16) | (u32::from(out_a) << 8) | u32::from(sh_a));
+            }
+        }
+        Self {
+            shape,
+            scale_pct: clamped_scale,
+            size: box_px,
+            layers,
+        }
+    }
+
+    /// Returns `true` when this baked sprite matches `(shape, scale_pct)`.
+    pub const fn matches(&self, shape: CursorShape, scale_pct: u32) -> bool {
+        let clamped = if scale_pct < 75 {
+            75
+        } else if scale_pct > 400 {
+            400
+        } else {
+            scale_pct
+        };
+        self.shape as u8 == shape as u8 && self.scale_pct == clamped
+    }
+
+    /// Blits the pre-baked cursor sprite onto `surface` anchored at hotspot `(x, y)`.
+    pub fn blit_onto(&self, surface: &mut Surface, x: i32, y: i32) {
+        let bounds = cursor_bounds(x, y, self.shape, self.scale_pct);
+        let Some(vis) = bounds.intersect(surface.bounds()) else {
+            return;
+        };
+        let src_stride = self.size as usize;
+        let dst_stride = surface.width() as usize;
+        let dst_pixels = surface.pixels_mut();
+        let src_x0 = (vis.x - bounds.x) as usize;
+        let src_y0 = (vis.y - bounds.y) as usize;
+        let vis_w = vis.w as usize;
+        let dst_x0 = vis.x as usize;
+
+        for row in 0..(vis.h as usize) {
+            let src_row = &self.layers[(src_y0 + row) * src_stride + src_x0..][..vis_w];
+            let dst_row = &mut dst_pixels[(vis.y as usize + row) * dst_stride + dst_x0..][..vis_w];
+            for (dst_px, &packed) in dst_row.iter_mut().zip(src_row.iter()) {
+                if packed == 0 {
+                    continue;
+                }
+                let mut cur = *dst_px;
+                let sh_a = packed & 0xFF;
+                if sh_a > 0 {
+                    cur = blend_argb(sh_a << 24, cur);
+                }
+                let out_a = (packed >> 8) & 0xFF;
+                if out_a > 0 {
+                    cur = blend_argb((out_a << 24) | 0x000B_1018, cur);
+                }
+                let fill_a = (packed >> 16) & 0xFF;
+                if fill_a > 0 {
+                    cur = blend_argb((fill_a << 24) | 0x00FF_FFFF, cur);
+                }
+                *dst_px = cur;
+            }
+        }
+    }
+}
+
 /// Draws a crisp anti-aliased vector pointer cursor with a dark 1px outline and soft drop shadow,
 /// scaling cleanly across HiDPI factors (`100% / 125% / 150% / 175% / 200%`).
 /// Every painted pixel lies strictly within [`cursor_bounds`].
 pub fn draw_cursor_aa(surface: &mut Surface, x: i32, y: i32, shape: CursorShape, scale_pct: u32) {
-    let bounds = cursor_bounds(x, y, shape, scale_pct);
-    let Some(vis) = bounds.intersect(surface.bounds()) else {
-        return;
-    };
-    let scale = i64::from(scale_pct.clamp(75, 400));
-    let size_q8 = i64::from(bounds.w) * Q8;
-    let shapes = cursor_shapes(shape);
-
-    let outline_q8 = (280 * scale / 100).clamp(256, 512);
-    let (sh_dx, sh_dy) = ((256 * scale) / 100, (420 * scale) / 100);
-    let sh_spread = (520 * scale) / 100;
-
-    for py in vis.y..vis.bottom() {
-        let ly = i64::from(py - bounds.y) * Q8 + 128;
-        for px in vis.x..vis.right() {
-            let lx = i64::from(px - bounds.x) * Q8 + 128;
-            let sd = eval_shapes_sd(lx, ly, shapes, size_q8);
-            let sd_sh = eval_shapes_sd(lx - sh_dx, ly - sh_dy, shapes, size_q8) - outline_q8;
-
-            if sd_sh < sh_spread {
-                let sh_cov = (sh_spread - sd_sh).clamp(0, sh_spread * 2);
-                let sh_a = ((sh_cov * 84) / (sh_spread * 2)).min(84) as u8;
-                if sh_a > 0 {
-                    surface.set_pixel(px, py, Color::rgba(0, 0, 0, sh_a));
-                }
-            }
-            let out_a = sd_to_alpha(sd - outline_q8);
-            if out_a > 0 {
-                surface.set_pixel(px, py, Color::rgba(0x0B, 0x10, 0x18, out_a));
-            }
-            let fill_a = sd_to_alpha(sd);
-            if fill_a > 0 {
-                surface.set_pixel(px, py, Color::rgba(0xFF, 0xFF, 0xFF, fill_a));
-            }
-        }
-    }
+    CursorSprite::bake(shape, scale_pct).blit_onto(surface, x, y);
 }

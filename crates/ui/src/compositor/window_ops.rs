@@ -353,6 +353,7 @@ impl Desktop {
         if self.hovered_chrome_btn.is_some_and(|(wid, _)| wid == id) {
             self.hovered_chrome_btn = None;
         }
+        self.opaque_clients.retain(|&wid| wid != id);
         self.m92.window_snaps.retain(|&(wid, _)| wid != id);
         self.paired_resize_partners.retain(|&wid| wid != id);
         if self.m92.overview_hover_win == Some(id) {
@@ -551,14 +552,19 @@ impl Desktop {
             .find(|w| w.id == id)
             .ok_or(UiError::WindowNotFound)?;
         win.tree = tree;
-        let bounds = win.bounds;
-        self.mark_clamped_dirty(bounds);
+        let dirty = if win.client_surface.is_some() {
+            win.client_rect()
+        } else {
+            win.bounds
+        };
+        self.mark_clamped_dirty(dirty);
         Ok(())
     }
 
     /// Takes the existing pre-rendered client pixel surface for window `id` so callers
     /// can reuse its backing allocation across scene redraws without reallocating.
     pub fn take_window_surface(&mut self, id: WindowId) -> Option<Surface> {
+        self.set_client_opaque_flag(id, false);
         self.windows
             .iter_mut()
             .find(|w| w.id == id)
@@ -567,14 +573,27 @@ impl Desktop {
 
     /// Supplies or replaces the pre-rendered client pixel surface for window `id`.
     pub fn set_window_surface(&mut self, id: WindowId, surface: Surface) -> Result<(), UiError> {
-        let win = self
-            .windows
-            .iter_mut()
-            .find(|w| w.id == id)
-            .ok_or(UiError::WindowNotFound)?;
-        win.client_surface = Some(surface);
-        let bounds = win.bounds;
-        self.mark_clamped_dirty(bounds);
+        let opaque = crate::draw::span_all_opaque(surface.pixels());
+        let scale = u32::from(self.scale_pct);
+        let dirty = {
+            let win = self
+                .windows
+                .iter_mut()
+                .find(|w| w.id == id)
+                .ok_or(UiError::WindowNotFound)?;
+            let same_size = win
+                .client_surface
+                .as_ref()
+                .is_some_and(|s| s.width() == surface.width() && s.height() == surface.height());
+            win.client_surface = Some(surface);
+            if same_size {
+                chrome::v5_client_rect(win.bounds, win.flags, scale)
+            } else {
+                win.bounds
+            }
+        };
+        self.set_client_opaque_flag(id, opaque);
+        self.mark_clamped_dirty(dirty);
         Ok(())
     }
 
@@ -658,8 +677,13 @@ impl Desktop {
                 }
             }
         }
-        let bounds = self.windows[pos].bounds;
-        self.mark_clamped_dirty(bounds);
+        self.set_client_opaque_flag(window_id, true);
+        let dirty = if reuse {
+            client_rect
+        } else {
+            self.windows[pos].bounds
+        };
+        self.mark_clamped_dirty(dirty);
         Ok((width as usize).saturating_mul(height as usize))
     }
 
@@ -742,8 +766,12 @@ impl Desktop {
             _ => return Err(UiError::UnsupportedAction),
         }
 
-        let bounds = win.bounds;
-        self.mark_clamped_dirty(bounds);
+        let dirty = if win.client_surface.is_some() {
+            win.client_rect()
+        } else {
+            win.bounds
+        };
+        self.mark_clamped_dirty(dirty);
 
         Ok(ActionEvent {
             window_id,

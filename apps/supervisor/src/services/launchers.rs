@@ -26,20 +26,27 @@ use super::telemetry::publish_live_telemetry;
 /// the assistant or to MCP clients.
 const LAUNCH_SURFACE_SYS: ActionMask = ActionMask::WRITE.union(ActionMask::EXEC);
 
-pub(super) fn reap_launcher_jobs(jobs: &mut Vec<TrackedJob>, rbus: &mut Option<RBusStack>) {
+pub(super) fn reap_launcher_jobs(
+    jobs: &mut Vec<TrackedJob>,
+    rbus: &mut Option<RBusStack>,
+) -> Vec<(u64, String)> {
+    let mut reaped = Vec::new();
     let mut idx = 0usize;
     while idx < jobs.len() {
         if jobs[idx].auto_reap && try_reap(jobs[idx].pid) {
-            let pid = jobs.swap_remove(idx).pid;
+            let job = jobs.swap_remove(idx);
             if let Some(broker) = rbus.as_mut() {
+                close_windows_for_pid(broker, job.pid);
                 let _ = broker
                     .client
-                    .revoke_subject(SubjectId::new(DEFAULT_BOOT_GEN, pid));
+                    .revoke_subject(SubjectId::new(DEFAULT_BOOT_GEN, job.pid));
             }
+            reaped.push((job.pid, job.name));
         } else {
             idx += 1;
         }
     }
+    reaped
 }
 
 pub(super) fn build_arg_vmo(args: &str) -> Option<(Option<Vmo>, usize)> {
@@ -1384,7 +1391,7 @@ pub(super) fn dispatch_desktop_app_launch(
     match app {
         "notes" | "editor" => launch_editor_gui_app(me, vfs, rbus, jobs, pending_rbus, None),
         "store" => launch_store_app(me, vfs, rbus, jobs, pending_rbus, ""),
-        "terminal" => launch_terminal_app(
+        "terminal" | "new_terminal" => launch_terminal_app(
             me,
             vfs,
             rbus,

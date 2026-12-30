@@ -503,16 +503,21 @@ fn resize_window_op_queues_resize_event_and_poll_launch_drains_fifo() {
     );
     assert_eq!((empty.status, empty.w1, empty.w2), (UI_STATUS_OK, 0, 0));
 
-    // Click pinned "files" then "browser" icons on the 640x480 Aurora Forge v5 Dock.
+    // Clicking pinned "files" while "Files" is already open toggle-minimizes it (no duplicate
+    // launch); clicking unopened "store" then "browser" queues both launches in FIFO order.
     let files_r = svc
         .desktop()
         .dock_launcher_rect_by_id("files")
         .expect("files dock icon");
+    let store_r = svc
+        .desktop()
+        .dock_launcher_rect_by_id("store")
+        .expect("store dock icon");
     let browser_r = svc
         .desktop()
         .dock_launcher_rect_by_id("browser")
         .expect("browser dock icon");
-    for rect in [files_r, browser_r] {
+    for rect in [files_r, store_r, browser_r] {
         let px = (rect.x + rect.w as i32 / 2) as u64;
         let py = (rect.y + rect.h as i32 / 2) as u64;
         let x_norm = (px * u64::from(ABS_MAX)).div_ceil(639) as u32;
@@ -525,6 +530,10 @@ fn resize_window_op_queues_resize_event_and_poll_launch_drains_fifo() {
         svc.handle_raw_evdev(EV_KEY, BTN_LEFT, 0);
         svc.handle_raw_evdev(EV_SYN, 0, 0);
     }
+    assert!(
+        !svc.desktop().window(win_id).unwrap().visible,
+        "clicking active Files dock tile must toggle-minimize rather than spawn a duplicate"
+    );
 
     // Undersized out_cap returns BOUNDS without dropping the queued launch!
     let too_small = svc.dispatch(
@@ -536,7 +545,7 @@ fn resize_window_op_queues_resize_event_and_poll_launch_drains_fifo() {
     );
     assert_eq!(too_small.status, UI_STATUS_BOUNDS);
 
-    // FIFO drain yields "files", then "browser", then empty.
+    // FIFO drain yields "store", then "browser", then empty.
     let first = svc.dispatch(
         Request::PollLaunch {
             out_offset: 65_536,
@@ -545,7 +554,7 @@ fn resize_window_op_queues_resize_event_and_poll_launch_drains_fifo() {
         Some(&mut vmo),
     );
     assert_eq!((first.status, first.w1, first.w2), (UI_STATUS_OK, 5, 1));
-    assert_eq!(&vmo[65_536..65_536 + first.w1 as usize], b"files");
+    assert_eq!(&vmo[65_536..65_536 + first.w1 as usize], b"store");
 
     let second = svc.dispatch(
         Request::PollLaunch {

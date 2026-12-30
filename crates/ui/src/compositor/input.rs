@@ -9,8 +9,8 @@ use crate::input::{ABS_MAX, InputEvent, InputOrigin, MouseButton};
 use crate::semantic::{NodeId, Role, SemanticTree};
 
 use super::shell_bar::{
-    dock_pinned_id, full_taskbar_clock_rect, full_taskbar_overview_rect, full_taskbar_search_rect,
-    is_window_maximized, pinned_index_for_window, unpinned_tile_rects,
+    dock_launcher_id_to_index, dock_pinned_id, full_taskbar_clock_rect, full_taskbar_overview_rect,
+    full_taskbar_search_rect, is_window_maximized, pinned_index_for_window, unpinned_tile_rects,
 };
 use super::shell_theme::ShellLayoutMode;
 use super::*;
@@ -163,6 +163,20 @@ impl Desktop {
                     return outcomes;
                 }
 
+                // 1b. Click-to-dismiss visible floating notification toasts (rendered below M92
+                //     overlays and above normal windows; notification remains in drawer inbox).
+                if !self.notifications.is_empty() {
+                    let hit_notif = (0..self.notifications.len()).find_map(|idx| {
+                        self.notification_rect_at(idx)
+                            .filter(|r| r.contains_point(px, py))
+                            .map(|_| self.notifications[idx].id)
+                    });
+                    if let Some(nid) = hit_notif {
+                        self.dismiss_notification(nid);
+                        return outcomes;
+                    }
+                }
+
                 // 2. Hit-test visible windows top-to-bottom.
                 let scale = u32::from(self.scale_pct);
                 let side = self.shell_config.controls_side;
@@ -206,6 +220,11 @@ impl Desktop {
                                 }
                             }
                             ChromeButton::Maximize => {
+                                if self.active_window_id() != Some(win_id)
+                                    && self.activate_window(win_id).is_ok()
+                                {
+                                    outcomes.push(DesktopOutcome::WindowActivated(win_id));
+                                }
                                 if let Ok(bounds) = self.toggle_maximize_window(win_id) {
                                     let client = WindowChrome::client_rect(bounds);
                                     outcomes.push(DesktopOutcome::WindowResized {
@@ -443,17 +462,118 @@ impl Desktop {
         self.mark_shell_bars_dirty();
     }
 
+    pub(super) fn trigger_pinned_app(
+        &mut self,
+        idx: usize,
+        launch_id: &str,
+        toggle_active_minimize: bool,
+        outcomes: &mut Vec<DesktopOutcome>,
+    ) {
+        let matches: Vec<(WindowId, u8, bool, bool)> = self
+            .windows
+            .iter()
+            .filter(|w| {
+                (w.flags & WIN_FLAG_FULLSCREEN) == 0
+                    && (idx == 0 || (w.flags & WIN_FLAG_OVERLAY) == 0)
+                    && pinned_index_for_window(&w.title) == Some(idx)
+            })
+            .map(|w| (w.id, w.workspace, w.visible, w.active))
+            .collect();
+
+        if matches.is_empty() {
+            outcomes.push(DesktopOutcome::LaunchRequested(String::from(launch_id)));
+            return;
+        }
+
+        // Spotlight / Apps launcher (idx == 0): toggle close if already visible on active workspace.
+        if idx == 0 {
+            if let Some(&(wid, _, _, _)) = matches
+                .iter()
+                .rev()
+                .find(|&&(_, ws, vis, _)| ws == self.active_workspace && vis)
+            {
+                if self.close_window(wid).is_ok() {
+                    outcomes.push(DesktopOutcome::Action(ActionEvent {
+                        window_id: wid,
+                        node_id: 0,
+                        action: String::from("close"),
+                        arg: String::new(),
+                    }));
+                    outcomes.push(DesktopOutcome::WindowClosed(wid));
+                }
+            } else if let Some(&(wid, _, _, _)) = matches.last()
+                && self.activate_window(wid).is_ok()
+            {
+                outcomes.push(DesktopOutcome::WindowActivated(wid));
+            }
+            return;
+        }
+
+        let on_ws: Vec<(WindowId, bool, bool)> = matches
+            .iter()
+            .filter(|&&(_, ws, _, _)| ws == self.active_workspace)
+            .map(|&(id, _, vis, act)| (id, vis, act))
+            .collect();
+
+        if !on_ws.is_empty() {
+            if let Some(&(active_id, _, _)) = on_ws.iter().find(|&&(_, vis, act)| vis && act) {
+                if on_ws.len() > 1 {
+                    // Cycle to the oldest non-active instance of this app on the active workspace.
+                    if let Some(&(next_id, _, _)) =
+                        on_ws.iter().find(|&&(id, _, _)| id != active_id)
+                        && self.activate_window(next_id).is_ok()
+                    {
+                        outcomes.push(DesktopOutcome::WindowActivated(next_id));
+                    }
+                } else if toggle_active_minimize {
+                    let _ = self.minimize_window(active_id);
+                } else {
+                    outcomes.push(DesktopOutcome::WindowActivated(active_id));
+                }
+                return;
+            }
+            // App is open on the current workspace (background or minimized): raise/restore it.
+            let target = on_ws
+                .iter()
+                .rev()
+                .find(|&&(_, vis, _)| vis)
+                .or_else(|| on_ws.last())
+                .map(|&(id, _, _)| id);
+            if let Some(wid) = target
+                && self.activate_window(wid).is_ok()
+            {
+                outcomes.push(DesktopOutcome::WindowActivated(wid));
+            }
+            return;
+        }
+
+        // App is open on another workspace: switch workspace and raise/restore it.
+        if let Some(&(wid, _, _, _)) = matches.last()
+            && self.activate_window(wid).is_ok()
+        {
+            outcomes.push(DesktopOutcome::WindowActivated(wid));
+        }
+    }
+
     fn dispatch_tray_icon_click(&mut self, idx: usize, outcomes: &mut Vec<DesktopOutcome>) {
         match idx {
             0 => {
                 self.dismiss_tray_popup();
                 self.set_shell_overlay(ShellOverlayKind::None);
-                outcomes.push(DesktopOutcome::LaunchRequested(String::from("approvals")));
+                if let Some(pin_idx) = dock_launcher_id_to_index("guard") {
+                    self.trigger_pinned_app(pin_idx, "approvals", false, outcomes);
+                } else {
+                    outcomes.push(DesktopOutcome::LaunchRequested(String::from("approvals")));
+                }
             }
             1 | 3 => {
                 self.dismiss_tray_popup();
                 self.set_shell_overlay(ShellOverlayKind::None);
-                outcomes.push(DesktopOutcome::LaunchRequested(String::from("settings")));
+                if let Some(pin_idx) = dock_launcher_id_to_index("settings") {
+                    self.trigger_pinned_app(pin_idx, "settings", false, outcomes);
+                } else {
+                    outcomes.push(DesktopOutcome::LaunchRequested(String::from("settings")));
+                }
             }
             2 => {
                 self.set_shell_overlay(ShellOverlayKind::None);
@@ -547,7 +667,7 @@ impl Desktop {
             if full_taskbar_search_rect(self).is_some_and(|r| r.contains_point(px, py)) {
                 self.dismiss_tray_popup();
                 self.set_shell_overlay(ShellOverlayKind::None);
-                outcomes.push(DesktopOutcome::LaunchRequested(String::from("launcher")));
+                self.trigger_pinned_app(0, "launcher", true, outcomes);
                 return true;
             }
             let clk = full_taskbar_clock_rect(self);
@@ -561,33 +681,19 @@ impl Desktop {
                 .is_some_and(|r| r.contains_point(px, py))
             {
                 self.dismiss_tray_popup();
-                let minimized = self
-                    .windows
-                    .iter()
-                    .rev()
-                    .find(|w| {
-                        !w.visible
-                            && w.workspace == self.active_workspace
-                            && (w.flags & (WIN_FLAG_OVERLAY | WIN_FLAG_FULLSCREEN)) == 0
-                            && pinned_index_for_window(&w.title) == Some(idx)
-                    })
-                    .map(|w| w.id);
-                if let Some(wid) = minimized {
-                    if self.activate_window(wid).is_ok() {
-                        outcomes.push(DesktopOutcome::WindowActivated(wid));
-                    }
-                } else {
-                    outcomes.push(DesktopOutcome::LaunchRequested(String::from(
-                        dock_pinned_id(idx),
-                    )));
-                }
+                self.set_shell_overlay(ShellOverlayKind::None);
+                let launch_id = dock_pinned_id(idx);
+                self.trigger_pinned_app(idx, launch_id, true, outcomes);
                 return true;
             }
         }
         for (wid, rect) in unpinned_tile_rects(self) {
             if rect.contains_point(px, py) {
                 self.dismiss_tray_popup();
-                if self.activate_window(wid).is_ok() {
+                self.set_shell_overlay(ShellOverlayKind::None);
+                if self.window(wid).is_some_and(|w| w.active && w.visible) {
+                    let _ = self.minimize_window(wid);
+                } else if self.activate_window(wid).is_ok() {
                     outcomes.push(DesktopOutcome::WindowActivated(wid));
                 }
                 return true;

@@ -138,7 +138,7 @@ impl Desktop {
             return;
         }
         if kind == KeyKind::Char(' ') && self.modifiers.alt && !self.modifiers.ctrl {
-            outcomes.push(DesktopOutcome::LaunchRequested(String::from("launcher")));
+            self.trigger_pinned_app(0, "launcher", true, outcomes);
             return;
         }
         // Ctrl+Alt+1..4 switches virtual desktop; Ctrl+Alt+Shift+1..4 moves active window.

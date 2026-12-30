@@ -635,6 +635,7 @@ pub fn run(client_ep: u64, expected_pid: u64, packed_driver_eps: u64) -> u64 {
 
     let mut service = CompositorService::new(width, height, sink);
     let mut last_input_tick: Option<u64> = None;
+    let mut last_input_poll_tick: Option<u64> = None;
     let mut input_clients: Vec<InputClient> = Vec::with_capacity(input_eps.len());
     let mut total_dev_count: u64 = 0;
     for ep in input_eps {
@@ -658,44 +659,51 @@ pub fn run(client_ep: u64, expected_pid: u64, packed_driver_eps: u64) -> u64 {
     let mut last_anim_tick = last_blit_tick;
 
     loop {
+        let poll_tick = sdk_runtime::clock();
         let mut got_input = false;
         let mut discrete_input = false;
-        let mut idx = 0usize;
-        while idx < input_clients.len() {
-            let mut input_dead = false;
-            for _ in 0..8 {
-                match input_clients[idx].poll() {
-                    Ok((0, _)) => break,
-                    Ok((count, packed)) => {
-                        got_input = true;
-                        for &raw in &packed[..count] {
-                            let ev_type = (raw & 0xffff) as u16;
-                            let code = ((raw >> 16) & 0xffff) as u16;
-                            let value = (raw >> 32) as u32;
-                            if ev_type == rustic_ui::EV_KEY {
-                                discrete_input = true;
+        // Poll input drivers at most once per kernel tick (100 Hz) so bursty client IPC
+        // (`ui.poll_event` / `ui.windows`) never triggers a spin-storm of `INPUT_OP_POLL` RPCs.
+        if !input_clients.is_empty() && last_input_poll_tick != Some(poll_tick) {
+            last_input_poll_tick = Some(poll_tick);
+            let mut idx = 0usize;
+            while idx < input_clients.len() {
+                let mut input_dead = false;
+                for _ in 0..8 {
+                    match input_clients[idx].poll() {
+                        Ok((0, _)) => break,
+                        Ok((count, packed)) => {
+                            got_input = true;
+                            for &raw in &packed[..count] {
+                                let ev_type = (raw & 0xffff) as u16;
+                                let code = ((raw >> 16) & 0xffff) as u16;
+                                let value = (raw >> 32) as u32;
+                                if ev_type == rustic_ui::EV_KEY {
+                                    discrete_input = true;
+                                }
+                                service.handle_raw_evdev_deferred(ev_type, code, value);
                             }
-                            service.handle_raw_evdev_deferred(ev_type, code, value);
+                            if count < 6 {
+                                break;
+                            }
                         }
-                        if count < 6 {
+                        Err(()) => {
+                            input_dead = true;
                             break;
                         }
                     }
-                    Err(()) => {
-                        input_dead = true;
-                        break;
-                    }
+                }
+                if input_dead {
+                    let dead = input_clients.remove(idx);
+                    let _ = dead.endpoint.close();
+                } else {
+                    idx += 1;
                 }
             }
-            if input_dead {
-                let dead = input_clients.remove(idx);
-                let _ = dead.endpoint.close();
-            } else {
-                idx += 1;
+            if got_input {
+                service.flush_pending_rel();
+                pending_input_blit = true;
             }
-        }
-        if got_input {
-            pending_input_blit = true;
         }
         let now_tick = sdk_runtime::clock();
         if got_input {

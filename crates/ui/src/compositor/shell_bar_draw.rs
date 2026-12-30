@@ -32,10 +32,24 @@ pub(super) fn draw_centered_icon(
     sz: u32,
     fg: Color,
 ) {
+    let clip = desktop.surface.bounds();
+    draw_centered_icon_clipped(desktop, rect, icon, sz, fg, clip);
+}
+
+pub(super) fn draw_centered_icon_clipped(
+    desktop: &mut Desktop,
+    rect: Rect,
+    icon: IconId,
+    sz: u32,
+    fg: Color,
+    clip: Rect,
+) {
     let sz = sz.clamp(MIN_ICON_SIZE_PX, MAX_ICON_SIZE_PX);
     let ix = rect.x + (rect.w.saturating_sub(sz) / 2) as i32;
     let iy = rect.y + (rect.h.saturating_sub(sz) / 2) as i32;
-    let clip = desktop.surface.bounds();
+    if Rect::new(ix, iy, sz, sz).intersect(clip).is_none() {
+        return;
+    }
     desktop
         .icon_atlas
         .draw_icon(&mut desktop.surface, icon, ix, iy, sz, fg, clip);
@@ -49,12 +63,27 @@ pub(super) fn draw_glass_surface(
     palette: &ShellPalette,
 ) {
     let clip = desktop.surface.bounds();
+    draw_glass_surface_clipped(desktop, rect, radii, shadow, palette, clip);
+}
+
+pub(super) fn draw_glass_surface_clipped(
+    desktop: &mut Desktop,
+    rect: Rect,
+    radii: [u32; 4],
+    shadow: Option<ShadowElevation>,
+    palette: &ShellPalette,
+    clip: Rect,
+) {
     if let Some(elev) = shadow
         && !desktop.a11y.high_contrast
+        && elev.expand_bounds(rect).intersect(clip).is_some()
     {
         let r = radii[0].min(64);
         desktop.shadow_cache.select_or_bake(r, elev);
         desktop.shadow_cache.draw(&mut desktop.surface, rect, clip);
+    }
+    if rect.intersect(clip).is_none() {
+        return;
     }
     if !desktop.a11y.high_contrast
         && let Some(ref blur) = desktop.wallpaper_blur
@@ -81,12 +110,17 @@ pub(super) fn draw_glass_surface(
     );
 }
 
-pub(super) fn draw_ws_dots(desktop: &mut Desktop, dots: [Rect; 4], palette: &ShellPalette, s: u32) {
-    let clip = desktop.surface.bounds();
+pub(super) fn draw_ws_dots_clipped(
+    desktop: &mut Desktop,
+    dots: [Rect; 4],
+    palette: &ShellPalette,
+    s: u32,
+    clip: Rect,
+) {
     let dot_h = dp(6, s).max(2);
     let dot_r = (dot_h / 2).max(1);
     for (ws, rect) in dots.into_iter().enumerate() {
-        if rect.is_empty() {
+        if rect.is_empty() || rect.intersect(clip).is_none() {
             continue;
         }
         let cy = rect.y + (rect.h / 2) as i32;
@@ -112,11 +146,16 @@ pub(super) fn draw_ws_dots(desktop: &mut Desktop, dots: [Rect; 4], palette: &She
     }
 }
 
-pub(super) fn draw_tiling_pill(desktop: &mut Desktop, rect: Rect, palette: &ShellPalette, s: u32) {
-    if rect.is_empty() {
+pub(super) fn draw_tiling_pill_clipped(
+    desktop: &mut Desktop,
+    rect: Rect,
+    palette: &ShellPalette,
+    s: u32,
+    clip: Rect,
+) {
+    if rect.is_empty() || rect.intersect(clip).is_none() {
         return;
     }
-    let clip = desktop.surface.bounds();
     let r = (rect.h / 2).max(dp(6, s));
     let hov = rect.contains_point(desktop.pointer.x, desktop.pointer.y);
     let bg = if hov {
@@ -129,16 +168,19 @@ pub(super) fn draw_tiling_pill(desktop: &mut Desktop, rect: Rect, palette: &Shel
     stroke_rounded_rect(&mut desktop.surface, rect, r, 1, palette.accent, clip);
     let icon_sz = dp(12, s);
     let ix = rect.x + dp(5, s) as i32;
-    draw_centered_icon(
+    draw_centered_icon_clipped(
         desktop,
         Rect::new(ix, rect.y, icon_sz, rect.h),
         IconId::Tiling,
         icon_sz,
         fg,
+        clip,
     );
     let tx = ix + (icon_sz + dp(3, s)) as i32;
     let tw = rect.right().saturating_sub(tx + dp(4, s) as i32).max(0) as u32;
-    if tw >= 8 {
+    if tw >= 8
+        && let Some(tclip) = Rect::new(tx, rect.y, tw, rect.h).intersect(clip)
+    {
         let px = dp(10, s).min(rect.h.saturating_sub(4).max(8));
         let ty = rect.y
             + desktop
@@ -153,29 +195,33 @@ pub(super) fn draw_tiling_pill(desktop: &mut Desktop, rect: Rect, palette: &Shel
             ty,
             "Tiling",
             fg,
-            Some(Rect::new(tx, rect.y, tw, rect.h)),
+            Some(tclip),
         );
     }
 }
 
-fn draw_battery_icon(
+fn draw_battery_icon_clipped(
     desktop: &mut Desktop,
     rect: Rect,
     power: Option<PowerStatus>,
     pal: &ShellPalette,
     s: u32,
+    clip: Rect,
 ) {
+    if rect.intersect(clip).is_none() {
+        return;
+    }
     let Some(pwr) = power else {
-        draw_centered_icon(
+        draw_centered_icon_clipped(
             desktop,
             rect,
             IconId::Battery,
             dp(15, s),
             pal.text_secondary,
+            clip,
         );
         return;
     };
-    let clip = desktop.surface.bounds();
     let bw = dp(18, s).min(rect.w.saturating_sub(4).max(8));
     let bh = dp(10, s).min(rect.h.saturating_sub(4).max(6));
     let (cw, ch) = (dp(2, s).max(1), (bh / 2).max(2));
@@ -190,10 +236,11 @@ fn draw_battery_icon(
         pal.text_primary,
         clip,
     );
-    desktop.surface.fill_rect(
-        Rect::new(body.right() + 1, by + (bh - ch) as i32 / 2, cw, ch),
-        pal.text_primary,
-    );
+    if let Some(cap) =
+        Rect::new(body.right() + 1, by + (bh - ch) as i32 / 2, cw, ch).intersect(clip)
+    {
+        desktop.surface.fill_rect(cap, pal.text_primary);
+    }
     let fill = if pwr.ac_online || pwr.battery_pct >= 50 {
         pal.success
     } else if pwr.battery_pct >= 20 {
@@ -209,31 +256,32 @@ fn draw_battery_icon(
         } else {
             0
         };
-        if fw > 0 {
-            desktop
-                .surface
-                .fill_rect(Rect::new(bx + 2, by + 2, fw, ih), fill);
+        if fw > 0
+            && let Some(bar_vis) = Rect::new(bx + 2, by + 2, fw, ih).intersect(clip)
+        {
+            desktop.surface.fill_rect(bar_vis, fill);
         }
         if pwr.ac_online && bw >= 10 && bh >= 6 {
             let d = dp(2, s).max(2);
-            desktop.surface.fill_rect(
-                Rect::new(bx + (bw - d) as i32 / 2, by + (bh - d) as i32 / 2, d, d),
-                pal.telemetry_cyan,
-            );
+            if let Some(dot_vis) =
+                Rect::new(bx + (bw - d) as i32 / 2, by + (bh - d) as i32 / 2, d, d).intersect(clip)
+            {
+                desktop.surface.fill_rect(dot_vis, pal.telemetry_cyan);
+            }
         }
     }
 }
 
-pub(super) fn draw_tray_icons(
+pub(super) fn draw_tray_icons_clipped(
     desktop: &mut Desktop,
     tray: [Rect; TRAY_COUNT],
     pal: &ShellPalette,
     s: u32,
+    clip: Rect,
 ) {
-    let clip = desktop.surface.bounds();
     let (sz, pill_r) = (dp(15, s), dp(6, s));
     for (idx, rect) in tray.into_iter().enumerate() {
-        if rect.is_empty() {
+        if rect.is_empty() || rect.intersect(clip).is_none() {
             continue;
         }
         let open_vol = idx == 2 && desktop.tray_popup == Some(TrayPopup::Volume);
@@ -251,7 +299,7 @@ pub(super) fn draw_tray_icons(
             fill_rounded_rect_clipped(&mut desktop.surface, rect, pill_r, bg, clip);
         }
         if idx == 3 {
-            draw_battery_icon(desktop, rect, desktop.power_status, pal, s);
+            draw_battery_icon_clipped(desktop, rect, desktop.power_status, pal, s, clip);
             continue;
         }
         let icon = match idx {
@@ -269,7 +317,7 @@ pub(super) fn draw_tray_icons(
         } else {
             pal.text_secondary
         };
-        draw_centered_icon(desktop, rect, icon, sz, fg);
+        draw_centered_icon_clipped(desktop, rect, icon, sz, fg, clip);
         if idx == 0 {
             let r = dp(2, s).max(2);
             let clamped = sz.clamp(MIN_ICON_SIZE_PX, MAX_ICON_SIZE_PX);
@@ -287,17 +335,17 @@ pub(super) fn draw_tray_icons(
     }
 }
 
-pub(super) fn draw_clock_pill(
+pub(super) fn draw_clock_pill_clipped(
     desktop: &mut Desktop,
     rect: Rect,
     compact: bool,
     pal: &ShellPalette,
     s: u32,
+    clip: Rect,
 ) {
-    if rect.is_empty() {
+    let Some(tclip) = rect.intersect(clip) else {
         return;
-    }
-    let clip = desktop.surface.bounds();
+    };
     let is_open = desktop.tray_popup == Some(TrayPopup::Calendar);
     if is_open {
         fill_rounded_rect_clipped(
@@ -343,12 +391,12 @@ pub(super) fn draw_clock_pill(
         ty,
         &label,
         fg,
-        Some(rect),
+        Some(tclip),
     );
 }
 
 #[allow(clippy::too_many_arguments)]
-fn draw_tile(
+fn draw_tile_clipped(
     desktop: &mut Desktop,
     rect: Rect,
     r: u32,
@@ -360,8 +408,17 @@ fn draw_tile(
     full_tb: bool,
     pal: &ShellPalette,
     s: u32,
+    clip: Rect,
 ) {
-    let clip = desktop.surface.bounds();
+    let tile_band = Rect::new(
+        rect.x,
+        rect.y,
+        rect.w,
+        (bar.bottom() - rect.y).max(rect.h as i32) as u32,
+    );
+    if tile_band.intersect(clip).is_none() {
+        return;
+    }
     let fill = if hovered {
         pal.accent_subtle
     } else if active {
@@ -383,7 +440,7 @@ fn draw_tile(
     } else {
         pal.text_primary
     };
-    draw_centered_icon(desktop, rect, icon, (rect.w * 56) / 100, fg);
+    draw_centered_icon_clipped(desktop, rect, icon, (rect.w * 56) / 100, fg, clip);
     if !running {
         return;
     }
@@ -416,14 +473,18 @@ fn draw_tile(
     }
 }
 
-pub(super) fn draw_app_tiles(
+pub(super) fn draw_app_tiles_clipped(
     desktop: &mut Desktop,
     tiles: &DockTiles,
     bar: Rect,
     full_tb: bool,
     pal: &ShellPalette,
     s: u32,
+    clip: Rect,
 ) {
+    if bar.intersect(clip).is_none() {
+        return;
+    }
     let r = dp(if full_tb { 8 } else { 10 }, s);
     let ws = desktop.active_workspace;
     for (idx, &rect) in tiles.pinned.iter().enumerate() {
@@ -432,16 +493,15 @@ pub(super) fn draw_app_tiles(
         }
         let (mut run, mut act) = (false, false);
         for w in &desktop.windows {
-            if w.workspace == ws
-                && (w.flags & (WIN_FLAG_OVERLAY | WIN_FLAG_FULLSCREEN)) == 0
-                && pinned_index_for_window(&w.title) == Some(idx)
-            {
+            let allow_flag = (w.flags & WIN_FLAG_FULLSCREEN) == 0
+                && (idx == 0 || (w.flags & WIN_FLAG_OVERLAY) == 0);
+            if w.workspace == ws && allow_flag && pinned_index_for_window(&w.title) == Some(idx) {
                 run = true;
                 act |= w.active && w.visible;
             }
         }
         let hov = desktop.hovered_dock_idx == Some(idx);
-        draw_tile(
+        draw_tile_clipped(
             desktop,
             rect,
             r,
@@ -453,14 +513,16 @@ pub(super) fn draw_app_tiles(
             full_tb,
             pal,
             s,
+            clip,
         );
     }
     if let Some(dx) = tiles.divider_x {
         let py = dp(10, s).min(bar.h / 3);
-        desktop.surface.fill_rect(
-            Rect::new(dx, bar.y + py as i32, 1, bar.h.saturating_sub(py * 2)),
-            pal.glass_border,
-        );
+        if let Some(div_vis) =
+            Rect::new(dx, bar.y + py as i32, 1, bar.h.saturating_sub(py * 2)).intersect(clip)
+        {
+            desktop.surface.fill_rect(div_vis, pal.glass_border);
+        }
     }
     for (j, &(wid, rect)) in tiles.unpinned.iter().enumerate() {
         if rect.is_empty() {
@@ -475,14 +537,17 @@ pub(super) fn draw_app_tiles(
             continue;
         };
         let hov = desktop.hovered_dock_idx == Some(DOCK_PINNED_APPS.len() + j);
-        draw_tile(desktop, rect, r, icon, hov, true, act, bar, full_tb, pal, s);
+        draw_tile_clipped(
+            desktop, rect, r, icon, hov, true, act, bar, full_tb, pal, s, clip,
+        );
     }
 }
 
-pub(super) fn render_dock_tooltip(
+pub(super) fn render_dock_tooltip_clipped(
     desktop: &mut Desktop,
     layout: &FloatingDockLayout,
     pal: &ShellPalette,
+    clip: Rect,
 ) {
     let Some(idx) = desktop.hovered_dock_idx else {
         return;
@@ -523,26 +588,36 @@ pub(super) fn render_dock_tooltip(
         .saturating_sub(ph as i32 + dp(6, s) as i32)
         .max(4);
     let rect = Rect::new(rx, ry, pw, ph);
-    draw_glass_surface(
+    if ShadowElevation::Card
+        .expand_bounds(rect)
+        .intersect(clip)
+        .is_none()
+    {
+        return;
+    }
+    draw_glass_surface_clipped(
         desktop,
         rect,
         [dp(8, s); 4],
         Some(ShadowElevation::Card),
         pal,
+        clip,
     );
-    let ty = rect.y
-        + desktop
-            .typography
-            .vertical_center_y(FontFamily::Sans, px, 0, rect.h) as i32;
-    let _ = desktop.typography.draw_text_weighted(
-        &mut desktop.surface,
-        FontFamily::Sans,
-        FontWeight::Medium,
-        px,
-        rect.x + pad_x as i32,
-        ty,
-        &label,
-        pal.text_primary,
-        Some(rect),
-    );
+    if let Some(tclip) = rect.intersect(clip) {
+        let ty = rect.y
+            + desktop
+                .typography
+                .vertical_center_y(FontFamily::Sans, px, 0, rect.h) as i32;
+        let _ = desktop.typography.draw_text_weighted(
+            &mut desktop.surface,
+            FontFamily::Sans,
+            FontWeight::Medium,
+            px,
+            rect.x + pad_x as i32,
+            ty,
+            &label,
+            pal.text_primary,
+            Some(tclip),
+        );
+    }
 }

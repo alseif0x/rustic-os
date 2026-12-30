@@ -326,6 +326,9 @@ fn dispatch_desktop_launch(
     desktop_session: &mut DesktopSessionState,
     app: &str,
 ) {
+    if super::app_lifecycle::try_focus_or_debounce_existing(rbus, jobs, desktop_session, app) {
+        return;
+    }
     match app {
         "install-gui" => {
             let (_, _, is_admin) = query_active_session(rbus);

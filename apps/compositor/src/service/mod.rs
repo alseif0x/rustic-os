@@ -12,9 +12,9 @@ use alloc::vec::Vec;
 
 use rustic_ui::{
     ABS_MAX, ABS_X, ABS_Y, ActionEvent, Color, DEFAULT_MONO_FONT_PX, DEFAULT_UI_FONT_PX, Desktop,
-    DesktopOutcome, EV_ABS, EV_SYN, FontFamily, InputEvent, InputOrigin, Keymap, NodeId,
-    PixelFormat, Rect, SemanticTree, ShellConfig, Surface, UiError, WindowId, decode_evdev,
-    scaled_px_size,
+    DesktopOutcome, EV_ABS, EV_REL, EV_SYN, FontFamily, InputEvent, InputOrigin, Keymap, NodeId,
+    PixelFormat, REL_X, REL_Y, Rect, SemanticTree, ShellConfig, Surface, UiError, WindowId,
+    decode_evdev, scaled_px_size,
 };
 
 use crate::wire::{
@@ -133,6 +133,8 @@ pub struct CompositorService<S: BlitSink> {
     abs_x: u16,
     abs_y: u16,
     abs_pending: bool,
+    rel_dx: i32,
+    rel_dy: i32,
     row_u32: Vec<u32>,
     row_bytes: Vec<u8>,
     scene_v5: scene_v5::SceneV5State,
@@ -159,6 +161,8 @@ impl<S: BlitSink> CompositorService<S> {
             abs_x: 0,
             abs_y: 0,
             abs_pending: false,
+            rel_dx: 0,
+            rel_dy: 0,
             row_u32: Vec::new(),
             row_bytes: Vec::new(),
             scene_v5: scene_v5::SceneV5State::new(),
@@ -256,10 +260,21 @@ impl<S: BlitSink> CompositorService<S> {
         self.render_and_blit();
     }
 
-    /// Processes one raw Linux evdev `(ev_type, code, value)` packet without immediate blit.
+    /// Processes one raw Linux evdev `(ev_type, code, value)` packet without immediate blit,
+    /// coalescing `EV_REL` (`REL_X`/`REL_Y`) motion bursts into a single diagonal move.
     pub fn handle_raw_evdev_deferred(&mut self, ev_type: u16, code: u16, value: u32) {
         self.events_received = self.events_received.saturating_add(1);
+        if ev_type == EV_REL && (code == REL_X || code == REL_Y) {
+            self.flush_pending_abs();
+            if code == REL_X {
+                self.rel_dx = self.rel_dx.saturating_add(value as i32);
+            } else {
+                self.rel_dy = self.rel_dy.saturating_add(value as i32);
+            }
+            return;
+        }
         if ev_type == EV_ABS {
+            self.flush_pending_rel();
             if code == ABS_X {
                 self.abs_x = value.min(u32::from(ABS_MAX)) as u16;
                 self.abs_pending = true;
@@ -270,22 +285,11 @@ impl<S: BlitSink> CompositorService<S> {
             return;
         }
         if ev_type == EV_SYN {
-            if self.abs_pending {
-                self.abs_pending = false;
-                self.handle_input_event_deferred(InputEvent::PointerMoveAbs {
-                    x_norm: self.abs_x,
-                    y_norm: self.abs_y,
-                });
-            }
+            self.flush_pending_abs();
             return;
         }
-        if self.abs_pending {
-            self.abs_pending = false;
-            self.handle_input_event_deferred(InputEvent::PointerMoveAbs {
-                x_norm: self.abs_x,
-                y_norm: self.abs_y,
-            });
-        }
+        self.flush_pending_abs();
+        self.flush_pending_rel();
         if let Some(ev) = decode_evdev(ev_type, code, value) {
             self.handle_input_event_deferred(ev);
         }
@@ -295,6 +299,7 @@ impl<S: BlitSink> CompositorService<S> {
     /// batching `ABS_X` + `ABS_Y` across `EV_SYN` into single diagonal pointer moves.
     pub fn handle_raw_evdev(&mut self, ev_type: u16, code: u16, value: u32) {
         self.handle_raw_evdev_deferred(ev_type, code, value);
+        self.flush_pending_rel();
         self.render_and_blit();
     }
 
@@ -359,6 +364,7 @@ impl<S: BlitSink> CompositorService<S> {
 
     /// Renders pending desktop damage and blits dirty rects into the display sink when present.
     pub fn render_and_blit(&mut self) {
+        self.flush_pending_rel();
         let (surface, dirty) = self.desktop.render();
         if dirty.is_empty() || !self.sink.is_gop() {
             return;

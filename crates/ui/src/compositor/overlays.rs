@@ -14,8 +14,8 @@ use crate::surface::Rect;
 
 use super::chrome::v5_client_rect;
 use super::render::{
-    days_in_month, draw_frosted_card, draw_text_w, draw_vcentered, month_name, split_status_clock,
-    weekday_mon0,
+    days_in_month, draw_frosted_card, draw_frosted_card_clipped, draw_text_w, draw_vcentered,
+    month_name, split_status_clock, weekday_mon0,
 };
 use super::shell_theme::{ShellLayoutMode, dp};
 use super::*;
@@ -394,62 +394,107 @@ impl Desktop {
         }
     }
 
-    pub(super) fn render_notifications(&mut self) {
-        if self.notifications.is_empty() {
-            return;
+    pub(super) fn notification_rect_at(&self, idx: usize) -> Option<Rect> {
+        if idx >= self.notifications.len() {
+            return None;
         }
         let s = u32::from(self.scale_pct);
-        let pal = self.shell_palette();
-        let clip = self.surface.bounds();
         let work = self.work_area();
         let (cw, ch) = (
             dp(348, s).min(self.surface.width().saturating_sub(24)),
             dp(56, s),
         );
         if cw < 80 {
+            return None;
+        }
+        let x = (self.surface.width().saturating_sub(cw + dp(12, s))) as i32;
+        let top_y = work.y + dp(12, s) as i32;
+        let y = top_y + (idx as i32) * (ch as i32 + dp(8, s) as i32);
+        Some(Rect::new(x, y, cw, ch))
+    }
+
+    pub(super) fn notifications_shadow_bounds(&self) -> Option<Rect> {
+        let mut acc: Option<Rect> = None;
+        for idx in 0..self.notifications.len() {
+            if let Some(rect) = self.notification_rect_at(idx) {
+                let expanded = ShadowElevation::Floating.expand_bounds(rect);
+                acc = Some(match acc {
+                    Some(cur) => cur.union(expanded),
+                    None => expanded,
+                });
+            }
+        }
+        acc.and_then(|r| r.intersect(self.surface.bounds()))
+    }
+
+    pub(super) fn render_notifications(&mut self) {
+        let clip = self.surface.bounds();
+        self.render_notifications_clipped(clip);
+    }
+
+    pub(super) fn render_notifications_clipped(&mut self, clip: Rect) {
+        if self.notifications.is_empty() {
             return;
         }
-        let x = (self.surface.width() - cw - dp(12, s)) as i32;
-        let top_y = work.y + dp(12, s) as i32;
-        let notifs: Vec<(String, String)> = self
+        let Some(clip) = clip.intersect(self.surface.bounds()) else {
+            return;
+        };
+        let s = u32::from(self.scale_pct);
+        let pal = self.shell_palette();
+        let notifs: Vec<(Rect, String, String)> = self
             .notifications
             .iter()
-            .map(|n| (n.title.clone(), n.body.clone()))
+            .enumerate()
+            .filter_map(|(idx, n)| {
+                let rect = self.notification_rect_at(idx)?;
+                ShadowElevation::Floating
+                    .expand_bounds(rect)
+                    .intersect(clip)
+                    .map(|_| (rect, n.title.clone(), n.body.clone()))
+            })
             .collect();
-        for (idx, (title, body)) in notifs.into_iter().enumerate() {
-            let y = top_y + (idx as i32) * (ch as i32 + dp(8, s) as i32);
-            let rect = Rect::new(x, y, cw, ch);
-            draw_frosted_card(self, rect, dp(12, s), ShadowElevation::Floating);
+        for (rect, title, body) in notifs {
+            draw_frosted_card_clipped(self, rect, dp(12, s), ShadowElevation::Floating, clip);
+            if rect.intersect(clip).is_none() {
+                continue;
+            }
             fill_rounded_rect_clipped(
                 &mut self.surface,
-                Rect::new(x + 4, y + 8, dp(3, s), ch.saturating_sub(16)),
+                Rect::new(rect.x + 4, rect.y + 8, dp(3, s), rect.h.saturating_sub(16)),
                 2,
                 pal.accent,
                 clip,
             );
-            let tc = Rect::new(x + dp(14, s) as i32, y, cw.saturating_sub(dp(22, s)), ch);
-            draw_text_w(
-                &mut self.surface,
-                &mut self.typography,
-                FontWeight::Bold,
-                dp(13, s),
-                tc.x,
-                y + dp(8, s) as i32,
-                pal.accent,
-                &title,
-                Some(tc),
+            let tc = Rect::new(
+                rect.x + dp(14, s) as i32,
+                rect.y,
+                rect.w.saturating_sub(dp(22, s)),
+                rect.h,
             );
-            draw_text_w(
-                &mut self.surface,
-                &mut self.typography,
-                FontWeight::Regular,
-                dp(12, s),
-                tc.x,
-                y + dp(29, s) as i32,
-                pal.text_primary,
-                &body,
-                Some(tc),
-            );
+            if let Some(tclip) = tc.intersect(clip) {
+                draw_text_w(
+                    &mut self.surface,
+                    &mut self.typography,
+                    FontWeight::Bold,
+                    dp(13, s),
+                    tc.x,
+                    rect.y + dp(8, s) as i32,
+                    pal.accent,
+                    &title,
+                    Some(tclip),
+                );
+                draw_text_w(
+                    &mut self.surface,
+                    &mut self.typography,
+                    FontWeight::Regular,
+                    dp(12, s),
+                    tc.x,
+                    rect.y + dp(29, s) as i32,
+                    pal.text_primary,
+                    &body,
+                    Some(tclip),
+                );
+            }
         }
     }
 

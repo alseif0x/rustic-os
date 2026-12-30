@@ -5,7 +5,7 @@
 use crate::color::{Color, blend_argb, div255_round};
 use crate::draw::{
     blend_argb_cov, blit_rounded, draw_top_specular_rim, fill_rounded_rect_clipped,
-    fill_rounded_rect_corners, stroke_rounded_rect_corners, walk_rounded_rect,
+    fill_rounded_rect_corners, span_all_opaque, stroke_rounded_rect_corners, walk_rounded_rect,
 };
 use crate::glyph_atlas::{FontFamily, FontWeight, TypographyEngine};
 use crate::icons::{IconAtlas, IconId, MAX_ICON_SIZE_PX, MIN_ICON_SIZE_PX};
@@ -117,6 +117,7 @@ struct FrameCtx<'a> {
     side: WindowControlsSide,
     hovered_btn: Option<ChromeButton>,
     scale_pct: u32,
+    client_opaque: bool,
     clip: Rect,
 }
 
@@ -176,6 +177,39 @@ pub fn render_v5_window_with_mode(
     scale_pct: u32,
     clip: Rect,
 ) {
+    render_v5_window_with_mode_opt(
+        surface,
+        typography,
+        icons,
+        shadow_cache,
+        palette,
+        win,
+        is_active,
+        corner_mode,
+        side,
+        hovered_btn,
+        scale_pct,
+        false,
+        clip,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn render_v5_window_with_mode_opt(
+    surface: &mut Surface,
+    typography: &mut TypographyEngine,
+    icons: &mut IconAtlas,
+    shadow_cache: &mut ShadowCache,
+    palette: &ShellPalette,
+    win: &Window,
+    is_active: bool,
+    corner_mode: WindowCornerMode,
+    side: WindowControlsSide,
+    hovered_btn: Option<ChromeButton>,
+    scale_pct: u32,
+    client_opaque: bool,
+    clip: Rect,
+) {
     if win.bounds.is_empty() || clip.is_empty() || surface.bounds().intersect(clip).is_none() {
         return;
     }
@@ -187,6 +221,7 @@ pub fn render_v5_window_with_mode(
         side,
         hovered_btn,
         scale_pct,
+        client_opaque,
         clip,
     };
     if (win.flags & WIN_FLAG_FULLSCREEN) != 0 {
@@ -279,7 +314,7 @@ fn render_frameless(surface: &mut Surface, shadow_cache: &mut ShadowCache, ctx: 
     }
     fill_rounded_rect_corners(surface, b, radii, ctx.palette.window_bg, ctx.clip);
     if let Some(ref client) = ctx.win.client_surface {
-        blit_client_rounded(surface, client, b, radii, ctx.clip);
+        blit_client_rounded(surface, client, b, radii, ctx.client_opaque, ctx.clip);
     }
     draw_frame_rim(surface, radii, ctx);
 }
@@ -306,10 +341,58 @@ fn render_decorated(
         return;
     }
 
-    fill_rounded_rect_corners(surface, b, radii, ctx.palette.window_bg, ctx.clip);
-
     let title_bar = WindowChrome::v5_title_bar_rect(b, ctx.scale_pct);
-    if !title_bar.is_empty() {
+    let client_rect = if ctx.corner_mode == WindowCornerMode::Maximized {
+        Rect::new(
+            b.x,
+            b.y.saturating_add_unsigned(title_bar.h),
+            b.w,
+            b.h.saturating_sub(title_bar.h),
+        )
+    } else {
+        WindowChrome::v5_client_rect(b, ctx.scale_pct)
+    };
+    let client_covers = ctx.client_opaque
+        && !client_rect.is_empty()
+        && ctx
+            .win
+            .client_surface
+            .as_ref()
+            .is_some_and(|c| c.width() >= client_rect.w && c.height() >= client_rect.h);
+    if client_covers {
+        // Paint `window_bg` only outside the opaque interior client rows so rounded corners,
+        // 1px outer borders, and title-bar anti-aliasing stay bit-for-bit identical while
+        // avoiding a redundant full-window fill before blitting the opaque client surface.
+        let br_max = radii[2].max(radii[3]);
+        if !title_bar.is_empty()
+            && let Some(top_clip) = title_bar.intersect(ctx.clip)
+        {
+            fill_rounded_rect_corners(surface, b, radii, ctx.palette.window_bg, top_clip);
+        }
+        let mid_h = client_rect.h.saturating_sub(br_max);
+        if mid_h > 0 && ctx.corner_mode != WindowCornerMode::Maximized {
+            if let Some(left_edge) = Rect::new(b.x, client_rect.y, 1, mid_h).intersect(ctx.clip) {
+                surface.fill_rect(left_edge, ctx.palette.window_bg);
+            }
+            if b.w >= 2
+                && let Some(right_edge) =
+                    Rect::new(b.right() - 1, client_rect.y, 1, mid_h).intersect(ctx.clip)
+            {
+                surface.fill_rect(right_edge, ctx.palette.window_bg);
+            }
+        }
+        let bot_y = client_rect.y.saturating_add_unsigned(mid_h);
+        let bot_h = b.bottom().saturating_sub(bot_y).max(0) as u32;
+        if bot_h > 0
+            && let Some(bot_clip) = Rect::new(b.x, bot_y, b.w, bot_h).intersect(ctx.clip)
+        {
+            fill_rounded_rect_corners(surface, b, radii, ctx.palette.window_bg, bot_clip);
+        }
+    } else {
+        fill_rounded_rect_corners(surface, b, radii, ctx.palette.window_bg, ctx.clip);
+    }
+
+    if !title_bar.is_empty() && title_bar.intersect(ctx.clip).is_some() {
         let header_bg = if ctx.is_active {
             ctx.palette.title_active
         } else {
@@ -336,21 +419,18 @@ fn render_decorated(
         }
     }
 
-    let client_rect = if ctx.corner_mode == WindowCornerMode::Maximized {
-        Rect::new(
-            b.x,
-            b.y.saturating_add_unsigned(title_bar.h),
-            b.w,
-            b.h.saturating_sub(title_bar.h),
-        )
-    } else {
-        WindowChrome::v5_client_rect(b, ctx.scale_pct)
-    };
     if !client_rect.is_empty()
         && let Some(ref client) = ctx.win.client_surface
     {
         let cr = [0, 0, radii[2].saturating_sub(1), radii[3].saturating_sub(1)];
-        blit_client_rounded(surface, client, client_rect, cr, ctx.clip);
+        blit_client_rounded(
+            surface,
+            client,
+            client_rect,
+            cr,
+            ctx.client_opaque,
+            ctx.clip,
+        );
     }
 
     render_title_content(surface, typography, icons, ctx);
@@ -503,26 +583,75 @@ fn blit_client_rounded(
     src: &Surface,
     target: Rect,
     radii: [u32; 4],
+    client_opaque: bool,
     clip: Rect,
 ) {
-    let Some(vis_clip) = target.intersect(clip) else {
+    let Some(vis_clip) = target
+        .intersect(clip)
+        .and_then(|r| r.intersect(dst.bounds()))
+    else {
         return;
     };
-    if target.x >= 0 && target.y >= 0 && src.width() == target.w && src.height() == target.h {
-        blit_rounded(dst, src, target.x as u32, target.y as u32, radii, vis_clip);
-        return;
-    }
-
     let (src_w, src_h) = (src.width(), src.height());
     if src_w == 0 || src_h == 0 {
         return;
     }
     let (src_stride, src_px) = (src_w as usize, src.pixels());
+
+    // Fast path for verified opaque client surfaces with square top corners (all decorated
+    // windows): direct row-by-row `copy_from_slice` across every row above the bottom corner
+    // radii, with zero alpha scanning and zero rounded-corner SDF math.
+    let top_r = radii[0].max(radii[1]);
+    let bot_r = radii[2].max(radii[3]);
+    let mut rem_clip = vis_clip;
+    if client_opaque && top_r == 0 && target.h > bot_r {
+        let straight_h = target.h - bot_r;
+        let straight_rect = Rect::new(
+            target.x,
+            target.y,
+            target.w.min(src_w),
+            straight_h.min(src_h),
+        );
+        if let Some(sv) = straight_rect.intersect(vis_clip) {
+            let dst_stride = dst.width() as usize;
+            let dst_px = dst.pixels_mut();
+            let cols = sv.w as usize;
+            let src_x0 = (sv.x - target.x) as usize;
+            let src_y0 = (sv.y - target.y) as usize;
+            let dst_x0 = sv.x as usize;
+            let dst_y0 = sv.y as usize;
+            for row in 0..(sv.h as usize) {
+                let s0 = (src_y0 + row) * src_stride + src_x0;
+                let d0 = (dst_y0 + row) * dst_stride + dst_x0;
+                dst_px[d0..d0 + cols].copy_from_slice(&src_px[s0..s0 + cols]);
+            }
+            if bot_r == 0 && src_w >= target.w && src_h >= target.h {
+                return;
+            }
+            let next_y = target.y.saturating_add_unsigned(straight_h);
+            let next_bot = vis_clip.bottom();
+            if next_y >= next_bot {
+                return;
+            }
+            rem_clip = Rect::new(
+                vis_clip.x,
+                next_y.max(vis_clip.y),
+                vis_clip.w,
+                (next_bot - next_y.max(vis_clip.y)) as u32,
+            );
+        }
+    }
+
+    if !client_opaque && target.x >= 0 && target.y >= 0 && src_w == target.w && src_h == target.h {
+        blit_rounded(dst, src, target.x as u32, target.y as u32, radii, rem_clip);
+        return;
+    }
+
     walk_rounded_rect(
         dst,
         target,
         radii,
-        vis_clip,
+        rem_clip,
         |dst_span, lx0, ly, _, _| {
             if ly >= src_h || lx0 >= src_w {
                 return;
@@ -530,7 +659,7 @@ fn blit_client_rounded(
             let n = dst_span.len().min((src_w - lx0) as usize);
             let s0 = (ly as usize) * src_stride + lx0 as usize;
             let src_span = &src_px[s0..s0 + n];
-            if src_span.iter().all(|&p| (p >> 24) == 0xFF) {
+            if client_opaque || span_all_opaque(src_span) {
                 dst_span[..n].copy_from_slice(src_span);
             } else {
                 for (d, &s) in dst_span[..n].iter_mut().zip(src_span) {
