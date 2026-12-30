@@ -15,18 +15,18 @@ use alloc::vec::Vec;
 use rustic_crypto::Tls13Client;
 use rustic_net::{
     ChunkedBodyDecoder, H2Client, HttpMethod, HttpRequest, Protocol, TcpConnId, TcpState,
-    encode_http_request,
+    encode_http_request, resolve_redirect_with_ip,
 };
 
 use crate::drivers::{ClockSource, NicTransport, RngTransport};
 use crate::pool::{PoolKey, PooledConn, PooledProto, teardown_conn};
 use crate::service::{
-    NetService, POLL_STEP_TICKS, TCP_CONNECT_TIMEOUT_TICKS, TLS_HANDSHAKE_TIMEOUT_TICKS,
-    map_crypto_error,
+    MAX_REDIRECTS, NetService, POLL_STEP_TICKS, TCP_CONNECT_TIMEOUT_TICKS,
+    TLS_HANDSHAKE_TIMEOUT_TICKS, map_crypto_error,
 };
 use crate::wire::{
-    STATUS_EGRESS_DENIED, STATUS_HTTP_ERROR, STATUS_INVALID, STATUS_IO, STATUS_TIMEOUT,
-    STATUS_TLS_ERROR,
+    STATUS_EGRESS_DENIED, STATUS_HTTP_ERROR, STATUS_INVALID, STATUS_IO, STATUS_REDIRECT_BLOCKED,
+    STATUS_TIMEOUT, STATUS_TLS_ERROR,
 };
 
 const MAX_ACTIVE_STREAMS: usize = 4;
@@ -58,6 +58,7 @@ enum StreamFraming {
 
 /// Incremental lifecycle phase of one open HTTPS streaming session.
 enum StreamPhase {
+    Closed,
     ConnectingTcp {
         key: PoolKey,
         host: String,
@@ -67,6 +68,8 @@ enum StreamPhase {
         x25519_secret: [u8; 32],
         http_req: HttpRequest,
         connect_deadline: u64,
+        #[cfg(test)]
+        plaintext_bypass: bool,
     },
     TlsHandshake {
         key: PoolKey,
@@ -103,10 +106,35 @@ enum StreamPhase {
     },
 }
 
+/// Request state retained while awaiting final non-redirect response headers so
+/// `301`/`302`/`303`/`307`/`308` responses can follow up to [`MAX_REDIRECTS`]
+/// egress-checked hops cleanly.
+struct StreamRedirectState {
+    method: HttpMethod,
+    host: String,
+    target_ip: [u8; 4],
+    port: u16,
+    path: String,
+    extra_headers: Vec<(String, String)>,
+    body: Vec<u8>,
+    now_unix_secs: i64,
+    hops: usize,
+    #[cfg(test)]
+    plaintext_bypass: bool,
+}
+
+impl StreamRedirectState {
+    fn clear_payload(&mut self) {
+        self.extra_headers.clear();
+        self.body.clear();
+    }
+}
+
 /// One active open TLS 1.3 HTTP/2 or HTTP/1.1 streaming session.
 pub(crate) struct ActiveHttpsStream {
     id: u64,
     phase: StreamPhase,
+    redirect: StreamRedirectState,
 }
 
 impl ActiveHttpsStream {
@@ -169,6 +197,11 @@ struct H1ResponseHead {
     chunked: bool,
     content_len: Option<usize>,
     keep_alive: bool,
+    location: Option<String>,
+}
+
+const fn is_redirect_status(status: u16) -> bool {
+    matches!(status, 301 | 302 | 303 | 307 | 308)
 }
 
 fn parse_h1_response_head(buf: &[u8]) -> Result<Option<H1ResponseHead>, u64> {
@@ -194,6 +227,7 @@ fn parse_h1_response_head(buf: &[u8]) -> Result<Option<H1ResponseHead>, u64> {
     let mut chunked = false;
     let mut content_len: Option<usize> = None;
     let mut keep_alive = version == "HTTP/1.1";
+    let mut location: Option<String> = None;
 
     for line in lines {
         if let Some((k, v)) = line.split_once(':') {
@@ -212,6 +246,8 @@ fn parse_h1_response_head(buf: &[u8]) -> Result<Option<H1ResponseHead>, u64> {
                 } else if lower.contains("keep-alive") {
                     keep_alive = true;
                 }
+            } else if key.eq_ignore_ascii_case("location") && location.is_none() {
+                location = Some(String::from(val));
             }
         }
     }
@@ -221,6 +257,7 @@ fn parse_h1_response_head(buf: &[u8]) -> Result<Option<H1ResponseHead>, u64> {
         chunked,
         content_len,
         keep_alive,
+        location,
     }))
 }
 
@@ -242,6 +279,7 @@ impl<N: NicTransport, R: RngTransport, C: ClockSource> NetService<N, R, C> {
     fn teardown_stream_phase(&mut self, phase: StreamPhase) {
         let now = self.clock.now_ticks();
         match phase {
+            StreamPhase::Closed => {}
             StreamPhase::ConnectingTcp { conn, .. } => {
                 let _ = self.stack.tcp_close(conn, now);
                 let _ = self.flush_tx();
@@ -264,6 +302,139 @@ impl<N: NicTransport, R: RngTransport, C: ClockSource> NetService<N, R, C> {
                 let _ = self.flush_tx();
             }
         }
+    }
+
+    fn build_stream_http_request(&mut self, redirect: &StreamRedirectState) -> HttpRequest {
+        let mut hdr_refs: Vec<(&str, &str)> = redirect
+            .extra_headers
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
+        if !hdr_refs
+            .iter()
+            .any(|(k, _)| k.eq_ignore_ascii_case("accept"))
+        {
+            hdr_refs.push(("Accept", "text/event-stream"));
+        }
+        self.build_http_request(
+            redirect.method,
+            &redirect.host,
+            &redirect.path,
+            &redirect.body,
+            &hdr_refs,
+            redirect.now_unix_secs,
+            false,
+        )
+    }
+
+    fn open_stream_tcp_phase(
+        &mut self,
+        redirect: &StreamRedirectState,
+    ) -> Result<StreamPhase, u64> {
+        let http_req = self.build_stream_http_request(redirect);
+
+        let mut entropy = [0u8; 70];
+        self.rng.fill(&mut entropy)?;
+        let isn = u32::from_le_bytes([entropy[0], entropy[1], entropy[2], entropy[3]]);
+        let port_salt = u16::from_le_bytes([entropy[4], entropy[5]]);
+        let mut client_random = [0u8; 32];
+        client_random.copy_from_slice(&entropy[6..38]);
+        let mut x25519_secret = [0u8; 32];
+        x25519_secret.copy_from_slice(&entropy[38..70]);
+
+        let local_port = self.next_ephemeral_port(port_salt);
+        let start_tick = self.clock.now_ticks();
+        let conn = self.stack.tcp_connect(
+            redirect.target_ip,
+            redirect.port,
+            local_port,
+            isn,
+            start_tick,
+        );
+        self.stats.pool_misses = self.stats.pool_misses.saturating_add(1);
+        if let Err(err) = self.flush_tx() {
+            let t = self.clock.now_ticks();
+            let _ = self.stack.tcp_close(conn, t);
+            self.stack.tcp_remove(conn);
+            return Err(err);
+        }
+
+        Ok(StreamPhase::ConnectingTcp {
+            key: PoolKey::v4(&redirect.host, redirect.target_ip, redirect.port),
+            host: redirect.host.clone(),
+            conn,
+            now_unix_secs: redirect.now_unix_secs,
+            client_random,
+            x25519_secret,
+            http_req,
+            connect_deadline: start_tick.saturating_add(TCP_CONNECT_TIMEOUT_TICKS),
+            #[cfg(test)]
+            plaintext_bypass: redirect.plaintext_bypass,
+        })
+    }
+
+    fn follow_stream_redirect(
+        &mut self,
+        entry: &mut ActiveHttpsStream,
+        status: u16,
+        location: Option<String>,
+    ) -> Result<(), u64> {
+        if entry.redirect.hops >= MAX_REDIRECTS {
+            return Err(STATUS_REDIRECT_BLOCKED);
+        }
+        let Some(loc) = location else {
+            return Err(STATUS_REDIRECT_BLOCKED);
+        };
+        let parsed = resolve_redirect_with_ip(
+            &self.policy,
+            &entry.redirect.host,
+            Some(entry.redirect.target_ip),
+            entry.redirect.port,
+            &entry.redirect.path,
+            &loc,
+        )
+        .map_err(|_| STATUS_REDIRECT_BLOCKED)?;
+        if parsed.protocol != Protocol::Https {
+            return Err(STATUS_REDIRECT_BLOCKED);
+        }
+
+        let same_host = parsed.host.eq_ignore_ascii_case(&entry.redirect.host);
+        let next_explicit_ip = parsed.ip.or(if same_host {
+            Some(entry.redirect.target_ip)
+        } else {
+            None
+        });
+        let target_ip = self.resolve_target_ip_for_https(&parsed.host, next_explicit_ip)?;
+        self.policy
+            .check(
+                Some(&parsed.host),
+                Some(target_ip),
+                Protocol::Https,
+                parsed.port,
+            )
+            .map_err(|_| STATUS_REDIRECT_BLOCKED)?;
+
+        if matches!(status, 301..=303) {
+            entry.redirect.method = HttpMethod::Get;
+            entry.redirect.body.clear();
+        }
+        if !same_host || parsed.port != entry.redirect.port {
+            // Never forward credentials or custom headers across origins; preserve safe Accept.
+            entry
+                .redirect
+                .extra_headers
+                .retain(|(k, _)| k.eq_ignore_ascii_case("accept"));
+        }
+        entry.redirect.host = parsed.host;
+        entry.redirect.target_ip = target_ip;
+        entry.redirect.port = parsed.port;
+        entry.redirect.path = parsed.path;
+        entry.redirect.hops = entry.redirect.hops.saturating_add(1);
+
+        let old_phase = core::mem::replace(&mut entry.phase, StreamPhase::Closed);
+        self.teardown_stream_phase(old_phase);
+        entry.phase = self.open_stream_tcp_phase(&entry.redirect)?;
+        Ok(())
     }
 
     fn drain_tx_pending(&mut self, conn: TcpConnId, tx_pending: &mut Vec<u8>) -> Result<bool, u64> {
@@ -312,7 +483,10 @@ impl<N: NicTransport, R: RngTransport, C: ClockSource> NetService<N, R, C> {
         body: &[u8],
         now_unix_secs: i64,
     ) -> Result<HttpsStreamStarted, u64> {
-        let target_ip = self.select_target_ip(host, explicit_ip);
+        if !self.has_potential_https_rule(host, port) {
+            return Err(STATUS_EGRESS_DENIED);
+        }
+        let target_ip = self.resolve_target_ip_for_https(host, explicit_ip)?;
         self.policy
             .check(Some(host), Some(target_ip), Protocol::Https, port)
             .map_err(|_| STATUS_EGRESS_DENIED)?;
@@ -323,54 +497,25 @@ impl<N: NicTransport, R: RngTransport, C: ClockSource> NetService<N, R, C> {
             self.teardown_stream_phase(evicted.phase);
         }
 
-        let mut hdr_refs: Vec<(&str, &str)> = extra_headers
-            .iter()
-            .map(|(k, v)| (k.as_str(), v.as_str()))
-            .collect();
-        if !hdr_refs
-            .iter()
-            .any(|(k, _)| k.eq_ignore_ascii_case("accept"))
-        {
-            hdr_refs.push(("Accept", "text/event-stream"));
-        }
-        let http_req =
-            self.build_http_request(method, host, path, body, &hdr_refs, now_unix_secs, false);
-
-        let mut entropy = [0u8; 70];
-        self.rng.fill(&mut entropy)?;
-        let isn = u32::from_le_bytes([entropy[0], entropy[1], entropy[2], entropy[3]]);
-        let port_salt = u16::from_le_bytes([entropy[4], entropy[5]]);
-        let mut client_random = [0u8; 32];
-        client_random.copy_from_slice(&entropy[6..38]);
-        let mut x25519_secret = [0u8; 32];
-        x25519_secret.copy_from_slice(&entropy[38..70]);
-
-        let local_port = self.next_ephemeral_port(port_salt);
-        let start_tick = self.clock.now_ticks();
-        let conn = self
-            .stack
-            .tcp_connect(target_ip, port, local_port, isn, start_tick);
-        self.stats.pool_misses = self.stats.pool_misses.saturating_add(1);
-        if let Err(err) = self.flush_tx() {
-            let t = self.clock.now_ticks();
-            let _ = self.stack.tcp_close(conn, t);
-            self.stack.tcp_remove(conn);
-            return Err(err);
-        }
-
+        let redirect = StreamRedirectState {
+            method,
+            host: String::from(host),
+            target_ip,
+            port,
+            path: String::from(path),
+            extra_headers: extra_headers.to_vec(),
+            body: body.to_vec(),
+            now_unix_secs,
+            hops: 0,
+            #[cfg(test)]
+            plaintext_bypass: false,
+        };
+        let phase = self.open_stream_tcp_phase(&redirect)?;
         let id = self.streams.alloc_id();
         let mut entry = ActiveHttpsStream {
             id,
-            phase: StreamPhase::ConnectingTcp {
-                key: PoolKey::v4(host, target_ip, port),
-                host: String::from(host),
-                conn,
-                now_unix_secs,
-                client_random,
-                x25519_secret,
-                http_req,
-                connect_deadline: start_tick.saturating_add(TCP_CONNECT_TIMEOUT_TICKS),
-            },
+            phase,
+            redirect,
         };
 
         // Run a brief bounded initial slice (<= 20 ticks = 200 ms) so fast local servers
@@ -535,6 +680,7 @@ impl<N: NicTransport, R: RngTransport, C: ClockSource> NetService<N, R, C> {
     ) -> Result<StepOutcome, u64> {
         // Temporarily move out `entry.phase` only when performing a phase transition.
         match &mut entry.phase {
+            StreamPhase::Closed => Err(STATUS_INVALID),
             StreamPhase::ConnectingTcp {
                 conn,
                 connect_deadline,
@@ -544,16 +690,6 @@ impl<N: NicTransport, R: RngTransport, C: ClockSource> NetService<N, R, C> {
                 let deadline = *connect_deadline;
                 match self.stack.tcp_state(conn_id) {
                     TcpState::Established => {
-                        let placeholder = StreamPhase::ConnectingTcp {
-                            key: PoolKey::v4("", [0, 0, 0, 0], 0),
-                            host: String::new(),
-                            conn: conn_id,
-                            now_unix_secs: 0,
-                            client_random: [0; 32],
-                            x25519_secret: [0; 32],
-                            http_req: HttpRequest::get("", "/"),
-                            connect_deadline: 0,
-                        };
                         let StreamPhase::ConnectingTcp {
                             key,
                             host,
@@ -562,8 +698,10 @@ impl<N: NicTransport, R: RngTransport, C: ClockSource> NetService<N, R, C> {
                             client_random,
                             x25519_secret,
                             http_req,
+                            #[cfg(test)]
+                            plaintext_bypass,
                             ..
-                        } = core::mem::replace(&mut entry.phase, placeholder)
+                        } = core::mem::replace(&mut entry.phase, StreamPhase::Closed)
                         else {
                             unreachable!();
                         };
@@ -577,6 +715,43 @@ impl<N: NicTransport, R: RngTransport, C: ClockSource> NetService<N, R, C> {
                             ALPN_H2_H1,
                         )
                         .map_err(map_crypto_error)?;
+
+                        #[cfg(test)]
+                        if plaintext_bypass {
+                            let _ = tls.take_outgoing();
+                            let mut h1_req = http_req;
+                            if !h1_req
+                                .headers
+                                .iter()
+                                .any(|(k, _)| k.eq_ignore_ascii_case("connection"))
+                            {
+                                h1_req
+                                    .headers
+                                    .push((String::from("Connection"), String::from("close")));
+                            }
+                            let mut tx_pending = encode_http_request(&h1_req);
+                            self.drain_tx_pending(conn, &mut tx_pending)?;
+                            let now = self.clock.now_ticks();
+                            let idle_deadline = now.saturating_add(STREAM_IDLE_TIMEOUT_TICKS);
+                            let slot = PooledConn {
+                                key,
+                                conn,
+                                tls,
+                                proto: PooledProto::Http11,
+                                rx_leftover: Vec::new(),
+                                last_used_tick: now,
+                                reuses: 0,
+                            };
+                            entry.phase = StreamPhase::AwaitingHeadersH1 {
+                                slot,
+                                rx_buf: Vec::new(),
+                                tx_pending,
+                                deadline_tick: idle_deadline,
+                                plaintext_bypass: true,
+                            };
+                            return Ok(StepOutcome::Progressed);
+                        }
+
                         let mut tx_pending = tls.take_outgoing();
                         self.drain_tx_pending(conn, &mut tx_pending)?;
                         let hs_deadline = self
@@ -627,16 +802,6 @@ impl<N: NicTransport, R: RngTransport, C: ClockSource> NetService<N, R, C> {
                 }
 
                 if tls.is_established() {
-                    let placeholder = StreamPhase::ConnectingTcp {
-                        key: PoolKey::v4("", [0, 0, 0, 0], 0),
-                        host: String::new(),
-                        conn: conn_id,
-                        now_unix_secs: 0,
-                        client_random: [0; 32],
-                        x25519_secret: [0; 32],
-                        http_req: HttpRequest::get("", "/"),
-                        connect_deadline: 0,
-                    };
                     let StreamPhase::TlsHandshake {
                         key,
                         conn,
@@ -644,7 +809,7 @@ impl<N: NicTransport, R: RngTransport, C: ClockSource> NetService<N, R, C> {
                         http_req,
                         mut tx_pending,
                         ..
-                    } = core::mem::replace(&mut entry.phase, placeholder)
+                    } = core::mem::replace(&mut entry.phase, StreamPhase::Closed)
                     else {
                         unreachable!();
                     };
@@ -773,6 +938,60 @@ impl<N: NicTransport, R: RngTransport, C: ClockSource> NetService<N, R, C> {
                     }
                 }
 
+                let completed = if let PooledProto::Http2(ref mut h2) = slot.proto {
+                    let done = h2.take_completed(sid);
+                    let ctrl = h2.take_outgoing();
+                    if !ctrl.is_empty() {
+                        let _ = slot.tls.write_app_data(&ctrl);
+                    }
+                    done
+                } else {
+                    return Err(STATUS_HTTP_ERROR);
+                };
+                if let Some(done_res) = completed {
+                    let tls_out2 = slot.tls.take_outgoing();
+                    if !tls_out2.is_empty() {
+                        tx_pending.extend_from_slice(&tls_out2);
+                        let _ = self.drain_tx_pending(conn_id, tx_pending);
+                    }
+                    let resp = done_res.map_err(|_| STATUS_HTTP_ERROR)?;
+                    if is_redirect_status(resp.status) {
+                        let location = resp.header("location").map(String::from);
+                        self.follow_stream_redirect(entry, resp.status, location)?;
+                        return Ok(StepOutcome::Progressed);
+                    }
+                    let StreamPhase::AwaitingHeadersH2 {
+                        slot,
+                        h2_stream_id,
+                        tx_pending,
+                        ..
+                    } = core::mem::replace(&mut entry.phase, StreamPhase::Closed)
+                    else {
+                        unreachable!();
+                    };
+                    entry.redirect.clear_payload();
+                    let deadline = self
+                        .clock
+                        .now_ticks()
+                        .saturating_add(STREAM_IDLE_TIMEOUT_TICKS);
+                    entry.phase = StreamPhase::Streaming {
+                        slot,
+                        status: resp.status,
+                        framing: StreamFraming::Http2 { h2_stream_id },
+                        tx_pending,
+                        pending_body: resp.body,
+                        done: true,
+                        deadline_tick: deadline,
+                        #[cfg(test)]
+                        plaintext_bypass: false,
+                    };
+                    return Ok(if stop_on_headers {
+                        StepOutcome::StopSlice
+                    } else {
+                        StepOutcome::Progressed
+                    });
+                }
+
                 let polled = if let PooledProto::Http2(ref mut h2) = slot.proto {
                     let ch = h2.poll_stream_chunk(sid).map_err(|_| STATUS_HTTP_ERROR)?;
                     let ctrl = h2.take_outgoing();
@@ -790,25 +1009,31 @@ impl<N: NicTransport, R: RngTransport, C: ClockSource> NetService<N, R, C> {
                 }
 
                 if let Some(status) = polled.status {
-                    let placeholder = StreamPhase::ConnectingTcp {
-                        key: PoolKey::v4("", [0, 0, 0, 0], 0),
-                        host: String::new(),
-                        conn: conn_id,
-                        now_unix_secs: 0,
-                        client_random: [0; 32],
-                        x25519_secret: [0; 32],
-                        http_req: HttpRequest::get("", "/"),
-                        connect_deadline: 0,
-                    };
+                    // For redirect responses whose `END_STREAM` arrives in a subsequent DATA
+                    // frame, wait for `take_completed` above so the full `Location` header is available.
+                    if is_redirect_status(status) {
+                        if self.is_tcp_or_tls_eof(conn_id, slot.tls.is_closed()) {
+                            return Err(STATUS_REDIRECT_BLOCKED);
+                        }
+                        if self.clock.now_ticks() >= *deadline_tick {
+                            return Err(STATUS_TIMEOUT);
+                        }
+                        return Ok(if progressed {
+                            StepOutcome::Progressed
+                        } else {
+                            StepOutcome::Waiting
+                        });
+                    }
                     let StreamPhase::AwaitingHeadersH2 {
                         slot,
                         h2_stream_id,
                         tx_pending,
                         ..
-                    } = core::mem::replace(&mut entry.phase, placeholder)
+                    } = core::mem::replace(&mut entry.phase, StreamPhase::Closed)
                     else {
                         unreachable!();
                     };
+                    entry.redirect.clear_payload();
                     let deadline = self
                         .clock
                         .now_ticks()
@@ -884,8 +1109,13 @@ impl<N: NicTransport, R: RngTransport, C: ClockSource> NetService<N, R, C> {
                     chunked,
                     content_len,
                     keep_alive,
+                    location,
                 }) = parse_h1_response_head(rx_buf)?
                 {
+                    if is_redirect_status(status) {
+                        self.follow_stream_redirect(entry, status, location)?;
+                        return Ok(StepOutcome::Progressed);
+                    }
                     let peer_eof = self.is_tcp_or_tls_eof(conn_id, slot.tls.is_closed());
                     let initial_raw = &rx_buf[body_off..];
                     let (framing, pending_body, done) = if chunked {
@@ -921,26 +1151,17 @@ impl<N: NicTransport, R: RngTransport, C: ClockSource> NetService<N, R, C> {
                         )
                     };
 
-                    let placeholder = StreamPhase::ConnectingTcp {
-                        key: PoolKey::v4("", [0, 0, 0, 0], 0),
-                        host: String::new(),
-                        conn: conn_id,
-                        now_unix_secs: 0,
-                        client_random: [0; 32],
-                        x25519_secret: [0; 32],
-                        http_req: HttpRequest::get("", "/"),
-                        connect_deadline: 0,
-                    };
                     let StreamPhase::AwaitingHeadersH1 {
                         slot,
                         tx_pending,
                         #[cfg(test)]
                         plaintext_bypass,
                         ..
-                    } = core::mem::replace(&mut entry.phase, placeholder)
+                    } = core::mem::replace(&mut entry.phase, StreamPhase::Closed)
                     else {
                         unreachable!();
                     };
+                    entry.redirect.clear_payload();
                     let deadline = self
                         .clock
                         .now_ticks()

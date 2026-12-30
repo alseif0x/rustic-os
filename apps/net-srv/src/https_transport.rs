@@ -51,10 +51,18 @@ impl<N: NicTransport, R: RngTransport, C: ClockSource> NetService<N, R, C> {
         let mut active_headers: Vec<(String, String)> = initial_headers.to_vec();
 
         for hop in 0..=MAX_REDIRECTS {
-            let target_ip = self.select_target_ip(&host, explicit_ip);
+            let egress_err = if hop > 0 {
+                STATUS_REDIRECT_BLOCKED
+            } else {
+                STATUS_EGRESS_DENIED
+            };
+            if !self.has_potential_https_rule(&host, port) {
+                return Err(egress_err);
+            }
+            let target_ip = self.resolve_target_ip_for_https(&host, explicit_ip)?;
             self.policy
                 .check(Some(&host), Some(target_ip), Protocol::Https, port)
-                .map_err(|_| STATUS_EGRESS_DENIED)?;
+                .map_err(|_| egress_err)?;
 
             let hdr_refs: Vec<(&str, &str)> = active_headers
                 .iter()

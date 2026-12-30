@@ -78,17 +78,17 @@ fn ssh_daemon_grants() -> Vec<(ResourceScope, ActionMask, ConfirmationPolicy)> {
         ),
         (
             ResourceScope::Service(String::from("sys")),
-            ActionMask::READ,
+            ActionMask::READ | ActionMask::ADMIN,
             ConfirmationPolicy::None,
         ),
         (
             ResourceScope::Service(String::from("net")),
-            ActionMask::READ,
+            ActionMask::READ | ActionMask::WRITE | ActionMask::ADMIN,
             ConfirmationPolicy::None,
         ),
         (
             ResourceScope::Service(String::from("pkg")),
-            ActionMask::READ,
+            ActionMask::READ | ActionMask::ADMIN | ActionMask::ROLLBACK,
             ConfirmationPolicy::None,
         ),
         (

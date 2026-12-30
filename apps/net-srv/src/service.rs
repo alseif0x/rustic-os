@@ -769,7 +769,7 @@ impl<N: NicTransport, R: RngTransport, C: ClockSource> NetService<N, R, C> {
         }
     }
 
-    fn resolve_dns(
+    pub(crate) fn resolve_dns(
         &mut self,
         hostname: &str,
         dns_ip: [u8; 4],
@@ -1268,6 +1268,57 @@ impl<N: NicTransport, R: RngTransport, C: ClockSource> NetService<N, R, C> {
             .filter(|entry| now < entry.expires_tick)
             .map(|entry| entry.ip)
             .unwrap_or(self.stack.config().gateway)
+    }
+
+    pub(crate) fn has_potential_https_rule(&self, host: &str, port: u16) -> bool {
+        if port == 0 {
+            return false;
+        }
+        let norm = host.trim_end_matches('.');
+        self.policy.rules().iter().any(|rule| {
+            if rule.protocol != Protocol::Https || rule.port != port {
+                return false;
+            }
+            match rule.host.as_deref() {
+                None | Some("*") => true,
+                Some(rh) => rh.trim_end_matches('.').eq_ignore_ascii_case(norm),
+            }
+        })
+    }
+
+    /// Resolves the IPv4 target for an HTTPS connection or redirect hop:
+    /// uses `explicit_ip`, IPv4 literal, or unexpired DNS cache first; on cache miss,
+    /// performs live DNS resolution when DoH or policy-permitted UDP:53 is configured,
+    /// otherwise preserves the gateway fallback for isolated mock/loopback tests.
+    pub(crate) fn resolve_target_ip_for_https(
+        &mut self,
+        host: &str,
+        explicit_ip: Option<[u8; 4]>,
+    ) -> Result<[u8; 4], u64> {
+        if let Some(ip) = explicit_ip {
+            return Ok(ip);
+        }
+        if let Some(ip) = parse_ipv4_literal(host) {
+            return Ok(ip);
+        }
+        if let Some(cached) = self.lookup_dns_cache(host) {
+            self.dns_cache_hits = self.dns_cache_hits.saturating_add(1);
+            return Ok(cached);
+        }
+        let dns_ip = self.dns_server;
+        let can_udp_dns = dns_ip != [0, 0, 0, 0]
+            && (self
+                .policy
+                .check(None, Some(dns_ip), Protocol::Udp, 53)
+                .is_ok()
+                || self
+                    .policy
+                    .check(Some(host), Some(dns_ip), Protocol::Udp, 53)
+                    .is_ok());
+        if self.doh.is_some() || can_udp_dns {
+            return self.resolve_dns(host, dns_ip, 53);
+        }
+        Ok(self.stack.config().gateway)
     }
 
     fn lookup_dns_cache(&mut self, host: &str) -> Option<[u8; 4]> {

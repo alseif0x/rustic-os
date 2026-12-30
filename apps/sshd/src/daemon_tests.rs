@@ -229,6 +229,55 @@ impl SshBus for MockDaemonBus {
                     ])]),
                 ),
             ])),
+            ("net", "allow_egress") => ok(Value::Map(vec![
+                kv("allowed", Value::Bool(true)),
+                kv("rules", Value::U64(2)),
+            ])),
+            ("pkg", "slots") => ok(Value::Map(vec![
+                kv("active_slot", Value::Str(String::from("A"))),
+                kv("boot_active_slot", Value::Str(String::from("A"))),
+                kv("boot_pending_slot", Value::Str(String::from("-"))),
+                kv("health_confirmed", Value::Bool(true)),
+                kv("os_version", Value::Str(String::from("4.1.0"))),
+                kv("esp_mounted", Value::Bool(true)),
+            ])),
+            ("pkg", "check_update") => ok(Value::Map(vec![
+                kv("update_available", Value::Bool(true)),
+                kv("current_version", Value::Str(String::from("4.1.0"))),
+                kv("available_version", Value::Str(String::from("4.2.0"))),
+                kv("pkg_name", Value::Str(String::from("sys-update"))),
+                kv("size_bytes", Value::U64(12_000_000)),
+                kv("sha256", Value::Str(String::from("abcdef0123456789"))),
+            ])),
+            ("pkg", "sys_upgrade") => ok(Value::Map(vec![
+                kv("active_slot", Value::Str(String::from("B"))),
+                kv("boot_active_slot", Value::Str(String::from("B"))),
+                kv("boot_pending_slot", Value::Str(String::from("B"))),
+                kv("esp_flashed", Value::Bool(true)),
+                kv("reboot_required", Value::Bool(true)),
+                kv("os_version", Value::Str(String::from("4.2.0"))),
+                kv(
+                    "kernel_sha256",
+                    Value::Str(String::from("feedface00112233")),
+                ),
+            ])),
+            ("pkg", "health_confirm") => ok(Value::Map(vec![
+                kv("active_slot", Value::Str(String::from("B"))),
+                kv("boot_active_slot", Value::Str(String::from("B"))),
+                kv("boot_healthy_slot", Value::Str(String::from("B"))),
+                kv("boot_pending_slot", Value::Str(String::from("-"))),
+                kv("health_confirmed", Value::Bool(true)),
+                kv("os_version", Value::Str(String::from("4.2.0"))),
+            ])),
+            ("sys", "power") => ok(Value::Map(vec![
+                kv("accepted", Value::Bool(true)),
+                kv(
+                    "action",
+                    Value::Str(String::from(
+                        req.arg("action").and_then(Value::as_str).unwrap_or(""),
+                    )),
+                ),
+            ])),
             _ => err(RBusError::NotFound),
         }
     }
@@ -666,5 +715,70 @@ fn daemon_exec_runs_remote_net_wifi_and_ps_diagnostics_over_ssh() {
     assert!(stdout.contains("https *:443"));
     assert!(stdout.contains("cpu=5% cores=4"));
     assert!(stdout.contains("supervisor"));
+    daemon.shutdown(&mut bus);
+}
+
+#[test]
+fn daemon_exec_runs_ota_lifecycle_and_reboot_over_ssh() {
+    let mut bus = MockDaemonBus::new();
+    bus.files.insert(
+        String::from("/etc/pkg/ota.conf"),
+        String::from(
+            "channel=lan\nlan_url=https://ota.rustic.local:8443/repo/index.sig\nlan_ip=192.168.1.50\n",
+        ),
+    );
+    let mut daemon = SshDaemon::start(&mut bus, 22).unwrap();
+    let mut client = TestSshClient::new();
+    client.handshake(&mut daemon, &mut bus, 23);
+
+    let mut pw = SshWriter::new();
+    pw.write_u8(50);
+    pw.write_str("joe");
+    pw.write_str("ssh-connection");
+    pw.write_str("password");
+    pw.write_bool(false);
+    pw.write_str("rustic-admin-pw");
+
+    let mut open = SshWriter::new();
+    open.write_u8(90);
+    open.write_str("session");
+    open.write_u32(0);
+    open.write_u32(65536);
+    open.write_u32(32768);
+
+    let mut exec_req = SshWriter::new();
+    exec_req.write_u8(98);
+    exec_req.write_u32(0);
+    exec_req.write_str("exec");
+    exec_req.write_bool(true);
+    exec_req.write_str("ota status && ota check lan && ota upgrade lan && ota confirm && reboot");
+
+    let mut batch = client.send_pkt(pw.as_slice());
+    batch.extend_from_slice(&client.send_pkt(open.as_slice()));
+    batch.extend_from_slice(&client.send_pkt(exec_req.as_slice()));
+    bus.conns
+        .get_mut(&23)
+        .unwrap()
+        .c2s
+        .extend_from_slice(&batch);
+
+    daemon.step(&mut bus);
+    daemon.step(&mut bus);
+    client.rx_buf.extend_from_slice(&bus.take_s2c(23));
+
+    assert_eq!(client.recv_pkt(), [52]);
+    assert_eq!(client.recv_pkt()[0], 91);
+    assert_eq!(client.recv_pkt()[0], 99);
+    let data_pkt = client.recv_pkt();
+    assert_eq!(data_pkt[0], 94);
+    let mut dr = SshReader::new(&data_pkt[1..]);
+    let _peer_ch = dr.read_u32().unwrap();
+    let stdout = core::str::from_utf8(dr.read_string().unwrap()).unwrap();
+    assert!(stdout.contains("ota active_slot=A"));
+    assert!(stdout.contains("ota update_available=1 current=4.1.0 available=4.2.0"));
+    assert!(stdout.contains("ota upgrade ok active_slot=B"));
+    assert!(stdout.contains("esp_flashed=1 reboot_required=1"));
+    assert!(stdout.contains("ota confirm ok active_slot=B"));
+    assert!(stdout.contains("reboot scheduled"));
     daemon.shutdown(&mut bus);
 }

@@ -14,6 +14,7 @@ use rustic_sdk::rbus::{CallRequest, CallResponse, RBusError, Value, normalize_wo
 
 use crate::daemon::SshBus;
 use crate::exec_net::{cmd_bt, cmd_https, cmd_net, cmd_ping, cmd_ps, cmd_wifi};
+use crate::exec_ota::{cmd_ota, cmd_poweroff, cmd_reboot};
 
 /// Per-channel execution context for remote SSH sessions.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -485,6 +486,9 @@ fn dispatch_command(
         "ping" => cmd_ping(args, bus),
         "https" => cmd_https(args, bus),
         "pkg" => cmd_pkg(args, bus),
+        "ota" => cmd_ota(args, ctx, bus),
+        "reboot" => cmd_reboot(args, bus),
+        "poweroff" => cmd_poweroff(args, bus),
         "ai" => cmd_ai(args, bus),
         "audit" => cmd_audit(args, bus),
         "ls" => cmd_ls(args, ctx, bus),
@@ -538,6 +542,8 @@ fn cmd_help() -> ExecOutput {
          \x20 ping <host|ip> [N]   ICMP Echo probe (default 4, max 8)\n\
          \x20 https <url>          TLS 1.3 HTTPS GET status and preview\n\
          \x20 pkg [list|slots]     Installed packages and A/B update slots\n\
+         \x20 ota [status|check|upgrade|confirm|rollback] Signed A/B OTA updates\n\
+         \x20 reboot | poweroff    Clean ACPI system reboot or poweroff\n\
          \x20 ai [info|infer ...]  On-device quantized Q8 local AI\n\
          \x20 audit [N]            Recent RBus audit log entries\n\
          \x20 ls|cat|stat|mkdir|rm Scoped RusticFS file operations\n\

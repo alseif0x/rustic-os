@@ -28,8 +28,8 @@ pub const MAX_PATH_LEN: usize = 256;
 /// Maximum number of files permitted inside a single package.
 pub const MAX_FILES: usize = 256;
 
-/// Maximum byte size permitted for any single file inside a package (16 MiB).
-pub const MAX_FILE_BYTES: usize = 16 * 1024 * 1024;
+/// Maximum byte size permitted for any single file inside a package (48 MiB).
+pub const MAX_FILE_BYTES: usize = 48 * 1024 * 1024;
 
 const FLAG_EXECUTABLE: u8 = 0x01;
 
@@ -416,5 +416,73 @@ impl<'a> Reader<'a> {
     fn read_u32(&mut self) -> Result<u32, PkgError> {
         let b = self.read_bytes(4)?;
         Ok(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloc::vec;
+
+    fn craft_signed_pkg_with_declared_file_len(seed: &[u8; 32], declared_len: u32) -> Vec<u8> {
+        let signer_pubkey = ed25519_public_from_seed(seed);
+        let path = "/var/pkg/initramfs.cpio.gz";
+        let mut file_table = Vec::new();
+        file_table.extend_from_slice(&(path.len() as u16).to_le_bytes());
+        file_table.extend_from_slice(path.as_bytes());
+        file_table.push(0);
+        file_table.extend_from_slice(&declared_len.to_le_bytes());
+
+        let payload_sha256: [u8; 32] = Sha256::digest(&file_table).into();
+        let header =
+            encode_signed_header("driver-domain", "4.2.0", &signer_pubkey, 1, &payload_sha256);
+        let sig = ed25519_sign(seed, &header);
+
+        let mut wire = Vec::with_capacity(header.len() + 64 + file_table.len());
+        wire.extend_from_slice(&header);
+        wire.extend_from_slice(&sig);
+        wire.extend_from_slice(&file_table);
+        wire
+    }
+
+    #[test]
+    fn max_file_bytes_ceiling_is_48_mib_and_enforced_before_allocation() {
+        assert_eq!(MAX_FILE_BYTES, 48 * 1024 * 1024);
+
+        let seed = [0x5Au8; 32];
+        let pubkey = ed25519_public_from_seed(&seed);
+
+        // Above old 16 MiB cap (e.g. 29 MiB initramfs) and exact 48 MiB ceiling pass the
+        // length ceiling check and fail only because the synthetic wire buffer has no payload.
+        for allowed_len in [29 * 1024 * 1024u32, MAX_FILE_BYTES as u32] {
+            let wire = craft_signed_pkg_with_declared_file_len(&seed, allowed_len);
+            assert_eq!(
+                Package::decode_and_verify(&wire, &[pubkey]),
+                Err(PkgError::InvalidFormat)
+            );
+        }
+
+        // `MAX_FILE_BYTES + 1` is immediately rejected as `PkgError::TooLarge` without allocating.
+        let too_large_wire =
+            craft_signed_pkg_with_declared_file_len(&seed, (MAX_FILE_BYTES as u32) + 1);
+        assert_eq!(
+            Package::decode_and_verify(&too_large_wire, &[pubkey]),
+            Err(PkgError::TooLarge)
+        );
+
+        // Valid small package still round-trips cleanly.
+        let pkg = Package::create_signed(
+            &seed,
+            "driver-domain",
+            "4.2.0",
+            vec![PkgFile {
+                path: "/var/pkg/manifest.json".to_string(),
+                executable: false,
+                bytes: b"{\"ok\":true}".to_vec(),
+            }],
+        )
+        .unwrap();
+        let encoded = pkg.encode();
+        assert_eq!(Package::decode_and_verify(&encoded, &[pubkey]), Ok(pkg));
     }
 }
