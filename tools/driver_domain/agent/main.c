@@ -10,8 +10,9 @@
  *   4. Log `RUSTIC-DD:READY` to `/dev/console`.
  *   5. Open `/dev/hvc0` (`virtio-console`) in raw non-blocking mode and emit
  *      `DD-CTRL v1` `EVENT_READY`.
- *   6. Run a `poll()` event loop over `hvc0`, `AF_PACKET` bridge sockets,
- *      Bluetooth HCI socket, and `SIGCHLD` reaping until `SHUTDOWN_REQ`.
+ *   6. Run a single non-blocking `poll()` event loop over `hvc0`, `AF_PACKET`
+ *      bridge sockets, Bluetooth HCI, evdev inputs, `wpa_supplicant`/`iw` pipes,
+ *      monotonic 100ms FSM timers, and `SIGCHLD` reaping until `SHUTDOWN_REQ`.
  */
 #include "protocol.h"
 
@@ -161,6 +162,46 @@ typedef struct agent_state {
     bool ready_sent;
 } agent_state_t;
 
+static void flush_net_async_outputs(agent_state_t *st) {
+    if (!st || st->hvc_fd < 0) {
+        return;
+    }
+    static char scan_out[DD_CTRL_MAX_PAYLOAD + 1u];
+    size_t scan_len = 0u;
+    uint32_t scan_seqs[NET_SCAN_MAX_PENDING_SEQS];
+    size_t scan_seq_cnt = 0u;
+    if (net_bridge_take_scan_result(&st->net, scan_out, sizeof(scan_out), &scan_len,
+                                    scan_seqs, NET_SCAN_MAX_PENDING_SEQS, &scan_seq_cnt)) {
+        for (size_t i = 0u; i < scan_seq_cnt; i++) {
+            send_dd_frame(&st->tx, st->hvc_fd, DD_OP_NET_SCAN_RESP, scan_seqs[i],
+                          (const uint8_t *)scan_out, (uint32_t)scan_len);
+        }
+    }
+
+    net_connect_result_t conn_res;
+    while (net_bridge_take_connect_result(&st->net, &conn_res)) {
+        if (conn_res.has_dd_seq) {
+            char payload[260];
+            payload[0] = (char)conn_res.status;
+            size_t dlen = strlen(conn_res.detail);
+            if (dlen > sizeof(payload) - 1u) {
+                dlen = sizeof(payload) - 1u;
+            }
+            memcpy(payload + 1, conn_res.detail, dlen);
+            send_dd_frame(&st->tx, st->hvc_fd, DD_OP_NET_CONNECT_RESP, conn_res.dd_seq,
+                          (const uint8_t *)payload, (uint32_t)(1u + dlen));
+        }
+    }
+
+    if (net_bridge_take_status_changed(&st->net)) {
+        char status_buf[512];
+        size_t n = net_bridge_status(&st->net, &st->paths, status_buf, sizeof(status_buf));
+        /* Unsolicited status transition pushed with seq = 0. */
+        send_dd_frame(&st->tx, st->hvc_fd, DD_OP_NET_STATUS_RESP, 0u,
+                      (const uint8_t *)status_buf, (uint32_t)n);
+    }
+}
+
 static void emit_event_ready(agent_state_t *st) {
     char kver[128];
     char scratch[DD_CTRL_MAX_PAYLOAD];
@@ -192,6 +233,7 @@ static void emit_event_ready(agent_state_t *st) {
 static void handle_dd_frame(agent_state_t *st, const dd_frame_t *f) {
     char out[DD_CTRL_MAX_PAYLOAD + 1u];
     int count = 0;
+    uint64_t now_ms = net_bridge_monotonic_ms();
 
     switch (f->opcode) {
         case DD_OP_PING:
@@ -226,13 +268,11 @@ static void handle_dd_frame(agent_state_t *st, const dd_frame_t *f) {
             break;
         }
 
-        case DD_OP_NET_SCAN_REQ: {
+        case DD_OP_NET_SCAN_REQ:
             net_bridge_refresh_nic(&st->net, &st->paths, getpid() == 1);
-            size_t n = net_bridge_scan(&st->net, out, sizeof(out));
-            send_dd_frame(&st->tx, st->hvc_fd, DD_OP_NET_SCAN_RESP, f->seq,
-                          (const uint8_t *)out, (uint32_t)n);
+            net_bridge_scan_start_dd(&st->net, f->seq, now_ms);
+            flush_net_async_outputs(st);
             break;
-        }
 
         case DD_OP_NET_CONNECT_REQ: {
             char ssid[64] = "";
@@ -264,19 +304,14 @@ static void handle_dd_frame(agent_state_t *st, const dd_frame_t *f) {
                 ssid[slen] = '\0';
             }
             net_bridge_refresh_nic(&st->net, &st->paths, getpid() == 1);
-            uint8_t status = 0u;
-            char detail[256];
-            net_bridge_connect(&st->net, ssid, psk, &status, detail, sizeof(detail));
-            out[0] = (char)status;
-            size_t dlen = strlen(detail);
-            memcpy(out + 1, detail, dlen);
-            send_dd_frame(&st->tx, st->hvc_fd, DD_OP_NET_CONNECT_RESP, f->seq,
-                          (const uint8_t *)out, (uint32_t)(1u + dlen));
+            net_bridge_connect_start_dd(&st->net, f->seq, ssid, psk, now_ms);
+            flush_net_async_outputs(st);
             break;
         }
 
         case DD_OP_NET_DISCONNECT_REQ:
-            net_bridge_disconnect(&st->net);
+            net_bridge_disconnect_async(&st->net, now_ms);
+            flush_net_async_outputs(st);
             break;
 
         case DD_OP_NET_STATUS_REQ: {
@@ -487,14 +522,27 @@ int main(int argc, char **argv) {
         emit_event_ready(&st);
     }
 
+    uint64_t last_tick_ms = net_bridge_monotonic_ms();
     static dd_frame_t frame;
     while (!g_shutdown) {
+        uint64_t now_ms = net_bridge_monotonic_ms();
+
         if (g_sigchld) {
             g_sigchld = 0;
-            /* Check wpa_supplicant first so its exit is logged cleanly before reaping others. */
-            net_bridge_poll_wpa(&st.net);
+            /* Step managed FSM children first so exit statuses are preserved before reaping orphans. */
+            net_bridge_tick(&st.net, &st.paths, now_ms);
             while (waitpid(-1, NULL, WNOHANG) > 0) {
             }
+            flush_net_async_outputs(&st);
+        }
+
+        if (now_ms >= last_tick_ms + 100u || now_ms < last_tick_ms) {
+            last_tick_ms = now_ms;
+            if (is_pid1 && !st.net.has_nic) {
+                net_bridge_refresh_nic(&st.net, &st.paths, true);
+            }
+            net_bridge_tick(&st.net, &st.paths, now_ms);
+            flush_net_async_outputs(&st);
         }
 
         if (st.hvc_fd < 0) {
@@ -504,9 +552,10 @@ int main(int argc, char **argv) {
             }
         }
 
-        struct pollfd pfds[4u + DD_INPUT_MAX_DEVICES];
+        struct pollfd pfds[7u + DD_INPUT_MAX_DEVICES];
         nfds_t nfds = 0;
         int idx_hvc = -1, idx_virtio = -1, idx_nic = -1, idx_bt = -1;
+        int idx_wpa_log = -1, idx_scan_out = -1, idx_scan_err = -1;
         nfds_t idx_inp_start = 0, idx_inp_count = 0;
 
         if (st.hvc_fd >= 0) {
@@ -537,6 +586,27 @@ int main(int argc, char **argv) {
             pfds[nfds].revents = 0;
             nfds++;
         }
+        if (st.net.wpa_log_fd >= 0) {
+            idx_wpa_log = (int)nfds;
+            pfds[nfds].fd = st.net.wpa_log_fd;
+            pfds[nfds].events = POLLIN;
+            pfds[nfds].revents = 0;
+            nfds++;
+        }
+        if (st.net.scan_stdout_fd >= 0) {
+            idx_scan_out = (int)nfds;
+            pfds[nfds].fd = st.net.scan_stdout_fd;
+            pfds[nfds].events = POLLIN;
+            pfds[nfds].revents = 0;
+            nfds++;
+        }
+        if (st.net.scan_stderr_fd >= 0) {
+            idx_scan_err = (int)nfds;
+            pfds[nfds].fd = st.net.scan_stderr_fd;
+            pfds[nfds].events = POLLIN;
+            pfds[nfds].revents = 0;
+            nfds++;
+        }
         {
             int inp_fds[DD_INPUT_MAX_DEVICES];
             size_t n_inp = input_bridge_get_poll_fds(&st.inp, inp_fds, DD_INPUT_MAX_DEVICES);
@@ -550,90 +620,97 @@ int main(int argc, char **argv) {
             idx_inp_count = nfds - idx_inp_start;
         }
 
-        int rc = poll(pfds, nfds, 250);
+        int poll_ms = net_bridge_needs_fast_tick(&st.net) ? 50 : 100;
+        int rc = poll(pfds, nfds, poll_ms);
         if (rc < 0) {
             if (errno == EINTR) {
                 continue;
             }
             break;
         }
-        if (rc == 0) {
-            /* Async firmware drivers (e.g. Intel iwlwifi AX211) register wlan0 after init. */
-            if (is_pid1 && !st.net.has_nic) {
-                net_bridge_refresh_nic(&st.net, &st.paths, true);
-            }
-            if (is_pid1) {
-                net_bridge_poll_wpa(&st.net);
-            }
-            continue;
-        }
 
-        if (idx_hvc >= 0) {
-            short ev = pfds[idx_hvc].revents;
-            if (ev & POLLOUT) {
-                if (tx_ring_flush(&st.tx, st.hvc_fd) < 0) {
-                    close(st.hvc_fd);
-                    st.hvc_fd = -1;
-                    continue;
-                }
-            }
-            if (ev & POLLIN) {
-                uint8_t rbuf[1024];
-                ssize_t nr = read(st.hvc_fd, rbuf, sizeof(rbuf));
-                if (nr > 0) {
-                    dd_stream_push(&st.rx_stream, rbuf, (size_t)nr);
-                    while (!g_shutdown && dd_stream_pop(&st.rx_stream, &frame)) {
-                        handle_dd_frame(&st, &frame);
+        if (rc > 0) {
+            if (idx_hvc >= 0) {
+                short ev = pfds[idx_hvc].revents;
+                if (ev & POLLOUT) {
+                    if (tx_ring_flush(&st.tx, st.hvc_fd) < 0) {
+                        close(st.hvc_fd);
+                        st.hvc_fd = -1;
+                        continue;
                     }
-                } else if (nr == 0 || (nr < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) {
+                }
+                if (ev & POLLIN) {
+                    uint8_t rbuf[1024];
+                    ssize_t nr = read(st.hvc_fd, rbuf, sizeof(rbuf));
+                    if (nr > 0) {
+                        dd_stream_push(&st.rx_stream, rbuf, (size_t)nr);
+                        while (!g_shutdown && dd_stream_pop(&st.rx_stream, &frame)) {
+                            handle_dd_frame(&st, &frame);
+                        }
+                    } else if (nr == 0 ||
+                               (nr < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) {
+                        close(st.hvc_fd);
+                        st.hvc_fd = -1;
+                        if (!is_pid1) {
+                            break;
+                        }
+                    }
+                } else if (ev & (POLLHUP | POLLERR | POLLNVAL)) {
                     close(st.hvc_fd);
                     st.hvc_fd = -1;
                     if (!is_pid1) {
                         break;
                     }
                 }
-            } else if (ev & (POLLHUP | POLLERR | POLLNVAL)) {
-                close(st.hvc_fd);
-                st.hvc_fd = -1;
-                if (!is_pid1) {
-                    break;
-                }
             }
-        }
 
-        if (idx_virtio >= 0 && (pfds[idx_virtio].revents & POLLIN)) {
-            net_bridge_handle_virtio_rx(&st.net, &st.bt);
-        }
-        if (idx_nic >= 0 && (pfds[idx_nic].revents & POLLIN)) {
-            net_bridge_handle_nic_rx(&st.net);
-        }
-        if (idx_bt >= 0 && (pfds[idx_bt].revents & POLLIN)) {
-            uint8_t hci_buf[1024];
-            ssize_t hn = bt_bridge_poll_hci_rx(&st.bt, hci_buf, sizeof(hci_buf));
-            if (hn > 0 && st.hvc_fd >= 0) {
-                send_dd_frame(&st.tx, st.hvc_fd, DD_OP_BT_HCI_RX,
-                              st.next_event_seq++, hci_buf, (uint32_t)hn);
+            if (idx_virtio >= 0 && (pfds[idx_virtio].revents & POLLIN)) {
+                net_bridge_handle_virtio_rx(&st.net, &st.bt);
             }
-        }
-        if (idx_inp_count > 0u) {
-            bool any_inp = false;
-            for (nfds_t i = 0u; i < idx_inp_count; i++) {
-                if (pfds[idx_inp_start + i].revents & POLLIN) {
-                    any_inp = true;
-                    break;
+            if (idx_nic >= 0 && (pfds[idx_nic].revents & POLLIN)) {
+                net_bridge_handle_nic_rx(&st.net);
+            }
+            if (idx_wpa_log >= 0 && (pfds[idx_wpa_log].revents & (POLLIN | POLLHUP | POLLERR))) {
+                net_bridge_on_wpa_pipe(&st.net);
+                net_bridge_tick(&st.net, &st.paths, net_bridge_monotonic_ms());
+                flush_net_async_outputs(&st);
+            }
+            if (idx_scan_out >= 0 && (pfds[idx_scan_out].revents & (POLLIN | POLLHUP | POLLERR))) {
+                net_bridge_on_scan_stdout(&st.net);
+                net_bridge_tick(&st.net, &st.paths, net_bridge_monotonic_ms());
+                flush_net_async_outputs(&st);
+            }
+            if (idx_scan_err >= 0 && (pfds[idx_scan_err].revents & (POLLIN | POLLHUP | POLLERR))) {
+                net_bridge_on_scan_stderr(&st.net);
+            }
+            if (idx_bt >= 0 && (pfds[idx_bt].revents & POLLIN)) {
+                uint8_t hci_buf[1024];
+                ssize_t hn = bt_bridge_poll_hci_rx(&st.bt, hci_buf, sizeof(hci_buf));
+                if (hn > 0 && st.hvc_fd >= 0) {
+                    send_dd_frame(&st.tx, st.hvc_fd, DD_OP_BT_HCI_RX,
+                                  st.next_event_seq++, hci_buf, (uint32_t)hn);
                 }
             }
-            if (any_inp && input_bridge_drain_sources(&st.inp) > 0u && st.hvc_fd >= 0) {
-                uint8_t ev_buf[DD_INPUT_PUSH_HDR_LEN +
-                               DD_INPUT_MAX_PUSH_EVENTS * DD_INPUT_EVENT_WIRE_LEN];
-                uint16_t ev_cnt = 0u;
-                while (st.inp.q_len > 0u) {
-                    size_t en = input_bridge_pack_events(&st.inp, ev_buf, sizeof(ev_buf), &ev_cnt);
-                    if (ev_cnt == 0u) {
+            if (idx_inp_count > 0u) {
+                bool any_inp = false;
+                for (nfds_t i = 0u; i < idx_inp_count; i++) {
+                    if (pfds[idx_inp_start + i].revents & POLLIN) {
+                        any_inp = true;
                         break;
                     }
-                    send_dd_frame(&st.tx, st.hvc_fd, DD_OP_INPUT_EVENTS_PUSH,
-                                  st.next_event_seq++, ev_buf, (uint32_t)en);
+                }
+                if (any_inp && input_bridge_drain_sources(&st.inp) > 0u && st.hvc_fd >= 0) {
+                    uint8_t ev_buf[DD_INPUT_PUSH_HDR_LEN +
+                                   DD_INPUT_MAX_PUSH_EVENTS * DD_INPUT_EVENT_WIRE_LEN];
+                    uint16_t ev_cnt = 0u;
+                    while (st.inp.q_len > 0u) {
+                        size_t en = input_bridge_pack_events(&st.inp, ev_buf, sizeof(ev_buf), &ev_cnt);
+                        if (ev_cnt == 0u) {
+                            break;
+                        }
+                        send_dd_frame(&st.tx, st.hvc_fd, DD_OP_INPUT_EVENTS_PUSH,
+                                      st.next_event_seq++, ev_buf, (uint32_t)en);
+                    }
                 }
             }
         }

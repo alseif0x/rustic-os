@@ -71,6 +71,8 @@ fn wire_request_reply_and_https_payload_round_trip() {
             dns: [1, 1, 1, 1],
         },
         Request::DhcpRenew,
+        Request::DhcpStart { flags: 0 },
+        Request::DhcpPoll,
         Request::Ipv6Info,
         Request::Ping6 {
             dst_ip: [0xfe, 0xc0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2],
@@ -112,6 +114,16 @@ fn wire_request_reply_and_https_payload_round_trip() {
         ),
         Reply::ping6_ok(4, 12),
         Reply::ping4_ok(3, 32, 64),
+        Reply::dhcp_started(7, DHCP_STATE_DISCOVERING),
+        Reply::dhcp_poll(
+            pack_dhcp_meta(DHCP_STATE_FAILED, 5, 0, 13_200),
+            [0, 0, 0, 0],
+            [0, 0, 0, 0],
+            [0, 0, 0, 0],
+            [0, 0, 0, 0],
+            7,
+            STATUS_TIMEOUT,
+        ),
         Reply::info(
             [0x52, 0x54, 0x00, 0x12, 0x34, 0x56],
             [10, 0, 2, 15],

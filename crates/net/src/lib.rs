@@ -33,8 +33,9 @@ pub use crate::cookie::{Cookie, CookieJar, MAX_COOKIE_FIELD_BYTES, MAX_COOKIES};
 pub use crate::deflate::{deflate_gzip, deflate_raw};
 pub use crate::dhcp::{
     DHCP_ACK, DHCP_CLIENT_PORT, DHCP_DISCOVER, DHCP_MAGIC_COOKIE, DHCP_NAK, DHCP_OFFER,
-    DHCP_REQUEST, DHCP_SERVER_PORT, DhcpLease, build_dhcp_discover, build_dhcp_request,
-    parse_dhcp_reply,
+    DHCP_REQUEST, DHCP_SERVER_PORT, DhcpLease, FLAG_BROADCAST, FLAG_UNICAST, build_dhcp_discover,
+    build_dhcp_discover_ex, build_dhcp_renew_request, build_dhcp_request, build_dhcp_request_ex,
+    dhcp_flags_for_attempt, parse_dhcp_reply, parse_dhcp_reply_with_src,
 };
 pub use crate::dns::{
     DNS_PORT, build_a_query, build_aaaa_query, parse_a_response, parse_a_response_with_ttl,

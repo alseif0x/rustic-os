@@ -419,14 +419,19 @@ impl NetStack {
         self.config
     }
 
-    /// Reconfigures IPv4 address, netmask, and gateway (e.g. after DHCP lease acquisition),
-    /// clearing stale ARP entries and pending packets.
+    /// Reconfigures IPv4 address, netmask, and gateway, clearing stale ARP and UDP buffers.
     pub fn reconfigure(&mut self, config: NetConfig) {
         self.config = config;
         self.ipv6_link_local = link_local_from_mac(config.mac);
         self.arp_cache.clear();
         self.arp_last_req.clear();
         self.pending_arp.clear();
+        self.udp_rx.clear();
+    }
+
+    /// Drops all buffered incoming UDPv4 datagrams.
+    pub fn clear_udp_rx(&mut self) {
+        self.udp_rx.clear();
     }
 
     /// Emits a limited-broadcast (`255.255.255.255`) UDP datagram directly over Ethernet
@@ -890,6 +895,9 @@ impl NetStack {
         let Ok((udp, body)) = parse_udp(src_ip, dst_ip, payload) else {
             return;
         };
+        if self.config.ip == [0, 0, 0, 0] && udp.dst_port != crate::dhcp::DHCP_CLIENT_PORT {
+            return;
+        }
         if self.udp_rx.len() >= MAX_UDP_RX_QUEUE {
             self.udp_rx.pop_front();
         }

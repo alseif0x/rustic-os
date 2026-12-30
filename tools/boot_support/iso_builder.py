@@ -795,6 +795,8 @@ def build_live_image(mode="desktop", output_path=None, profile=None):
         pki = net_runner.generate_test_pki(tmp_root / "pki")
         shutil.copyfile(pki["ca_der"], staging / "etc/ssl/ca.der")
         (staging / "etc/ssl/epoch.txt").write_text(f"{pki['epoch_secs']}\n", encoding="utf-8")
+        ca_bundle = gui_launcher.build_public_web_ca_bundle(pki["ca_bundle_pem"])
+        ca_out.write_text(ca_bundle, encoding="utf-8")
         sys_dir = staging / "etc/sys"
         sys_dir.mkdir(parents=True, exist_ok=True)
         (sys_dir / "boot-ab.txt").write_text(

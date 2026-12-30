@@ -105,22 +105,70 @@ def display_args_for(backend, vnc_port):
     raise ValueError(f"unsupported display backend: {backend!r}")
 
 
-def build_public_web_ca_bundle(local_ca_pem_path, max_bytes=30_000):
-    """Combine local test CA with common host public Root CAs (ISRG/DigiCert/GTS) up to `max_bytes`."""
+def build_public_web_ca_bundle(local_ca_pem_path, max_bytes=120_000):
+    """Combine local test CA with common host public Root CAs up to `max_bytes`."""
     out = Path(local_ca_pem_path).read_text(encoding="utf-8")
+    if out and not out.endswith("\n"):
+        out += "\n"
     preferred = (
+        # Let's Encrypt / ISRG
         "/etc/ssl/certs/ISRG_Root_X1.pem",
         "/etc/ssl/certs/ISRG_Root_X2.pem",
+        # DigiCert
         "/etc/ssl/certs/DigiCert_Global_Root_G2.pem",
+        "/etc/ssl/certs/DigiCert_Global_Root_G3.pem",
+        "/etc/ssl/certs/DigiCert_Trusted_Root_G4.pem",
+        "/etc/ssl/certs/DigiCert_TLS_RSA4096_Root_G5.pem",
+        "/etc/ssl/certs/DigiCert_TLS_ECC_P384_Root_G5.pem",
+        "/etc/ssl/certs/DigiCert_High_Assurance_EV_Root_CA.pem",
+        "/etc/ssl/certs/DigiCert_Global_Root_CA.pem",
+        # Google Trust Services (Google, Cloudflare)
         "/etc/ssl/certs/GTS_Root_R1.pem",
+        "/etc/ssl/certs/GTS_Root_R2.pem",
+        "/etc/ssl/certs/GTS_Root_R3.pem",
         "/etc/ssl/certs/GTS_Root_R4.pem",
+        # Sectigo / USERTrust / COMODO
+        "/etc/ssl/certs/USERTrust_RSA_Certification_Authority.pem",
+        "/etc/ssl/certs/USERTrust_ECC_Certification_Authority.pem",
+        "/etc/ssl/certs/Sectigo_Public_Server_Authentication_Root_R46.pem",
+        "/etc/ssl/certs/Sectigo_Public_Server_Authentication_Root_E46.pem",
+        "/etc/ssl/certs/COMODO_RSA_Certification_Authority.pem",
+        "/etc/ssl/certs/COMODO_ECC_Certification_Authority.pem",
+        # GlobalSign
+        "/etc/ssl/certs/GlobalSign_Root_CA_-_R3.pem",
+        "/etc/ssl/certs/GlobalSign_ECC_Root_CA_-_R4.pem",
+        "/etc/ssl/certs/GlobalSign_ECC_Root_CA_-_R5.pem",
+        "/etc/ssl/certs/GlobalSign_Root_CA_-_R6.pem",
+        "/etc/ssl/certs/GlobalSign_Root_R46.pem",
+        "/etc/ssl/certs/GlobalSign_Root_E46.pem",
+        # Amazon Trust Services
+        "/etc/ssl/certs/Amazon_Root_CA_1.pem",
+        "/etc/ssl/certs/Amazon_Root_CA_2.pem",
+        "/etc/ssl/certs/Amazon_Root_CA_3.pem",
+        "/etc/ssl/certs/Amazon_Root_CA_4.pem",
+        # Baltimore / Cloudflare / SSL.com / GoDaddy / Starfield / IdenTrust
+        "/etc/ssl/certs/Baltimore_CyberTrust_Root.pem",
+        "/etc/ssl/certs/SSL.com_TLS_RSA_Root_CA_2022.pem",
+        "/etc/ssl/certs/SSL.com_TLS_ECC_Root_CA_2022.pem",
+        "/etc/ssl/certs/Go_Daddy_Root_Certificate_Authority_-_G2.pem",
+        "/etc/ssl/certs/Starfield_Root_Certificate_Authority_-_G2.pem",
+        "/etc/ssl/certs/Starfield_Services_Root_Certificate_Authority_-_G2.pem",
+        "/etc/ssl/certs/IdenTrust_Commercial_Root_CA_1.pem",
     )
+    seen = {out.strip()} if out.strip() else set()
     for cert_path in preferred:
         p = Path(cert_path)
-        if p.is_file():
-            pem = p.read_text(encoding="utf-8")
-            if len((out + pem).encode("utf-8")) <= max_bytes:
-                out += pem
+        if not p.is_file():
+            continue
+        pem = p.read_text(encoding="utf-8")
+        if pem and not pem.endswith("\n"):
+            pem += "\n"
+        key = pem.strip()
+        if not key or key in seen:
+            continue
+        if len((out + pem).encode("utf-8")) <= max_bytes:
+            out += pem
+            seen.add(key)
     return out
 
 

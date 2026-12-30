@@ -13,18 +13,30 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <linux/if_packet.h>
+#include <net/if.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 static int g_tests_run = 0;
+static int g_extra_tests_run = 0;
 
 #define RUN_TEST(fn)                                    \
     do {                                                \
         fn();                                           \
         g_tests_run++;                                  \
+        printf("[PASS] %s\n", #fn);                     \
+    } while (0)
+
+#define RUN_EXTRA_TEST(fn)                              \
+    do {                                                \
+        fn();                                           \
+        g_extra_tests_run++;                            \
         printf("[PASS] %s\n", #fn);                     \
     } while (0)
 
@@ -916,6 +928,318 @@ static void test_wpa3_conf_operstate_and_log_parser(void) {
     (void)rmdir(root);
 }
 
+static void test_if_flags_no_wireless_promisc_and_rx_filter(void) {
+    /* 1. Wireless MUST clear IFF_PROMISC and set IFF_UP; wired sets IFF_UP | IFF_PROMISC. */
+    unsigned short w_flags = net_bridge_compute_if_flags((unsigned short)IFF_PROMISC, true);
+    assert((w_flags & IFF_UP) != 0u);
+    assert((w_flags & IFF_PROMISC) == 0u);
+
+    unsigned short e_flags = net_bridge_compute_if_flags(0u, false);
+    assert((e_flags & IFF_UP) != 0u);
+    assert((e_flags & IFF_PROMISC) != 0u);
+
+    /* 2. NIC RX filter drops PACKET_OTHERHOST, PACKET_OUTGOING, < 14 B, and > 1514 B (VLAN/GRO). */
+    assert(!net_bridge_should_accept_nic_rx(PACKET_OTHERHOST, 64u));
+    assert(!net_bridge_should_accept_nic_rx(PACKET_OUTGOING, 64u));
+    assert(!net_bridge_should_accept_nic_rx(PACKET_HOST, 13u));
+    assert(!net_bridge_should_accept_nic_rx(PACKET_HOST, 1515u));
+    assert(!net_bridge_should_accept_nic_rx(PACKET_HOST, 1518u));
+    assert(!net_bridge_should_accept_nic_rx(PACKET_BROADCAST, 1600u));
+    assert(net_bridge_should_accept_nic_rx(PACKET_HOST, 14u));
+    assert(net_bridge_should_accept_nic_rx(PACKET_HOST, 1514u));
+    assert(net_bridge_should_accept_nic_rx(PACKET_BROADCAST, 342u));
+    assert(net_bridge_should_accept_nic_rx(PACKET_MULTICAST, 128u));
+
+    /* 3. Dynamic guest MAC learning overrides pre-seeded virtio_if MAC. */
+    net_bridge_t net;
+    net_bridge_init(&net, NULL, false);
+    assert(net.has_guest_mac && !net.guest_mac_learned);
+    uint8_t bad_mcast[6] = { 0x01u, 0x00u, 0x5Eu, 0x00u, 0x00u, 0x01u };
+    uint8_t bad_zero[6]  = { 0u, 0u, 0u, 0u, 0u, 0u };
+    assert(!net_bridge_learn_guest_mac(&net, bad_mcast));
+    assert(!net_bridge_learn_guest_mac(&net, bad_zero));
+    uint8_t real_guest[6] = { 0x52u, 0x54u, 0x00u, 0x12u, 0x34u, 0x56u };
+    assert(net_bridge_learn_guest_mac(&net, real_guest));
+    assert(net.guest_mac_learned && memcmp(net.guest_mac_bytes, real_guest, 6u) == 0);
+    assert(!net_bridge_learn_guest_mac(&net, real_guest)); /* idempotent */
+
+    /* 4. DHCP frame inspector recognizes DISCOVER/OFFER/ACK/NAK + xid + yiaddr. */
+    uint8_t dhcp[14u + 20u + 8u + 256u];
+    memset(dhcp, 0, sizeof(dhcp));
+    dhcp[12] = 0x08u; dhcp[13] = 0x00u;
+    uint8_t *ip = dhcp + 14u;
+    ip[0] = 0x45u;
+    ip[9] = 17u;
+    uint8_t *udp = ip + 20u;
+    udp[0] = 0u; udp[1] = 67u;
+    udp[2] = 0u; udp[3] = 68u;
+    uint16_t ulen = (uint16_t)(8u + 256u);
+    udp[4] = (uint8_t)(ulen >> 8); udp[5] = (uint8_t)(ulen & 0xFFu);
+    uint8_t *bootp = udp + 8u;
+    bootp[0] = 2u;
+    bootp[4] = 0xDEu; bootp[5] = 0xADu; bootp[6] = 0xBEu; bootp[7] = 0xEFu;
+    bootp[16] = 192u; bootp[17] = 168u; bootp[18] = 1u; bootp[19] = 42u;
+    bootp[236] = 0x63u; bootp[237] = 0x82u; bootp[238] = 0x53u; bootp[239] = 0x63u;
+    bootp[240] = 53u; bootp[241] = 1u; bootp[242] = 2u; /* OFFER */
+    bootp[243] = 255u;
+
+    uint8_t mtype = 0u;
+    uint32_t xid = 0u;
+    uint8_t yiaddr[4] = { 0u, 0u, 0u, 0u };
+    assert(net_bridge_inspect_dhcp(dhcp, sizeof(dhcp), &mtype, &xid, yiaddr));
+    assert(mtype == 2u && xid == 0xDEADBEEFu);
+    assert(yiaddr[0] == 192u && yiaddr[1] == 168u && yiaddr[2] == 1u && yiaddr[3] == 42u);
+}
+
+static void test_wpa_conf_escaping_ctrl_interface_and_bgscan(void) {
+    char cfg[768];
+    size_t n = net_bridge_format_wpa_conf("Cafe \"5G\"\\Net", "p@ss\"word\\123!", cfg, sizeof(cfg));
+    assert(n > 0u);
+    assert(strstr(cfg, "sae_pwe=2\n") == cfg);
+    assert(strstr(cfg, "ctrl_interface=/run/wpa_supplicant\n") != NULL);
+    assert(strstr(cfg, "ssid=\"Cafe \\\"5G\\\"\\\\Net\"") != NULL);
+    assert(strstr(cfg, "psk=\"p@ss\\\"word\\\\123!\"") != NULL);
+    assert(strstr(cfg, "bgscan=\"\"") != NULL);
+    /* Control chars (< 0x20 or >= 0x7F) are still rejected. */
+    assert(net_bridge_format_wpa_conf("Bad\nSSID", "validpass1", cfg, sizeof(cfg)) == 0u);
+    assert(net_bridge_format_wpa_conf("GoodSSID", "bad\tpass", cfg, sizeof(cfg)) == 0u);
+    assert(net_bridge_format_wpa_conf("GoodSSID", "bad\x7fpass", cfg, sizeof(cfg)) == 0u);
+}
+
+static void test_async_scan_fsm_coalesce_dump_and_retry(void) {
+    char tmpl[] = "/tmp/rustic-dd-scan-fsm-XXXXXX";
+    char *dir = mkdtemp(tmpl);
+    assert(dir != NULL);
+
+    /* Fake `iw` script: `scan` prints nothing, `scan dump` prints 2 BSSes. */
+    char iw_script[PATH_MAX];
+    (void)snprintf(iw_script, sizeof(iw_script), "%s/fake_iw.sh", dir);
+    write_file_str(iw_script,
+        "#!/bin/sh\n"
+        "if [ \"$4\" = \"dump\" ]; then\n"
+        "  printf 'BSS aa:bb:cc:dd:ee:01(on wlan0)\\n\\tfreq: 5180\\n\\tsignal: -48.00 dBm\\n\\tSSID: Home5G\\n\\tRSN:\\t* SAE\\n'\n"
+        "fi\n");
+    assert(chmod(iw_script, 0755) == 0);
+
+    net_bridge_t net;
+    net_bridge_init(&net, NULL, false);
+    net.has_nic = true;
+    net.nic_is_wireless = true;
+    memcpy(net.nic_if, "wlan0", 6u);
+    net.iw_path_override = iw_script;
+
+    uint64_t t0 = net_bridge_monotonic_ms();
+    net_bridge_scan_start_dd(&net, 10u, t0);
+    assert(net.scan_state == SCAN_ACTIVE);
+    /* Second concurrent request coalesces without restarting. */
+    net_bridge_scan_start_dd(&net, 11u, t0 + 1u);
+    assert(net.scan_pending_seq_count == 2u);
+
+    char out[1024];
+    size_t out_len = 0u;
+    uint32_t seqs[8];
+    size_t seq_cnt = 0u;
+    bool got = false;
+    for (int i = 0; i < 100; i++) {
+        net_bridge_tick(&net, NULL, net_bridge_monotonic_ms());
+        if (net_bridge_take_scan_result(&net, out, sizeof(out), &out_len, seqs, 8u, &seq_cnt)) {
+            got = true;
+            break;
+        }
+        usleep(10000);
+    }
+    assert(got);
+    assert(net.scan_state == SCAN_IDLE);
+    assert(seq_cnt == 2u && seqs[0] == 10u && seqs[1] == 11u);
+    assert(strstr(out, "Home5G\taa:bb:cc:dd:ee:01\t36\t-48\tWPA3\n") != NULL);
+
+    /* Test 2: empty scan enters SCAN_RETRY_WAIT then retries after 600ms. */
+    char iw_empty[256];
+    char flag_file[256];
+    (void)snprintf(iw_empty, sizeof(iw_empty), "%.200s/fake_iw_retry.sh", dir);
+    (void)snprintf(flag_file, sizeof(flag_file), "%.200s/tried", dir);
+    char script_buf[1024];
+    (void)snprintf(script_buf, sizeof(script_buf),
+        "#!/bin/sh\n"
+        "if [ -f '%s' ]; then\n"
+        "  printf 'BSS 11:22:33:44:55:66(on wlan0)\\n\\tfreq: 2437\\n\\tsignal: -55 dBm\\n\\tSSID: RetryNet\\n'\n"
+        "else\n"
+        "  if [ \"$4\" = \"dump\" ]; then touch '%s'; fi\n"
+        "fi\n", flag_file, flag_file);
+    write_file_str(iw_empty, script_buf);
+    assert(chmod(iw_empty, 0755) == 0);
+    net.iw_path_override = iw_empty;
+
+    uint64_t sim_now = net_bridge_monotonic_ms();
+    net_bridge_scan_start_dd(&net, 20u, sim_now);
+    bool saw_retry_wait = false;
+    for (int i = 0; i < 100; i++) {
+        net_bridge_tick(&net, NULL, sim_now);
+        if (net.scan_state == SCAN_RETRY_WAIT) {
+            saw_retry_wait = true;
+            break;
+        }
+        usleep(10000);
+    }
+    assert(saw_retry_wait);
+    /* Advance simulated monotonic clock past 600ms retry timer. */
+    sim_now += NET_SCAN_RETRY_DELAY_MS + 10u;
+    got = false;
+    for (int i = 0; i < 100; i++) {
+        net_bridge_tick(&net, NULL, sim_now);
+        if (net_bridge_take_scan_result(&net, out, sizeof(out), &out_len, seqs, 8u, &seq_cnt)) {
+            got = true;
+            break;
+        }
+        usleep(10000);
+    }
+    assert(got && seq_cnt == 1u && seqs[0] == 20u);
+    assert(strstr(out, "RetryNet\t11:22:33:44:55:66\t6\t-55\tOPEN\n") != NULL);
+
+    net_bridge_close(&net);
+    (void)unlink(iw_script);
+    (void)unlink(iw_empty);
+    (void)unlink(flag_file);
+    (void)rmdir(dir);
+}
+
+static void test_async_connect_fsm_dual_wpa_reap_and_pipe_parsing(void) {
+    char tmpl[] = "/tmp/rustic-dd-conn-fsm-XXXXXX";
+    char *dir = mkdtemp(tmpl);
+    assert(dir != NULL);
+
+    char sys_root[256];
+    char if_dir[320];
+    char oper_path[384];
+    char wpa_conf[256];
+    (void)snprintf(sys_root, sizeof(sys_root), "%.200s/sys", dir);
+    (void)snprintf(if_dir, sizeof(if_dir), "%s/class/net/wlan0", sys_root);
+    mkdir_p(if_dir);
+    (void)snprintf(oper_path, sizeof(oper_path), "%s/operstate", if_dir);
+    (void)snprintf(wpa_conf, sizeof(wpa_conf), "%.200s/wpa.conf", dir);
+    write_file_str(oper_path, "dormant\n");
+
+    /* 1. Fake wpa_supplicant emitting WRONG_KEY on pipe -> instant failure + clean reap. */
+    char wpa_bad[256];
+    (void)snprintf(wpa_bad, sizeof(wpa_bad), "%.200s/wpa_bad.sh", dir);
+    write_file_str(wpa_bad,
+        "#!/bin/sh\n"
+        "echo 'wlan0: CTRL-EVENT-SSID-TEMP-DISABLED reason=WRONG_KEY'\n"
+        "sleep 5\n");
+    assert(chmod(wpa_bad, 0755) == 0);
+
+    net_bridge_t net;
+    net_bridge_init(&net, NULL, false);
+    net.has_nic = true;
+    net.nic_is_wireless = true;
+    memcpy(net.nic_if, "wlan0", 6u);
+    net.sys_root_override = sys_root;
+    net.wpa_path_override = wpa_bad;
+    net.wpa_conf_path_override = wpa_conf;
+
+    uint64_t t = net_bridge_monotonic_ms();
+    net_bridge_connect_start_dd(&net, 31u, "HomeNet", "wrongpass", t);
+    assert(net.wifi_state == WIFI_CONNECTING_WPA);
+    assert(net.wpa_log_fd >= 0);
+
+    net_connect_result_t res;
+    bool got_res = false;
+    for (int i = 0; i < 100; i++) {
+        net_bridge_tick(&net, NULL, net_bridge_monotonic_ms());
+        if (!got_res && net_bridge_take_connect_result(&net, &res)) {
+            got_res = true;
+        }
+        if (got_res && net.wifi_state == WIFI_IDLE) {
+            break;
+        }
+        usleep(10000);
+    }
+    assert(got_res && res.dd_seq == 31u && res.status == 0u);
+    assert(strstr(res.detail, "wrong_passphrase") != NULL);
+    assert(net.wifi_state == WIFI_IDLE && net.wpa_pid < 0 && net.stopping_pid < 0);
+
+    /* 2. Dual-WPA race test: first wpa_supplicant traps SIGTERM; reconnect MUST wait in
+     *    WIFI_STOPPING until old PID is killed (SIGKILL at 1.5s) BEFORE launching new PID. */
+    char wpa_stubborn[256];
+    char pid_log[256];
+    (void)snprintf(wpa_stubborn, sizeof(wpa_stubborn), "%.200s/wpa_stubborn.sh", dir);
+    (void)snprintf(pid_log, sizeof(pid_log), "%.200s/started.pid", dir);
+    char sbuf[512];
+    (void)snprintf(sbuf, sizeof(sbuf),
+        "#!/bin/sh\n"
+        "trap '' TERM\n"
+        "echo $$ >> '%s'\n"
+        "echo 'wlan0: CTRL-EVENT-CONNECTED'\n"
+        "sleep 10\n", pid_log);
+    write_file_str(wpa_stubborn, sbuf);
+    assert(chmod(wpa_stubborn, 0755) == 0);
+    net.wpa_path_override = wpa_stubborn;
+
+    /* Connect #1 succeeds when operstate transitions to "up". */
+    uint64_t sim = net_bridge_monotonic_ms();
+    net_bridge_connect_start_dd(&net, 41u, "NetOne", "passone123", sim);
+    assert(net.wifi_state == WIFI_CONNECTING_WPA);
+    pid_t first_pid = net.wpa_pid;
+    assert(first_pid > 0);
+    write_file_str(oper_path, "up\n");
+    net_bridge_tick(&net, NULL, sim + 100u);
+    assert(net.wifi_state == WIFI_UP && net.connected && net.wpa_link_up);
+    assert(net_bridge_take_connect_result(&net, &res) && res.dd_seq == 41u && res.status == 1u);
+    assert(net_bridge_take_status_changed(&net));
+
+    /* Connect #2 MUST enter WIFI_STOPPING and NOT launch second wpa_supplicant yet! */
+    write_file_str(oper_path, "dormant\n");
+    net_bridge_connect_start_dd(&net, 42u, "NetTwo", "passtwo123", sim + 200u);
+    assert(net.wifi_state == WIFI_STOPPING);
+    assert(net.stopping_pid == first_pid);
+    assert(net.wpa_pid < 0); /* Second wpa NOT spawned while first still alive! */
+
+    /* Before 1.5s deadline: still stopping (first_pid ignored SIGTERM). */
+    net_bridge_tick(&net, NULL, sim + 1000u);
+    assert(net.wifi_state == WIFI_STOPPING && net.wpa_pid < 0);
+
+    /* At 1.5s deadline: sends SIGKILL; on next tick old process is reaped and #2 launches! */
+    net_bridge_tick(&net, NULL, sim + 200u + NET_WIFI_STOP_TIMEOUT_MS + 10u);
+    assert(net.stop_sigkill_sent || net.wifi_state == WIFI_CONNECTING_WPA);
+    for (int i = 0; i < 100 && net.wifi_state == WIFI_STOPPING; i++) {
+        net_bridge_tick(&net, NULL, sim + 200u + NET_WIFI_STOP_TIMEOUT_MS + 50u);
+        usleep(10000);
+    }
+    assert(net.wifi_state == WIFI_CONNECTING_WPA && net.wpa_pid > 0 && net.wpa_pid != first_pid);
+    write_file_str(oper_path, "up\n");
+    net_bridge_tick(&net, NULL, sim + 2000u);
+    assert(net.wifi_state == WIFI_UP && strcmp(net.connected_ssid, "NetTwo") == 0);
+    assert(net_bridge_take_connect_result(&net, &res) && res.dd_seq == 42u && res.status == 1u);
+    (void)net_bridge_take_status_changed(&net);
+
+    /* 3. Unsolicited LINK-DOWN -> LINK-UP -> WPA-EXIT transitions emit status_changed. */
+    write_file_str(oper_path, "dormant\n");
+    net_bridge_tick(&net, NULL, sim + 2100u);
+    assert(!net.wpa_link_up && net_bridge_take_status_changed(&net));
+    char st_buf[256];
+    sys_paths_t mock_paths = { sys_root, NULL, NULL, NULL };
+    assert(net_bridge_status(&net, &mock_paths, st_buf, sizeof(st_buf)) > 0u);
+    assert(strstr(st_buf, "connected=0\n") == st_buf);
+
+    write_file_str(oper_path, "up\n");
+    net_bridge_tick(&net, NULL, sim + 2200u);
+    assert(net.wpa_link_up && net_bridge_take_status_changed(&net));
+    assert(net_bridge_status(&net, &mock_paths, st_buf, sizeof(st_buf)) > 0u);
+    assert(strstr(st_buf, "connected=1\nssid=NetTwo\n") == st_buf);
+
+    (void)kill(net.wpa_pid, SIGKILL);
+    for (int i = 0; i < 100 && net.wifi_state == WIFI_UP; i++) {
+        net_bridge_tick(&net, NULL, sim + 2300u);
+        usleep(10000);
+    }
+    assert(net.wifi_state == WIFI_IDLE && !net.connected && net_bridge_take_status_changed(&net));
+
+    net_bridge_close(&net);
+    char rm_cmd[PATH_MAX + 16];
+    (void)snprintf(rm_cmd, sizeof(rm_cmd), "rm -rf '%s'", dir);
+    assert(system(rm_cmd) == 0);
+}
+
 static int verify_dd_ctrl_stdin(void) {
     dd_stream_t s;
     dd_stream_init(&s);
@@ -956,6 +1280,12 @@ int main(int argc, char **argv) {
     RUN_TEST(test_audio_bridge_pcm_volume_and_loopback_capture);
     RUN_TEST(test_input_bridge_evdev_packing_and_queue);
 
-    printf("ALL %d C AGENT UNIT TESTS PASSED\n", g_tests_run);
+    RUN_EXTRA_TEST(test_if_flags_no_wireless_promisc_and_rx_filter);
+    RUN_EXTRA_TEST(test_wpa_conf_escaping_ctrl_interface_and_bgscan);
+    RUN_EXTRA_TEST(test_async_scan_fsm_coalesce_dump_and_retry);
+    RUN_EXTRA_TEST(test_async_connect_fsm_dual_wpa_reap_and_pipe_parsing);
+
+    printf("ALL %d C AGENT UNIT TESTS PASSED (+%d Phase-1 async/hardening tests)\n",
+           g_tests_run, g_extra_tests_run);
     return 0;
 }

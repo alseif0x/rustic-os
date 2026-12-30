@@ -27,6 +27,29 @@ pub trait ClockSource {
     }
 }
 
+/// Classification of an incoming IPC reply's correlation ID against the expected ID.
+#[cfg(any(test, all(target_arch = "x86_64", target_os = "none")))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ReplyCorrMatch {
+    /// Late reply belonging to an earlier timed-out request; discard and keep waiting.
+    StaleDiscard,
+    /// Exact correlation match for the in-flight request.
+    Match,
+    /// Unexpected future correlation ID indicating protocol corruption.
+    Unexpected,
+}
+
+#[cfg(any(test, all(target_arch = "x86_64", target_os = "none")))]
+pub(crate) const fn classify_reply_corr(reply_corr: u64, expected_corr: u64) -> ReplyCorrMatch {
+    if reply_corr < expected_corr {
+        ReplyCorrMatch::StaleDiscard
+    } else if reply_corr == expected_corr {
+        ReplyCorrMatch::Match
+    } else {
+        ReplyCorrMatch::Unexpected
+    }
+}
+
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
 mod guest {
     use super::*;
@@ -88,12 +111,13 @@ mod guest {
 
         loop {
             match endpoint.receive() {
-                Ok(reply) => {
-                    if reply.correlation() != corr {
-                        return Err(STATUS_IO);
+                Ok(reply) => match classify_reply_corr(reply.correlation(), corr) {
+                    ReplyCorrMatch::StaleDiscard => continue,
+                    ReplyCorrMatch::Unexpected => return Err(STATUS_IO),
+                    ReplyCorrMatch::Match => {
+                        return rt_abi::decode(reply.payload()).map_err(|_| STATUS_IO);
                     }
-                    return rt_abi::decode(reply.payload()).map_err(|_| STATUS_IO);
-                }
+                },
                 Err(SdkError::Ipc(ipc_abi::Error::WouldBlock)) => {
                     if runtime::clock() >= deadline {
                         return Err(STATUS_TIMEOUT);
@@ -459,3 +483,16 @@ mod guest {
 
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
 pub use guest::{CpuHwRng, GuestClock, GuestRngClient, VirtioNetClient, VirtioRngClient};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ipc_correlation_classifier_discards_stale_replies_without_desync() {
+        assert_eq!(classify_reply_corr(4, 5), ReplyCorrMatch::StaleDiscard);
+        assert_eq!(classify_reply_corr(1, 5), ReplyCorrMatch::StaleDiscard);
+        assert_eq!(classify_reply_corr(5, 5), ReplyCorrMatch::Match);
+        assert_eq!(classify_reply_corr(6, 5), ReplyCorrMatch::Unexpected);
+    }
+}

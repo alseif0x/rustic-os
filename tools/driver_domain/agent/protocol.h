@@ -254,71 +254,9 @@ int bt_bridge_hci_tx(bt_bridge_t *bt, const uint8_t *data, size_t len);
 ssize_t bt_bridge_poll_hci_rx(bt_bridge_t *bt, uint8_t *out, size_t cap);
 
 /* =========================================================================
- * Network L2 + Wi-Fi control bridge (`net_bridge.c`)
+ * Network L2 + Wi-Fi control bridge (`net_bridge.h` / `net_bridge.c`)
  * ========================================================================= */
-typedef struct net_bridge {
-    bool has_virtio;
-    bool has_nic;
-    bool nic_is_wireless;
-    bool has_nic_mac;
-    bool has_guest_mac;
-    bool wpa_link_up;
-    char virtio_if[32];
-    char nic_if[32];
-    char nic_mac[24];
-    char virtio_mac[24];
-    uint8_t nic_mac_bytes[6];
-    uint8_t guest_mac_bytes[6];
-    char links_csv[256];
-    int virtio_ifindex;
-    int nic_ifindex;
-    int virtio_fd;
-    int nic_fd;
-    bool connected;
-    char connected_ssid[64];
-    pid_t wpa_pid;
-    uint64_t l2_v2n_frames;
-    uint64_t l2_n2v_frames;
-    uint64_t l2_tx_errors;
-    uint64_t l2_rx_errors;
-    uint64_t rdrv_ctrl_frames;
-} net_bridge_t;
-
-bool net_bridge_parse_mac(const char *str, uint8_t out[6]);
-void net_bridge_rewrite_tx(uint8_t *frame,
-                           size_t len,
-                           const uint8_t guest_mac[6],
-                           const uint8_t nic_mac[6]);
-bool net_bridge_rewrite_rx(uint8_t *frame,
-                           size_t len,
-                           const uint8_t nic_mac[6],
-                           const uint8_t guest_mac[6]);
-size_t net_bridge_format_wpa_conf(const char *ssid, const char *psk, char *out, size_t cap);
-int net_bridge_parse_wpa_log_status(const char *log_text, char *err_out, size_t err_cap);
-bool net_bridge_operstate_is_up(const char *sys_root, const char *ifname);
-
-void net_bridge_discover(net_bridge_t *net, const sys_paths_t *paths);
-void net_bridge_init(net_bridge_t *net, const sys_paths_t *paths, bool open_sockets);
-void net_bridge_refresh_nic(net_bridge_t *net, const sys_paths_t *paths, bool open_socket);
-void net_bridge_poll_wpa(net_bridge_t *net);
-void net_bridge_close(net_bridge_t *net);
-
-void net_bridge_handle_virtio_rx(net_bridge_t *net, bt_bridge_t *bt);
-void net_bridge_handle_nic_rx(net_bridge_t *net);
-
-size_t net_bridge_parse_iw_scan(const char *raw, char *out, size_t cap);
-size_t net_bridge_scan(net_bridge_t *net, char *out, size_t cap);
-void net_bridge_connect(net_bridge_t *net,
-                        const char *ssid,
-                        const char *psk,
-                        uint8_t *status_out,
-                        char *detail,
-                        size_t detail_cap);
-void net_bridge_disconnect(net_bridge_t *net);
-size_t net_bridge_status(net_bridge_t *net,
-                         const sys_paths_t *paths,
-                         char *out,
-                         size_t cap);
+#include "net_bridge.h"
 
 /* =========================================================================
  * Linux block storage bridge (`blk_bridge.c`, M98)

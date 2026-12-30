@@ -102,6 +102,13 @@ pub struct DriverDomainRuntime {
     pub wifi_connect_seq: u64,
     pub wifi_connect_ok: bool,
     pub wifi_connect_detail: String,
+    pub wifi_link_up: bool,
+    pub wifi_link_known: bool,
+    pub wifi_link_ssid: String,
+    pub wifi_link_rssi: i32,
+    pub wifi_link_channel: u32,
+    pub wifi_link_security: String,
+    pub wifi_connecting_ssid: String,
     pub bt_scan_seq: u64,
     pub report: DriverDomainReport,
     pub last_exit: u32,
@@ -141,6 +148,13 @@ impl DriverDomainRuntime {
             wifi_connect_seq: 0,
             wifi_connect_ok: false,
             wifi_connect_detail: String::new(),
+            wifi_link_up: false,
+            wifi_link_known: false,
+            wifi_link_ssid: String::new(),
+            wifi_link_rssi: 0,
+            wifi_link_channel: 0,
+            wifi_link_security: String::new(),
+            wifi_connecting_ssid: String::new(),
             bt_scan_seq: 0,
             report,
             last_exit: 0,
@@ -194,6 +208,83 @@ impl DriverDomainRuntime {
             }
         }
         out
+    }
+
+    /// Looks up `(rssi, channel, security)` for `ssid` from the latest encoded AP scan rows.
+    pub fn lookup_ap_metadata(&self, ssid: &str) -> Option<(i32, u32, String)> {
+        if ssid.is_empty() {
+            return None;
+        }
+        let mut best: Option<(i32, u32, String)> = None;
+        for line in self.report.networks_encoded.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let sep = if trimmed.contains('\t') { '\t' } else { '|' };
+            let mut parts = trimmed.split(sep);
+            let row_ssid = parts.next().unwrap_or("");
+            let _bssid = parts.next().unwrap_or("");
+            let ch = parts
+                .next()
+                .and_then(|s| s.parse::<u32>().ok())
+                .unwrap_or(0);
+            let rssi = parts
+                .next()
+                .and_then(|s| s.parse::<i32>().ok())
+                .unwrap_or(0);
+            let sec = parts.next().unwrap_or("");
+            if row_ssid == ssid
+                && best
+                    .as_ref()
+                    .is_none_or(|(best_rssi, _, _)| rssi > *best_rssi)
+            {
+                best = Some((rssi, ch, String::from(sec)));
+            }
+        }
+        best
+    }
+
+    fn refresh_connected_ap_metadata(&mut self) {
+        if let Some((rssi, ch, sec)) = self.lookup_ap_metadata(&self.wifi_link_ssid) {
+            self.wifi_link_rssi = rssi;
+            self.wifi_link_channel = ch;
+            self.wifi_link_security = sec;
+        }
+    }
+
+    fn apply_wifi_connect_result(&mut self, ok: bool, detail: String) {
+        self.wifi_connect_ok = ok;
+        self.wifi_connect_detail = detail;
+        self.wifi_connect_seq = self.wifi_connect_seq.wrapping_add(1);
+        self.wifi_link_known = true;
+        if ok {
+            self.bridge.clear_guest_to_host_l2();
+            self.wifi_link_up = true;
+            if !self.wifi_connecting_ssid.is_empty() {
+                self.wifi_link_ssid = self.wifi_connecting_ssid.clone();
+            }
+            self.refresh_connected_ap_metadata();
+        } else {
+            self.wifi_link_up = false;
+            self.wifi_link_ssid.clear();
+            self.wifi_link_rssi = 0;
+            self.wifi_link_channel = 0;
+            self.wifi_link_security.clear();
+        }
+    }
+
+    /// Clears live Wi-Fi link state and stale L2 frames upon explicit disconnect.
+    pub fn note_wifi_disconnect(&mut self) {
+        self.wifi_link_known = true;
+        self.wifi_link_up = false;
+        self.wifi_link_ssid.clear();
+        self.wifi_connecting_ssid.clear();
+        self.wifi_link_rssi = 0;
+        self.wifi_link_channel = 0;
+        self.wifi_link_security.clear();
+        self.wifi_connect_detail = String::from("disconnected");
+        self.bridge.clear_guest_to_host_l2();
     }
 
     /// Clears all buffered guest input events.
@@ -255,6 +346,12 @@ impl DriverDomainRuntime {
                 DriverControlMsg::WifiScanResp(aps) => {
                     self.report.networks_encoded = aps;
                     self.wifi_scan_seq = self.wifi_scan_seq.wrapping_add(1);
+                    if self.wifi_link_up {
+                        self.refresh_connected_ap_metadata();
+                    }
+                }
+                DriverControlMsg::WifiConnectResp { ok, detail } => {
+                    self.apply_wifi_connect_result(ok, detail);
                 }
                 DriverControlMsg::BtScanResp(devs) => {
                     self.report.bt_devices_encoded = devs;
@@ -268,8 +365,9 @@ impl DriverDomainRuntime {
                 _ => {}
             }
         }
+        let net_irq_edge = self.bus.take_net_irq_edge();
         let delivered = self.bridge.flush_to_bus(&mut self.bus, mem);
-        if delivered > 0 && self.bus.net_irq_pending() {
+        if (delivered > 0 || net_irq_edge) && self.bus.net_irq_pending() {
             let _ = self.devices.raise_gsi(VIRTIO_NET_GSI);
         }
 
@@ -286,11 +384,13 @@ impl DriverDomainRuntime {
                     self.dd_agent_info = info;
                     self.send_dd_ctrl(&DdCtrlMsg::HealthReq);
                     self.send_dd_ctrl(&DdCtrlMsg::PciListReq);
-                    self.send_dd_ctrl(&DdCtrlMsg::NetScanReq);
-                    self.send_dd_ctrl(&DdCtrlMsg::BtScanReq);
+                    // Queue storage, audio, and input enumeration BEFORE Wi-Fi/BT scans so
+                    // NVMe/SOF/touchpad devices register without waiting on RF scans.
                     self.send_dd_ctrl(&DdCtrlMsg::BlockListReq);
                     self.send_dd_ctrl(&DdCtrlMsg::AudioListReq);
                     self.send_dd_ctrl(&DdCtrlMsg::InputListReq);
+                    self.send_dd_ctrl(&DdCtrlMsg::NetScanReq);
+                    self.send_dd_ctrl(&DdCtrlMsg::BtScanReq);
                 }
                 DdCtrlMsg::HealthResp(info) => {
                     self.dd_agent_info.merge_health(&info);
@@ -351,11 +451,33 @@ impl DriverDomainRuntime {
                 DdCtrlMsg::NetScanResp(aps) => {
                     self.report.networks_encoded = aps;
                     self.wifi_scan_seq = self.wifi_scan_seq.wrapping_add(1);
+                    if self.wifi_link_up {
+                        self.refresh_connected_ap_metadata();
+                    }
                 }
                 DdCtrlMsg::NetConnectResp { ok, detail } => {
-                    self.wifi_connect_ok = ok;
-                    self.wifi_connect_detail = detail;
-                    self.wifi_connect_seq = self.wifi_connect_seq.wrapping_add(1);
+                    self.apply_wifi_connect_result(ok, detail);
+                }
+                DdCtrlMsg::NetStatusResp(st) => {
+                    self.wifi_link_known = true;
+                    self.wifi_link_up = st.connected;
+                    if st.connected {
+                        if !st.ssid.is_empty() {
+                            self.wifi_link_ssid = st.ssid;
+                        }
+                        self.refresh_connected_ap_metadata();
+                        if self.wifi_connect_detail.is_empty()
+                            || self.wifi_connect_detail == "link_down"
+                        {
+                            self.wifi_connect_detail = String::from("associated");
+                        }
+                    } else {
+                        self.wifi_link_ssid.clear();
+                        self.wifi_link_rssi = 0;
+                        self.wifi_link_channel = 0;
+                        self.wifi_link_security.clear();
+                        self.wifi_connect_detail = String::from("link_down");
+                    }
                 }
                 DdCtrlMsg::BtScanResp(devs) => {
                     self.report.bt_devices_encoded = devs;
@@ -370,8 +492,9 @@ impl DriverDomainRuntime {
                 _ => {}
             }
         }
+        let console_irq_edge = self.bus.take_console_irq_edge();
         let console_delivered = self.bus.flush_console_rx_to_guest(mem);
-        if console_delivered > 0 && self.bus.console_irq_pending() {
+        if (console_delivered > 0 || console_irq_edge) && self.bus.console_irq_pending() {
             let _ = self.devices.raise_gsi(VIRTIO_CONSOLE_GSI);
         }
         for ev in self.bus.input.take_status_events() {
@@ -1085,23 +1208,23 @@ mod tests {
                 },
                 DdCtrlFrame {
                     seq: 3,
-                    msg: DdCtrlMsg::NetScanReq
-                },
-                DdCtrlFrame {
-                    seq: 4,
-                    msg: DdCtrlMsg::BtScanReq
-                },
-                DdCtrlFrame {
-                    seq: 5,
                     msg: DdCtrlMsg::BlockListReq
                 },
                 DdCtrlFrame {
-                    seq: 6,
+                    seq: 4,
                     msg: DdCtrlMsg::AudioListReq
                 },
                 DdCtrlFrame {
-                    seq: 7,
+                    seq: 5,
                     msg: DdCtrlMsg::InputListReq
+                },
+                DdCtrlFrame {
+                    seq: 6,
+                    msg: DdCtrlMsg::NetScanReq
+                },
+                DdCtrlFrame {
+                    seq: 7,
+                    msg: DdCtrlMsg::BtScanReq
                 },
             ]
         );

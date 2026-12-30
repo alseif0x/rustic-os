@@ -158,28 +158,21 @@ pub(crate) fn decode_tcp_request(words: [u64; 8]) -> Result<(Request, usize), Wi
 impl Reply {
     /// Builds an `OP_TCP_ACCEPT` reply (`conn_id == 0` indicates no pending connection).
     pub const fn tcp_accepted(conn_id: u32, peer_ip: [u8; 4], peer_port: u16) -> Self {
-        Self {
-            status: STATUS_OK,
-            w1: conn_id as u64,
-            w2: if conn_id == 0 { 0 } else { pack_ipv4(peer_ip) },
-            w3: if conn_id == 0 { 0 } else { peer_port as u64 },
-            w4: 0,
-            w5: 0,
-            w6: 0,
-        }
+        Self::new_words(
+            STATUS_OK,
+            conn_id as u64,
+            if conn_id == 0 { 0 } else { pack_ipv4(peer_ip) },
+            if conn_id == 0 { 0 } else { peer_port as u64 },
+            0,
+            0,
+            0,
+            0,
+        )
     }
 
     /// Builds an `OP_TCP_IO` reply (`w1 = rx_len`, `w2 = state_code`, `w3 = tx_accepted`).
     pub const fn tcp_io(rx_len: u64, state_code: u64, tx_accepted: u64) -> Self {
-        Self {
-            status: STATUS_OK,
-            w1: rx_len,
-            w2: state_code,
-            w3: tx_accepted,
-            w4: 0,
-            w5: 0,
-            w6: 0,
-        }
+        Self::new_words(STATUS_OK, rx_len, state_code, tx_accepted, 0, 0, 0, 0)
     }
 }
 

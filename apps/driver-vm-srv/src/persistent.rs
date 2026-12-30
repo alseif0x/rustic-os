@@ -715,8 +715,7 @@ mod guest {
             rt.pump_dataplane(&mut mem);
 
             let net_injected = net_server.poll_requests(rt, &mut mem, now_tick);
-            let rpc_poll =
-                rpc_server.poll_requests(rt, &mut mem, &mut runner, forwarder, rpc_flags);
+            let rpc_poll = rpc_server.poll_requests(rt, &mut mem, rpc_flags, now_tick);
             if let Some(corr) = rpc_poll.restart_corr {
                 let _ = rt.request_graceful_shutdown(
                     &mut runner,
@@ -725,12 +724,6 @@ mod guest {
                     GRACEFUL_SHUTDOWN_STEPS,
                 );
                 return EpochExit::Restart { rpc_corr: corr };
-            }
-            if rpc_poll.vm_stopped {
-                rt.sync_report_snapshot();
-                rt.report.vm_running = false;
-                rt.report.backend = String::from("vtx-exit-error");
-                return EpochExit::Done;
             }
 
             let blk_poll = blk_server.poll_requests(rt, &mut mem, &mut runner, forwarder);
@@ -769,10 +762,15 @@ mod guest {
                 rt.halted = false;
             }
             if rt.halted && !has_lapic_irq && !has_hw_irq {
-                let wait_ticks = compute_idle_wait_ticks(
-                    rt.devices.lapic.next_deadline_ns(),
+                let pending_rem = match (
                     net_server.pending_remaining_ticks(now_tick),
-                );
+                    rpc_server.pending_remaining_ticks(now_tick),
+                ) {
+                    (Some(a), Some(b)) => Some(a.min(b)),
+                    (a, b) => a.or(b),
+                };
+                let wait_ticks =
+                    compute_idle_wait_ticks(rt.devices.lapic.next_deadline_ns(), pending_rem);
                 wait_tokens.clear();
                 wait_tokens.push(ctrl_ep.token());
                 if let Some(tok) = net_server.token() {
@@ -819,8 +817,10 @@ mod guest {
                 }
             }
 
-            // Deliver any guest L2 frame produced during this vCPU slice without waiting.
-            net_server.poll_pending(rt, sdk_runtime::clock());
+            // Deliver any guest L2 frame or deferred RPC reply produced during this vCPU slice.
+            let post_tick = sdk_runtime::clock();
+            net_server.poll_pending(rt, post_tick);
+            rpc_server.poll_pending(rt, post_tick);
 
             // Periodically yield 1 tick when guest runs continuously unhalted so single-core
             // systems keep supervisor/compositor/IPC crisp while waking immediately on any IPC.

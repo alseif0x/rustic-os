@@ -26,6 +26,7 @@ pub mod net_ipc;
 pub mod pci_bus;
 pub mod persistent;
 pub mod protocol;
+pub mod rpc_async;
 pub mod rpc_ipc;
 pub mod runtime;
 pub mod snd_ipc;

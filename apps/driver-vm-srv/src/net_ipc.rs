@@ -197,7 +197,12 @@ impl NetIpcCore {
                     Err(status) => return NetDispatchOutcome::Reply(status_reply(status)),
                 };
                 let timeout_ticks = words[3];
-                if let Some(frame_len) = rt.bridge.peek_host_l2_len() {
+                while let Some(frame_len) = rt.bridge.peek_host_l2_len() {
+                    if frame_len > MAX_ETH_FRAME_BYTES {
+                        // Pop and drop oversized (> 1514 B) frames so they never HOL-wedge RX.
+                        let _ = rt.bridge.pop_host_l2();
+                        continue;
+                    }
                     if frame_len > count {
                         return NetDispatchOutcome::Reply(status_reply(NET_STATUS_BOUNDS));
                     }
@@ -250,7 +255,12 @@ impl NetIpcCore {
             self.pending_recv = None;
             return Some((pending.corr, status_reply(NET_STATUS_NO_VMO)));
         };
-        if let Some(frame_len) = rt.bridge.peek_host_l2_len() {
+        while let Some(frame_len) = rt.bridge.peek_host_l2_len() {
+            if frame_len > MAX_ETH_FRAME_BYTES {
+                // Pop and drop oversized (> 1514 B) frames without wedging deferred RX.
+                let _ = rt.bridge.pop_host_l2();
+                continue;
+            }
             self.pending_recv = None;
             let fits = frame_len <= pending.max_len
                 && pending
@@ -779,5 +789,74 @@ mod tests {
             NetDispatchOutcome::DetachAndReply(status_reply(NET_STATUS_OK))
         );
         assert_eq!(core.pending_recv(), None);
+    }
+
+    #[test]
+    fn oversized_frame_in_queue_is_popped_and_dropped_without_hol_wedge() {
+        let mut ram = vec![0u8; 0x2_0000];
+        let mut rt = setup_virtio_net_rt(&mut ram);
+        let mut mem = SliceGuestMem::new(&mut ram);
+        let mut core = NetIpcCore::new(CHIP_CODE_WIFI_DOMAIN);
+        let mut vmo = vec![0u8; 8192];
+
+        // Inject an oversized 1518-byte frame ahead of a normal 42-byte ARP frame.
+        rt.bridge
+            .push_raw_guest_to_host_l2_for_test(vec![0xEE; 1518]);
+        let mut arp = vec![0x42u8; 42];
+        arp[12..14].copy_from_slice(&0x0806u16.to_be_bytes());
+        guest_send_l2_frame(&mut rt, &mut mem, &arp);
+
+        // Standard 1514-byte recv skips the 1518-byte frame and returns the 42-byte ARP cleanly.
+        assert_eq!(
+            core.dispatch_net_request(
+                50,
+                [
+                    NET_OP_RECV_FRAME,
+                    0,
+                    MAX_ETH_FRAME_BYTES as u64,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0
+                ],
+                &mut rt,
+                &mut mem,
+                Some(&mut vmo),
+                10,
+            ),
+            NetDispatchOutcome::Reply([NET_STATUS_OK, 42, 0, 0, 0, 0, 0, 0])
+        );
+        assert_eq!(&vmo[..42], arp.as_slice());
+
+        // Same pop+drop guarantee for deferred PendingNetRecv!
+        assert_eq!(
+            core.dispatch_net_request(
+                51,
+                [
+                    NET_OP_RECV_FRAME,
+                    0,
+                    MAX_ETH_FRAME_BYTES as u64,
+                    5,
+                    0,
+                    0,
+                    0,
+                    0
+                ],
+                &mut rt,
+                &mut mem,
+                Some(&mut vmo),
+                20,
+            ),
+            NetDispatchOutcome::Pending
+        );
+        rt.bridge
+            .push_raw_guest_to_host_l2_for_test(vec![0xDD; 1600]);
+        assert_eq!(core.poll_pending_recv(&mut rt, Some(&mut vmo), 21), None);
+        guest_send_l2_frame(&mut rt, &mut mem, &arp);
+        assert_eq!(
+            core.poll_pending_recv(&mut rt, Some(&mut vmo), 22),
+            Some((51, [NET_STATUS_OK, 42, 0, 0, 0, 0, 0, 0]))
+        );
     }
 }

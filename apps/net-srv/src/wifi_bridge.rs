@@ -227,22 +227,44 @@ mod tests {
 
     #[test]
     fn net_service_exchanges_dhcp_arp_and_ipv4_udp_over_bridge_nic() {
-        let mut bridge = BridgeNicTransport::new(WIFI_MAC);
-        assert!(bridge.push_rx_frame(dhcp_reply([1, 2, 3, 4], DHCP_OFFER)));
-        assert!(bridge.push_rx_frame(dhcp_reply([1, 2, 3, 4], DHCP_ACK)));
-        let arp_rep = encode_arp_reply(AP_GW_MAC, GW_IP, WIFI_MAC, LEASE_IP);
-        assert!(bridge.push_rx_frame(encode_ethernet(WIFI_MAC, AP_GW_MAC, ETH_TYPE_ARP, &arp_rep)));
-        let tx_id = u16::from_le_bytes([5, 6]);
-        let local_port = 49_152 + (u16::from_le_bytes([7, 8]) & 0x3FFF);
-        assert!(bridge.push_rx_frame(dns_a_reply(tx_id, local_port, [93, 184, 216, 34])));
-
+        let bridge = BridgeNicTransport::new(WIFI_MAC);
         let mut svc: NetService<BridgeNicTransport, FixedRng, StepClock> =
             NetService::new(bridge, FixedRng(0), StepClock(0));
-        let lease = svc
-            .acquire_dhcp_lease()
-            .expect("DHCP lease over BridgeNicTransport");
+
+        // Start async DHCP (drains stale frames, sets 0.0.0.0, sends DISCOVER with xid [1,2,3,4]).
+        let started = svc.dispatch(Request::DhcpStart { flags: 1 }, None);
+        assert_eq!(started.status, crate::wire::STATUS_OK);
+        assert!(
+            svc.nic_mut_for_test()
+                .push_rx_frame(dhcp_reply([1, 2, 3, 4], DHCP_OFFER))
+        );
+        let _ = svc.dispatch(Request::DhcpPoll, None);
+        assert!(
+            svc.nic_mut_for_test()
+                .push_rx_frame(dhcp_reply([1, 2, 3, 4], DHCP_ACK))
+        );
+        let bound = svc.dispatch(Request::DhcpPoll, None);
+        assert_eq!((bound.w1 & 0xFF) as u8, crate::wire::DHCP_STATE_BOUND);
         assert!(svc.dhcp_acquired());
-        assert_eq!((lease.ip, svc.net_config().gateway), (LEASE_IP, GW_IP));
+        assert_eq!(
+            (svc.net_config().ip, svc.net_config().gateway),
+            (LEASE_IP, GW_IP)
+        );
+
+        let arp_rep = encode_arp_reply(AP_GW_MAC, GW_IP, WIFI_MAC, LEASE_IP);
+        assert!(svc.nic_mut_for_test().push_rx_frame(encode_ethernet(
+            WIFI_MAC,
+            AP_GW_MAC,
+            ETH_TYPE_ARP,
+            &arp_rep
+        )));
+        let tx_id = u16::from_le_bytes([5, 6]);
+        let local_port = 49_152 + (u16::from_le_bytes([7, 8]) & 0x3FFF);
+        assert!(svc.nic_mut_for_test().push_rx_frame(dns_a_reply(
+            tx_id,
+            local_port,
+            [93, 184, 216, 34]
+        )));
 
         let mut vmo = vec![0u8; 4096];
         let gw = b"192.168.88.1";

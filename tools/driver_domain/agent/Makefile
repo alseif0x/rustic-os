@@ -20,11 +20,11 @@ TEST_SRCS := $(CORE_SRCS) test_agent.c
 
 all: $(OUT)
 
-$(OUT): $(AGENT_SRCS) protocol.h
+$(OUT): $(AGENT_SRCS) protocol.h net_bridge.h
 	@mkdir -p "$(dir $(OUT))"
 	$(CC) $(CFLAGS) $(AGENT_SRCS) -o "$(OUT)" $(LDFLAGS)
 
-$(TEST_BIN): $(TEST_SRCS) protocol.h
+$(TEST_BIN): $(TEST_SRCS) protocol.h net_bridge.h
 	@mkdir -p "$(dir $(TEST_BIN))"
 	$(CC) $(CFLAGS) $(TEST_SRCS) -o "$(TEST_BIN)" -Wl,--gc-sections
 
