@@ -196,6 +196,7 @@ typedef struct sys_bringup_stats {
 
 void sys_paths_default(sys_paths_t *paths);
 int sys_mount_filesystems(void);
+int sys_seed_crng_if_needed(void);
 int sys_load_modules(const sys_paths_t *paths);
 
 size_t sys_read_kernel_version(const sys_paths_t *paths, char *out, size_t cap);

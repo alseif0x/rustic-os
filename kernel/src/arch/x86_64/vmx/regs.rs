@@ -208,7 +208,7 @@ impl VmxCaps {
     }
 }
 
-fn cpuid_vmx_bit() -> bool {
+pub(super) fn cpuid_leaf1_ecx() -> u32 {
     let ecx: u32;
     // SAFETY: `cpuid` leaf 1 is universally available on x86_64; preserve `rbx` via temp register.
     unsafe {
@@ -224,7 +224,11 @@ fn cpuid_vmx_bit() -> bool {
             options(preserves_flags),
         );
     }
-    (ecx & (1 << 5)) != 0
+    ecx
+}
+
+fn cpuid_vmx_bit() -> bool {
+    (cpuid_leaf1_ecx() & (1 << 5)) != 0
 }
 
 /// Probes live Intel VT-x + EPT CPU capabilities safely (returns all-false on non-VT-x CPUs).

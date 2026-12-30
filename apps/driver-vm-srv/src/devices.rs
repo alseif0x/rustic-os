@@ -37,6 +37,9 @@ const MAX_STORED_MSRS: usize = 48;
 // CMPXCHG16B (13) | SSE3 (0).
 const CPUID_1_ECX: u32 =
     (1 << 31) | (1 << 24) | (1 << 21) | (1 << 20) | (1 << 19) | (1 << 13) | (1 << 0);
+// Safe host-probed CPUID.1:ECX pass-through bits delivered via `vcpu.guest_phys_addr`:
+// RDRAND (30) | AES-NI (25) | PCLMULQDQ (1).
+const CPUID_1_ECX_PASSTHROUGH_MASK: u32 = (1 << 30) | (1 << 25) | (1 << 1);
 // FPU (0), TSC (4), MSR (5), PAE (6), CX8 (8), APIC (9), SEP (11), MTRR (12), PGE (13),
 // CMOV (15), PAT (16), CLFSH (19), MMX (23), FXSR (24), SSE (25), SSE2 (26).
 const CPUID_1_EDX: u32 = (1 << 0)
@@ -208,7 +211,15 @@ impl PlatformDevices {
                 u32::from_le_bytes(*b"ntel"),
                 u32::from_le_bytes(*b"ineI"),
             ),
-            0x0000_0001 => (0x0000_06F1, 0x0001_0800, CPUID_1_ECX, CPUID_1_EDX),
+            0x0000_0001 => {
+                let host_pass = (vcpu.guest_phys_addr as u32) & CPUID_1_ECX_PASSTHROUGH_MASK;
+                (
+                    0x0000_06F1,
+                    0x0001_0800,
+                    CPUID_1_ECX | host_pass,
+                    CPUID_1_EDX,
+                )
+            }
             0x0000_0015 => {
                 // Keep `crystal_khz * ebx` strictly below `u32::MAX` (25_000 * 100_000 = 2.5e9 at
                 // 10 GHz) so Linux `arch/x86/kernel/tsc.c::native_calibrate_tsc()` never overflows
@@ -432,11 +443,22 @@ mod tests {
         assert_eq!(vcpu.rip, 0x10_0002);
 
         vcpu.rax = 1;
+        vcpu.guest_phys_addr = 0;
         dev.handle_cpuid(&mut vcpu);
         assert_ne!(vcpu.rcx & (1 << 31), 0);
         assert_ne!(vcpu.rcx & (1 << 21), 0); // x2APIC
         assert_ne!(vcpu.rcx & (1 << 24), 0); // TSC-Deadline
+        assert_eq!(vcpu.rcx & (1 << 30), 0); // RDRAND absent when host didn't expose it
         assert_ne!(vcpu.rdx & (1 << 9), 0); // Local APIC
+
+        // Safe host CPUID.1:ECX pass-through propagates RDRAND/AES-NI/PCLMULQDQ and masks others.
+        vcpu.rax = 1;
+        vcpu.guest_phys_addr = u64::from(u32::MAX);
+        dev.handle_cpuid(&mut vcpu);
+        assert_ne!(vcpu.rcx & (1 << 30), 0); // RDRAND
+        assert_ne!(vcpu.rcx & (1 << 25), 0); // AES-NI
+        assert_ne!(vcpu.rcx & (1 << 1), 0); // PCLMULQDQ
+        assert_eq!(vcpu.rcx & (1 << 5), 0); // VMX bit stays masked out
 
         // Leaf 0x15 exposes exact host TSC frequency calibrated via crystal clock without
         // overflowing Linux's 32-bit `crystal_khz * ebx / eax` calculation.

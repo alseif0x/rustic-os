@@ -482,6 +482,7 @@ int main(int argc, char **argv) {
 
     if (is_pid1) {
         (void)sys_mount_filesystems();
+        (void)sys_seed_crng_if_needed();
     }
     console_log("RUSTIC-DD:INIT\n");
 

@@ -10,14 +10,18 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <linux/random.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/auxv.h>
+#include <sys/ioctl.h>
 #include <sys/klog.h>
 #include <sys/mount.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/utsname.h>
+#include <time.h>
 #include <unistd.h>
 
 #ifndef MODULE_INIT_COMPRESSED_FILE
@@ -163,6 +167,92 @@ int sys_mount_filesystems(void) {
         }
     }
     return ok_count;
+}
+
+static int read_entropy_avail(void) {
+    int fd = open("/proc/sys/kernel/random/entropy_avail", O_RDONLY | O_CLOEXEC);
+    if (fd < 0) {
+        return -1;
+    }
+    char buf[32];
+    ssize_t n = read(fd, buf, sizeof(buf) - 1u);
+    close(fd);
+    if (n <= 0) {
+        return -1;
+    }
+    buf[n] = '\0';
+    return atoi(buf);
+}
+
+static uint64_t crng_splitmix64(uint64_t *state) {
+    uint64_t z = (*state += 0x9E3779B97F4A7C15ULL);
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+    return z ^ (z >> 31);
+}
+
+/*
+ * Belt-and-suspenders CRNG readiness check for minimal PID-1 driver domains:
+ * The VMM already seeds Linux at boot via `SETUP_RNG_SEED` + `RDRAND`, and if
+ * `entropy_avail < 256` we credit 512 bits via `RNDADDENTROPY` so `wpa_supplicant`'s
+ * `getrandom()` call can never block indefinitely waiting for interrupt jitter.
+ */
+int sys_seed_crng_if_needed(void) {
+    int before = read_entropy_avail();
+    int seeded = 0;
+    if (before >= 0 && before < 256) {
+        struct {
+            int entropy_count;
+            int buf_size;
+            uint8_t buf[64];
+        } pool;
+        pool.entropy_count = 512;
+        pool.buf_size = 64;
+
+        struct timespec rt = { 0, 0 };
+        struct timespec mono = { 0, 0 };
+        (void)clock_gettime(CLOCK_REALTIME, &rt);
+        (void)clock_gettime(CLOCK_MONOTONIC, &mono);
+        uint64_t s = ((uint64_t)rt.tv_sec << 32) ^ (uint64_t)rt.tv_nsec ^
+                     ((uint64_t)mono.tv_sec << 20) ^ (uint64_t)mono.tv_nsec ^
+                     (uint64_t)(uintptr_t)&pool ^ ((uint64_t)getpid() << 48);
+        const uint8_t *at_rand = (const uint8_t *)(uintptr_t)getauxval(AT_RANDOM);
+        if (at_rand) {
+            for (size_t i = 0u; i < 16u; i++) {
+                s ^= ((uint64_t)at_rand[i]) << ((i & 7u) * 8u);
+                (void)crng_splitmix64(&s);
+            }
+        }
+        for (size_t i = 0u; i < 8u; i++) {
+            uint64_t v = crng_splitmix64(&s);
+            memcpy(pool.buf + i * 8u, &v, 8u);
+        }
+
+        int ufd = open("/dev/urandom", O_WRONLY | O_CLOEXEC);
+        if (ufd >= 0) {
+            if (ioctl(ufd, RNDADDENTROPY, &pool) == 0) {
+                seeded = 1;
+            }
+            close(ufd);
+        }
+    }
+    int after = read_entropy_avail();
+    if (getpid() == 1) {
+        char msg[128];
+        int n = snprintf(msg, sizeof(msg),
+                         "RUSTIC-DD:CRNG avail=%d before=%d seeded=%d\n",
+                         after, before, seeded);
+        if (n > 0) {
+            size_t len = (size_t)n < sizeof(msg) ? (size_t)n : sizeof(msg) - 1u;
+            int kfd = open("/dev/kmsg", O_WRONLY | O_NOCTTY | O_CLOEXEC);
+            if (kfd >= 0) {
+                ssize_t w = write(kfd, msg, len);
+                (void)w;
+                close(kfd);
+            }
+        }
+    }
+    return after;
 }
 
 /* =========================================================================

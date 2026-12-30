@@ -56,8 +56,8 @@ pub const DRV_LINK_FLAG_LINK_KNOWN: u64 = 1 << 2;
 pub const SCAN_WAIT_DEADLINE_TICKS: u64 = 800;
 /// Short ceiling (~0.5 s at 100 Hz) when `dd-agent` is not ready yet.
 pub const SCAN_NO_AGENT_DEADLINE_TICKS: u64 = 50;
-/// Real-time ceiling (~14.5 s at 100 Hz) for `wpa_supplicant` WPA2/WPA3 association response.
-pub const CONNECT_WAIT_DEADLINE_TICKS: u64 = 1450;
+/// Real-time ceiling (~20.0 s at 100 Hz) for `wpa_supplicant` WPA2/WPA3 association response.
+pub const CONNECT_WAIT_DEADLINE_TICKS: u64 = 2000;
 
 const TICK_MS: u64 = 10;
 const HOST_BRIDGE_MAC: [u8; 6] = [0x02, 0x52, 0x55, 0x53, 0x00, 0x01];

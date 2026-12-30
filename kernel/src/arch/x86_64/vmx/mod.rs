@@ -661,10 +661,24 @@ pub(crate) fn run_vcpu_state(hhdm: u64, ctx: &mut VmxRunState, state: &mut VmVcp
             state.io_is_in = 0;
             state.io_data = 0;
         }
-        if basic_reason == EXIT_CPUID && matches!(state.rax as u32, 0x0000_0015 | 0x0000_0016) {
-            // Expose calibrated host TSC frequency (kHz) via `guest_phys_addr` (unused on
-            // `EXIT_CPUID`) so Ring-3 CPUID leaf `0x15`/`0x16` gives Linux exact TSC calibration.
-            state.guest_phys_addr = apic::tsc_khz();
+        if basic_reason == EXIT_CPUID {
+            match state.rax as u32 {
+                0x0000_0001 => {
+                    // Expose safe host CPUID.1:ECX hardware RNG/crypto pass-through bits
+                    // (`RDRAND` bit 30, `AES-NI` bit 25, `PCLMULQDQ` bit 1) via `guest_phys_addr`
+                    // so Linux inside Driver-Domain VMs initializes hardware CRNG & AES-NI cleanly
+                    // without ever advertising instructions absent on the physical CPU.
+                    const SAFE_CPUID1_ECX_PASSTHROUGH: u32 = (1 << 30) | (1 << 25) | (1 << 1);
+                    state.guest_phys_addr =
+                        u64::from(cpuid_leaf1_ecx() & SAFE_CPUID1_ECX_PASSTHROUGH);
+                }
+                0x0000_0015 | 0x0000_0016 => {
+                    // Expose calibrated host TSC frequency (kHz) via `guest_phys_addr` (unused on
+                    // `EXIT_CPUID`) so Ring-3 CPUID leaf `0x15`/`0x16` gives Linux exact TSC calibration.
+                    state.guest_phys_addr = apic::tsc_khz();
+                }
+                _ => {}
+            }
         }
         if basic_reason == EXIT_MSR_WRITE && (state.rcx as u32) == 0x0000_06E0 {
             // Translate guest hardware-TSC `IA32_TSC_DEADLINE` into kernel monotonic nanoseconds

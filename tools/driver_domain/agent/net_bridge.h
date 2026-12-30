@@ -26,7 +26,7 @@ struct bt_bridge;
 #define NET_SCAN_RETRY_DELAY_MS    600u
 #define NET_WIFI_STOP_TIMEOUT_MS   1500u
 #define NET_WIFI_STOP_KILL_GRACE_MS 500u
-#define NET_WIFI_WPA_TIMEOUT_MS    12000u
+#define NET_WIFI_WPA_TIMEOUT_MS    18000u
 #define NET_WIFI_OPEN_TIMEOUT_MS   5000u
 
 typedef enum net_scan_state {
@@ -121,6 +121,8 @@ typedef struct net_bridge {
     bool stop_sigkill_sent;
     pid_t iw_pid;
     int wpa_log_fd;
+    bool wpa_use_log_file;
+    size_t wpa_log_file_off;
     char wpa_log_buf[NET_WPA_LOG_CAP];
     size_t wpa_log_len;
     uint64_t connect_deadline_ms;

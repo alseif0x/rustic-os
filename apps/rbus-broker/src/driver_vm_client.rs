@@ -314,7 +314,7 @@ mod guest {
 
     const RPC_TIMEOUT_TICKS: u64 = 300;
     const SCAN_TIMEOUT_TICKS: u64 = 1_000;
-    const CONNECT_TIMEOUT_TICKS: u64 = 1_600;
+    const CONNECT_TIMEOUT_TICKS: u64 = 2_200;
     const RESTART_TIMEOUT_TICKS: u64 = 2_000;
     const EXIT_TIMEOUT_TICKS: u64 = 50;
 

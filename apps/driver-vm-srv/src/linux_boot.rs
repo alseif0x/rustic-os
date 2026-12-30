@@ -21,6 +21,13 @@ pub const GDT_GPA: u64 = 0x5000;
 pub const ZERO_PAGE_GPA: u64 = 0x7000;
 /// Guest physical address of the NUL-terminated kernel command line.
 pub const CMDLINE_GPA: u64 = 0x2_0000;
+/// Guest physical address of the Linux Boot Protocol `SETUP_RNG_SEED` `setup_data` node
+/// (`16`-byte header + `64`-byte hardware entropy seed, right after `CMDLINE_GPA`).
+pub const RNG_SEED_SETUP_DATA_GPA: u64 = 0x2_1000;
+/// Linux `bootparam.h` `setup_data` type for bootloader RNG seed (`SETUP_RNG_SEED`).
+pub const SETUP_RNG_SEED: u32 = 9;
+/// Byte length of the bootloader RNG seed passed to Linux `add_bootloader_randomness()`.
+pub const RNG_SEED_BYTES: usize = 64;
 /// Guest physical load address of the protected-mode kernel payload (`1 MiB`).
 pub const KERNEL_LOAD_GPA: u64 = 0x10_0000;
 /// Initial 32-bit guest stack pointer (`ESP`) just below `1 MiB`.
@@ -41,12 +48,13 @@ pub const E820_RAM: u32 = 1;
 pub const E820_RESERVED: u32 = 2;
 
 /// Default kernel command line advertising COM1 UART, all five VirtIO-MMIO slots,
+/// trusted bootloader/CPU CRNG seeding (preventing `getrandom()` stalls in `wpa_supplicant`),
 /// and passthrough-safe Intel Wi-Fi power management defaults (disabling CNVi/MVM/MLD sleep stalls).
-pub const DEFAULT_CMDLINE: &str = "console=ttyS0 earlycon=uart,io,0x3f8 no_timer_check tsc=reliable iwlwifi.power_save=0 iwlmvm.power_scheme=1 iwlmld.power_scheme=1 virtio_mmio.device=4K@0xd0000000:5 virtio_mmio.device=4K@0xd0001000:6 virtio_mmio.device=4K@0xd0002000:7 virtio_mmio.device=4K@0xd0003000:14 virtio_mmio.device=4K@0xd0004000:15 panic=0";
+pub const DEFAULT_CMDLINE: &str = "console=ttyS0 earlycon=uart,io,0x3f8 no_timer_check tsc=reliable random.trust_bootloader=on random.trust_cpu=on iwlwifi.power_save=0 iwlmvm.power_scheme=1 iwlmld.power_scheme=1 virtio_mmio.device=4K@0xd0000000:5 virtio_mmio.device=4K@0xd0001000:6 virtio_mmio.device=4K@0xd0002000:7 virtio_mmio.device=4K@0xd0003000:14 virtio_mmio.device=4K@0xd0004000:15 panic=0";
 
 /// App-Domain kernel command line extending [`DEFAULT_CMDLINE`] with `virtio-fs`
 /// (`0xD000_5000`, GSI 10) and `virtio-vsock` (`0xD000_6000`, GSI 11).
-pub const APP_DOMAIN_CMDLINE: &str = "console=ttyS0 earlycon=uart,io,0x3f8 no_timer_check tsc=reliable virtio_mmio.device=4K@0xd0000000:5 virtio_mmio.device=4K@0xd0001000:6 virtio_mmio.device=4K@0xd0002000:7 virtio_mmio.device=4K@0xd0003000:14 virtio_mmio.device=4K@0xd0004000:15 virtio_mmio.device=4K@0xd0005000:10 virtio_mmio.device=4K@0xd0006000:11 panic=0";
+pub const APP_DOMAIN_CMDLINE: &str = "console=ttyS0 earlycon=uart,io,0x3f8 no_timer_check tsc=reliable random.trust_bootloader=on random.trust_cpu=on virtio_mmio.device=4K@0xd0000000:5 virtio_mmio.device=4K@0xd0001000:6 virtio_mmio.device=4K@0xd0002000:7 virtio_mmio.device=4K@0xd0003000:14 virtio_mmio.device=4K@0xd0004000:15 virtio_mmio.device=4K@0xd0005000:10 virtio_mmio.device=4K@0xd0006000:11 panic=0";
 
 const BOOT_SECTOR_SIG: u16 = 0xAA55;
 const MIN_PROTOCOL_VERSION: u16 = 0x0206;
@@ -71,6 +79,8 @@ const OFF_RAMDISK_SIZE: usize = 0x21C;
 const OFF_HEAP_END_PTR: usize = 0x224;
 const OFF_CMD_LINE_PTR: usize = 0x228;
 const OFF_CMDLINE_SIZE: usize = 0x238;
+/// Byte offset of `boot_params.hdr.setup_data` (8-byte LE physical pointer).
+pub const OFF_SETUP_DATA: usize = 0x250;
 const OFF_SETUP_HDR_END: usize = 0x290;
 const OFF_E820_TABLE: usize = 0x2D0;
 
@@ -265,6 +275,16 @@ where
     // 2. Write NUL-terminated kernel command line at CMDLINE_GPA.
     let _ = ram.write_bytes(CMDLINE_GPA, cmdline.as_bytes());
     let _ = ram.write_u8(CMDLINE_GPA + cmdline.len() as u64, 0);
+
+    // 2b. Seed Linux kernel CRNG at boot via standard `SETUP_RNG_SEED` (`setup_data` type 9)
+    //     so `getrandom()` (used by `wpa_supplicant` for WPA3-SAE/OpenSSL) never blocks!
+    let mut rng_seed = [0u8; RNG_SEED_BYTES];
+    rustic_sdk::entropy::getrandom(&mut rng_seed);
+    let _ = ram.write_u64(RNG_SEED_SETUP_DATA_GPA, 0);
+    let _ = ram.write_u32(RNG_SEED_SETUP_DATA_GPA + 8, SETUP_RNG_SEED);
+    let _ = ram.write_u32(RNG_SEED_SETUP_DATA_GPA + 12, RNG_SEED_BYTES as u32);
+    let _ = ram.write_bytes(RNG_SEED_SETUP_DATA_GPA + 16, &rng_seed);
+    let _ = ram.write_u64(zp + OFF_SETUP_DATA as u64, RNG_SEED_SETUP_DATA_GPA);
 
     // 3. Populate 5-entry E820 memory map with explicit reserved ACPI window (0xE0000..0x100000)
     //    and PCIe ECAM window (0xB000_0000..0xB010_0000) so Linux accepts MCFG ECAM.
@@ -825,5 +845,39 @@ mod tests {
             APP_DOMAIN_CMDLINE.as_bytes()
         );
         assert_eq!(ram[cmd_off + APP_DOMAIN_CMDLINE.len()], 0);
+    }
+
+    #[test]
+    fn linux_boot_populates_setup_rng_seed_and_trusted_random_cmdline() {
+        assert!(DEFAULT_CMDLINE.contains("random.trust_bootloader=on"));
+        assert!(DEFAULT_CMDLINE.contains("random.trust_cpu=on"));
+        assert!(APP_DOMAIN_CMDLINE.contains("random.trust_bootloader=on"));
+        assert!(APP_DOMAIN_CMDLINE.contains("random.trust_cpu=on"));
+
+        let bz = build_bzimage_virtio_microguest();
+        let mut ram = vec![0u8; MIN_GUEST_RAM_BYTES];
+        let (_vcpu, _hdr) = load_linux_bzimage(&mut ram, &bz, None, DEFAULT_CMDLINE).expect("load");
+
+        let zp = ZERO_PAGE_GPA as usize;
+        let setup_data_ptr = u64::from_le_bytes(
+            ram[zp + OFF_SETUP_DATA..zp + OFF_SETUP_DATA + 8]
+                .try_into()
+                .unwrap(),
+        );
+        assert_eq!(setup_data_ptr, RNG_SEED_SETUP_DATA_GPA);
+
+        let sd = RNG_SEED_SETUP_DATA_GPA as usize;
+        let next = u64::from_le_bytes(ram[sd..sd + 8].try_into().unwrap());
+        let kind = read_u32(&ram, sd + 8);
+        let len = read_u32(&ram, sd + 12);
+        assert_eq!(next, 0);
+        assert_eq!(kind, SETUP_RNG_SEED);
+        assert_eq!(len as usize, RNG_SEED_BYTES);
+        assert!(
+            ram[sd + 16..sd + 16 + RNG_SEED_BYTES]
+                .iter()
+                .any(|&b| b != 0),
+            "SETUP_RNG_SEED payload must contain non-zero entropy bytes"
+        );
     }
 }

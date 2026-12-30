@@ -1961,8 +1961,14 @@ static void launch_pending_connect_now(net_bridge_t *net, uint64_t now_ms) {
         const char *cfg_path = (net->wpa_conf_path_override && net->wpa_conf_path_override[0] != '\0')
                                    ? net->wpa_conf_path_override
                                    : "/run/rustic-wpa.conf";
-        if (!net->wpa_conf_path_override && getpid() == 1) {
+        bool use_log_file = (!net->wpa_conf_path_override && getpid() == 1);
+        if (use_log_file) {
             (void)mkdir("/run/wpa_supplicant", 0700);
+            char sock_path[128];
+            if (snprintf(sock_path, sizeof(sock_path), "/run/wpa_supplicant/%.32s", net->nic_if) > 0) {
+                (void)unlink(sock_path);
+            }
+            (void)unlink("/run/wpa.log");
         }
         int fd = open(cfg_path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
         if (fd < 0) {
@@ -2004,10 +2010,18 @@ static void launch_pending_connect_now(net_bridge_t *net, uint64_t now_ms) {
             if (fl >= 0) {
                 (void)fcntl(STDOUT_FILENO, F_SETFL, fl & ~O_NONBLOCK);
             }
-            char *argv[] = {
-                (char *)wpa, "-D", "nl80211", "-i", net->nic_if, "-c", (char *)cfg_path, NULL
-            };
-            execv(wpa, argv);
+            if (use_log_file) {
+                char *argv[] = {
+                    (char *)wpa, "-D", "nl80211", "-i", net->nic_if, "-c", (char *)cfg_path,
+                    "-f", "/run/wpa.log", NULL
+                };
+                execv(wpa, argv);
+            } else {
+                char *argv[] = {
+                    (char *)wpa, "-D", "nl80211", "-i", net->nic_if, "-c", (char *)cfg_path, NULL
+                };
+                execv(wpa, argv);
+            }
             _exit(127);
         }
 
@@ -2015,6 +2029,8 @@ static void launch_pending_connect_now(net_bridge_t *net, uint64_t now_ms) {
         close_fd_if_open(&net->wpa_log_fd);
         net->wpa_pid = pid;
         net->wpa_log_fd = pipefd[0];
+        net->wpa_use_log_file = use_log_file;
+        net->wpa_log_file_off = 0u;
         net->wpa_log_len = 0u;
         net->wpa_log_buf[0] = '\0';
         net->wpa_link_up = false;
@@ -2171,44 +2187,69 @@ void net_bridge_disconnect(net_bridge_t *net) {
     net_bridge_disconnect_async(net, net_bridge_monotonic_ms());
 }
 
+static void append_wpa_log_bytes(net_bridge_t *net, const char *chunk, size_t add) {
+    if (!net || !chunk || add == 0u) {
+        return;
+    }
+    if (net->wpa_log_len + add >= NET_WPA_LOG_CAP) {
+        /* Keep the newest half of the buffer so recent events are never lost. */
+        size_t keep = (NET_WPA_LOG_CAP / 2u);
+        if (keep > net->wpa_log_len) {
+            keep = net->wpa_log_len;
+        }
+        if (keep + add >= NET_WPA_LOG_CAP) {
+            keep = (NET_WPA_LOG_CAP - 1u) - add;
+        }
+        memmove(net->wpa_log_buf,
+                net->wpa_log_buf + (net->wpa_log_len - keep),
+                keep);
+        net->wpa_log_len = keep;
+    }
+    memcpy(net->wpa_log_buf + net->wpa_log_len, chunk, add);
+    net->wpa_log_len += add;
+    net->wpa_log_buf[net->wpa_log_len] = '\0';
+}
+
 void net_bridge_on_wpa_pipe(net_bridge_t *net) {
-    if (!net || net->wpa_log_fd < 0) {
+    if (!net) {
         return;
     }
     char chunk[512];
-    for (;;) {
-        ssize_t r = read(net->wpa_log_fd, chunk, sizeof(chunk));
-        if (r > 0) {
-            size_t add = (size_t)r;
-            if (net->wpa_log_len + add >= NET_WPA_LOG_CAP) {
-                /* Keep the newest half of the buffer so recent events are never lost. */
-                size_t keep = (NET_WPA_LOG_CAP / 2u);
-                if (keep > net->wpa_log_len) {
-                    keep = net->wpa_log_len;
+    if (net->wpa_log_fd >= 0) {
+        for (;;) {
+            ssize_t r = read(net->wpa_log_fd, chunk, sizeof(chunk));
+            if (r > 0) {
+                append_wpa_log_bytes(net, chunk, (size_t)r);
+            } else if (r == 0) {
+                close_fd_if_open(&net->wpa_log_fd);
+                break;
+            } else {
+                if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                    break;
                 }
-                if (keep + add >= NET_WPA_LOG_CAP) {
-                    keep = (NET_WPA_LOG_CAP - 1u) - add;
+                if (errno == EINTR) {
+                    continue;
                 }
-                memmove(net->wpa_log_buf,
-                        net->wpa_log_buf + (net->wpa_log_len - keep),
-                        keep);
-                net->wpa_log_len = keep;
-            }
-            memcpy(net->wpa_log_buf + net->wpa_log_len, chunk, add);
-            net->wpa_log_len += add;
-            net->wpa_log_buf[net->wpa_log_len] = '\0';
-        } else if (r == 0) {
-            close_fd_if_open(&net->wpa_log_fd);
-            break;
-        } else {
-            if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                close_fd_if_open(&net->wpa_log_fd);
                 break;
             }
-            if (errno == EINTR) {
-                continue;
+        }
+    }
+    if (net->wpa_use_log_file) {
+        int lfd = open("/run/wpa.log", O_RDONLY | O_CLOEXEC);
+        if (lfd >= 0) {
+            if (lseek(lfd, (off_t)net->wpa_log_file_off, SEEK_SET) >= 0) {
+                for (;;) {
+                    ssize_t r = read(lfd, chunk, sizeof(chunk));
+                    if (r > 0) {
+                        net->wpa_log_file_off += (size_t)r;
+                        append_wpa_log_bytes(net, chunk, (size_t)r);
+                    } else {
+                        break;
+                    }
+                }
             }
-            close_fd_if_open(&net->wpa_log_fd);
-            break;
+            close(lfd);
         }
     }
 }
