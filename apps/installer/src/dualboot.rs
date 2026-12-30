@@ -463,7 +463,10 @@ pub fn install_dualboot<T: RawBlockTarget, S: LiveSource, P: ProgressSink>(
     };
     progress.log(m3);
     source.report_progress(30, m3);
-    let (esp_files, kernel_bytes) = populate_dualboot_esp(target, &db_plan, source)?;
+    target.set_defer_device_flush(true);
+    let esp_res = populate_dualboot_esp(target, &db_plan, source);
+    target.set_defer_device_flush(false);
+    let (esp_files, kernel_bytes) = esp_res?;
     target.flush_all().map_err(|_| InstallError::EspFormat)?;
 
     let expect_bzimage = source.exists("/var/pkg/bzImage");
@@ -474,8 +477,10 @@ pub fn install_dualboot<T: RawBlockTarget, S: LiveSource, P: ProgressSink>(
     );
     progress.log(&m4);
     source.report_progress(58, &m4);
-    let (rootfs_files, vault_initialized) =
-        format_and_populate_rootfs(target, &db_plan.layout, source, plan)?;
+    target.set_defer_device_flush(true);
+    let rootfs_res = format_and_populate_rootfs(target, &db_plan.layout, source, plan);
+    target.set_defer_device_flush(false);
+    let (rootfs_files, vault_initialized) = rootfs_res?;
     target.flush_all().map_err(|_| InstallError::RootFormat)?;
 
     let m5 =

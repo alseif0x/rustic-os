@@ -1217,7 +1217,10 @@ pub fn install_rusticos_with_plan<T: RawBlockTarget, S: LiveSource, P: ProgressS
         "[3/5] Formatting 64 MiB FAT32 EFI System Partition & installing Limine + A/B kernels...";
     progress.log(m3);
     source.report_progress(30, m3);
-    let (esp_files, kernel_bytes) = format_and_populate_esp(target, &layout, source)?;
+    target.set_defer_device_flush(true);
+    let esp_res = format_and_populate_esp(target, &layout, source);
+    target.set_defer_device_flush(false);
+    let (esp_files, kernel_bytes) = esp_res?;
     target.flush_all().map_err(|_| InstallError::EspFormat)?;
 
     let expect_bzimage = source.exists("/var/pkg/bzImage");
@@ -1228,8 +1231,10 @@ pub fn install_rusticos_with_plan<T: RawBlockTarget, S: LiveSource, P: ProgressS
     );
     progress.log(&m4);
     source.report_progress(58, &m4);
-    let (rootfs_files, vault_initialized) =
-        format_and_populate_rootfs(target, &layout, source, plan)?;
+    target.set_defer_device_flush(true);
+    let rootfs_res = format_and_populate_rootfs(target, &layout, source, plan);
+    target.set_defer_device_flush(false);
+    let (rootfs_files, vault_initialized) = rootfs_res?;
     target.flush_all().map_err(|_| InstallError::RootFormat)?;
 
     let m5 = "[5/5] Verifying GPT CRC32, FAT32 EFI volume, and RusticFS root mount...";

@@ -269,6 +269,15 @@ fn streams_driver_domain_var_pkg_bundle_intact_across_multiple_chunks() {
         "expected progress message naming /var/pkg/bzImage: {:?}",
         src.progress_events
     );
+    drop(rfs);
+    // Bulk ESP + RusticFS population defers intermediate per-chunk hardware FLUSH
+    // barriers until explicit phase commits (`flush_all` + `flush_and_invalidate`).
+    let raw_after = disk.into_raw();
+    assert!(
+        (3..=6).contains(&raw_after.flushes),
+        "expected 3..=6 explicit hardware flushes across full install, got {}",
+        raw_after.flushes
+    );
 }
 
 #[test]

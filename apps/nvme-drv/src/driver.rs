@@ -22,15 +22,17 @@ use crate::protocol::{
     Cqe, DATA_BUF_OFFSET, DMA_PAGES, IDENTIFY_BUF_OFFSET, IO_CQ_OFFSET, IO_QID, IO_SQ_OFFSET,
     MAX_PCI_SCAN_INDEX, MIN_BAR0_BYTES, NVME_CLASS_SUBCLASS, ONCS_DATASET_MANAGEMENT, PAGE_BYTES,
     QUEUE_ENTRIES, QUEUE_SIZE_ZERO_BASED, REG_ACQ, REG_AQA, REG_ASQ, REG_CAP, REG_CC, REG_CSTS,
-    REG_INTMS, SECTOR_BYTES, SQE_BYTES, STATUS_IO, STATUS_TIMEOUT, Sqe, decode_active_ns_list,
+    SECTOR_BYTES, SQE_BYTES, STATUS_IO, STATUS_TIMEOUT, Sqe, decode_active_ns_list,
     decode_identify_controller_nn, decode_identify_controller_oncs, decode_identify_namespace,
-    doorbell_offset, encode_aqa, encode_dsm_range, namespace_512_sectors,
+    doorbell_offset, encode_aqa, encode_dsm_range, interrupt_mask_write, namespace_512_sectors,
     translate_4k_discard_range, translate_4k_range, validate_discard_bounds, validate_io_bounds,
 };
 
 const CTRL_POLL_BUDGET: usize = 2_000_000;
 const FAST_SPIN_BUDGET: usize = 200_000;
-const IRQ_FAST_SPIN_BUDGET: usize = 128;
+/// Short spin window (~10–20 us) before blocking on MSI/MSI-X so fast NVMe
+/// completions finish inline without paying a wait_set/IRQ wakeup roundtrip.
+const IRQ_FAST_SPIN_BUDGET: usize = 4_096;
 const SLOW_SPIN_BUDGET: usize = 20_000_000;
 const IO_WAIT_TICKS: u64 = 500;
 
@@ -126,7 +128,7 @@ impl QueuePair {
                     if now >= deadline {
                         break;
                     }
-                    match sdk_runtime::wait_set(&[token], 2) {
+                    match sdk_runtime::wait_set(&[token], 1) {
                         Ok(()) => {
                             if let Some(h) = irq {
                                 let _ = h.ack();
@@ -264,8 +266,11 @@ impl NvmeDriver {
             }
             poll_csts_ready(&bar0, false, ready_ticks)?;
 
-            // Mask legacy/MSI interrupts since Ring-3 polls CQ completions.
-            bar0.write32(REG_INTMS, 0xffff_ffff)
+            // Program NVMe interrupt mask register to match our actual completion mode:
+            // unmask interrupts when an MSI/MSI-X IRQ handle is bound (`REG_INTMC`),
+            // and mask them (`REG_INTMS`) only in polling-only fallback (`irq.is_none()`).
+            let (int_reg, int_val) = interrupt_mask_write(irq.is_some());
+            bar0.write32(int_reg, int_val)
                 .map_err(|_| DriverError::Hardware)?;
 
             // 2. Allocate contiguous 6-page (24 KiB) zeroed DMA buffer and program Admin queues.
