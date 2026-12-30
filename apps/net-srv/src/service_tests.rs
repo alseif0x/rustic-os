@@ -637,3 +637,86 @@ fn m36_dns_aaaa_and_ws_exchange_enforce_default_deny_egress_and_wire_codec() {
     };
     assert_eq!(Request::decode(&req_aaaa.encode()), Ok(req_aaaa));
 }
+
+#[test]
+fn bare_metal_wifi_domain_leaves_ipv4_zero_on_dhcp_fallback_while_qemu_preserves_slirp() {
+    use crate::drivers::CHIP_CODE_WIFI_DOMAIN;
+
+    struct SilentChipNic {
+        mac: [u8; 6],
+        chip_code: u64,
+    }
+
+    impl NicTransport for SilentChipNic {
+        fn mac(&self) -> [u8; 6] {
+            self.mac
+        }
+        fn chip_code(&self) -> u64 {
+            self.chip_code
+        }
+        fn send_frame(&mut self, _frame: &[u8]) -> Result<(), u64> {
+            Ok(())
+        }
+        fn recv_frame(&mut self, _out: &mut [u8], _timeout_ticks: u64) -> Result<usize, u64> {
+            Ok(0)
+        }
+        fn shutdown(&mut self) {}
+    }
+
+    // 1. Bare-metal Wi-Fi Driver Domain (`02:52:55:53:44:01`, `CHIP_CODE_WIFI_DOMAIN`):
+    //    no fake QEMU 10.0.2.15 before Wi-Fi associates and DHCP leases a real IP.
+    let wifi_mac = [0x02, 0x52, 0x55, 0x53, 0x44, 0x01];
+    assert!(!uses_qemu_slirp_fallback(wifi_mac, CHIP_CODE_WIFI_DOMAIN));
+    let mut wifi_svc = NetService::new(
+        SilentChipNic {
+            mac: wifi_mac,
+            chip_code: CHIP_CODE_WIFI_DOMAIN,
+        },
+        MockRng::new(),
+        MockClock { ticks: 0 },
+    );
+    assert_eq!(wifi_svc.net_config().ip, [0, 0, 0, 0]);
+    assert_eq!(wifi_svc.net_config().netmask, [0, 0, 0, 0]);
+    assert_eq!(wifi_svc.net_config().gateway, [0, 0, 0, 0]);
+    assert_eq!(wifi_svc.dns_server, [0, 0, 0, 0]);
+    assert!(!wifi_svc.dhcp_acquired());
+
+    wifi_svc.start_startup_dhcp();
+    wifi_svc.clock.ticks = 500;
+    wifi_svc.tick_dhcp();
+    wifi_svc.clock.ticks = 1_000;
+    wifi_svc.tick_dhcp();
+    assert!(!wifi_svc.dhcp_acquired());
+    assert_eq!(wifi_svc.net_config().ip, [0, 0, 0, 0]);
+    assert_eq!(wifi_svc.net_config().netmask, [0, 0, 0, 0]);
+    assert_eq!(wifi_svc.net_config().gateway, [0, 0, 0, 0]);
+    assert_eq!(wifi_svc.dns_server, [0, 0, 0, 0]);
+
+    assert!(wifi_svc.acquire_dhcp_lease().is_none());
+    let info = wifi_svc.dispatch(Request::Info, None);
+    assert_eq!(info.status, STATUS_OK);
+    assert_eq!(unpack_ipv4(info.w2), Some([0, 0, 0, 0]));
+    assert_eq!(unpack_ipv4(info.w5), Some([0, 0, 0, 0]));
+    assert_eq!(unpack_ipv4(info.w7), Some([0, 0, 0, 0]));
+    assert_eq!(info.w6 & 1, 0);
+    assert_eq!(((info.w6 >> 32) as u32).to_le_bytes(), [0, 0, 0, 0]);
+
+    // 2. QEMU VirtIO MAC (`52:54:00:*`) or non-Wi-Fi chip code (`0`, virtual `12`) keeps 10.0.2.15.
+    assert!(uses_qemu_slirp_fallback(GUEST_MAC, 0));
+    assert!(uses_qemu_slirp_fallback(GUEST_MAC, CHIP_CODE_WIFI_DOMAIN));
+    assert!(uses_qemu_slirp_fallback(wifi_mac, 12));
+    let mut qemu_svc = NetService::new(
+        SilentChipNic {
+            mac: GUEST_MAC,
+            chip_code: 0,
+        },
+        MockRng::new(),
+        MockClock { ticks: 0 },
+    );
+    assert!(qemu_svc.acquire_dhcp_lease().is_none());
+    assert!(!qemu_svc.dhcp_acquired());
+    assert_eq!(qemu_svc.net_config().ip, GUEST_IP);
+    assert_eq!(qemu_svc.net_config().netmask, GUEST_NETMASK);
+    assert_eq!(qemu_svc.net_config().gateway, GUEST_GATEWAY);
+    assert_eq!(qemu_svc.dns_server, GUEST_DNS);
+}

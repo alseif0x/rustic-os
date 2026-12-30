@@ -100,6 +100,8 @@ BT_MODULE_PATTERNS: tuple[str, ...] = (
     "net/bluetooth/bluetooth.ko*",
     "drivers/bluetooth/btintel.ko*",
     "drivers/bluetooth/btintel_pcie.ko*",
+    "drivers/bluetooth/btrtl.ko*",
+    "drivers/bluetooth/btbcm.ko*",
     "drivers/bluetooth/btusb.ko*",
 )
 
@@ -107,12 +109,16 @@ STORAGE_MODULE_PATTERNS: tuple[str, ...] = (
     "drivers/pci/controller/vmd.ko*",
     "drivers/nvme/host/nvme-core.ko*",
     "drivers/nvme/host/nvme.ko*",
+    "drivers/mmc/core/mmc_core.ko*",
+    "drivers/mmc/host/sdhci*.ko*",
+    "drivers/mmc/core/mmc_block.ko*",
 )
 
 AUDIO_MODULE_PATTERNS: tuple[str, ...] = (
     "sound/core/snd.ko*",
     "sound/pci/hda/snd-hda-intel.ko*",
     "sound/pci/hda/snd-hda-codec*.ko*",
+    "sound/pci/hda/snd-hda-scodec-cs35l41*.ko*",
     "sound/hda/controllers/snd-hda-intel.ko*",
     "sound/hda/codecs/realtek/snd-hda-codec-*.ko*",
     "sound/hda/codecs/generic/snd-hda-codec-generic.ko*",
@@ -128,8 +134,9 @@ INPUT_MODULE_PATTERNS: tuple[str, ...] = (
     "drivers/i2c/busses/i2c-designware*.ko*",
     "drivers/hid/hid-multitouch.ko*",
     "drivers/hid/i2c-hid/i2c-hid*.ko*",
-    "drivers/usb/host/xhci-pci.ko*",
-    "drivers/hid/usbhid/usbhid.ko*",
+    "drivers/usb/host/xhci*.ko*",
+    "drivers/usb/storage/*.ko*",
+    "drivers/hid/usbhid/*.ko*",
 )
 
 # Reusable firmware prefix families (relative to `/lib/firmware`).
@@ -142,9 +149,9 @@ FW_INTEL_AX211: tuple[str, ...] = (
     "iwlwifi-ty-a0-gf-a0",
     "iwlwifi-QuZ-a0-hr-b0",
     "iwlwifi-cc-a0",
-    "intel/ibt-0040-0041",
-    "intel/ibt-0041-0041",
-    "intel/ibt-1040-0041",
+    "intel/ibt-0040-",
+    "intel/ibt-0041-",
+    "intel/ibt-1040-",
 )
 
 FW_INTEL_ALDERLAKE_SOF: tuple[str, ...] = (
@@ -152,6 +159,8 @@ FW_INTEL_ALDERLAKE_SOF: tuple[str, ...] = (
     "intel/sof-tplg/sof-adl",
     "intel/sof-tplg/sof-hda",
     "cirrus/cs35l41-dsp1-spk-prot-1043",
+    "cirrus/cs35l41-dsp1-spk-cali-1043",
+    "cirrus/cs35l41-dsp1-spk-prot.",
 )
 
 FW_AUDIO_ALL: tuple[str, ...] = (
@@ -199,7 +208,7 @@ def _dedup_tuple(items: tuple[str, ...]) -> tuple[str, ...]:
 PROFILES: dict[str, DriverDomainProfile] = {
     "ux3402z": DriverDomainProfile(
         name="ux3402z",
-        description="ASUS Zenbook 14 OLED UX3402Z (Alder Lake): AX211 Wi-Fi, Intel BT, SOF audio, VMD/NVMe, I2C-HID",
+        description="ASUS Zenbook 14 OLED UX3402Z (Alder Lake): AX211 Wi-Fi, Intel BT, SOF/CS35L41 audio, VMD/NVMe/SDHCI, I2C-HID, USB xHCI",
         firmware_prefixes=_dedup_tuple(FW_INTEL_AX211 + FW_INTEL_ALDERLAKE_SOF),
         module_patterns=_dedup_tuple(
             VIRTIO_MODULE_PATTERNS

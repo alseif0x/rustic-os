@@ -243,12 +243,18 @@ typedef struct bt_bridge {
     bool has_bt;
     unsigned short dev_id;
     char hci_name[32];
+    char addr[18];
     int hci_fd;
     size_t cached_count;
     bt_device_entry_t cached[BT_MAX_CACHED_DEVS];
 } bt_bridge_t;
 
+void unblock_bt_rfkill(const sys_paths_t *paths);
 void bt_bridge_init(bt_bridge_t *bt, const sys_paths_t *paths, bool open_socket);
+/* Re-scans `<sys_root>/class/bluetooth/hci*` and opens the raw HCI socket if newly available.
+ * Returns true on the transition into ready state (e.g. async `btusb` + firmware load). */
+bool bt_bridge_refresh(bt_bridge_t *bt, const sys_paths_t *paths, bool open_socket);
+bool bt_bridge_format_bdaddr_event(const bt_bridge_t *bt, uint8_t out[13]);
 void bt_bridge_close(bt_bridge_t *bt);
 size_t bt_bridge_scan(bt_bridge_t *bt, char *out, size_t cap);
 int bt_bridge_hci_tx(bt_bridge_t *bt, const uint8_t *data, size_t len);

@@ -1240,6 +1240,72 @@ static void test_async_connect_fsm_dual_wpa_reap_and_pipe_parsing(void) {
     assert(system(rm_cmd) == 0);
 }
 
+static void test_bt_bridge_async_refresh_rfkill_and_bdaddr(void) {
+    char tmpl[] = "/tmp/rustic-dd-bt-async-XXXXXX";
+    char *root = mkdtemp(tmpl);
+    assert(root != NULL);
+
+    char sys_root[256];
+    char rfkill_dir[320];
+    char rfkill_soft[384];
+    (void)snprintf(sys_root, sizeof(sys_root), "%.200s/sys", root);
+    (void)snprintf(rfkill_dir, sizeof(rfkill_dir), "%s/class/rfkill/rfkill0", sys_root);
+    mkdir_p(rfkill_dir);
+    (void)snprintf(rfkill_soft, sizeof(rfkill_soft), "%s/soft", rfkill_dir);
+    write_file_str(rfkill_soft, "1\n");
+
+    sys_paths_t paths = { sys_root, NULL, NULL, NULL };
+
+    /* 1. Initial init with no hci0 yet stays honestly unready. */
+    bt_bridge_t bt;
+    bt_bridge_init(&bt, &paths, false);
+    assert(!bt.has_bt);
+    assert(bt.hci_fd < 0);
+    assert(strcmp(bt.addr, "00:00:00:00:00:00") == 0);
+    assert(!bt_bridge_refresh(&bt, &paths, false));
+
+    /* 2. unblock_bt_rfkill writes "0\n" to soft rfkill switches. */
+    unblock_bt_rfkill(&paths);
+    int fd = open(rfkill_soft, O_RDONLY);
+    assert(fd >= 0);
+    char rbuf[16];
+    ssize_t nr = read(fd, rbuf, sizeof(rbuf) - 1u);
+    close(fd);
+    assert(nr >= 1);
+    rbuf[nr] = '\0';
+    assert(rbuf[0] == '0');
+
+    /* 3. Simulate async USB btusb + firmware load creating /sys/class/bluetooth/hci0/address. */
+    char hci_dir[320];
+    char addr_file[384];
+    (void)snprintf(hci_dir, sizeof(hci_dir), "%s/class/bluetooth/hci0", sys_root);
+    mkdir_p(hci_dir);
+    (void)snprintf(addr_file, sizeof(addr_file), "%s/address", hci_dir);
+    write_file_str(addr_file, "aa:bb:cc:dd:ee:ff\n");
+
+    assert(bt_bridge_refresh(&bt, &paths, false));
+    assert(bt.has_bt);
+    assert(bt.dev_id == 0u);
+    assert(strcmp(bt.hci_name, "hci0") == 0);
+    assert(strcmp(bt.addr, "AA:BB:CC:DD:EE:FF") == 0);
+
+    /* Subsequent refresh is idempotent (no duplicate transition). */
+    assert(!bt_bridge_refresh(&bt, &paths, false));
+
+    /* 4. Format H4 HCI_Read_BD_ADDR Command Complete event (LSB-first BD_ADDR). */
+    uint8_t evt[13];
+    assert(bt_bridge_format_bdaddr_event(&bt, evt));
+    assert(evt[0] == 0x04u && evt[1] == 0x0Eu && evt[2] == 0x0Au);
+    assert(evt[4] == 0x09u && evt[5] == 0x10u && evt[6] == 0x00u);
+    assert(evt[7] == 0xFFu && evt[8] == 0xEEu && evt[9] == 0xDDu &&
+           evt[10] == 0xCCu && evt[11] == 0xBBu && evt[12] == 0xAAu);
+
+    bt_bridge_close(&bt);
+    char rm_cmd[PATH_MAX + 16];
+    (void)snprintf(rm_cmd, sizeof(rm_cmd), "rm -rf '%s'", root);
+    assert(system(rm_cmd) == 0);
+}
+
 static int verify_dd_ctrl_stdin(void) {
     dd_stream_t s;
     dd_stream_init(&s);
@@ -1284,6 +1350,7 @@ int main(int argc, char **argv) {
     RUN_EXTRA_TEST(test_wpa_conf_escaping_ctrl_interface_and_bgscan);
     RUN_EXTRA_TEST(test_async_scan_fsm_coalesce_dump_and_retry);
     RUN_EXTRA_TEST(test_async_connect_fsm_dual_wpa_reap_and_pipe_parsing);
+    RUN_EXTRA_TEST(test_bt_bridge_async_refresh_rfkill_and_bdaddr);
 
     printf("ALL %d C AGENT UNIT TESTS PASSED (+%d Phase-1 async/hardening tests)\n",
            g_tests_run, g_extra_tests_run);

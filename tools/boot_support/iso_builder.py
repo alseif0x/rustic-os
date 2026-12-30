@@ -399,6 +399,19 @@ HEADLESS_LIVE_AUTOSTART_CFG = (
     "notify=RusticOS Live - Core Ready\n"
 )
 
+DEFAULT_EDITION_CONF = (
+    f"format={image_profiles.EDITION_CONF_FORMAT}\n"
+    "profile=intelligence\n"
+    "edition=desktop\n"
+    "name=RusticOS Desktop\n"
+    "ai_local=1\n"
+    "llm_bridge=1\n"
+    "mcp=1\n"
+    "assistant=1\n"
+    "guest_agent=1\n"
+    "allow_ai_reinstall_on_upgrade=1\n"
+)
+
 INSTALLED_LIMINE_CONF = (
     "timeout: 2\n"
     "serial: yes\n"
@@ -569,11 +582,12 @@ def build_bootable_iso(
             f"active=A\nhealthy=A\nkernel_sha256={kernel_sha}\n",
             encoding="utf-8",
         )
-        if profile_obj is not None:
-            (sys_dir / "edition.conf").write_text(
-                image_profiles.render_edition_conf(profile_obj),
-                encoding="utf-8",
-            )
+        (sys_dir / "edition.conf").write_text(
+            image_profiles.render_edition_conf(profile_obj)
+            if profile_obj is not None
+            else DEFAULT_EDITION_CONF,
+            encoding="utf-8",
+        )
 
         # Embed installer boot payload under `/install/` so `/bin/installer.elf` can format
         # any blank SATA/NVMe/VirtIO disk inside the VM with zero host assistance.
@@ -803,11 +817,13 @@ def build_live_image(mode="desktop", output_path=None, profile=None):
             f"active=A\nhealthy=A\nkernel_sha256={kernel_sha}\n",
             encoding="utf-8",
         )
+        (sys_dir / "edition.conf").write_text(
+            image_profiles.render_edition_conf(profile_obj)
+            if profile_obj is not None
+            else DEFAULT_EDITION_CONF,
+            encoding="utf-8",
+        )
         if profile_obj is not None:
-            (sys_dir / "edition.conf").write_text(
-                image_profiles.render_edition_conf(profile_obj),
-                encoding="utf-8",
-            )
             native_dir = image_profiles.native_output_dir(
                 profile_obj, vfs_runner.target_directory(ROOT)
             )

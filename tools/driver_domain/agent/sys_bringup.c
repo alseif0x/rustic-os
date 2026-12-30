@@ -368,10 +368,12 @@ static int try_load_module_variants(const char *kernel_mod_dir, const char *rel_
 typedef struct pci_class_mask {
     bool probed;
     bool has_storage;
+    bool has_sdhci;
     bool has_wifi;
     bool has_eth;
     bool has_audio;
     bool has_input;
+    bool has_usb;
     bool has_bt;
 } pci_class_mask_t;
 
@@ -410,6 +412,8 @@ static void detect_pci_classes(const sys_paths_t *paths, pci_class_mask_t *m) {
         m->probed = true;
         if (base == 0x01ul) {
             m->has_storage = true;
+        } else if (base == 0x08ul && sub == 0x05ul) {
+            m->has_sdhci = true;
         } else if (base == 0x02ul && sub == 0x80ul) {
             m->has_wifi = true;
         } else if (base == 0x02ul) {
@@ -417,6 +421,7 @@ static void detect_pci_classes(const sys_paths_t *paths, pci_class_mask_t *m) {
         } else if (base == 0x04ul) {
             m->has_audio = true;
         } else if (base == 0x0Cul && sub == 0x03ul) {
+            m->has_usb = true;
             m->has_input = true;
             m->has_bt = true;
         } else if (base == 0x0Cul) {
@@ -434,7 +439,9 @@ static bool should_load_module_for_pci(const char *rel, const pci_class_mask_t *
         if (strstr(rel, "/sound/") || strstr(rel, "sound/") == rel ||
             strstr(rel, "cirrus/") || strstr(rel, "soundwire/") ||
             strstr(rel, "/nvme/") || strstr(rel, "vmd") ||
+            strstr(rel, "/mmc/") || strstr(rel, "sdhci") ||
             strstr(rel, "/bluetooth/") || strstr(rel, "bluetooth/") ||
+            strstr(rel, "/usb/") || strstr(rel, "xhci") || strstr(rel, "usbhid") ||
             strstr(rel, "/hid/") || strstr(rel, "intel-lpss") || strstr(rel, "i2c-designware")) {
             return false;
         }
@@ -450,19 +457,29 @@ static bool should_load_module_for_pci(const char *rel, const pci_class_mask_t *
     if (strstr(rel, "/nvme/") || strstr(rel, "vmd") || strstr(rel, "hkdf")) {
         return m->has_storage;
     }
+    if (strstr(rel, "/mmc/") || strstr(rel, "sdhci")) {
+        return m->has_sdhci || m->has_storage;
+    }
     if (strstr(rel, "/bluetooth/") || strstr(rel, "bluetooth/")) {
         return m->has_bt;
+    }
+    if (strstr(rel, "/usb/") || strstr(rel, "xhci") || strstr(rel, "usbhid")) {
+        return m->has_usb || m->has_input || m->has_bt;
     }
     if (strstr(rel, "/hid/hid.ko") != NULL) {
         /* Linux 7.0 `snd-soc-sdca` (Intel SOF/SoundWire audio) depends on core `hid.ko`. */
         return m->has_input || m->has_audio;
     }
-    if (strstr(rel, "/hid/") || strstr(rel, "intel-lpss") ||
-        strstr(rel, "i2c-designware") || strstr(rel, "i2c-ccgx") || strstr(rel, "xhci")) {
+    if (strstr(rel, "intel-lpss") || strstr(rel, "i2c-designware")) {
+        return m->has_input || m->has_audio;
+    }
+    if (strstr(rel, "/hid/") || strstr(rel, "i2c-ccgx")) {
         return m->has_input;
     }
-    if (strstr(rel, "/wireless/") || strstr(rel, "/mac80211/") ||
-        strstr(rel, "/crypto/") || strstr(rel, "rfkill")) {
+    if (strstr(rel, "rfkill") || strstr(rel, "/crypto/")) {
+        return m->has_wifi || m->has_bt;
+    }
+    if (strstr(rel, "/wireless/") || strstr(rel, "/mac80211/")) {
         return m->has_wifi;
     }
     if (strstr(rel, "/ethernet/")) {
@@ -559,29 +576,41 @@ int sys_load_modules(const sys_paths_t *paths) {
         "drivers/net/wireless/ath/ath11k/ath11k_pci",
         "drivers/net/ethernet/intel/e1000e/e1000e",
         "drivers/net/ethernet/realtek/r8169",
+        "drivers/usb/host/xhci-hcd",
+        "drivers/usb/host/xhci-pci",
+        "drivers/usb/storage/usb-storage",
+        "drivers/usb/storage/uas",
+        "drivers/hid/usbhid/usbhid",
         "net/bluetooth/bluetooth",
         "drivers/bluetooth/btintel",
         "drivers/bluetooth/btintel_pcie",
+        "drivers/bluetooth/btrtl",
+        "drivers/bluetooth/btbcm",
         "drivers/bluetooth/btusb",
         "drivers/pci/controller/vmd",
         "drivers/nvme/host/nvme-core",
         "drivers/nvme/host/nvme",
+        "drivers/mmc/core/mmc_core",
+        "drivers/mmc/host/sdhci",
+        "drivers/mmc/host/sdhci-pci",
+        "drivers/mmc/core/mmc_block",
+        "drivers/mfd/intel-lpss",
+        "drivers/mfd/intel-lpss-pci",
+        "drivers/i2c/busses/i2c-designware-core",
+        "drivers/i2c/busses/i2c-designware-pci",
         "sound/core/snd",
         "sound/pci/hda/snd-hda-intel",
         "sound/hda/controllers/snd-hda-intel",
+        "sound/pci/hda/snd-hda-scodec-cs35l41",
+        "sound/pci/hda/snd-hda-scodec-cs35l41-i2c",
         "sound/hda/codecs/side-codecs/snd-hda-scodec-cs35l41",
         "sound/hda/codecs/side-codecs/snd-hda-scodec-cs35l41-i2c",
         "sound/soc/sof/snd-sof",
         "sound/soc/sof/snd-sof-pci",
         "sound/soc/sof/intel/snd-sof-pci-intel-tgl",
-        "drivers/mfd/intel-lpss",
-        "drivers/mfd/intel-lpss-pci",
-        "drivers/i2c/busses/i2c-designware-core",
-        "drivers/i2c/busses/i2c-designware-pci",
         "drivers/hid/hid-multitouch",
         "drivers/hid/i2c-hid/i2c-hid",
         "drivers/hid/i2c-hid/i2c-hid-acpi",
-        "drivers/usb/host/xhci-pci",
     };
 
     for (size_t i = 0; i < sizeof(ordered_mods) / sizeof(ordered_mods[0]); i++) {

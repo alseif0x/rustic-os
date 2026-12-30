@@ -39,6 +39,16 @@ pub const GUEST_NETMASK: [u8; 4] = [255, 255, 255, 0];
 pub const GUEST_GATEWAY: [u8; 4] = [10, 0, 2, 2];
 pub const GUEST_DNS: [u8; 4] = [10, 0, 2, 3];
 
+/// Returns `true` when startup DHCP failure should preserve the QEMU SLIRP fallback
+/// (`10.0.2.15/24`, gw `10.0.2.2`, DNS `10.0.2.3`).
+///
+/// Bare-metal Wi-Fi Driver Domains (`chip_code == CHIP_CODE_WIFI_DOMAIN`, non-QEMU MAC)
+/// stay honestly unconfigured (`0.0.0.0`) until Wi-Fi associates and DHCP leases a real IP.
+pub const fn uses_qemu_slirp_fallback(mac: [u8; 6], chip_code: u64) -> bool {
+    let is_qemu_mac = mac[0] == 0x52 && mac[1] == 0x54 && mac[2] == 0x00;
+    is_qemu_mac || chip_code != crate::drivers::CHIP_CODE_WIFI_DOMAIN
+}
+
 const MAX_ETH_FRAME_BYTES: usize = 1514;
 const MAX_RX_BURST: usize = 64;
 pub(crate) const POLL_STEP_TICKS: u64 = 2;
@@ -95,11 +105,17 @@ pub struct NetService<N: NicTransport, R: RngTransport, C: ClockSource> {
 
 impl<N: NicTransport, R: RngTransport, C: ClockSource> NetService<N, R, C> {
     pub fn new(nic: N, rng: R, clock: C) -> Self {
+        let mac = nic.mac();
+        let (ip, netmask, gateway, dns_server) = if uses_qemu_slirp_fallback(mac, nic.chip_code()) {
+            (GUEST_IP, GUEST_NETMASK, GUEST_GATEWAY, GUEST_DNS)
+        } else {
+            ([0, 0, 0, 0], [0, 0, 0, 0], [0, 0, 0, 0], [0, 0, 0, 0])
+        };
         let config = NetConfig {
-            mac: nic.mac(),
-            ip: GUEST_IP,
-            netmask: GUEST_NETMASK,
-            gateway: GUEST_GATEWAY,
+            mac,
+            ip,
+            netmask,
+            gateway,
         };
         Self {
             nic,
@@ -117,7 +133,7 @@ impl<N: NicTransport, R: RngTransport, C: ClockSource> NetService<N, R, C> {
             streams: StreamTable::new(),
             doh: None,
             stats: NetStats::default(),
-            dns_server: GUEST_DNS,
+            dns_server,
             dhcp_acquired: false,
             dhcp: DhcpAsyncController::new(),
             rx_scratch: vec![0u8; MAX_ETH_FRAME_BYTES],

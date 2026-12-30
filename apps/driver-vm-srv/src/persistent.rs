@@ -540,6 +540,12 @@ mod guest {
         report.storage_model = String::from("none");
         report.audio_streams = 0;
         report.input_devices = 0;
+        report.bt_enabled = false;
+        report.bt_backend = String::from("hci-standby");
+        report.bt_controller_addr = String::from("00:00:00:00:00:00");
+        report.bt_hci_cmds = 0;
+        report.bt_hci_events = 0;
+        report.bt_devices_encoded.clear();
         report.restart_count = restart_count;
     }
 

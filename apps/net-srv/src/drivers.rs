@@ -2,10 +2,18 @@
 //! Driver transport traits (`NicTransport`, `RngTransport`, `ClockSource`) and
 //! Ring-3 IPC + shared-VMO clients for `virtio-net-drv` and `virtio-rng-drv`.
 
+/// Canonical `NET_OP_INFO` `reply[3]` chip code reported by `driver-vm-srv` when backed by
+/// a real bare-metal PCIe Wi-Fi adapter (matches `apps/driver-vm-srv/src/net_ipc.rs`).
+pub const CHIP_CODE_WIFI_DOMAIN: u64 = 10;
+
 /// Ethernet II frame transport abstraction (backed by `virtio-net-drv` in Ring-3
 /// and deterministic mocks in host unit tests).
 pub trait NicTransport {
     fn mac(&self) -> [u8; 6];
+    /// Optional driver backend discriminant from `NET_OP_INFO` `reply[3]` (`0` for VirtIO-net).
+    fn chip_code(&self) -> u64 {
+        0
+    }
     fn send_frame(&mut self, frame: &[u8]) -> Result<(), u64>;
     fn recv_frame(&mut self, out: &mut [u8], timeout_ticks: u64) -> Result<usize, u64>;
     fn shutdown(&mut self);
@@ -135,6 +143,7 @@ mod guest {
         vmo: Option<Vmo>,
         mapping: Option<VmoMapping>,
         mac: [u8; 6],
+        chip_code: u64,
         next_corr: u64,
         shut_down: bool,
     }
@@ -172,6 +181,7 @@ mod guest {
                 vmo: Some(vmo),
                 mapping: Some(mapping),
                 mac: [0; 6],
+                chip_code: 0,
                 next_corr: 1,
                 shut_down: false,
             };
@@ -198,6 +208,7 @@ mod guest {
                 return Err(STATUS_IO);
             }
             client.mac = unpack_mac(info[1]);
+            client.chip_code = info[3];
             Ok(client)
         }
 
@@ -224,6 +235,10 @@ mod guest {
     impl NicTransport for VirtioNetClient {
         fn mac(&self) -> [u8; 6] {
             self.mac
+        }
+
+        fn chip_code(&self) -> u64 {
+            self.chip_code
         }
 
         fn send_frame(&mut self, frame: &[u8]) -> Result<(), u64> {

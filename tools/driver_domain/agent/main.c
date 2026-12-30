@@ -230,6 +230,29 @@ static void emit_event_ready(agent_state_t *st) {
     st->ready_sent = true;
 }
 
+static void log_bt_ready(const bt_bridge_t *bt) {
+    if (!bt || !bt->has_bt) {
+        return;
+    }
+    char bt_msg[128];
+    (void)snprintf(bt_msg, sizeof(bt_msg),
+                   "RUSTIC-DD:BT-READY dev=%s addr=%s\n",
+                   bt->hci_name[0] ? bt->hci_name : "hci0",
+                   bt->addr[0] ? bt->addr : "00:00:00:00:00:00");
+    console_log(bt_msg);
+}
+
+static void emit_bt_addr_hci_event(agent_state_t *st) {
+    if (!st || st->hvc_fd < 0) {
+        return;
+    }
+    uint8_t evt[13];
+    if (bt_bridge_format_bdaddr_event(&st->bt, evt)) {
+        send_dd_frame(&st->tx, st->hvc_fd, DD_OP_BT_HCI_RX,
+                      st->next_event_seq++, evt, (uint32_t)sizeof(evt));
+    }
+}
+
 static void handle_dd_frame(agent_state_t *st, const dd_frame_t *f) {
     char out[DD_CTRL_MAX_PAYLOAD + 1u];
     int count = 0;
@@ -323,6 +346,12 @@ static void handle_dd_frame(agent_state_t *st, const dd_frame_t *f) {
         }
 
         case DD_OP_BT_SCAN_REQ: {
+            if (!st->bt.has_bt || (getpid() == 1 && st->bt.hci_fd < 0)) {
+                if (bt_bridge_refresh(&st->bt, &st->paths, getpid() == 1)) {
+                    log_bt_ready(&st->bt);
+                    emit_bt_addr_hci_event(st);
+                }
+            }
             size_t n = bt_bridge_scan(&st->bt, out, sizeof(out));
             send_dd_frame(&st->tx, st->hvc_fd, DD_OP_BT_SCAN_RESP, f->seq,
                           (const uint8_t *)out, (uint32_t)n);
@@ -492,6 +521,9 @@ int main(int argc, char **argv) {
 
     net_bridge_init(&st.net, &st.paths, is_pid1);
     bt_bridge_init(&st.bt, &st.paths, is_pid1);
+    if (st.bt.has_bt) {
+        log_bt_ready(&st.bt);
+    }
     blk_bridge_init(&st.blk, &st.paths);
     audio_bridge_init(&st.aud, &st.paths);
     input_bridge_init(&st.inp, &st.paths);
@@ -524,6 +556,7 @@ int main(int argc, char **argv) {
     }
 
     uint64_t last_tick_ms = net_bridge_monotonic_ms();
+    uint64_t last_bt_refresh_ms = last_tick_ms;
     static dd_frame_t frame;
     while (!g_shutdown) {
         uint64_t now_ms = net_bridge_monotonic_ms();
@@ -544,6 +577,18 @@ int main(int argc, char **argv) {
             }
             net_bridge_tick(&st.net, &st.paths, now_ms);
             flush_net_async_outputs(&st);
+        }
+
+        if ((!st.bt.has_bt || (is_pid1 && st.bt.hci_fd < 0)) &&
+            (now_ms >= last_bt_refresh_ms + 500u || now_ms < last_bt_refresh_ms)) {
+            last_bt_refresh_ms = now_ms;
+            if (bt_bridge_refresh(&st.bt, &st.paths, is_pid1)) {
+                log_bt_ready(&st.bt);
+                if (st.hvc_fd >= 0) {
+                    emit_event_ready(&st);
+                    emit_bt_addr_hci_event(&st);
+                }
+            }
         }
 
         if (st.hvc_fd < 0) {

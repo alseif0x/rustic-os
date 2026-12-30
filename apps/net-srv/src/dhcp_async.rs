@@ -220,6 +220,8 @@ impl<N: NicTransport, R: RngTransport, C: ClockSource> NetService<N, R, C> {
         self.dhcp_acquired = false;
         if let Some(fallback) = self.dhcp.fallback_on_fail.take() {
             self.stack.reconfigure(fallback);
+        } else if !crate::service::uses_qemu_slirp_fallback(self.nic.mac(), self.nic.chip_code()) {
+            self.dns_server = [0, 0, 0, 0];
         }
         self.dhcp.state = DhcpStateMachine::Failed { err_status };
         self.dhcp.finished_tick = Some(now);
@@ -292,10 +294,17 @@ impl<N: NicTransport, R: RngTransport, C: ClockSource> NetService<N, R, C> {
         Reply::dhcp_started(self.dhcp.job_id, DHCP_STATE_DISCOVERING)
     }
 
-    /// Starts non-blocking startup DHCP discovery with QEMU static fallback on failure.
+    /// Starts non-blocking startup DHCP discovery, preserving QEMU static fallback only on
+    /// QEMU / non-Wi-Fi-domain NICs and leaving bare-metal Wi-Fi Driver Domains at `0.0.0.0`.
     pub fn start_startup_dhcp(&mut self) {
-        let fallback = self.stack.config();
-        let _ = self.start_dhcp_async(0, DHCP_STARTUP_BACKOFF_TICKS, Some(fallback));
+        let fallback =
+            if crate::service::uses_qemu_slirp_fallback(self.nic.mac(), self.nic.chip_code()) {
+                Some(self.stack.config())
+            } else {
+                self.dns_server = [0, 0, 0, 0];
+                None
+            };
+        let _ = self.start_dhcp_async(0, DHCP_STARTUP_BACKOFF_TICKS, fallback);
     }
 
     /// Steps the non-blocking DHCPv4 + SLAAC state machine once without blocking.
@@ -613,10 +622,17 @@ impl<N: NicTransport, R: RngTransport, C: ClockSource> NetService<N, R, C> {
         )
     }
 
-    /// Runs a bounded startup DHCPv4 handshake (with QEMU static fallback on failure).
+    /// Runs a bounded startup DHCPv4 handshake (preserving QEMU static fallback only on
+    /// QEMU / non-Wi-Fi-domain NICs).
     pub fn acquire_dhcp_lease(&mut self) -> Option<DhcpLease> {
-        let fallback = self.stack.config();
-        let _ = self.start_dhcp_async(1, DHCP_STARTUP_BACKOFF_TICKS, Some(fallback));
+        let fallback =
+            if crate::service::uses_qemu_slirp_fallback(self.nic.mac(), self.nic.chip_code()) {
+                Some(self.stack.config())
+            } else {
+                self.dns_server = [0, 0, 0, 0];
+                None
+            };
+        let _ = self.start_dhcp_async(1, DHCP_STARTUP_BACKOFF_TICKS, fallback);
         let deadline = self.clock.now_ticks().saturating_add(100);
         loop {
             let _ = self.pump(POLL_STEP_TICKS);

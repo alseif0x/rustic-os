@@ -37,3 +37,4 @@ pub mod virtio_mmio;
 pub mod virtio_snd;
 pub mod virtio_vsock;
 pub mod vmm;
+pub mod vmm_passthrough;
