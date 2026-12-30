@@ -512,6 +512,58 @@ impl TermBus for MockTermBus {
                 payload: Value::Map(vec![(String::from("closed"), Value::Bool(true))]),
                 audit_seq: 15,
             }),
+            ("ssh", "status") => Ok(CallResponse {
+                status: Ok(()),
+                new_version: None,
+                payload: Value::Map(vec![
+                    (String::from("enabled"), Value::Bool(true)),
+                    (String::from("running"), Value::Bool(true)),
+                    (String::from("port"), Value::U64(22)),
+                    (String::from("authorized_keys_count"), Value::U64(1)),
+                    (String::from("active_sessions"), Value::U64(0)),
+                    (
+                        String::from("host_fingerprint"),
+                        Value::Str(String::from("SHA256:testfp")),
+                    ),
+                ]),
+                audit_seq: 18,
+            }),
+            ("ssh", "enable") => Ok(CallResponse {
+                status: Ok(()),
+                new_version: None,
+                payload: Value::Map(vec![(
+                    String::from("port"),
+                    Value::U64(req.arg("port").and_then(Value::as_u64).unwrap_or(22)),
+                )]),
+                audit_seq: 19,
+            }),
+            ("ssh", "disable") => Ok(CallResponse {
+                status: Ok(()),
+                new_version: None,
+                payload: Value::Map(vec![]),
+                audit_seq: 20,
+            }),
+            ("ssh", "add_key") => Ok(CallResponse {
+                status: Ok(()),
+                new_version: None,
+                payload: Value::Map(vec![(String::from("count"), Value::U64(1))]),
+                audit_seq: 21,
+            }),
+            ("ssh", "list_keys") => Ok(CallResponse {
+                status: Ok(()),
+                new_version: None,
+                payload: Value::Map(vec![(
+                    String::from("keys"),
+                    Value::List(vec![Value::Str(String::from("ssh-ed25519 AAAA test@pc"))]),
+                )]),
+                audit_seq: 22,
+            }),
+            ("ssh", "remove_key") => Ok(CallResponse {
+                status: Ok(()),
+                new_version: None,
+                payload: Value::Map(vec![(String::from("count"), Value::U64(0))]),
+                audit_seq: 23,
+            }),
             _ => Err(RBusError::NotFound),
         }
     }
@@ -901,4 +953,58 @@ fn full_terminal_commands_ping_net_fs_sys_pipes_redirection_and_tab_complete_wor
     assert!(all_texts.iter().any(|t| t.contains("Mem (MiB):")));
     assert!(all_texts.iter().any(|t| t.contains("Intel AX211")));
     assert!(all_texts.iter().any(|t| t == "rustic-os"));
+}
+
+#[test]
+fn sshd_subcommands_control_daemon_and_keys_in_desktop_terminal() {
+    let mut bus = MockTermBus::new();
+    for line in [
+        "sshd start",
+        "sshd status",
+        "sshd add-key ssh-ed25519 AAAA test@pc",
+        "sshd keys",
+        "sshd rm-key 0",
+        "sshd stop",
+    ] {
+        bus.push_text(line);
+        bus.push_key("Enter");
+    }
+    bus.push_close();
+    let report = execute(&TermConfig::default(), &mut bus).unwrap();
+    assert_eq!(report.commands_run, 6);
+    let all_texts: Vec<String> = bus
+        .scenes
+        .iter()
+        .flat_map(|(nodes, _)| {
+            nodes
+                .iter()
+                .filter_map(|n| n.get("text").and_then(Value::as_str).map(String::from))
+        })
+        .collect();
+    assert!(
+        all_texts
+            .iter()
+            .any(|t| t.contains("sshd: enabled (port 22)"))
+    );
+    assert!(
+        all_texts
+            .iter()
+            .any(|t| t.contains("sshd: enabled=true running=true port=22 keys=1"))
+    );
+    assert!(
+        all_texts
+            .iter()
+            .any(|t| t.contains("sshd: key added (count=1)"))
+    );
+    assert!(
+        all_texts
+            .iter()
+            .any(|t| t.contains("0: ssh-ed25519 AAAA test@pc"))
+    );
+    assert!(
+        all_texts
+            .iter()
+            .any(|t| t.contains("sshd: key removed (count=0)"))
+    );
+    assert!(all_texts.iter().any(|t| t.contains("sshd: disabled")));
 }

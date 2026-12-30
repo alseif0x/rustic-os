@@ -425,6 +425,11 @@ pub(super) fn launch_terminal_app(
     } else {
         ActionMask::READ
     };
+    let ssh_mask = if is_admin {
+        ActionMask::READ | ActionMask::WRITE
+    } else {
+        ActionMask::READ
+    };
     let grants = [
         (
             ResourceScope::Service(String::from("ui")),
@@ -463,7 +468,7 @@ pub(super) fn launch_terminal_app(
         ),
         (
             ResourceScope::Service(String::from("ssh")),
-            ActionMask::READ,
+            ssh_mask,
             ConfirmationPolicy::None,
         ),
         (

@@ -51,7 +51,7 @@ pub(super) fn exec_help(state: &mut TermState, args: &[String]) {
             state.push_line("  uname [-a], whoami, id, hostname, uptime, date, env, history");
             state.push_line("  ps / top, free, dmesg [N], lspci, drivers, power");
             state.push_line(
-                "  pkg [list|slots], apps [status|list], sshd [status], open <app|file>",
+                "  pkg [list|slots], apps [status|list], sshd [status|start|stop|keys|add-key|rm-key], open <app|file>",
             );
             state.push_line("  ui, windows, cursor, ansi, which <cmd>, clear, exit");
         }
@@ -495,22 +495,151 @@ pub(super) fn exec_apps(state: &mut TermState, args: &[String], bus: &mut impl T
     }
 }
 
-pub(super) fn exec_sshd(state: &mut TermState, bus: &mut impl TermBus) {
-    match bus.call(&svc_req("ssh", "status", Vec::new())) {
-        Ok(resp) if resp.status.is_ok() => {
-            let p = &resp.payload;
-            let enabled = p.get("enabled").and_then(Value::as_bool).unwrap_or(false);
-            let running = p.get("running").and_then(Value::as_bool).unwrap_or(false);
-            let port = p.get("port").and_then(Value::as_u64).unwrap_or(22);
-            state.push_line(&format!(
-                "sshd: enabled={enabled} running={running} port={port}"
-            ));
+pub(super) fn exec_sshd(state: &mut TermState, args: &[String], bus: &mut impl TermBus) {
+    const USAGE: &str =
+        "usage: sshd [status|start [port]|stop|keys|add-key <ssh-ed25519 ...>|rm-key <idx>]";
+    let sub = args.first().map(String::as_str).unwrap_or("status");
+    match sub {
+        "status" if args.len() <= 1 => match bus.call(&svc_req("ssh", "status", Vec::new())) {
+            Ok(resp) if resp.status.is_ok() => {
+                let p = &resp.payload;
+                let enabled = p.get("enabled").and_then(Value::as_bool).unwrap_or(false);
+                let running = p.get("running").and_then(Value::as_bool).unwrap_or(false);
+                let port = p.get("port").and_then(Value::as_u64).unwrap_or(22);
+                let keys = p
+                    .get("authorized_keys_count")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                let sessions = p
+                    .get("active_sessions")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                let fp = p
+                    .get("host_fingerprint")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("none");
+                state.push_line(&format!(
+                    "sshd: enabled={enabled} running={running} port={port} keys={keys} sessions={sessions} fp={fp}"
+                ));
+            }
+            Ok(resp) => {
+                let err = resp.status.err().unwrap_or(rustic_sdk::rbus::RBusError::Io);
+                state.push_line(&format!("sshd: {}", call_error_detail(&resp, err)));
+            }
+            Err(err) => state.push_line(&format!("sshd: {err}")),
+        },
+        "start" if args.len() <= 2 => {
+            let (call_args, req_port) = if let Some(raw_port) = args.get(1) {
+                let Some(port) = raw_port.parse::<u16>().ok().filter(|&p| p > 0) else {
+                    state.push_line(&format!("sshd start: invalid port '{raw_port}'"));
+                    return;
+                };
+                (
+                    vec![(String::from("port"), Value::U64(u64::from(port)))],
+                    u64::from(port),
+                )
+            } else {
+                (Vec::new(), 22)
+            };
+            match bus.call(&svc_req("ssh", "enable", call_args)) {
+                Ok(resp) if resp.status.is_ok() => {
+                    let port = resp
+                        .payload
+                        .get("port")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(req_port);
+                    state.push_line(&format!("sshd: enabled (port {port})"));
+                }
+                Ok(resp) => {
+                    let err = resp.status.err().unwrap_or(rustic_sdk::rbus::RBusError::Io);
+                    state.push_line(&format!("sshd start: {}", call_error_detail(&resp, err)));
+                }
+                Err(err) => state.push_line(&format!("sshd start: {err}")),
+            }
         }
-        Ok(resp) => {
-            let err = resp.status.err().unwrap_or(rustic_sdk::rbus::RBusError::Io);
-            state.push_line(&format!("sshd: {}", call_error_detail(&resp, err)));
+        "stop" if args.len() == 1 => match bus.call(&svc_req("ssh", "disable", Vec::new())) {
+            Ok(resp) if resp.status.is_ok() => state.push_line("sshd: disabled"),
+            Ok(resp) => {
+                let err = resp.status.err().unwrap_or(rustic_sdk::rbus::RBusError::Io);
+                state.push_line(&format!("sshd stop: {}", call_error_detail(&resp, err)));
+            }
+            Err(err) => state.push_line(&format!("sshd stop: {err}")),
+        },
+        "keys" if args.len() == 1 => match bus.call(&svc_req("ssh", "list_keys", Vec::new())) {
+            Ok(resp) if resp.status.is_ok() => {
+                let items = match resp.payload.get("keys") {
+                    Some(Value::List(list)) => list.as_slice(),
+                    _ => &[],
+                };
+                if items.is_empty() {
+                    state.push_line("sshd: no authorized keys");
+                } else {
+                    for (idx, item) in items.iter().enumerate() {
+                        if let Some(key) = item.as_str() {
+                            state.push_line(&format!("{idx}: {key}"));
+                        }
+                    }
+                }
+            }
+            Ok(resp) => {
+                let err = resp.status.err().unwrap_or(rustic_sdk::rbus::RBusError::Io);
+                state.push_line(&format!("sshd keys: {}", call_error_detail(&resp, err)));
+            }
+            Err(err) => state.push_line(&format!("sshd keys: {err}")),
+        },
+        "add-key" if args.len() >= 2 => {
+            let key = args[1..].join(" ");
+            if key.trim().is_empty() {
+                state.push_line(USAGE);
+                return;
+            }
+            match bus.call(&svc_req(
+                "ssh",
+                "add_key",
+                vec![(String::from("key"), Value::Str(key))],
+            )) {
+                Ok(resp) if resp.status.is_ok() => {
+                    let count = resp
+                        .payload
+                        .get("count")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0);
+                    state.push_line(&format!("sshd: key added (count={count})"));
+                }
+                Ok(resp) => {
+                    let err = resp.status.err().unwrap_or(rustic_sdk::rbus::RBusError::Io);
+                    state.push_line(&format!("sshd add-key: {}", call_error_detail(&resp, err)));
+                }
+                Err(err) => state.push_line(&format!("sshd add-key: {err}")),
+            }
         }
-        Err(err) => state.push_line(&format!("sshd: {err}")),
+        "rm-key" if args.len() == 2 => {
+            let Ok(idx) = args[1].parse::<u64>() else {
+                state.push_line(&format!("sshd rm-key: invalid index '{}'", args[1]));
+                return;
+            };
+            match bus.call(&svc_req(
+                "ssh",
+                "remove_key",
+                vec![(String::from("index"), Value::U64(idx))],
+            )) {
+                Ok(resp) if resp.status.is_ok() => {
+                    let count = resp
+                        .payload
+                        .get("count")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0);
+                    state.push_line(&format!("sshd: key removed (count={count})"));
+                }
+                Ok(resp) => {
+                    let err = resp.status.err().unwrap_or(rustic_sdk::rbus::RBusError::Io);
+                    state.push_line(&format!("sshd rm-key: {}", call_error_detail(&resp, err)));
+                }
+                Err(err) => state.push_line(&format!("sshd rm-key: {err}")),
+            }
+        }
+        _ => state.push_line(USAGE),
     }
 }
 

@@ -453,7 +453,7 @@ fn dispatch_single(state: &mut TermState, tokens: &[String], bus: &mut impl Term
             false
         }
         "sshd" => {
-            sys_cmds::exec_sshd(state, bus);
+            sys_cmds::exec_sshd(state, args, bus);
             false
         }
         "open" => {
