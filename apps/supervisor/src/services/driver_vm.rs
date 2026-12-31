@@ -207,6 +207,20 @@ pub(super) const fn should_claim_i2c_input(touchpad_exit: Option<u64>) -> bool {
     matches!(touchpad_exit, Some(3..=10))
 }
 
+/// Returns `true` when an idle `xhci-drv` (zero attached USB HID/MSC/Net/Audio devices)
+/// should be gracefully shut down before `driver-vm-srv` starts so internal CNVi Bluetooth on
+/// Intel PCH xHCI (`00:14.0`) can be passed through safely.
+///
+/// Strictly refuses release during Live USB (`RAMDISK_DRV`) boots, whenever `xhci-drv` has any
+/// attached native USB peripheral, or when no other native input driver (`i2c-hid`/`ps2`) exists.
+pub(super) const fn should_release_idle_xhci(
+    is_live_ramdisk: bool,
+    xhci_has_devices: bool,
+    has_other_native_input: bool,
+) -> bool {
+    !is_live_ramdisk && !xhci_has_devices && has_other_native_input
+}
+
 /// Resolves the `DRV_VM_OP_ATTACH_AUX` policy bitmask passed to `driver-vm-srv` at boot.
 pub(super) fn compute_driver_vm_aux_flags(
     policy: &DriverDomainPolicy,
@@ -747,6 +761,7 @@ mod guest {
                 usb_block_ep: None,
                 usb_net_ep: None,
                 usb_audio_ep: None,
+                usb_devices_active: false,
             })
         } else {
             send_driver_exit(&probe, INPUT_OP_EXIT);
@@ -907,5 +922,14 @@ mod tests {
         assert_eq!(flags & AUX_FLAG_CLAIM_SDHCI, 0);
         assert_ne!(flags & AUX_FLAG_DISABLE_NET, 0);
         assert_ne!(flags & AUX_FLAG_DISABLE_STORAGE, 0);
+    }
+
+    #[test]
+    fn idle_xhci_release_policy_preserves_live_usb_and_active_peripherals() {
+        assert!(should_release_idle_xhci(false, false, true));
+        assert!(!should_release_idle_xhci(true, false, true));
+        assert!(!should_release_idle_xhci(false, true, true));
+        assert!(!should_release_idle_xhci(false, false, false));
+        assert!(!should_release_idle_xhci(true, true, true));
     }
 }

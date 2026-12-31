@@ -89,6 +89,7 @@ pub(super) struct InputDriverProbe {
     pub(super) usb_block_ep: Option<u64>,
     pub(super) usb_net_ep: Option<u64>,
     pub(super) usb_audio_ep: Option<u64>,
+    pub(super) usb_devices_active: bool,
 }
 
 pub(super) struct ActiveInputDriver {
@@ -776,6 +777,7 @@ pub fn run() -> u64 {
     let is_live_ramdisk = vfs
         .as_ref()
         .is_some_and(|stack| stack.root_driver_id == abi::RAMDISK_DRV);
+    driver_probe::release_idle_xhci_for_driver_vm(&mut input_drvs, &mut xhci_aux, is_live_ramdisk);
     let native_usb_claimed = xhci_aux.is_some() || usb_storage.is_some() || is_live_ramdisk;
     let dd_policy = driver_vm::load_driver_domain_policy(vfs.as_mut());
     let dd_aux_flags = driver_vm::compute_driver_vm_aux_flags(

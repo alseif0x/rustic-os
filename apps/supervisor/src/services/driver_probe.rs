@@ -289,6 +289,13 @@ fn probe_one_input_driver(
     if let Some(words) = probe_driver_info_words(&probe_ep, input_pid)
         && (allow_zero_devices || words[1] > 0)
     {
+        let usb_audio_active = driver_id == abi::XHCI_DRV
+            && sup_audio_ep.is_some_and(|ep| {
+                probe_driver_info_words(&Endpoint::from_bootstrap(ep), input_pid)
+                    .is_some_and(|w| w[1] > 0)
+            });
+        let usb_devices_active = driver_id == abi::XHCI_DRV
+            && (words[1] > 0 || words[4] > 0 || words[7] != 0 || usb_audio_active);
         return Ok(InputDriverProbe {
             pid: input_pid,
             driver_id,
@@ -296,6 +303,7 @@ fn probe_one_input_driver(
             usb_block_ep: sup_blk_ep,
             usb_net_ep: sup_net_ep,
             usb_audio_ep: sup_audio_ep,
+            usb_devices_active,
         });
     }
     send_driver_exit(&probe_ep, INPUT_OP_EXIT);
@@ -398,6 +406,38 @@ pub(super) fn teardown_input_probe(probe: InputDriverProbe) {
     if probe.driver_id != abi::DRIVER_VM_SRV {
         reap_with_grace(probe.pid, SHUTDOWN_GRACE_TICKS);
     }
+}
+
+/// Releases an idle `xhci-drv` instance (0 HID/storage/net/audio devices) on installed-disk
+/// laptops that already have native `i2c-hid-drv` or `ps2-drv` input active, freeing the Intel
+/// PCH xHCI controller (`00:14.0`, hosting internal CNVi Bluetooth) for `driver-vm-srv`.
+pub(super) fn release_idle_xhci_for_driver_vm(
+    input_drvs: &mut Vec<InputDriverProbe>,
+    xhci_aux: &mut Option<XhciAuxEndpoints>,
+    is_live_ramdisk: bool,
+) -> bool {
+    let Some(xhci_idx) = input_drvs.iter().position(|p| p.driver_id == abi::XHCI_DRV) else {
+        return false;
+    };
+    let xhci_has_devices = input_drvs[xhci_idx].usb_devices_active;
+    let has_other_native_input = input_drvs
+        .iter()
+        .any(|p| p.driver_id == abi::I2C_HID_DRV || p.driver_id == abi::PS2_DRV);
+    if !super::driver_vm::should_release_idle_xhci(
+        is_live_ramdisk,
+        xhci_has_devices,
+        has_other_native_input,
+    ) {
+        return false;
+    }
+    let mut idle_xhci = input_drvs.remove(xhci_idx);
+    if let Some(aux) = xhci_aux.take() {
+        idle_xhci.usb_block_ep = idle_xhci.usb_block_ep.or(aux.block_ep);
+        idle_xhci.usb_net_ep = idle_xhci.usb_net_ep.or(aux.net_ep);
+        idle_xhci.usb_audio_ep = idle_xhci.usb_audio_ep.or(aux.audio_ep);
+    }
+    teardown_input_probe(idle_xhci);
+    true
 }
 
 pub(super) fn start_gpu_driver(me: u64) -> Option<(u64, u64)> {

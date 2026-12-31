@@ -15,11 +15,8 @@ Zero-third-party-dependency Python 3 CLI that:
 """
 import argparse
 from datetime import datetime, timezone
-import errno
 import os
 from pathlib import Path
-import pty
-import select
 import socket
 import subprocess
 import sys
@@ -113,96 +110,60 @@ def run_ssh_command(
     *,
     timeout: float = 180.0,
 ) -> tuple[int, str]:
-    """Execute one SSH command using a PTY for password authentication (thread-safe)."""
-    ssh_bin = "ssh"
-    cmd = [
-        ssh_bin,
-        "-tt",
-        "-o",
-        "StrictHostKeyChecking=no",
-        "-o",
-        "UserKnownHostsFile=/dev/null",
-        "-o",
-        "PreferredAuthentications=password,keyboard-interactive",
-        "-o",
-        "PubkeyAuthentication=no",
-        "-o",
-        "ConnectTimeout=10",
-        "-o",
-        "LogLevel=ERROR",
-        "-p",
-        str(port),
-        f"{user}@{target}",
-        remote_cmd,
-    ]
-    master_fd, slave_fd = pty.openpty()
-    proc: subprocess.Popen[bytes] | None = None
-    output = bytearray()
-    sent_password = False
-    deadline = time.monotonic() + timeout
+    """Execute one SSH command non-interactively via `SSH_ASKPASS_REQUIRE=force`."""
+    ask_fd, ask_path = tempfile.mkstemp(prefix="rustic-askpass-", suffix=".sh")
     try:
-        proc = subprocess.Popen(
-            cmd,
-            stdin=slave_fd,
-            stdout=slave_fd,
-            stderr=slave_fd,
-            close_fds=True,
-            start_new_session=True,
-        )
-        os.close(slave_fd)
-        slave_fd = -1
-
-        while True:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                proc.kill()
-                raise TimeoutError(f"SSH command timed out after {timeout:.0f}s: {remote_cmd}")
-            ready, _, _ = select.select([master_fd], [], [], min(0.25, remaining))
-            if ready:
-                try:
-                    chunk = os.read(master_fd, 4096)
-                except OSError as exc:
-                    if exc.errno == errno.EIO:
-                        break
-                    raise
-                if not chunk:
-                    break
-                output.extend(chunk)
-                if not sent_password:
-                    tail = output[-256:].decode("utf-8", errors="ignore").lower()
-                    if "password:" in tail:
-                        os.write(master_fd, f"{password}\n".encode("utf-8"))
-                        sent_password = True
-            elif proc.poll() is not None:
-                # Drain any remaining buffered bytes after process exit.
-                while True:
-                    r2, _, _ = select.select([master_fd], [], [], 0.05)
-                    if not r2:
-                        break
-                    try:
-                        chunk = os.read(master_fd, 4096)
-                    except OSError:
-                        break
-                    if not chunk:
-                        break
-                    output.extend(chunk)
-                break
-
-        rc = proc.wait(timeout=5.0)
-        return rc, output.decode("utf-8", errors="replace")
-    finally:
-        if slave_fd >= 0:
-            try:
-                os.close(slave_fd)
-            except OSError:
-                pass
+        os.chmod(ask_path, 0o700)
+        with os.fdopen(ask_fd, "w", encoding="utf-8") as af:
+            af.write("#!/bin/sh\nprintf '%s\\n' \"$RUSTIC_SSH_PW\"\n")
+        env = os.environ.copy()
+        env["SSH_ASKPASS"] = ask_path
+        env["SSH_ASKPASS_REQUIRE"] = "force"
+        env.setdefault("DISPLAY", ":0")
+        env["RUSTIC_SSH_PW"] = password
+        cmd = [
+            "ssh",
+            "-o",
+            "StrictHostKeyChecking=no",
+            "-o",
+            "UserKnownHostsFile=/dev/null",
+            "-o",
+            "PreferredAuthentications=password,keyboard-interactive",
+            "-o",
+            "PubkeyAuthentication=no",
+            "-o",
+            "ConnectTimeout=10",
+            "-o",
+            "BatchMode=no",
+            "-o",
+            "LogLevel=ERROR",
+            "-p",
+            str(port),
+            f"{user}@{target}",
+            remote_cmd,
+        ]
         try:
-            os.close(master_fd)
+            proc = subprocess.run(
+                cmd,
+                env=env,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=timeout,
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise TimeoutError(
+                f"SSH command timed out after {timeout:.0f}s: {remote_cmd}"
+            ) from exc
+        combined = proc.stdout
+        if proc.stderr.strip():
+            combined = f"{combined}\n{proc.stderr}" if combined else proc.stderr
+        return proc.returncode, combined
+    finally:
+        try:
+            os.unlink(ask_path)
         except OSError:
             pass
-        if proc is not None and proc.poll() is None:
-            proc.kill()
-            proc.wait(timeout=5.0)
 
 
 def wait_for_ssh_reboot(
