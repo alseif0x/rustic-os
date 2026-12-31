@@ -28,6 +28,8 @@ pub enum PkgError {
     TooLarge,
     /// Underlying [`crate::manager::PkgFs`] filesystem or snapshot operation failed.
     FsError,
+    /// A CoW snapshot with the requested name already exists on disk.
+    SnapshotExists,
     /// Filesystem write or removal failed and automatic pre-operation snapshot rollback also failed.
     RollbackFailed,
     /// A declared package dependency is not installed or does not satisfy its version window.
@@ -68,6 +70,7 @@ impl fmt::Display for PkgError {
             Self::InvalidPath => f.write_str("invalid or unsafe package file path"),
             Self::TooLarge => f.write_str("package exceeds size or file count limits"),
             Self::FsError => f.write_str("filesystem or snapshot operation failed"),
+            Self::SnapshotExists => f.write_str("snapshot with requested name already exists"),
             Self::RollbackFailed => f.write_str("operation failed and automatic rollback failed"),
             Self::DependencyMissing => {
                 f.write_str("required package dependency is missing or out of version range")
