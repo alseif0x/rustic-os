@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Host tests for the M60 taskbar ACPI Power/Battery + Thermal pill indicator.
 
-use rustic_ui::{Color, Desktop, PowerStatus};
+use rustic_ui::{Desktop, PowerStatus};
 
 #[test]
 fn power_status_word_codec_round_trips_and_clamps() {
@@ -62,8 +62,9 @@ fn taskbar_renders_power_pill_with_distinct_colors_and_no_overlap() {
         "battery tray icon must sit cleanly right of workspace dots and center clock"
     );
 
-    let emerald = Color::rgb(0x22, 0xC5, 0x5E);
-    let crimson = Color::rgb(0xEF, 0x44, 0x44);
+    let pal = desktop.shell_palette();
+    let emerald = pal.success;
+    let crimson = pal.danger;
 
     let mut distinct = std::collections::BTreeSet::new();
     let mut has_emerald = false;

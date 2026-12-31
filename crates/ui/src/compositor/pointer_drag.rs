@@ -150,13 +150,14 @@ impl Desktop {
                             arg: String::new(),
                         }));
                         let now = self.clock_ms;
+                        let tol = 6i32.saturating_mul(i32::from(self.display_scale));
                         let is_double =
                             self.last_client_click.is_some_and(|(lw, ln, lms, lx, ly)| {
                                 lw == pwid
                                     && ln == pnid
                                     && now.saturating_sub(lms) <= 400
-                                    && (px - lx).abs() <= 6
-                                    && (py - ly).abs() <= 6
+                                    && (px - lx).abs() <= tol
+                                    && (py - ly).abs() <= tol
                             });
                         if is_double {
                             self.last_client_click = None;
@@ -182,13 +183,15 @@ impl Desktop {
     }
 
     pub(super) fn update_hover_states(&mut self, px: i32, py: i32) {
-        let scale = u32::from(self.scale_pct);
+        let scale = self.chrome_scale_pct();
 
         // 1. Intelligent Dodge bottom-edge reveal for FloatingDock.
         if self.shell_config.layout_mode == ShellLayoutMode::FloatingDock
             && !has_active_fullscreen(self)
         {
-            let edge_y = self.height().saturating_sub(DOCK_EDGE_REVEAL_PX as u32) as i32;
+            let reveal_px =
+                (DOCK_EDGE_REVEAL_PX as u32).saturating_mul(u32::from(self.display_scale));
+            let edge_y = self.height().saturating_sub(reveal_px) as i32;
             let keep_y = dock_nominal_top_y(self).saturating_sub(dp(8, scale) as i32);
             if py >= edge_y {
                 if !self.dock_edge_reveal {
@@ -217,7 +220,7 @@ impl Desktop {
             if let Some(r) = dock_hover_dirty_rect(self) {
                 self.mark_clamped_dirty(r);
             } else {
-                let h = dp(116, u32::from(self.scale_pct)).min(self.surface.height());
+                let h = dp(116, self.chrome_scale_pct()).min(self.surface.height());
                 let y = self.surface.height().saturating_sub(h) as i32;
                 self.mark_clamped_dirty(Rect::new(0, y, self.surface.width(), h));
             }
@@ -494,10 +497,12 @@ impl Desktop {
                 started_maximized,
             }) => {
                 if started_maximized {
-                    if py.saturating_sub(start_py) <= 12 {
+                    if py.saturating_sub(start_py)
+                        <= 12i32.saturating_mul(i32::from(self.display_scale))
+                    {
                         return;
                     }
-                    let scale = u32::from(self.scale_pct);
+                    let scale = self.chrome_scale_pct();
                     let work = self.work_area();
                     let saved = self
                         .windows
@@ -642,7 +647,10 @@ impl Desktop {
                 start_py,
                 active,
             }) => {
-                let now_active = active || (px - start_px).abs() >= 8 || (py - start_py).abs() >= 8;
+                let drag_thresh = 8i32.saturating_mul(i32::from(self.display_scale));
+                let now_active = active
+                    || (px - start_px).abs() >= drag_thresh
+                    || (py - start_py).abs() >= drag_thresh;
                 if now_active {
                     if !active {
                         self.pressed_node = None;

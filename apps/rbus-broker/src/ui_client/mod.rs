@@ -32,6 +32,9 @@ impl UiCallError {
 pub struct UiInfo {
     pub width: u32,
     pub height: u32,
+    pub physical_width: u32,
+    pub physical_height: u32,
+    pub display_scale: u8,
     pub bpp: u8,
     pub gop: bool,
     pub gpu_accel: bool,
@@ -571,6 +574,61 @@ pub const fn pack_i32_pair(a: i32, b: i32) -> u64 {
 /// Packs two unsigned 32-bit extents `(a, b)` into one `u64` wire word.
 pub const fn pack_u32_pair(a: u32, b: u32) -> u64 {
     (a as u64) | ((b as u64) << 32)
+}
+
+/// Decodes a `UI_OP_INFO` 64-byte IPC reply word array into [`UiInfo`].
+///
+/// Supports both legacy 1x replies (`reply[3] == bpp`) and v6 native HiDPI replies where
+/// `reply[3]` packs `bpp | (display_scale << 8) | (physical_width << 16) | (physical_height << 32)`.
+pub fn decode_info_reply(reply: [u64; 8]) -> Result<UiInfo, UiCallError> {
+    if reply[0] != UI_STATUS_OK {
+        return Err(map_ui_status(reply[0]));
+    }
+    let width =
+        u32::try_from(reply[1]).map_err(|_| UiCallError::new(RBusError::Io, "ipc_protocol"))?;
+    let height =
+        u32::try_from(reply[2]).map_err(|_| UiCallError::new(RBusError::Io, "ipc_protocol"))?;
+    if (reply[3] >> 48) != 0 {
+        return Err(UiCallError::new(RBusError::Io, "ipc_protocol"));
+    }
+    let bpp = (reply[3] & 0xFF) as u8;
+    let raw_ds = ((reply[3] >> 8) & 0xFF) as u8;
+    let display_scale = match raw_ds {
+        0 => 1,
+        1 | 2 => raw_ds,
+        _ => return Err(UiCallError::new(RBusError::Io, "ipc_protocol")),
+    };
+    let raw_pw = ((reply[3] >> 16) & 0xFFFF) as u32;
+    let raw_ph = ((reply[3] >> 32) & 0xFFFF) as u32;
+    let physical_width = if raw_pw == 0 {
+        width.saturating_mul(u32::from(display_scale))
+    } else {
+        raw_pw
+    };
+    let physical_height = if raw_ph == 0 {
+        height.saturating_mul(u32::from(display_scale))
+    } else {
+        raw_ph
+    };
+    let hz_step = ((reply[4] >> 4) & 0x0F) as u32;
+    Ok(UiInfo {
+        width,
+        height,
+        physical_width,
+        physical_height,
+        display_scale,
+        bpp,
+        gop: (reply[4] & 1) != 0,
+        gpu_accel: (reply[4] & 2) != 0,
+        virgl: (reply[4] & 8) != 0,
+        vsync_hz: if hz_step == 0 { 60 } else { hz_step * 15 },
+        ttf_enabled: (reply[4] & 4) != 0,
+        atlas_entries: (reply[4] >> 8) & 0xFFF,
+        atlas_misses: (reply[4] >> 20) & 0xF_FFFF,
+        atlas_hits: (reply[4] >> 40) & 0xFF_FFFF,
+        windows: reply[5],
+        blits: reply[6],
+    })
 }
 
 /// Encodes `(nodes, cmds)` into `compositor`'s binary `UI_OP_SET_SCENE` VMO payload.

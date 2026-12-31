@@ -1270,7 +1270,7 @@ fn compositor_service_shell_config_partial_updates_theme_and_invalid_rejections(
             | SHELL_CFG_MASK_THEME,
     );
     let rep2 = svc.dispatch(Request::Ext(ExtRequest::SetShellConfig(patch2)), None);
-    let expected2 = pack_shell_config(2, 2, 1, 2, 1, 0, 0);
+    let expected2 = pack_shell_config(2, 2, 1, 2, 1, 1, 0);
     assert_eq!((rep2.status, rep2.w1), (UI_STATUS_OK, expected2));
     assert_eq!(svc.shell_config_packed(), expected2);
     assert_eq!(svc.desktop().theme(), ThemeMode::Light);

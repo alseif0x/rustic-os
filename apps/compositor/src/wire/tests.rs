@@ -437,7 +437,13 @@ fn m91_shell_config_wire_round_trip_partial_mask_and_invalid_rejections() {
     );
     assert_eq!(step2, pack_shell_config(1, 2, 1, 0, 1, 0, 0));
 
-    // Reject out-of-range enums, unknown mask bits, reserved top byte, and non-zero trailing words.
+    let step3 = apply_shell_config_patch(
+        step2,
+        pack_shell_config(0, 0, 0, 0, 0, 3, SHELL_CFG_MASK_THEME_PACK),
+    );
+    assert_eq!(step3, pack_shell_config(1, 2, 1, 0, 1, 3, 0));
+
+    // Reject out-of-range enums, conflicting theme masks, unknown mask bits, reserved top byte, and non-zero trailing words.
     for bad_packed in [
         pack_shell_config(5, 0, 0, 0, 0, 0, SHELL_CFG_MASK_ACCENT),
         pack_shell_config(0, 4, 0, 0, 0, 0, SHELL_CFG_MASK_WALLPAPER),
@@ -445,7 +451,17 @@ fn m91_shell_config_wire_round_trip_partial_mask_and_invalid_rejections() {
         pack_shell_config(0, 0, 0, 3, 0, 0, SHELL_CFG_MASK_TOPBAR),
         pack_shell_config(0, 0, 0, 0, 2, 0, SHELL_CFG_MASK_CONTROLS),
         pack_shell_config(0, 0, 0, 0, 0, 3, SHELL_CFG_MASK_THEME),
-        pack_shell_config(0, 0, 0, 0, 0, 0, 1 << 6),
+        pack_shell_config(0, 0, 0, 0, 0, 5, SHELL_CFG_MASK_THEME_PACK),
+        pack_shell_config(
+            0,
+            0,
+            0,
+            0,
+            0,
+            1,
+            SHELL_CFG_MASK_THEME | SHELL_CFG_MASK_THEME_PACK,
+        ),
+        pack_shell_config(0, 0, 0, 0, 0, 0, 1 << 7),
         1u64 << 56,
     ] {
         assert!(!is_valid_shell_config_packed(bad_packed));

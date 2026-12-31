@@ -61,7 +61,8 @@ pub const SHELL_CFG_MASK_LAYOUT: u8 = 1 << 2;
 pub const SHELL_CFG_MASK_TOPBAR: u8 = 1 << 3;
 pub const SHELL_CFG_MASK_CONTROLS: u8 = 1 << 4;
 pub const SHELL_CFG_MASK_THEME: u8 = 1 << 5;
-pub const SHELL_CFG_MASK_ALL: u8 = 0x3F;
+pub const SHELL_CFG_MASK_THEME_PACK: u8 = 1 << 6;
+pub const SHELL_CFG_MASK_ALL: u8 = 0x7F;
 
 pub const SHELL_CFG_ACCENT_MAX: u8 = 4;
 pub const SHELL_CFG_WALLPAPER_MAX: u8 = 3;
@@ -69,6 +70,7 @@ pub const SHELL_CFG_LAYOUT_MAX: u8 = 1;
 pub const SHELL_CFG_TOPBAR_MAX: u8 = 2;
 pub const SHELL_CFG_CONTROLS_MAX: u8 = 1;
 pub const SHELL_CFG_THEME_MAX: u8 = 2;
+pub const SHELL_CFG_THEME_PACK_MAX: u8 = 4;
 
 /// Flag bits packed into word 1 of `UI_OP_A11Y_STATUS` / `UI_OP_A11Y_CONFIG` replies.
 pub const A11Y_FLAG_HIGH_CONTRAST: u64 = 1 << 0;
@@ -149,7 +151,7 @@ pub struct UiFocusResult {
     pub blits: u64,
 }
 
-/// M91 Aurora Forge v5 desktop shell appearance and layout configuration.
+/// M91/v6 desktop shell appearance, curated theme pack, and layout configuration.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct UiShellConfig {
     pub accent: u8,
@@ -157,10 +159,11 @@ pub struct UiShellConfig {
     pub layout_mode: u8,
     pub top_bar_mode: u8,
     pub controls_side: u8,
+    pub theme_pack: u8,
 }
 
 impl Default for UiShellConfig {
-    /// Matches the compositor's factory `ShellConfig` (azure accent, fjord wallpaper).
+    /// Matches the compositor's factory `ShellConfig` (azure accent, fjord wallpaper, obsidian pack).
     fn default() -> Self {
         Self {
             accent: 1,
@@ -168,11 +171,12 @@ impl Default for UiShellConfig {
             layout_mode: 0,
             top_bar_mode: 0,
             controls_side: 0,
+            theme_pack: 0,
         }
     }
 }
 
-/// Packs M91 shell configuration fields, optional theme update (`0=unchanged, 1=dark, 2=light`),
+/// Packs M91/v6 shell configuration fields, optional theme/theme-pack byte (`bits 40..48`),
 /// and partial `update_mask` (`bits 48..56`) bit-for-bit with `apps/compositor/src/wire/ext.rs`.
 pub const fn pack_shell_config_patch(
     accent: u8,
@@ -193,7 +197,7 @@ pub const fn pack_shell_config_patch(
 }
 
 impl UiShellConfig {
-    /// Packs all five persisted shell configuration fields into `bits 0..40`.
+    /// Packs all six persisted shell configuration fields into `bits 0..48`.
     pub const fn pack(self) -> u64 {
         pack_shell_config_patch(
             self.accent,
@@ -201,12 +205,12 @@ impl UiShellConfig {
             self.layout_mode,
             self.top_bar_mode,
             self.controls_side,
-            0,
+            self.theme_pack,
             0,
         )
     }
 
-    /// Packs fields with an explicit `theme_opt` and partial `update_mask` (`bits 48..56`).
+    /// Packs fields with an explicit `theme_opt` (or `theme_pack`) and partial `update_mask` (`bits 48..56`).
     pub const fn pack_patch(self, theme_opt: u8, update_mask: u8) -> u64 {
         pack_shell_config_patch(
             self.accent,
@@ -227,9 +231,18 @@ impl UiShellConfig {
         let layout_mode = ((packed >> 16) & 0xFF) as u8;
         let top_bar_mode = ((packed >> 24) & 0xFF) as u8;
         let controls_side = ((packed >> 32) & 0xFF) as u8;
-        let theme_opt = ((packed >> 40) & 0xFF) as u8;
+        let lane5 = ((packed >> 40) & 0xFF) as u8;
         let mask = ((packed >> 48) & 0xFF) as u8;
         let reserved = ((packed >> 56) & 0xFF) as u8;
+        let has_theme = (mask & SHELL_CFG_MASK_THEME) != 0;
+        let has_pack = (mask & SHELL_CFG_MASK_THEME_PACK) != 0;
+        let lane5_ok = if has_theme && has_pack {
+            false
+        } else if has_theme {
+            lane5 <= SHELL_CFG_THEME_MAX
+        } else {
+            lane5 <= SHELL_CFG_THEME_PACK_MAX
+        };
         if reserved != 0
             || (mask & !SHELL_CFG_MASK_ALL) != 0
             || accent > SHELL_CFG_ACCENT_MAX
@@ -237,7 +250,7 @@ impl UiShellConfig {
             || layout_mode > SHELL_CFG_LAYOUT_MAX
             || top_bar_mode > SHELL_CFG_TOPBAR_MAX
             || controls_side > SHELL_CFG_CONTROLS_MAX
-            || theme_opt > SHELL_CFG_THEME_MAX
+            || !lane5_ok
         {
             return Err(UiCallError::new(RBusError::Io, "ipc_protocol"));
         }
@@ -247,6 +260,11 @@ impl UiShellConfig {
             layout_mode,
             top_bar_mode,
             controls_side,
+            theme_pack: if has_theme {
+                if lane5 == 2 { 1 } else { 0 }
+            } else {
+                lane5
+            },
         })
     }
 
@@ -255,6 +273,24 @@ impl UiShellConfig {
         let patch = Self::unpack(packed)
             .map_err(|_| UiCallError::new(RBusError::Invalid, "invalid_shell_config"))?;
         let mask = ((packed >> 48) & 0xFF) as u8;
+        let lane5 = ((packed >> 40) & 0xFF) as u8;
+        let theme_pack = if (mask & SHELL_CFG_MASK_THEME_PACK) != 0 {
+            lane5
+        } else if (mask & SHELL_CFG_MASK_THEME) != 0 {
+            match lane5 {
+                1 => {
+                    if self.theme_pack == 1 {
+                        0
+                    } else {
+                        self.theme_pack
+                    }
+                }
+                2 => 1,
+                _ => self.theme_pack,
+            }
+        } else {
+            self.theme_pack
+        };
         Ok(Self {
             accent: if (mask & SHELL_CFG_MASK_ACCENT) != 0 {
                 patch.accent
@@ -281,7 +317,19 @@ impl UiShellConfig {
             } else {
                 self.controls_side
             },
+            theme_pack,
         })
+    }
+
+    pub const fn theme_pack_str(self) -> &'static str {
+        match self.theme_pack {
+            0 => "obsidian",
+            1 => "alabaster",
+            2 => "tokyo-night",
+            3 => "catppuccin",
+            4 => "nord",
+            _ => "obsidian",
+        }
     }
 
     pub const fn accent_str(self) -> &'static str {
@@ -398,6 +446,28 @@ pub fn parse_shell_theme_opt(raw: &str) -> Option<u8> {
         Some(1)
     } else if raw.eq_ignore_ascii_case("light") {
         Some(2)
+    } else {
+        None
+    }
+}
+
+pub fn parse_shell_theme_pack(raw: &str) -> Option<u8> {
+    if raw.eq_ignore_ascii_case("obsidian") {
+        Some(0)
+    } else if raw.eq_ignore_ascii_case("alabaster") {
+        Some(1)
+    } else if raw.eq_ignore_ascii_case("tokyo-night")
+        || raw.eq_ignore_ascii_case("tokyo_night")
+        || raw.eq_ignore_ascii_case("tokyonight")
+    {
+        Some(2)
+    } else if raw.eq_ignore_ascii_case("catppuccin")
+        || raw.eq_ignore_ascii_case("catppuccin-mocha")
+        || raw.eq_ignore_ascii_case("catppuccin_mocha")
+    {
+        Some(3)
+    } else if raw.eq_ignore_ascii_case("nord") {
+        Some(4)
     } else {
         None
     }
@@ -865,6 +935,7 @@ mod tests {
             layout_mode: 1,
             top_bar_mode: 2,
             controls_side: 1,
+            theme_pack: 0,
         };
         let packed = cfg.pack();
         assert_eq!(
@@ -879,8 +950,16 @@ mod tests {
                 cfg.layout_str(),
                 cfg.topbar_str(),
                 cfg.controls_str(),
+                cfg.theme_pack_str(),
             ),
-            ("amethyst", "alabaster", "taskbar", "floating", "left")
+            (
+                "amethyst",
+                "alabaster",
+                "taskbar",
+                "floating",
+                "left",
+                "obsidian"
+            )
         );
 
         let patch = pack_shell_config_patch(
@@ -901,8 +980,15 @@ mod tests {
                 layout_mode: 1,
                 top_bar_mode: 1,
                 controls_side: 1,
+                theme_pack: 0,
             }
         );
+
+        let pack_patch = pack_shell_config_patch(0, 0, 0, 0, 0, 2, SHELL_CFG_MASK_THEME_PACK);
+        let with_tokyo = merged.apply_patch(pack_patch).unwrap();
+        assert_eq!(with_tokyo.theme_pack, 2);
+        assert_eq!(with_tokyo.theme_pack_str(), "tokyo-night");
+        assert_eq!(UiShellConfig::unpack(with_tokyo.pack()), Ok(with_tokyo));
 
         for bad in [
             pack_shell_config_patch(5, 0, 0, 0, 0, 0, SHELL_CFG_MASK_ACCENT),
@@ -911,6 +997,16 @@ mod tests {
             pack_shell_config_patch(0, 0, 0, 3, 0, 0, SHELL_CFG_MASK_TOPBAR),
             pack_shell_config_patch(0, 0, 0, 0, 2, 0, SHELL_CFG_MASK_CONTROLS),
             pack_shell_config_patch(0, 0, 0, 0, 0, 3, SHELL_CFG_MASK_THEME),
+            pack_shell_config_patch(0, 0, 0, 0, 0, 5, SHELL_CFG_MASK_THEME_PACK),
+            pack_shell_config_patch(
+                0,
+                0,
+                0,
+                0,
+                0,
+                1,
+                SHELL_CFG_MASK_THEME | SHELL_CFG_MASK_THEME_PACK,
+            ),
             pack_shell_config_patch(0, 0, 0, 0, 0, 0, 1 << 7),
             1u64 << 56,
         ] {
@@ -960,5 +1056,45 @@ mod tests {
         assert!(UiShellState::unpack(6).is_err());
         assert!(UiShellState::unpack(4 << 8).is_err());
         assert!(UiShellState::unpack(1 << 20).is_err());
+    }
+
+    #[test]
+    fn decode_info_reply_supports_1x_legacy_and_2x_native_hidpi() {
+        let legacy = crate::ui_client::decode_info_reply([0, 1280, 800, 32, 5, 2, 7, 0]).unwrap();
+        assert_eq!(
+            (
+                legacy.width,
+                legacy.height,
+                legacy.physical_width,
+                legacy.physical_height,
+                legacy.display_scale,
+                legacy.bpp
+            ),
+            (1280, 800, 1280, 800, 1, 32)
+        );
+
+        let w3_hidpi = 32u64 | (2u64 << 8) | (2560u64 << 16) | (1600u64 << 32);
+        let hidpi =
+            crate::ui_client::decode_info_reply([0, 1280, 800, w3_hidpi, 5, 1, 3, 0]).unwrap();
+        assert_eq!(
+            (
+                hidpi.width,
+                hidpi.height,
+                hidpi.physical_width,
+                hidpi.physical_height,
+                hidpi.display_scale,
+                hidpi.bpp
+            ),
+            (1280, 800, 2560, 1600, 2, 32)
+        );
+
+        // Reject invalid scale > 2 or reserved bits 48..64.
+        assert!(
+            crate::ui_client::decode_info_reply([0, 1280, 800, 32 | (3 << 8), 0, 0, 0, 0]).is_err()
+        );
+        assert!(
+            crate::ui_client::decode_info_reply([0, 1280, 800, 32 | (1 << 48), 0, 0, 0, 0])
+                .is_err()
+        );
     }
 }

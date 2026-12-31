@@ -477,22 +477,40 @@ impl SceneBuilder {
                 ButtonStyle::Primary => (pal.accent, pal.accent, pal.text_on_accent, WEIGHT_MEDIUM),
                 ButtonStyle::Secondary => (
                     pal.bg_elevated,
-                    pal.border_strong,
+                    pal.border_subtle,
                     pal.text_primary,
                     WEIGHT_MEDIUM,
                 ),
                 ButtonStyle::Ghost => (
                     pal.bg_row_alt,
-                    pal.border_strong,
+                    pal.border_subtle,
                     pal.text_secondary,
                     WEIGHT_MEDIUM,
                 ),
-                ButtonStyle::ActivePill => {
-                    (pal.accent_soft, pal.accent, pal.text_primary, WEIGHT_BOLD)
-                }
-                ButtonStyle::Success => (pal.success_soft, pal.success, pal.success, WEIGHT_MEDIUM),
-                ButtonStyle::Warning => (pal.warning_soft, pal.warning, pal.warning, WEIGHT_MEDIUM),
-                ButtonStyle::Danger => (pal.danger_soft, pal.danger, pal.danger, WEIGHT_MEDIUM),
+                ButtonStyle::ActivePill => (
+                    pal.accent_soft,
+                    pal.border_subtle,
+                    pal.text_primary,
+                    WEIGHT_BOLD,
+                ),
+                ButtonStyle::Success => (
+                    pal.success_soft,
+                    pal.border_subtle,
+                    pal.success,
+                    WEIGHT_MEDIUM,
+                ),
+                ButtonStyle::Warning => (
+                    pal.warning_soft,
+                    pal.border_subtle,
+                    pal.warning,
+                    WEIGHT_MEDIUM,
+                ),
+                ButtonStyle::Danger => (
+                    pal.danger_soft,
+                    pal.border_subtle,
+                    pal.danger,
+                    WEIGHT_MEDIUM,
+                ),
             }
         };
         let focused = !opts.disabled && opts.focused;
@@ -549,9 +567,9 @@ impl SceneBuilder {
         pal: &ThemePalette,
     ) {
         let (bg, border, fg) = if active {
-            (pal.accent_soft, pal.accent, pal.accent)
+            (pal.accent_soft, pal.border_subtle, pal.accent)
         } else {
-            (pal.bg_elevated, pal.border_strong, pal.text_primary)
+            (pal.bg_elevated, pal.border_subtle, pal.text_primary)
         };
         self.rounded_rect(x, y, w, h, 6, bg);
         self.rounded_border(x, y, w, h, 6, 1, border);
@@ -680,7 +698,7 @@ pub const fn center_text_y(y: u64, h: u64, px_size: u16) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ui_kit::tokens::{AccentKind, icon, parse_shell_config};
+    use crate::ui_kit::tokens::{AccentKind, ThemePack, icon, parse_shell_config};
 
     #[test]
     fn dark_and_light_palettes_contrast_and_accent_sync() {
@@ -691,20 +709,42 @@ mod tests {
         assert!(dark.dark && !light.dark);
         assert_ne!(dark.bg_window, light.bg_window);
         assert_ne!(dark.text_primary, light.text_primary);
-        assert_eq!(dark.accent, 0xFF3B_7AD6);
-        assert_eq!(dark.bg_window, 0xFF11_151E);
-        assert_eq!(dark.bg_surface, 0xFF17_1C28);
-        assert_eq!(dark.bg_elevated, 0xFF20_2736);
-        assert_eq!(dark.bg_sidebar, 0xFF0D_1017);
-        assert_eq!(dark.bg_input, 0xFF0B_0E14);
-        assert_eq!(dark.border_subtle, 0xFF26_3042);
-        assert_eq!(dark.border_strong, 0xFF3B_4861);
-        assert_eq!(dark.text_primary, 0xFFF1_F5F9);
-        assert_eq!(light.bg_window, 0xFFF4_F6FA);
+        assert_eq!(dark.accent, 0xFF35_84E4);
+        assert_eq!(dark.bg_window, 0xFF1E_1E22);
+        assert_eq!(dark.bg_surface, 0xFF2C_2C32);
+        assert_eq!(dark.bg_elevated, 0xFF35_353C);
+        assert_eq!(dark.bg_sidebar, 0xFF26_262B);
+        assert_eq!(dark.bg_input, 0xFF18_181B);
+        assert_eq!(dark.border_subtle, 0xFF38_3840);
+        assert_eq!(dark.border_strong, 0xFF4C_4C57);
+        assert_eq!(dark.text_primary, 0xFFF4_F4F6);
+        assert_eq!(light.bg_window, 0xFFFA_FAFB);
         assert_eq!(light.bg_surface, 0xFFFF_FFFF);
-        assert_eq!(light.bg_sidebar, 0xFFEA_EEF5);
-        assert_eq!(light.border_subtle, 0xFFD0_D8E6);
-        assert_eq!(light.border_strong, 0xFFA3_B1C6);
+        assert_eq!(light.bg_sidebar, 0xFFEB_EBED);
+        assert_eq!(light.border_subtle, 0xFFD9_DCE2);
+        assert_eq!(light.border_strong, 0xFFC5_C9D1);
+        assert_eq!(light.accent, 0xFF2B_66BF);
+
+        // All 5 curated ThemePacks expose distinct window canvases and lossless string names.
+        let tokyo = ThemePalette::for_pack(ThemePack::TokyoNight, AccentKind::Azure);
+        let cat = ThemePalette::for_pack(ThemePack::CatppuccinMocha, AccentKind::Amethyst);
+        let nord = ThemePalette::for_pack(ThemePack::Nord, AccentKind::Copper);
+        assert_eq!(tokyo.bg_window, 0xFF1A_1B26);
+        assert_eq!(cat.bg_window, 0xFF1E_1E2E);
+        assert_eq!(nord.bg_window, 0xFF2E_3440);
+        for pack in ThemePack::ALL {
+            assert_eq!(ThemePack::from_name(pack.as_str()), Some(pack));
+            assert_eq!(ThemePack::from_u8(pack as u8), Some(pack));
+        }
+
+        // Extended v6 icon constants `60..=90`.
+        assert_eq!(icon::WIFI_0, 60);
+        assert_eq!(icon::WIFI_4, 64);
+        assert_eq!(icon::LOCK_OPEN, 65);
+        assert_eq!(icon::BATTERY_0, 78);
+        assert_eq!(icon::BATTERY_CHARGING, 83);
+        assert_eq!(icon::VOLUME_HIGH, 86);
+        assert_eq!(icon::BOOKMARK, 90);
 
         assert_eq!(app_badge_color(icon::TERMINAL, dark.accent), 0xFF10_B981);
         assert_eq!(app_badge_color(icon::BROWSER, dark.accent), 0xFF38_BDF8);
@@ -738,10 +778,24 @@ mod tests {
         ]);
         let snap = parse_shell_config(&payload);
         assert!(!snap.dark);
+        assert_eq!(snap.theme_pack, ThemePack::Alabaster);
         assert_eq!(snap.accent, AccentKind::Emerald);
         assert_eq!(snap.layout_mode, "taskbar");
         assert_eq!(snap.controls_side, "left");
-        assert_eq!(snap.palette().accent, 0xFF22_C55E);
+        assert_eq!(snap.palette().accent, 0xFF1F_8A56);
+
+        let pack_payload = Value::Map(vec![
+            (
+                String::from("theme_pack"),
+                Value::Str(String::from("tokyo-night")),
+            ),
+            (String::from("accent"), Value::Str(String::from("copper"))),
+        ]);
+        let pack_snap = parse_shell_config(&pack_payload);
+        assert!(pack_snap.dark);
+        assert_eq!(pack_snap.theme_pack, ThemePack::TokyoNight);
+        assert_eq!(pack_snap.palette().bg_window, 0xFF1A_1B26);
+        assert_eq!(pack_snap.palette().accent, 0xFFE9_5420);
     }
 
     #[test]
@@ -864,7 +918,7 @@ mod tests {
             );
             assert_eq!(
                 sec_sb.cmds[1].get("color").and_then(Value::as_u64),
-                Some(u64::from(pal.border_strong))
+                Some(u64::from(pal.border_subtle))
             );
 
             let mut ghost_sb = SceneBuilder::new();
@@ -872,28 +926,53 @@ mod tests {
             let ghost_bg = ghost_sb.cmds[0].get("color").and_then(Value::as_u64);
             let ghost_border = ghost_sb.cmds[1].get("color").and_then(Value::as_u64);
             assert_eq!(ghost_bg, Some(u64::from(pal.bg_row_alt)));
-            assert_eq!(ghost_border, Some(u64::from(pal.border_strong)));
+            assert_eq!(ghost_border, Some(u64::from(pal.border_subtle)));
             assert_ne!((ghost_bg, ghost_border), (card_bg, card_border));
 
-            let mut pill_sb = SceneBuilder::new();
-            pill_sb.button(
-                3,
-                "pill",
-                "Active",
+            // Calm zero-neon ActivePill & semantic buttons use border_subtle hairline unless focused.
+            for style in [
                 ButtonStyle::ActivePill,
+                ButtonStyle::Success,
+                ButtonStyle::Warning,
+                ButtonStyle::Danger,
+            ] {
+                let mut sb = SceneBuilder::new();
+                sb.button(3, "btn", "Active", style, 0, 0, 90, 28, &pal);
+                assert_eq!(
+                    sb.cmds[1].get("kind").and_then(Value::as_str),
+                    Some("rounded_border")
+                );
+                assert_eq!(
+                    sb.cmds[1].get("color").and_then(Value::as_u64),
+                    Some(u64::from(pal.border_subtle))
+                );
+                assert_eq!(sb.cmds[1].get("thickness").and_then(Value::as_u64), Some(1));
+            }
+
+            // Explicit keyboard focus promotes border to 2px accent ring.
+            let mut focus_sb = SceneBuilder::new();
+            focus_sb.button_with_opts(
+                30,
+                "focused_btn",
+                "Focus",
+                ButtonStyle::Secondary,
                 0,
                 0,
                 90,
                 28,
                 &pal,
+                ButtonOpts {
+                    focused: true,
+                    disabled: false,
+                },
             );
             assert_eq!(
-                pill_sb.cmds[1].get("kind").and_then(Value::as_str),
-                Some("rounded_border")
-            );
-            assert_eq!(
-                pill_sb.cmds[1].get("color").and_then(Value::as_u64),
+                focus_sb.cmds[1].get("color").and_then(Value::as_u64),
                 Some(u64::from(pal.accent))
+            );
+            assert_eq!(
+                focus_sb.cmds[1].get("thickness").and_then(Value::as_u64),
+                Some(2)
             );
 
             let mut badge_sb = SceneBuilder::new();

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Aurora Forge v5 color tokens (`Obsidian Slate` Dark / `Alabaster Mist` Light),
-//! 5 accent presets, 60 `IconId` constants, window flags, and live `ui.shell_config` sync.
+//! RusticOS Desktop v6 curated global theme packs (`Obsidian`, `Alabaster`, `TokyoNight`,
+//! `CatppuccinMocha`, `Nord`), 5 accent presets, 90 `IconId` constants, window flags, and live
+//! `ui.shell_config` sync.
 
 use alloc::string::String;
 use alloc::vec;
@@ -15,7 +16,86 @@ pub const WIN_FLAG_OVERLAY: u64 = 1 << 2;
 pub const WIN_FLAG_CENTERED: u64 = 1 << 3;
 pub const WIN_FLAG_ALWAYS_ON_TOP: u64 = 1 << 4;
 
-/// Selectable Aurora Forge v5 accent presets (lockstep with `rustic_ui::AccentPreset`).
+/// Curated global RusticOS v6 theme packs (lockstep with `rustic_ui::compositor::ThemePack`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[repr(u8)]
+pub enum ThemePack {
+    #[default]
+    Obsidian = 0,
+    Alabaster = 1,
+    TokyoNight = 2,
+    CatppuccinMocha = 3,
+    Nord = 4,
+}
+
+impl ThemePack {
+    pub const ALL: [Self; 5] = [
+        Self::Obsidian,
+        Self::Alabaster,
+        Self::TokyoNight,
+        Self::CatppuccinMocha,
+        Self::Nord,
+    ];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Obsidian => "obsidian",
+            Self::Alabaster => "alabaster",
+            Self::TokyoNight => "tokyo-night",
+            Self::CatppuccinMocha => "catppuccin",
+            Self::Nord => "nord",
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Obsidian => "Obsidian",
+            Self::Alabaster => "Alabaster",
+            Self::TokyoNight => "Tokyo Night",
+            Self::CatppuccinMocha => "Catppuccin Mocha",
+            Self::Nord => "Nord",
+        }
+    }
+
+    pub const fn is_dark(self) -> bool {
+        !matches!(self, Self::Alabaster)
+    }
+
+    pub const fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            0 => Some(Self::Obsidian),
+            1 => Some(Self::Alabaster),
+            2 => Some(Self::TokyoNight),
+            3 => Some(Self::CatppuccinMocha),
+            4 => Some(Self::Nord),
+            _ => None,
+        }
+    }
+
+    pub fn from_name(name: &str) -> Option<Self> {
+        if name.eq_ignore_ascii_case("obsidian") {
+            Some(Self::Obsidian)
+        } else if name.eq_ignore_ascii_case("alabaster") {
+            Some(Self::Alabaster)
+        } else if name.eq_ignore_ascii_case("tokyo-night")
+            || name.eq_ignore_ascii_case("tokyo_night")
+            || name.eq_ignore_ascii_case("tokyonight")
+        {
+            Some(Self::TokyoNight)
+        } else if name.eq_ignore_ascii_case("catppuccin")
+            || name.eq_ignore_ascii_case("catppuccin-mocha")
+            || name.eq_ignore_ascii_case("catppuccin_mocha")
+        {
+            Some(Self::CatppuccinMocha)
+        } else if name.eq_ignore_ascii_case("nord") {
+            Some(Self::Nord)
+        } else {
+            None
+        }
+    }
+}
+
+/// Selectable RusticOS v6 accent presets (lockstep with `rustic_ui::AccentPreset`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum AccentKind {
     Copper,
@@ -65,19 +145,38 @@ impl AccentKind {
         }
     }
 
-    /// Returns `(primary, hover, dark_soft_tint, light_soft_tint)` ARGB8888 colors.
+    /// Returns `(dark_primary, dark_hover, dark_soft_tint, light_soft_tint)` ARGB8888 colors,
+    /// synchronized identically with `crates/ui/src/compositor/shell_theme.rs`.
     pub const fn colors(self) -> (u32, u32, u32, u32) {
         match self {
-            Self::Copper => (0xFFE8_703A, 0xFFF2_8452, 0x38E8_703A, 0x24E8_703A),
-            Self::Azure => (0xFF3B_7AD6, 0xFF5A_93E3, 0x333B_7AD6, 0x1F3B_7AD6),
-            Self::Emerald => (0xFF22_C55E, 0xFF4A_DE80, 0x3822_C55E, 0x2422_C55E),
-            Self::Amethyst => (0xFFA8_55F7, 0xFFC0_84FC, 0x38A8_55F7, 0x24A8_55F7),
-            Self::Graphite => (0xFF64_748B, 0xFF94_A3B8, 0x3864_748B, 0x2464_748B),
+            Self::Copper => (0xFFE9_5420, 0xFFF4_6D3B, 0x38E9_5420, 0x24D0_4818),
+            Self::Azure => (0xFF35_84E4, 0xFF52_9BF0, 0x3335_84E4, 0x1F2B_66BF),
+            Self::Emerald => (0xFF2E_C27E, 0xFF4C_D695, 0x382E_C27E, 0x241F_8A56),
+            Self::Amethyst => (0xFF91_41AC, 0xFFA9_5CC4, 0x3891_41AC, 0x247A_3394),
+            Self::Graphite => (0xFF77_8899, 0xFF92_A3B4, 0x3877_8899, 0x2454_6576),
+        }
+    }
+
+    /// Returns `(primary, hover, soft_tint)` tuned for `dark` or light (`Alabaster`) surfaces,
+    /// synchronized identically with `crates/ui/src/compositor/shell_theme.rs`.
+    pub const fn colors_for_mode(self, dark: bool) -> (u32, u32, u32) {
+        let (dark_p, dark_h, dark_s, light_s) = self.colors();
+        if dark {
+            (dark_p, dark_h, dark_s)
+        } else {
+            let light_p = match self {
+                Self::Copper => 0xFFD0_4818,
+                Self::Azure => 0xFF2B_66BF,
+                Self::Emerald => 0xFF1F_8A56,
+                Self::Amethyst => 0xFF7A_3394,
+                Self::Graphite => 0xFF54_6576,
+            };
+            (light_p, dark_p, light_s)
         }
     }
 }
 
-/// Complete Aurora Forge v5 semantic palette for either Dark (`Obsidian Slate`) or Light (`Alabaster Mist`).
+/// Complete RusticOS v6 calm tonal semantic palette for all 5 curated [`ThemePack`]s.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ThemePalette {
     pub dark: bool,
@@ -109,68 +208,164 @@ pub struct ThemePalette {
 }
 
 impl ThemePalette {
-    /// Returns the Aurora Forge palette for `(dark, accent)`.
-    pub const fn for_theme(dark: bool, accent_kind: AccentKind) -> Self {
-        let (accent, accent_hover, soft_dark, soft_light) = accent_kind.colors();
-        if dark {
-            Self {
+    /// Returns the RusticOS v6 calm tonal palette for `(pack, accent_kind)`.
+    pub const fn for_pack(pack: ThemePack, accent_kind: AccentKind) -> Self {
+        let dark = pack.is_dark();
+        let (accent, accent_hover, accent_soft) = accent_kind.colors_for_mode(dark);
+        match pack {
+            ThemePack::Obsidian => Self {
                 dark: true,
                 accent_kind,
-                bg_window: 0xFF11_151E,
-                bg_surface: 0xFF17_1C28,
-                bg_elevated: 0xFF20_2736,
-                bg_sidebar: 0xFF0D_1017,
-                bg_input: 0xFF0B_0E14,
-                bg_row_alt: 0xFF14_1924,
-                bg_hover: 0xFF26_2F42,
-                border_subtle: 0xFF26_3042,
-                border_strong: 0xFF3B_4861,
-                text_primary: 0xFFF1_F5F9,
-                text_secondary: 0xFFB8_C2D1,
-                text_muted: 0xFF83_90A6,
+                bg_window: 0xFF1E_1E22,
+                bg_surface: 0xFF2C_2C32,
+                bg_elevated: 0xFF35_353C,
+                bg_sidebar: 0xFF26_262B,
+                bg_input: 0xFF18_181B,
+                bg_row_alt: 0xFF24_2429,
+                bg_hover: 0xFF3B_3B44,
+                border_subtle: 0xFF38_3840,
+                border_strong: 0xFF4C_4C57,
+                text_primary: 0xFFF4_F4F6,
+                text_secondary: 0xFFB4_B6BF,
+                text_muted: 0xFF84_8794,
                 text_on_accent: 0xFFFF_FFFF,
                 accent,
                 accent_hover,
-                accent_soft: soft_dark,
-                success: 0xFF22_C55E,
-                success_soft: 0xFF16_3324,
-                warning: 0xFFF5_9E0B,
-                warning_soft: 0xFF36_2812,
-                danger: 0xFFE1_4949,
-                danger_soft: 0xFF38_1A1D,
-                info: 0xFF38_BDF8,
-                info_soft: 0xFF15_2C3A,
-            }
-        } else {
-            Self {
+                accent_soft,
+                success: 0xFF57_E389,
+                success_soft: 0xFF1E_3628,
+                warning: 0xFFF8_E45C,
+                warning_soft: 0xFF3A_351E,
+                danger: 0xFFFF_7B63,
+                danger_soft: 0xFF3D_2120,
+                info: 0xFF62_A0EA,
+                info_soft: 0xFF1D_2E42,
+            },
+            ThemePack::Alabaster => Self {
                 dark: false,
                 accent_kind,
-                bg_window: 0xFFF4_F6FA,
+                bg_window: 0xFFFA_FAFB,
                 bg_surface: 0xFFFF_FFFF,
-                bg_elevated: 0xFFEA_EEF5,
-                bg_sidebar: 0xFFEA_EEF5,
+                bg_elevated: 0xFFF2_F3F5,
+                bg_sidebar: 0xFFEB_EBED,
                 bg_input: 0xFFFF_FFFF,
-                bg_row_alt: 0xFFF8_FAFC,
-                bg_hover: 0xFFDF_E6F0,
-                border_subtle: 0xFFD0_D8E6,
-                border_strong: 0xFFA3_B1C6,
-                text_primary: 0xFF12_1722,
-                text_secondary: 0xFF47_5569,
-                text_muted: 0xFF64_748B,
+                bg_row_alt: 0xFFF5_F6F8,
+                bg_hover: 0xFFE4_E6EA,
+                border_subtle: 0xFFD9_DCE2,
+                border_strong: 0xFFC5_C9D1,
+                text_primary: 0xFF24_2429,
+                text_secondary: 0xFF52_5660,
+                text_muted: 0xFF77_7C88,
                 text_on_accent: 0xFFFF_FFFF,
                 accent,
                 accent_hover,
-                accent_soft: soft_light,
-                success: 0xFF16_A34A,
-                success_soft: 0xFFDC_FCE7,
-                warning: 0xFFD9_7706,
-                warning_soft: 0xFFFE_F3C7,
-                danger: 0xFFDC_2626,
-                danger_soft: 0xFFFE_E2E2,
-                info: 0xFF02_84C7,
-                info_soft: 0xFFE0_F2FE,
-            }
+                accent_soft,
+                success: 0xFF1F_7A42,
+                success_soft: 0xFFDC_F5E6,
+                warning: 0xFF9C_6200,
+                warning_soft: 0xFFFC_F0D2,
+                danger: 0xFFC0_1C28,
+                danger_soft: 0xFFFC_E0E2,
+                info: 0xFF1C_71D8,
+                info_soft: 0xFFDF_EEFC,
+            },
+            ThemePack::TokyoNight => Self {
+                dark: true,
+                accent_kind,
+                bg_window: 0xFF1A_1B26,
+                bg_surface: 0xFF24_283B,
+                bg_elevated: 0xFF2F_3549,
+                bg_sidebar: 0xFF1F_2335,
+                bg_input: 0xFF13_141C,
+                bg_row_alt: 0xFF1E_202E,
+                bg_hover: 0xFF34_3B58,
+                border_subtle: 0xFF29_2E42,
+                border_strong: 0xFF3B_4261,
+                text_primary: 0xFFC0_CAF5,
+                text_secondary: 0xFFA9_B1D6,
+                text_muted: 0xFF56_5F89,
+                text_on_accent: 0xFFFF_FFFF,
+                accent,
+                accent_hover,
+                accent_soft,
+                success: 0xFF9E_CE6A,
+                success_soft: 0xFF23_3328,
+                warning: 0xFFE0_AF68,
+                warning_soft: 0xFF35_2D22,
+                danger: 0xFFF7_768E,
+                danger_soft: 0xFF3A_212B,
+                info: 0xFF7D_CFFF,
+                info_soft: 0xFF1D_2E40,
+            },
+            ThemePack::CatppuccinMocha => Self {
+                dark: true,
+                accent_kind,
+                bg_window: 0xFF1E_1E2E,
+                bg_surface: 0xFF31_3244,
+                bg_elevated: 0xFF3B_3D52,
+                bg_sidebar: 0xFF25_2537,
+                bg_input: 0xFF18_1825,
+                bg_row_alt: 0xFF24_2436,
+                bg_hover: 0xFF45_475A,
+                border_subtle: 0xFF31_3244,
+                border_strong: 0xFF45_475A,
+                text_primary: 0xFFCD_D6F4,
+                text_secondary: 0xFFBA_C2DE,
+                text_muted: 0xFF7F_849C,
+                text_on_accent: 0xFFFF_FFFF,
+                accent,
+                accent_hover,
+                accent_soft,
+                success: 0xFFA6_E3A1,
+                success_soft: 0xFF24_362C,
+                warning: 0xFFF9_E2AF,
+                warning_soft: 0xFF38_3326,
+                danger: 0xFFF3_8BA8,
+                danger_soft: 0xFF3B_2430,
+                info: 0xFF89_DCEB,
+                info_soft: 0xFF1F_3340,
+            },
+            ThemePack::Nord => Self {
+                dark: true,
+                accent_kind,
+                bg_window: 0xFF2E_3440,
+                bg_surface: 0xFF3B_4252,
+                bg_elevated: 0xFF43_4C5E,
+                bg_sidebar: 0xFF34_3B49,
+                bg_input: 0xFF24_2933,
+                bg_row_alt: 0xFF33_3A47,
+                bg_hover: 0xFF4C_566A,
+                border_subtle: 0xFF3B_4252,
+                border_strong: 0xFF4C_566A,
+                text_primary: 0xFFEC_EFF4,
+                text_secondary: 0xFFD8_DEE9,
+                text_muted: 0xFF88_92A6,
+                text_on_accent: 0xFFFF_FFFF,
+                accent,
+                accent_hover,
+                accent_soft,
+                success: 0xFFA3_BE8C,
+                success_soft: 0xFF2D_3C34,
+                warning: 0xFFEB_CB8B,
+                warning_soft: 0xFF3F_3B2E,
+                danger: 0xFFBF_616A,
+                danger_soft: 0xFF3E_2B32,
+                info: 0xFF81_A1C1,
+                info_soft: 0xFF2A_394A,
+            },
         }
+    }
+
+    /// Returns the RusticOS v6 palette for `(dark, accent)` (`Obsidian` / `Alabaster`).
+    pub const fn for_theme(dark: bool, accent_kind: AccentKind) -> Self {
+        Self::for_pack(
+            if dark {
+                ThemePack::Obsidian
+            } else {
+                ThemePack::Alabaster
+            },
+            accent_kind,
+        )
     }
 
     pub const fn dark() -> Self {
@@ -186,6 +381,7 @@ impl ThemePalette {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ShellThemeSnapshot {
     pub dark: bool,
+    pub theme_pack: ThemePack,
     pub accent: AccentKind,
     pub wallpaper: String,
     pub layout_mode: String,
@@ -197,6 +393,7 @@ impl Default for ShellThemeSnapshot {
     fn default() -> Self {
         Self {
             dark: true,
+            theme_pack: ThemePack::Obsidian,
             accent: AccentKind::Azure,
             wallpaper: String::from("fjord"),
             layout_mode: String::from("dock"),
@@ -208,7 +405,15 @@ impl Default for ShellThemeSnapshot {
 
 impl ShellThemeSnapshot {
     pub fn palette(&self) -> ThemePalette {
-        ThemePalette::for_theme(self.dark, self.accent)
+        let pack = if !self.dark {
+            ThemePack::Alabaster
+        } else {
+            match self.theme_pack {
+                ThemePack::Alabaster => ThemePack::Obsidian,
+                other => other,
+            }
+        };
+        ThemePalette::for_pack(pack, self.accent)
     }
 }
 
@@ -254,8 +459,19 @@ pub fn query_theme_request() -> CallRequest {
 /// Parses a `ui.shell_config` (or `ui.set_shell_config`) payload into [`ShellThemeSnapshot`].
 pub fn parse_shell_config(payload: &Value) -> ShellThemeSnapshot {
     let mut snap = ShellThemeSnapshot::default();
+    if let Some(pack_name) = payload.get("theme_pack").and_then(Value::as_str)
+        && let Some(pack) = ThemePack::from_name(pack_name)
+    {
+        snap.theme_pack = pack;
+        snap.dark = pack.is_dark();
+    }
     if let Some(theme) = payload.get("theme").and_then(Value::as_str) {
         snap.dark = !theme.eq_ignore_ascii_case("light");
+        if !snap.dark {
+            snap.theme_pack = ThemePack::Alabaster;
+        } else if matches!(snap.theme_pack, ThemePack::Alabaster) {
+            snap.theme_pack = ThemePack::Obsidian;
+        }
     }
     if let Some(accent) = payload.get("accent").and_then(Value::as_str) {
         snap.accent = AccentKind::from_name(accent);
@@ -310,7 +526,7 @@ pub fn open_window_request(title: &str, x: u64, y: u64, w: u64, h: u64, flags: u
     }
 }
 
-/// Analytic SDF vector icon IDs (lockstep with `rustic_ui::IconId`, `1..=60`).
+/// Analytic SDF vector icon IDs (lockstep with `rustic_ui::IconId`, `1..=90`).
 pub mod icon {
     pub const HEX_LOGO: u16 = 1;
     pub const OVERVIEW: u16 = 2;
@@ -371,6 +587,37 @@ pub mod icon {
     pub const PIN: u16 = 57;
     pub const KEYBOARD: u16 = 58;
     pub const CALENDAR: u16 = 59;
+    pub const WIFI_0: u16 = 60;
+    pub const WIFI_1: u16 = 61;
+    pub const WIFI_2: u16 = 62;
+    pub const WIFI_3: u16 = 63;
+    pub const WIFI_4: u16 = 64;
+    pub const LOCK_OPEN: u16 = 65;
+    pub const EYE: u16 = 66;
+    pub const EYE_OFF: u16 = 67;
+    pub const CHEVRON_UP: u16 = 68;
+    pub const CHECK_CIRCLE: u16 = 69;
+    pub const SPINNER: u16 = 70;
+    pub const WARNING: u16 = 71;
+    pub const INFO: u16 = 72;
+    pub const TRASH: u16 = 73;
+    pub const COPY: u16 = 74;
+    pub const EDIT: u16 = 75;
+    pub const BRIGHTNESS_LOW: u16 = 76;
+    pub const BRIGHTNESS_HIGH: u16 = 77;
+    pub const BATTERY_0: u16 = 78;
+    pub const BATTERY_25: u16 = 79;
+    pub const BATTERY_50: u16 = 80;
+    pub const BATTERY_75: u16 = 81;
+    pub const BATTERY_100: u16 = 82;
+    pub const BATTERY_CHARGING: u16 = 83;
+    pub const VOLUME_LOW: u16 = 84;
+    pub const VOLUME_MED: u16 = 85;
+    pub const VOLUME_HIGH: u16 = 86;
+    pub const STAR: u16 = 87;
+    pub const STAR_FILLED: u16 = 88;
+    pub const DOWNLOAD: u16 = 89;
+    pub const BOOKMARK: u16 = 90;
 }
 
 /// Returns the cohesive per-application badge ARGB8888 color (lockstep with the Floating Dock)

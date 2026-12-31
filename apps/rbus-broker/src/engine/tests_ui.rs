@@ -57,6 +57,9 @@ impl UiBackend for MockUi {
         Ok(crate::ui_client::UiInfo {
             width: 1024,
             height: 768,
+            physical_width: 1024,
+            physical_height: 768,
+            display_scale: 1,
             bpp: 32,
             gop: true,
             gpu_accel: false,
@@ -1416,6 +1419,55 @@ fn ui_open_accepts_optional_flags_and_set_scene_accepts_v5_commands() {
             ("color", u(0)),
         ]))
         .is_err()
+    );
+}
+
+#[test]
+fn ui_info_hidpi_fields_and_shell_config_theme_pack_roundtrip() {
+    let mut engine = seeded_engine();
+    engine.attach_ui(Box::new(MockUi::new()));
+    let ui_call = |action: &str, args: Vec<(String, Value)>| CallRequest {
+        service: String::from("ui"),
+        action: String::from(action),
+        resource: String::from("service:ui"),
+        args,
+        expected_version: None,
+        idempotency_key: None,
+        confirmed: false,
+    };
+
+    let info = engine.handle_call(ADMIN, &ui_call("info", Vec::new()), 1);
+    assert_eq!(info.status, Ok(()));
+    assert_eq!(info.payload.get("physical_width"), Some(&Value::U64(1024)));
+    assert_eq!(info.payload.get("physical_height"), Some(&Value::U64(768)));
+    assert_eq!(info.payload.get("display_scale"), Some(&Value::U64(1)));
+
+    let get0 = engine.handle_call(ADMIN, &ui_call("shell_config", Vec::new()), 2);
+    assert_eq!(get0.status, Ok(()));
+    assert_eq!(
+        get0.payload.get("theme_pack").and_then(Value::as_str),
+        Some("obsidian")
+    );
+
+    for pack in ["tokyo-night", "catppuccin", "nord", "alabaster", "obsidian"] {
+        let req = ui_call(
+            "set_shell_config",
+            vec![(String::from("theme_pack"), Value::Str(String::from(pack)))],
+        );
+        let set = engine.handle_call(ADMIN, &req, 3);
+        assert_eq!(set.status, Ok(()));
+        assert_eq!(
+            set.payload.get("theme_pack").and_then(Value::as_str),
+            Some(pack)
+        );
+    }
+    let bad = ui_call(
+        "set_shell_config",
+        vec![(String::from("theme_pack"), Value::Str(String::from("neon")))],
+    );
+    assert_eq!(
+        engine.handle_call(ADMIN, &bad, 4).status,
+        Err(RBusError::Invalid)
     );
 }
 

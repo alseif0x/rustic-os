@@ -183,7 +183,7 @@ impl Desktop {
             self.mark_window_dirty(old_b, old_f);
         }
 
-        let client_rect = chrome::v5_client_rect(bounds, flags, u32::from(self.scale_pct));
+        let client_rect = chrome::v5_client_rect(bounds, flags, self.chrome_scale_pct());
         let tree = SemanticTree::for_window(title.clone(), client_rect);
         let win = Window {
             id,
@@ -472,9 +472,9 @@ impl Desktop {
             if win.bounds == bounds {
                 return self.window_client_rect(win);
             }
-            return chrome::v5_client_rect(bounds, win.flags, u32::from(self.scale_pct));
+            return chrome::v5_client_rect(bounds, win.flags, self.chrome_scale_pct());
         }
-        chrome::v5_client_rect(bounds, 0, u32::from(self.scale_pct))
+        chrome::v5_client_rect(bounds, 0, self.chrome_scale_pct())
     }
 
     pub(super) fn clear_interaction_for_window(&mut self, id: WindowId) {
@@ -698,7 +698,7 @@ impl Desktop {
         let keep_x = 120u32.min(old_bounds.w).min(self.surface.width());
         let max_x = self.surface.width().saturating_sub(keep_x) as i32;
         let keep_y =
-            super::shell_theme::dp(WindowChrome::V5_TITLE_BAR_HEIGHT, u32::from(self.scale_pct))
+            super::shell_theme::dp(WindowChrome::V5_TITLE_BAR_HEIGHT, self.chrome_scale_pct())
                 .max(40)
                 .min(work.h.max(1)) as i32;
         let max_y = work.bottom().saturating_sub(keep_y).max(work.y);

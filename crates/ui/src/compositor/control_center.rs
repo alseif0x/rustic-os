@@ -47,7 +47,7 @@ impl Desktop {
         if self.m92.active_overlay != ShellOverlayKind::ControlCenter {
             return None;
         }
-        let s = u32::from(self.scale_pct);
+        let s = self.chrome_scale_pct();
         let pad = dp(12, s);
         let gap = dp(8, s);
         let hdr_h = dp(22, s);
@@ -178,7 +178,7 @@ impl Desktop {
         let Some(l) = self.compute_control_center_layout() else {
             return;
         };
-        let s = u32::from(self.scale_pct);
+        let s = self.chrome_scale_pct();
         let pal = self.shell_palette();
         let clip = self.surface.bounds();
         let (px, py) = (self.pointer.x, self.pointer.y);
@@ -332,13 +332,14 @@ impl Desktop {
                 .control_center_focused_item()
                 .and_then(|id| self.control_center_item_rect(id))
         {
+            let ring_scale = self.chrome_scale_pct().min(u32::from(u16::MAX)) as u16;
             super::a11y::draw_focus_ring(
                 &mut self.surface,
                 r,
                 clip,
                 pal.accent,
                 self.a11y,
-                self.scale_pct,
+                ring_scale,
             );
         }
     }
@@ -354,7 +355,7 @@ impl Desktop {
         hovered: bool,
         pal: &ShellPalette,
     ) {
-        let s = u32::from(self.scale_pct);
+        let s = self.chrome_scale_pct();
         let clip = self.surface.bounds();
         let r = dp(10, s);
         let bg = if active {
@@ -413,7 +414,7 @@ impl Desktop {
     }
 
     pub(super) fn draw_volume_bar_row(&mut self, mute_r: Rect, slider_r: Rect, pal: &ShellPalette) {
-        let s = u32::from(self.scale_pct);
+        let s = self.chrome_scale_pct();
         let clip = self.surface.bounds();
         let (px, py) = (self.pointer.x, self.pointer.y);
         let muted = self.volume_pct == 0;
@@ -459,26 +460,28 @@ impl Desktop {
                 clip,
             );
         }
-        let knob_r = dp(6, s).max(3);
+        let knob_r = dp(7, s).max(4);
         let knob_x = (track.x + fill_w as i32).clamp(
             track.x + knob_r as i32,
             track.right().saturating_sub(knob_r as i32).max(track.x),
         );
         let knob_y = track.y + (track.h / 2) as i32;
+        if pal.is_light() {
+            fill_circle(
+                &mut self.surface,
+                knob_x,
+                knob_y,
+                knob_r.saturating_add(1),
+                Color::rgba(0, 0, 0, 44),
+                clip,
+            );
+        }
         fill_circle(
             &mut self.surface,
             knob_x,
             knob_y,
             knob_r,
             Color::WHITE,
-            clip,
-        );
-        fill_circle(
-            &mut self.surface,
-            knob_x,
-            knob_y,
-            knob_r.saturating_sub(2).max(1),
-            pal.accent,
             clip,
         );
     }
@@ -492,31 +495,22 @@ impl Desktop {
         hovered: bool,
         pal: &ShellPalette,
     ) {
-        let s = u32::from(self.scale_pct);
+        let s = self.chrome_scale_pct();
         let clip = self.surface.bounds();
         let r = dp(8, s);
         let bg = if danger && hovered {
             pal.capsule_close_hover
         } else if danger {
-            pal.danger.with_alpha(46)
+            pal.danger.with_alpha(40)
         } else if hovered {
-            pal.accent_subtle
+            pal.capsule_hover
         } else {
             pal.capsule_bg
         };
         fill_rounded_rect_clipped(&mut self.surface, rect, r, bg, clip);
-        stroke_rounded_rect(
-            &mut self.surface,
-            rect,
-            r,
-            1,
-            if hovered {
-                if danger { pal.danger } else { pal.accent }
-            } else {
-                pal.glass_border
-            },
-            clip,
-        );
+        if self.a11y.high_contrast {
+            stroke_rounded_rect(&mut self.surface, rect, r, 1, pal.glass_border, clip);
+        }
         let fg = if danger && hovered {
             Color::WHITE
         } else if danger {
@@ -676,7 +670,7 @@ impl Desktop {
         if self.m92.active_overlay != ShellOverlayKind::ClipboardHistory {
             return None;
         }
-        let s = u32::from(self.scale_pct);
+        let s = self.chrome_scale_pct();
         let work = self.work_area();
         let w = dp(CLIPBOARD_POPUP_WIDTH_DP, s).min(work.w.saturating_sub(dp(16, s)).max(160));
         let pad = dp(12, s);
@@ -701,7 +695,7 @@ impl Desktop {
             return None;
         }
         let card = self.clipboard_popup_rect()?;
-        let s = u32::from(self.scale_pct);
+        let s = self.chrome_scale_pct();
         let pad = dp(12, s);
         let hdr_h = dp(24, s);
         let row_h = dp(34, s);
@@ -722,7 +716,7 @@ impl Desktop {
         let Some(card) = self.clipboard_popup_rect() else {
             return;
         };
-        let s = u32::from(self.scale_pct);
+        let s = self.chrome_scale_pct();
         let pal = self.shell_palette();
         let clip = self.surface.bounds();
         let (px, py) = (self.pointer.x, self.pointer.y);
@@ -801,14 +795,11 @@ impl Desktop {
             };
             let hov = rr.contains_point(px, py);
             let bg = if hov {
-                pal.accent_subtle
+                pal.capsule_hover
             } else {
                 pal.capsule_bg
             };
             fill_rounded_rect_clipped(&mut self.surface, rr, r, bg, clip);
-            if hov {
-                stroke_rounded_rect(&mut self.surface, rr, r, 1, pal.accent, clip);
-            }
             let num_r = Rect::new(
                 rr.x + dp(6, s) as i32,
                 rr.y + (rr.h.saturating_sub(dp(18, s)) / 2) as i32,

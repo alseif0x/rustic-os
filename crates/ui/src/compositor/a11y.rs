@@ -109,13 +109,17 @@ pub const fn normalize_scale_pct(scale_pct: u16) -> Option<u16> {
     }
 }
 
-/// Returns the TrueType UI chrome font pixel size for a HiDPI scale percentage.
+/// Returns the TrueType UI chrome font pixel size for a HiDPI scale percentage
+/// (`13px` at `100%`, `19px` at `150%`, `26px` at `200%`).
 pub const fn ui_font_px_for_scale(scale_pct: u16) -> u32 {
-    match scale_pct {
-        150 => 16,
-        200 => 18,
-        _ => DEFAULT_UI_FONT_PX,
-    }
+    let scale = if scale_pct < 100 {
+        100u32
+    } else if scale_pct > 200 {
+        200u32
+    } else {
+        scale_pct as u32
+    };
+    (DEFAULT_UI_FONT_PX * scale) / 100
 }
 
 /// Focus ring corner radius (dp), matching the UI kit control radius.
@@ -226,7 +230,7 @@ pub fn format_announcement(role: &str, name: &str, text: &str, value: &str) -> S
 }
 
 impl Desktop {
-    pub(super) fn default_monitors(width: u32, height: u32) -> Vec<MonitorDesc> {
+    pub(super) fn default_monitors(width: u32, height: u32, scale_pct: u16) -> Vec<MonitorDesc> {
         vec![MonitorDesc {
             id: 0,
             name: "Primary-0".into(),
@@ -234,15 +238,16 @@ impl Desktop {
             y: 0,
             width,
             height,
-            scale_pct: 100,
+            scale_pct,
             primary: true,
             active: true,
         }]
     }
 
     pub(super) fn sync_primary_monitor(&mut self, width: u32, height: u32) {
+        let eff_scale = self.chrome_scale_pct().min(u32::from(u16::MAX)) as u16;
         if let Some(m) = self.monitors.iter_mut().find(|m| m.id == 0) {
-            (m.width, m.height, m.scale_pct) = (width, height, self.scale_pct);
+            (m.width, m.height, m.scale_pct) = (width, height, eff_scale);
         }
         if let Some(sec) = self.monitors.iter_mut().find(|m| m.id == 1) {
             sec.x = width as i32;
@@ -256,7 +261,7 @@ impl Desktop {
         self.scale_pct
     }
     pub const fn ui_font_px(&self) -> u32 {
-        ui_font_px_for_scale(self.scale_pct)
+        ui_font_px_for_scale(self.chrome_scale_pct() as u16)
     }
     pub fn monitors(&self) -> &[MonitorDesc] {
         &self.monitors
@@ -289,8 +294,9 @@ impl Desktop {
     pub fn set_scale_pct(&mut self, scale_pct: u16) -> Result<u16, UiError> {
         let valid = normalize_scale_pct(scale_pct).ok_or(UiError::InvalidGeometry)?;
         self.scale_pct = valid;
+        let eff_scale = self.chrome_scale_pct().min(u32::from(u16::MAX)) as u16;
         if let Some(m) = self.monitors.iter_mut().find(|m| m.id == 0) {
-            m.scale_pct = valid;
+            m.scale_pct = eff_scale;
         }
         self.mark_full_dirty();
         Ok(valid)
@@ -453,8 +459,8 @@ mod tests {
         let mut d = Desktop::new(800, 600);
         assert_eq!((d.scale_pct(), d.monitors().len()), (100, 1));
         assert_eq!(d.monitors()[0].name, "Primary-0");
-        assert_eq!((d.set_scale_pct(150), d.ui_font_px()), (Ok(150), 16));
-        assert_eq!((d.set_scale_pct(200), d.ui_font_px()), (Ok(200), 18));
+        assert_eq!((d.set_scale_pct(150), d.ui_font_px()), (Ok(150), 19));
+        assert_eq!((d.set_scale_pct(200), d.ui_font_px()), (Ok(200), 26));
         assert_eq!(d.set_scale_pct(125), Err(UiError::InvalidGeometry));
 
         d.set_secondary_monitor(true, 1024, 768, 150).unwrap();

@@ -428,12 +428,13 @@ impl Desktop {
         self.cursor_only_dirty = false;
         let bounds = self.surface.bounds();
         if self.pointer.visible {
+            let scale = self.chrome_scale_pct();
             let (old_rect, new_rect) = self.cursor_save.move_cursor(
                 &mut self.surface,
                 self.pointer.x,
                 self.pointer.y,
                 self.cursor_shape,
-                u32::from(self.scale_pct),
+                scale,
             );
             if let Some(old) = old_rect.and_then(|r| r.intersect(bounds)) {
                 self.damage.mark_dirty(old);
@@ -466,7 +467,7 @@ impl Desktop {
                     self.pointer.x,
                     self.pointer.y,
                     self.cursor_shape,
-                    u32::from(self.scale_pct),
+                    self.chrome_scale_pct(),
                 )
                 .intersect(bounds)
             })
@@ -485,12 +486,13 @@ impl Desktop {
     pub(super) fn finish_full_render_cursor(&mut self) {
         self.cursor_save.clear();
         if self.pointer.visible {
+            let scale = self.chrome_scale_pct();
             let _ = self.cursor_save.save_and_draw(
                 &mut self.surface,
                 self.pointer.x,
                 self.pointer.y,
                 self.cursor_shape,
-                u32::from(self.scale_pct),
+                scale,
             );
         }
         self.full_dirty = false;

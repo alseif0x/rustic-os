@@ -48,8 +48,17 @@ impl Desktop {
             InputEvent::PointerMoveRel { dx, dy } => {
                 let max_x = self.surface.width().saturating_sub(1) as i32;
                 let max_y = self.surface.height().saturating_sub(1) as i32;
-                let px = self.pointer.x.saturating_add(dx).clamp(0, max_x);
-                let py = self.pointer.y.saturating_add(dy).clamp(0, max_y);
+                let ds = i32::from(self.display_scale);
+                let px = self
+                    .pointer
+                    .x
+                    .saturating_add(dx.saturating_mul(ds))
+                    .clamp(0, max_x);
+                let py = self
+                    .pointer
+                    .y
+                    .saturating_add(dy.saturating_mul(ds))
+                    .clamp(0, max_y);
                 self.update_pointer_pos(px, py, &mut outcomes);
             }
             InputEvent::PointerScroll { delta } => {
@@ -190,7 +199,7 @@ impl Desktop {
                 }
 
                 // 2. Hit-test visible windows top-to-bottom.
-                let scale = u32::from(self.scale_pct);
+                let scale = self.chrome_scale_pct();
                 let side = self.shell_config.controls_side;
                 let hit = self
                     .windows
@@ -271,12 +280,13 @@ impl Desktop {
                         && WindowChrome::v5_title_bar_rect(win_bounds, scale).contains_point(px, py)
                     {
                         let now = self.clock_ms;
+                        let tol = 6i32.saturating_mul(i32::from(self.display_scale));
                         let is_double_click = self.last_titlebar_click.is_some_and(
                             |(prev_id, prev_ms, prev_x, prev_y)| {
                                 prev_id == win_id
                                     && now.saturating_sub(prev_ms) <= 400
-                                    && (px - prev_x).abs() <= 6
-                                    && (py - prev_y).abs() <= 6
+                                    && (px - prev_x).abs() <= tol
+                                    && (py - prev_y).abs() <= tol
                             },
                         );
                         if is_double_click {
@@ -512,7 +522,7 @@ impl Desktop {
                 {
                     return outcomes;
                 }
-                let scale = u32::from(self.scale_pct);
+                let scale = self.chrome_scale_pct();
                 let side = self.shell_config.controls_side;
                 let hit = self
                     .windows

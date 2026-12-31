@@ -9,13 +9,14 @@ use rustic_rbus::{ActionDesc, ActionMask, CallRequest, ParamDesc, ParamType, RBu
 
 use crate::ui_client::{
     MAX_TRUSTED_PROMPT_DETAILS, SHELL_CFG_MASK_ACCENT, SHELL_CFG_MASK_CONTROLS,
-    SHELL_CFG_MASK_LAYOUT, SHELL_CFG_MASK_THEME, SHELL_CFG_MASK_TOPBAR, SHELL_CFG_MASK_WALLPAPER,
-    SHELL_CTRL_QUERY, SHELL_CTRL_SET_DND, SHELL_CTRL_SET_OVERLAY, SHELL_CTRL_SET_PERF_HUD,
-    SHELL_CTRL_SET_REDUCED_MOTION, SHELL_CTRL_SET_TILING, TRUSTED_PROMPT_ARMING_DELAY_MS,
-    UiShellConfig, UiShellState, UiShellTelemetry, UiTrustedPromptRequest, pack_shell_config_patch,
-    parse_drawer_tab, parse_power_profile, parse_shell_accent, parse_shell_controls,
-    parse_shell_layout, parse_shell_overlay, parse_shell_theme_opt, parse_shell_topbar,
-    parse_shell_wallpaper, parse_tiling_mode, parse_trusted_prompt_kind,
+    SHELL_CFG_MASK_LAYOUT, SHELL_CFG_MASK_THEME, SHELL_CFG_MASK_THEME_PACK, SHELL_CFG_MASK_TOPBAR,
+    SHELL_CFG_MASK_WALLPAPER, SHELL_CTRL_QUERY, SHELL_CTRL_SET_DND, SHELL_CTRL_SET_OVERLAY,
+    SHELL_CTRL_SET_PERF_HUD, SHELL_CTRL_SET_REDUCED_MOTION, SHELL_CTRL_SET_TILING,
+    TRUSTED_PROMPT_ARMING_DELAY_MS, UiShellConfig, UiShellState, UiShellTelemetry,
+    UiTrustedPromptRequest, pack_shell_config_patch, parse_drawer_tab, parse_power_profile,
+    parse_shell_accent, parse_shell_controls, parse_shell_layout, parse_shell_overlay,
+    parse_shell_theme_opt, parse_shell_theme_pack, parse_shell_topbar, parse_shell_wallpaper,
+    parse_tiling_mode, parse_trusted_prompt_kind,
 };
 
 use super::*;
@@ -239,12 +240,26 @@ impl<F: BrokerFs> BrokerEngine<F> {
             }
         };
         let theme_opt = match optional_str_arg(req, "theme")? {
-            None => 0,
-            Some(s) => {
-                mask |= SHELL_CFG_MASK_THEME;
+            None => None,
+            Some(s) => Some(
                 parse_shell_theme_opt(s)
-                    .ok_or_else(|| ExecFailure::with_detail(RBusError::Invalid, "invalid_theme"))?
-            }
+                    .ok_or_else(|| ExecFailure::with_detail(RBusError::Invalid, "invalid_theme"))?,
+            ),
+        };
+        let theme_pack_opt = match optional_str_arg(req, "theme_pack")? {
+            None => None,
+            Some(s) => Some(parse_shell_theme_pack(s).ok_or_else(|| {
+                ExecFailure::with_detail(RBusError::Invalid, "invalid_theme_pack")
+            })?),
+        };
+        let lane5 = if let Some(pack) = theme_pack_opt {
+            mask |= SHELL_CFG_MASK_THEME_PACK;
+            pack
+        } else if let Some(t) = theme_opt {
+            mask |= SHELL_CFG_MASK_THEME;
+            t
+        } else {
+            0
         };
         let packed = pack_shell_config_patch(
             accent,
@@ -252,7 +267,7 @@ impl<F: BrokerFs> BrokerEngine<F> {
             layout_mode,
             top_bar_mode,
             controls_side,
-            theme_opt,
+            lane5,
             mask,
         );
         let ui = self
@@ -260,10 +275,11 @@ impl<F: BrokerFs> BrokerEngine<F> {
             .as_deref_mut()
             .ok_or_else(|| ExecFailure::with_detail(RBusError::Unsupported, "ui_unavailable"))?;
         let cfg = ui.set_shell_config(packed).map_err(ExecFailure::from_ui)?;
-        if theme_opt == 1 || theme_opt == 2 {
-            let name = if theme_opt == 1 { "dark" } else { "light" };
+        if theme_pack_opt.is_some() || theme_opt.is_some() {
+            let name = if cfg.theme_pack == 1 { "light" } else { "dark" };
             self.theme = String::from(name);
             self.persist_settings_kv("theme", name);
+            self.persist_settings_kv("theme_pack", cfg.theme_pack_str());
         }
         Ok((None, shell_config_payload(cfg), String::from("service:ui")))
     }
@@ -645,6 +661,10 @@ fn shell_config_payload(cfg: UiShellConfig) -> Value {
         (
             String::from("controls"),
             Value::Str(String::from(cfg.controls_str())),
+        ),
+        (
+            String::from("theme_pack"),
+            Value::Str(String::from(cfg.theme_pack_str())),
         ),
     ])
 }
