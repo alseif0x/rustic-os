@@ -21,6 +21,11 @@ struct MockStoreBus {
     seen_statuses: Vec<String>,
     last_cmds: Vec<Value>,
     last_nodes: Vec<Value>,
+    ota_async_enabled: bool,
+    ota_start_payload: Option<Value>,
+    ota_poll_queue: VecDeque<Value>,
+    ota_last_payload: Option<Value>,
+    saw_cancel_btn: bool,
 }
 
 fn sv(k: &str, v: &str) -> (String, Value) {
@@ -67,6 +72,9 @@ impl StoreBus for MockStoreBus {
                 if let Some(Value::List(nodes)) = req.arg("nodes") {
                     self.last_nodes = nodes.clone();
                     for n in nodes {
+                        if n.get("id").and_then(Value::as_u64) == Some(NODE_BTN_CANCEL_OTA) {
+                            self.saw_cancel_btn = true;
+                        }
                         if n.get("id").and_then(Value::as_u64) == Some(NODE_STATUS)
                             && let Some(txt) = n.get("text").and_then(Value::as_str)
                         {
@@ -186,6 +194,75 @@ impl StoreBus for MockStoreBus {
                     sv("sha256", "abcd1234"),
                 ])))
             }
+            ("pkg", "ota_start") => {
+                if !self.ota_async_enabled {
+                    return Err(RBusError::NotFound);
+                }
+                let payload = self.ota_start_payload.clone().unwrap_or_else(|| {
+                    Value::Map(vec![
+                        uv("job_id", 1),
+                        sv("state", "downloading"),
+                        bv("running", true),
+                        bv("done", false),
+                        sv("pkg_name", "sys-update"),
+                        sv("target_version", "4.2.0"),
+                        uv("downloaded_bytes", 0),
+                        uv("total_bytes", 11_744_051),
+                        uv("percent", 0),
+                        sv("error", ""),
+                    ])
+                });
+                self.ota_last_payload = Some(payload.clone());
+                Ok(ok_resp(payload))
+            }
+            ("pkg", "ota_poll") => {
+                if !self.ota_async_enabled {
+                    return Err(RBusError::NotFound);
+                }
+                let payload = if self.ota_last_payload.is_some()
+                    && let Some(next) = self.ota_poll_queue.pop_front()
+                {
+                    if next.get("state").and_then(Value::as_str) == Some("done") {
+                        self.active_slot = "B";
+                        self.active_version = "4.2.0";
+                        self.health_confirmed = false;
+                        self.esp_mounted = true;
+                    }
+                    self.ota_last_payload = Some(next.clone());
+                    next
+                } else if let Some(last) = self.ota_last_payload.clone() {
+                    last
+                } else {
+                    Value::Map(vec![
+                        uv("job_id", 0),
+                        sv("state", "idle"),
+                        bv("running", false),
+                        bv("done", false),
+                        sv("error", ""),
+                    ])
+                };
+                Ok(ok_resp(payload))
+            }
+            ("pkg", "ota_cancel") => {
+                if !self.ota_async_enabled {
+                    return Err(RBusError::NotFound);
+                }
+                let payload = Value::Map(vec![
+                    uv("job_id", 1),
+                    sv("state", "cancelled"),
+                    bv("running", false),
+                    bv("done", true),
+                    sv("pkg_name", "sys-update"),
+                    sv("target_version", "4.2.0"),
+                    uv("downloaded_bytes", 4_404_019),
+                    uv("total_bytes", 11_744_051),
+                    uv("percent", 37),
+                    sv("error", ""),
+                ]);
+                self.ota_last_payload = Some(payload.clone());
+                self.ota_poll_queue.clear();
+                Ok(ok_resp(payload))
+            }
             ("pkg", "sys_upgrade") => {
                 assert_eq!(
                     req.arg("host").and_then(Value::as_str),
@@ -296,6 +373,11 @@ fn store_fetches_signed_repo_installs_launches_and_drives_ab_slots() {
         seen_statuses: Vec::new(),
         last_cmds: Vec::new(),
         last_nodes: Vec::new(),
+        ota_async_enabled: false,
+        ota_start_payload: None,
+        ota_poll_queue: VecDeque::new(),
+        ota_last_payload: None,
+        saw_cancel_btn: false,
     };
     execute(&mut bus, &StoreConfig::default()).unwrap();
     assert!(bus.installed);
@@ -345,6 +427,11 @@ fn store_ota_check_update_and_install_ota_drive_sys_upgrade() {
         seen_statuses: Vec::new(),
         last_cmds: Vec::new(),
         last_nodes: Vec::new(),
+        ota_async_enabled: false,
+        ota_start_payload: None,
+        ota_poll_queue: VecDeque::new(),
+        ota_last_payload: None,
+        saw_cancel_btn: false,
     };
     execute(&mut bus, &cfg).unwrap();
     assert_eq!(bus.active_slot, "B");
@@ -572,6 +659,11 @@ auto_confirm=1
         seen_statuses: Vec::new(),
         last_cmds: Vec::new(),
         last_nodes: Vec::new(),
+        ota_async_enabled: false,
+        ota_start_payload: None,
+        ota_poll_queue: VecDeque::new(),
+        ota_last_payload: None,
+        saw_cancel_btn: false,
     };
 
     execute(&mut bus, &StoreConfig::default()).unwrap();
@@ -619,4 +711,270 @@ auto_confirm=1
             .iter()
             .any(|s| s.contains("Rebooting into updated A/B slot"))
     );
+}
+
+#[test]
+fn store_async_ota_polls_progress_and_highlights_reboot_now() {
+    let mk_status = |state: &str, running: bool, done: bool, dl: u64, total: u64, pct: u64| {
+        Value::Map(vec![
+            uv("job_id", 1),
+            sv("state", state),
+            bv("running", running),
+            bv("done", done),
+            sv("pkg_name", "sys-update"),
+            sv("target_version", "4.2.0"),
+            uv("downloaded_bytes", dl),
+            uv("total_bytes", total),
+            uv("percent", pct),
+            sv("error", ""),
+            bv("esp_flashed", state == "done"),
+            bv("reboot_required", state == "done"),
+            sv("active_slot", if state == "done" { "B" } else { "A" }),
+            sv("boot_active_slot", if state == "done" { "B" } else { "A" }),
+            sv("boot_pending_slot", if state == "done" { "B" } else { "-" }),
+            sv(
+                "os_version",
+                if state == "done" { "4.2.0" } else { "4.1.0" },
+            ),
+            sv(
+                "kernel_sha256",
+                if state == "done" { "deadbeef1234" } else { "" },
+            ),
+        ])
+    };
+
+    let cfg = StoreConfig {
+        repo_url: String::from("https://ota.rustic.local:8443/repo/index.sig"),
+        repo_ip: String::from("10.0.2.2"),
+        ..StoreConfig::default()
+    };
+
+    // Drive enough idle ticks for 4 periodic `pkg.ota_poll` updates (interval = 6 loops).
+    let mut events = VecDeque::from(vec![
+        (NODE_BTN_TAB_SYSTEM, "click", ""),
+        (NODE_BTN_SYS_UPGRADE, "click", ""),
+    ]);
+    for _ in 0..12 {
+        events.push_back((0, "idle", ""));
+    }
+    // Window remains interactive & resizable mid-download!
+    events.push_back((0, "resize", "680x480"));
+    for _ in 0..20 {
+        events.push_back((0, "idle", ""));
+    }
+    events.push_back((0, "close", ""));
+
+    let mut bus = MockStoreBus {
+        events,
+        installed: false,
+        active_slot: "A",
+        active_version: "4.1.0",
+        esp_mounted: true,
+        health_confirmed: true,
+        shell_config: None,
+        ota_conf: None,
+        calls: Vec::new(),
+        allow_egress_calls: Vec::new(),
+        check_update_calls: Vec::new(),
+        power_actions: Vec::new(),
+        seen_statuses: Vec::new(),
+        last_cmds: Vec::new(),
+        last_nodes: Vec::new(),
+        ota_async_enabled: true,
+        ota_start_payload: Some(mk_status("downloading", true, false, 0, 11_744_051, 0)),
+        ota_poll_queue: VecDeque::from(vec![
+            // 4.2 / 11.2 MiB (37%)
+            mk_status("downloading", true, false, 4_404_019, 11_744_051, 37),
+            mk_status("verifying", true, false, 11_744_051, 11_744_051, 100),
+            mk_status("installing", true, false, 11_744_051, 11_744_051, 100),
+            mk_status("done", false, true, 11_744_051, 11_744_051, 100),
+        ]),
+        ota_last_payload: None,
+        saw_cancel_btn: false,
+    };
+
+    execute(&mut bus, &cfg).unwrap();
+
+    assert!(bus.calls.iter().any(|c| c == "pkg.ota_start"));
+    assert!(!bus.calls.iter().any(|c| c == "pkg.sys_upgrade"));
+    assert!(
+        bus.calls.iter().filter(|c| *c == "pkg.ota_poll").count() >= 4,
+        "expected >= 4 ota_poll calls, got {:?}",
+        bus.calls
+    );
+    assert!(
+        bus.saw_cancel_btn,
+        "expected Cancel button during active OTA"
+    );
+    assert!(
+        bus.seen_statuses
+            .iter()
+            .any(|s| s.contains("Downloading 4.2 / 11.2 MiB (37%)")),
+        "missing incremental download status in {:?}",
+        bus.seen_statuses
+    );
+    assert!(
+        bus.seen_statuses.iter().any(|s| s.contains("Verifying...")),
+        "missing verifying status in {:?}",
+        bus.seen_statuses
+    );
+    assert!(
+        bus.seen_statuses
+            .iter()
+            .any(|s| s.contains("Installing...")),
+        "missing installing status in {:?}",
+        bus.seen_statuses
+    );
+    assert!(
+        bus.seen_statuses
+            .iter()
+            .any(|s| s.contains("OTA installed to Slot B") && s.contains("Reboot Now")),
+        "missing completion status in {:?}",
+        bus.seen_statuses
+    );
+    // Final scene after completion highlights `Reboot Now` and hides `CancelOta`.
+    let reboot_node = bus
+        .last_nodes
+        .iter()
+        .find(|n| n.get("id").and_then(Value::as_u64) == Some(NODE_BTN_REBOOT_NOW))
+        .expect("expected Reboot Now button after OTA completion");
+    assert_eq!(
+        reboot_node.get("focused").and_then(Value::as_bool),
+        Some(true)
+    );
+    assert!(
+        !bus.last_nodes
+            .iter()
+            .any(|n| n.get("id").and_then(Value::as_u64) == Some(NODE_BTN_CANCEL_OTA))
+    );
+}
+
+#[test]
+fn store_async_ota_cancel_button_invokes_ota_cancel() {
+    let cfg = StoreConfig {
+        repo_url: String::from("https://ota.rustic.local:8443/repo/index.sig"),
+        repo_ip: String::from("10.0.2.2"),
+        ..StoreConfig::default()
+    };
+    let mut bus = MockStoreBus {
+        events: VecDeque::from(vec![
+            (NODE_BTN_TAB_SYSTEM, "click", ""),
+            (NODE_BTN_SYS_UPGRADE, "click", ""),
+            (0, "idle", ""),
+            (NODE_BTN_CANCEL_OTA, "click", ""),
+            (0, "idle", ""),
+            (0, "close", ""),
+        ]),
+        installed: false,
+        active_slot: "A",
+        active_version: "4.1.0",
+        esp_mounted: true,
+        health_confirmed: true,
+        shell_config: None,
+        ota_conf: None,
+        calls: Vec::new(),
+        allow_egress_calls: Vec::new(),
+        check_update_calls: Vec::new(),
+        power_actions: Vec::new(),
+        seen_statuses: Vec::new(),
+        last_cmds: Vec::new(),
+        last_nodes: Vec::new(),
+        ota_async_enabled: true,
+        ota_start_payload: None,
+        ota_poll_queue: VecDeque::new(),
+        ota_last_payload: None,
+        saw_cancel_btn: false,
+    };
+
+    execute(&mut bus, &cfg).unwrap();
+
+    assert!(bus.saw_cancel_btn);
+    assert!(bus.calls.iter().any(|c| c == "pkg.ota_start"));
+    assert!(bus.calls.iter().any(|c| c == "pkg.ota_cancel"));
+    assert!(
+        bus.seen_statuses
+            .iter()
+            .any(|s| s.contains("OTA update cancelled")),
+        "missing cancelled status in {:?}",
+        bus.seen_statuses
+    );
+    assert!(
+        !bus.last_nodes
+            .iter()
+            .any(|n| n.get("id").and_then(Value::as_u64) == Some(NODE_BTN_CANCEL_OTA))
+    );
+}
+
+#[test]
+fn system_ab_scene_active_ota_progress_and_cancel_zero_overlap() {
+    let cfg = StoreConfig::default();
+    let mut state = StoreState::new(&cfg);
+    state.tab = StoreTab::SystemAb;
+    state.ota_job = OtaJobProgress {
+        active: true,
+        job_id: 2,
+        state: String::from("downloading"),
+        downloaded_bytes: 4_404_019,
+        total_bytes: 11_744_051,
+        percent: 37,
+        pkg_name: String::from("sys-update"),
+        target_version: String::from("4.2.0"),
+        error: String::new(),
+    };
+
+    for (w, h) in [(680u64, 480u64), (600u64, 400u64)] {
+        let (nodes, cmds) = build_scene(&state, w, h);
+        let cw = w.saturating_sub(4).max(480);
+        let ch = h.saturating_sub(28).max(360);
+        assert!(cmds.len() < 160, "expected < 160 cmds, got {}", cmds.len());
+
+        let mut rects = Vec::new();
+        let mut has_cancel = false;
+        for n in &nodes {
+            let id = n.get("id").and_then(Value::as_u64).unwrap();
+            if id == NODE_WINDOW {
+                continue;
+            }
+            if id == NODE_BTN_CANCEL_OTA {
+                assert_eq!(n.get("name").and_then(Value::as_str), Some("CancelOta"));
+                has_cancel = true;
+            }
+            let x = n.get("x").and_then(Value::as_u64).unwrap();
+            let y = n.get("y").and_then(Value::as_u64).unwrap();
+            let nw = n.get("w").and_then(Value::as_u64).unwrap();
+            let nh = n.get("h").and_then(Value::as_u64).unwrap();
+            assert!(nw > 0 && nh > 0, "empty bounds for node {id}");
+            assert!(
+                x + nw <= cw && y + nh <= ch,
+                "node {id} ({x},{y},{nw},{nh}) overflows canvas ({cw}x{ch})"
+            );
+            rects.push((id, x, y, nw, nh));
+        }
+        assert!(has_cancel, "expected CancelOta node at {w}x{h}");
+
+        for i in 0..rects.len() {
+            for j in (i + 1)..rects.len() {
+                let (id_a, ax, ay, aw, ah) = rects[i];
+                let (id_b, bx, by, bw, bh) = rects[j];
+                let overlaps = ax < bx + bw && bx < ax + aw && ay < by + bh && by < ay + ah;
+                assert!(
+                    !overlaps,
+                    "nodes {id_a} and {id_b} overlap at {w}x{h}: {:?} vs {:?}",
+                    rects[i], rects[j]
+                );
+            }
+        }
+
+        let texts: Vec<&str> = cmds
+            .iter()
+            .filter_map(|c| c.get("text").and_then(Value::as_str))
+            .collect();
+        assert!(
+            texts
+                .iter()
+                .any(|t| t.contains("Downloading 4.2 / 11.2 MiB (37%)")),
+            "missing progress text at {w}x{h}: {:?}",
+            texts
+        );
+    }
 }

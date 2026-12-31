@@ -10,7 +10,9 @@ use crate::scene::build_scene;
 #[path = "ota_config.rs"]
 pub mod ota_config;
 
-pub use ota_config::{DEFAULT_LAN_REPO_URL, DEFAULT_PUBLIC_REPO_URL, OTA_CONF_PATH, OtaConfig};
+pub use ota_config::{
+    DEFAULT_LAN_REPO_URL, DEFAULT_PUBLIC_REPO_URL, OTA_CONF_PATH, OtaConfig, OtaJobProgress,
+};
 
 pub const NODE_WINDOW: u64 = 0;
 pub const NODE_HEADING: u64 = 1;
@@ -29,9 +31,12 @@ pub const NODE_BTN_TAB_INSTALLED: u64 = 13;
 pub const NODE_BTN_TAB_REPOS: u64 = 14;
 pub const NODE_BTN_CHANNEL_TOGGLE: u64 = 15;
 pub const NODE_BTN_REBOOT_NOW: u64 = 16;
+pub const NODE_BTN_CANCEL_OTA: u64 = 17;
 pub const NODE_ROW_ACTION_BASE: u64 = 40;
 pub const NODE_ROW_LAUNCH_BASE: u64 = 80;
 pub const MAX_VISIBLE_ROWS: usize = 6;
+/// Poll `pkg.ota_poll` every 6 idle iterations (~18 ticks / ~180 ms) while an OTA job runs.
+const OTA_POLL_INTERVAL_LOOPS: u64 = 6;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StoreTab {
@@ -184,6 +189,7 @@ pub struct StoreState {
     pub focused_input: u64,
     pub items: Vec<StoreItem>,
     pub slots: SlotInfo,
+    pub ota_job: OtaJobProgress,
     pub status_line: String,
     pub status_is_error: bool,
 }
@@ -226,6 +232,7 @@ impl StoreState {
             focused_input: 0,
             items: Vec::new(),
             slots: SlotInfo::default(),
+            ota_job: OtaJobProgress::default(),
             status_line: String::from("Ready — Ed25519 package store & A/B updater"),
             status_is_error: false,
         }
@@ -265,7 +272,7 @@ pub(crate) fn rbus_req(
     }
 }
 
-fn err_detail(resp: &CallResponse, fallback: RBusError) -> &str {
+pub(crate) fn err_detail(resp: &CallResponse, fallback: RBusError) -> &str {
     resp.payload
         .get("error")
         .and_then(Value::as_str)
@@ -397,7 +404,7 @@ fn refresh_theme(bus: &mut impl StoreBus, state: &mut StoreState) -> bool {
     }
 }
 
-fn refresh_slots(bus: &mut impl StoreBus, state: &mut StoreState) {
+pub(crate) fn refresh_slots(bus: &mut impl StoreBus, state: &mut StoreState) {
     if let Ok(resp) = bus.call(&rbus_req("pkg", "slots", "service:pkg", Vec::new()))
         && resp.status.is_ok()
     {
@@ -405,7 +412,7 @@ fn refresh_slots(bus: &mut impl StoreBus, state: &mut StoreState) {
     }
 }
 
-fn apply_slots_payload(payload: &Value, slots: &mut SlotInfo) {
+pub(crate) fn apply_slots_payload(payload: &Value, slots: &mut SlotInfo) {
     if let Some(s) = payload.get("active_slot").and_then(Value::as_str) {
         slots.active_slot = String::from(s);
     }
@@ -753,6 +760,11 @@ fn install_local_rpkg(bus: &mut impl StoreBus, state: &mut StoreState, path: &st
 }
 
 fn apply_ab_upgrade(bus: &mut impl StoreBus, state: &mut StoreState) {
+    if state.ota_job.active {
+        state.status_is_error = false;
+        state.status_line = String::from("OTA update already in progress");
+        return;
+    }
     let path = state.upgrade_path.trim();
     if path.is_empty() || !path.starts_with('/') {
         state.status_is_error = true;
@@ -760,12 +772,14 @@ fn apply_ab_upgrade(bus: &mut impl StoreBus, state: &mut StoreState) {
             String::from("Enter an absolute .rpkg path (e.g. /packages/sys-update.rpkg)");
         return;
     }
-    match bus.call(&rbus_req(
-        "pkg",
-        "upgrade",
-        "service:pkg",
-        vec![(String::from("path"), Value::Str(String::from(path)))],
-    )) {
+    let args = vec![(String::from("path"), Value::Str(String::from(path)))];
+    if !matches!(
+        ota_config::try_start_async_ota(bus, state, args.clone()),
+        ota_config::AsyncOtaStart::Unsupported
+    ) {
+        return;
+    }
+    match bus.call(&rbus_req("pkg", "upgrade", "service:pkg", args)) {
         Ok(resp) if resp.status.is_ok() => {
             apply_slots_payload(&resp.payload, &mut state.slots);
             state.status_is_error = false;
@@ -967,16 +981,28 @@ fn install_ota_upgrade(
     h: u64,
     state: &mut StoreState,
 ) {
+    if state.ota_job.active {
+        state.status_is_error = false;
+        state.status_line = String::from("OTA update already in progress");
+        return;
+    }
     let Some(args) = build_ota_args(state) else {
         state.status_is_error = true;
         state.status_line = String::from("Invalid HTTPS OTA repository URL");
         return;
     };
+    ota_config::ensure_custom_ota_egress(bus, &state.repo_url, &state.repo_ip);
+    if !matches!(
+        ota_config::try_start_async_ota(bus, state, args.clone()),
+        ota_config::AsyncOtaStart::Unsupported
+    ) {
+        return;
+    }
+
     state.status_is_error = false;
     state.status_line = String::from("Installing signed OTA update over TLS 1.3...");
     let _ = push_scene(bus, window_id, state, w, h);
 
-    ota_config::ensure_custom_ota_egress(bus, &state.repo_url, &state.repo_ip);
     match bus.call(&rbus_req("pkg", "sys_upgrade", "service:pkg", args)) {
         Ok(resp) if resp.status.is_ok() => {
             apply_slots_payload(&resp.payload, &mut state.slots);
@@ -1071,6 +1097,7 @@ pub fn execute(bus: &mut impl StoreBus, cfg: &StoreConfig) -> Result<(), &'stati
     }
     refresh_theme(bus, &mut state);
     refresh_slots(bus, &mut state);
+    ota_config::sync_existing_ota_job(bus, &mut state);
     refresh_catalog(bus, &mut state, false);
 
     let open = bus
@@ -1104,6 +1131,7 @@ pub fn execute(bus: &mut impl StoreBus, cfg: &StoreConfig) -> Result<(), &'stati
     push_scene(bus, window_id, &state, w, h)?;
 
     let mut idle_polls = 0u64;
+    let mut ota_poll_ticks = 0u64;
     loop {
         let mut handled_any = false;
         let mut closed = false;
@@ -1201,6 +1229,7 @@ pub fn execute(bus: &mut impl StoreBus, cfg: &StoreConfig) -> Result<(), &'stati
                 }
                 (NODE_INPUT_UPGRADE_PATH, "submit") | (NODE_BTN_APPLY_UPGRADE, "click") => {
                     apply_ab_upgrade(bus, &mut state);
+                    ota_poll_ticks = 0;
                 }
                 (NODE_BTN_CONFIRM_HEALTH, "click") => {
                     confirm_slot_health(bus, &mut state);
@@ -1213,6 +1242,11 @@ pub fn execute(bus: &mut impl StoreBus, cfg: &StoreConfig) -> Result<(), &'stati
                 }
                 (NODE_BTN_SYS_UPGRADE, "click") => {
                     install_ota_upgrade(bus, window_id, w, h, &mut state);
+                    ota_poll_ticks = 0;
+                }
+                (NODE_BTN_CANCEL_OTA, "click") => {
+                    ota_config::cancel_ota_upgrade(bus, &mut state);
+                    ota_poll_ticks = 0;
                 }
                 (NODE_BTN_CHANNEL_TOGGLE, "click") => {
                     toggle_ota_channel(&mut state);
@@ -1247,12 +1281,34 @@ pub fn execute(bus: &mut impl StoreBus, cfg: &StoreConfig) -> Result<(), &'stati
             break;
         }
         if handled_any {
+            if state.ota_job.active {
+                ota_poll_ticks += 1;
+                if ota_poll_ticks >= OTA_POLL_INTERVAL_LOOPS {
+                    ota_poll_ticks = 0;
+                    let _ = ota_config::poll_active_ota_job(bus, &mut state);
+                }
+            }
             push_scene(bus, window_id, &state, w, h)?;
             continue;
         }
 
         idle_polls += 1;
+        let mut needs_redraw = false;
+        if state.ota_job.active {
+            ota_poll_ticks += 1;
+            if ota_poll_ticks >= OTA_POLL_INTERVAL_LOOPS {
+                ota_poll_ticks = 0;
+                if ota_config::poll_active_ota_job(bus, &mut state) {
+                    needs_redraw = true;
+                }
+            }
+        } else {
+            ota_poll_ticks = 0;
+        }
         if idle_polls.is_multiple_of(24) && refresh_theme(bus, &mut state) {
+            needs_redraw = true;
+        }
+        if needs_redraw {
             push_scene(bus, window_id, &state, w, h)?;
         }
         if cfg.max_idle_polls > 0 && idle_polls >= cfg.max_idle_polls {

@@ -9,12 +9,12 @@ use rustic_sdk::ui_kit::{
 };
 
 use crate::app::{
-    DEFAULT_PUBLIC_REPO_URL, MAX_VISIBLE_ROWS, NODE_BTN_APPLY_UPGRADE, NODE_BTN_CHANNEL_TOGGLE,
-    NODE_BTN_CHECK_OTA, NODE_BTN_CONFIRM_HEALTH, NODE_BTN_REBOOT_NOW, NODE_BTN_REFRESH,
-    NODE_BTN_ROLLBACK_SLOT, NODE_BTN_SYS_UPGRADE, NODE_BTN_TAB_APPS, NODE_BTN_TAB_INSTALLED,
-    NODE_BTN_TAB_REPOS, NODE_BTN_TAB_SYSTEM, NODE_HEADING, NODE_INPUT_REPO_URL,
-    NODE_INPUT_UPGRADE_PATH, NODE_ROW_ACTION_BASE, NODE_ROW_LAUNCH_BASE, NODE_STATUS, PkgKind,
-    StoreState, StoreTab,
+    DEFAULT_PUBLIC_REPO_URL, MAX_VISIBLE_ROWS, NODE_BTN_APPLY_UPGRADE, NODE_BTN_CANCEL_OTA,
+    NODE_BTN_CHANNEL_TOGGLE, NODE_BTN_CHECK_OTA, NODE_BTN_CONFIRM_HEALTH, NODE_BTN_REBOOT_NOW,
+    NODE_BTN_REFRESH, NODE_BTN_ROLLBACK_SLOT, NODE_BTN_SYS_UPGRADE, NODE_BTN_TAB_APPS,
+    NODE_BTN_TAB_INSTALLED, NODE_BTN_TAB_REPOS, NODE_BTN_TAB_SYSTEM, NODE_HEADING,
+    NODE_INPUT_REPO_URL, NODE_INPUT_UPGRADE_PATH, NODE_ROW_ACTION_BASE, NODE_ROW_LAUNCH_BASE,
+    NODE_STATUS, PkgKind, StoreState, StoreTab,
 };
 
 const SIDEBAR_WIDE: u64 = 168;
@@ -705,11 +705,44 @@ fn render_system_ab_tab(
         pal,
     );
 
-    // Row 2: HTTPS OTA Check + Install Update (+ Reboot Now when update is staged).
-    let show_reboot = state.slots.reboot_required
-        || matches!(state.slots.boot_pending_slot.as_str(), "A" | "B")
-        || matches!(state.slots.pending_slot.as_str(), "A" | "B");
-    if show_reboot {
+    // Row 2: Active OTA progress bar + Cancel button, OR Check / Install (+ Reboot Now).
+    let show_reboot = !state.ota_job.active
+        && (state.slots.reboot_required
+            || matches!(state.slots.boot_pending_slot.as_str(), "A" | "B")
+            || matches!(state.slots.pending_slot.as_str(), "A" | "B"));
+    if state.ota_job.active {
+        let cancel_w = 92u64;
+        let bar_w = inner_w.saturating_sub(cancel_w + gap).max(120);
+        let prog_label = state.ota_job.format_progress_label();
+        sb.text_px(
+            main_x + 12,
+            282,
+            11,
+            WEIGHT_MEDIUM,
+            FAMILY_SANS,
+            pal.text_primary,
+            &fit_line(&prog_label, bar_w),
+        );
+        sb.progress_bar(
+            state.ota_job.bar_percent(),
+            main_x + 12,
+            298,
+            bar_w,
+            10,
+            pal,
+        );
+        sb.button(
+            NODE_BTN_CANCEL_OTA,
+            "CancelOta",
+            "Cancel",
+            ButtonStyle::Danger,
+            main_x + 12 + bar_w + gap,
+            282,
+            cancel_w,
+            28,
+            pal,
+        );
+    } else if show_reboot {
         let avail2 = inner_w.saturating_sub(gap * 2);
         let ota_w1 = (avail2 * 30 / 100).max(86);
         let ota_w2 = (avail2 * 38 / 100).max(108);
@@ -729,7 +762,7 @@ fn render_system_ab_tab(
             NODE_BTN_SYS_UPGRADE,
             "InstallOta",
             "Install Update",
-            ButtonStyle::Primary,
+            ButtonStyle::Secondary,
             main_x + 12 + ota_w1 + gap,
             282,
             ota_w2,
@@ -740,7 +773,7 @@ fn render_system_ab_tab(
             NODE_BTN_REBOOT_NOW,
             "RebootNow",
             "Reboot Now",
-            ButtonStyle::Warning,
+            ButtonStyle::Primary,
             main_x + 12 + ota_w1 + gap + ota_w2 + gap,
             282,
             ota_w3,
@@ -773,7 +806,16 @@ fn render_system_ab_tab(
             pal,
         );
     }
-    let ota_hint = if show_reboot {
+    let ota_hint = if state.ota_job.active {
+        if !state.ota_job.pkg_name.is_empty() && !state.ota_job.target_version.is_empty() {
+            format!(
+                "Updating {} v{} in background — click Cancel to abort",
+                state.ota_job.pkg_name, state.ota_job.target_version
+            )
+        } else {
+            String::from("Background OTA update in progress — click Cancel to abort")
+        }
+    } else if show_reboot {
         format!(
             "Update staged (pending slot {}) — click Reboot Now to activate",
             if matches!(state.slots.boot_pending_slot.as_str(), "A" | "B") {
@@ -795,7 +837,9 @@ fn render_system_ab_tab(
         11,
         WEIGHT_REGULAR,
         FAMILY_SANS,
-        if show_reboot {
+        if state.ota_job.active {
+            pal.accent
+        } else if show_reboot {
             pal.warning
         } else {
             pal.text_muted

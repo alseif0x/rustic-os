@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Remote SSH OTA management (`ota status|check|upgrade|confirm|rollback`) and
-//! authorized ACPI power control (`reboot`, `poweroff`) over `RBus`.
+//! Remote SSH OTA management (`ota status|check|upgrade|progress|cancel|confirm|rollback`)
+//! and authorized ACPI power control (`reboot`, `poweroff`) over `RBus`.
 //!
-//! All OS mutations pass strictly through Ed25519-verified `pkg.sys_upgrade`
+//! All OS mutations pass strictly through Ed25519-verified `pkg.ota_start` / `pkg.sys_upgrade`
 //! (`service:pkg`) while `/` stays read-only for `sshd`.
 #![forbid(unsafe_code)]
 
@@ -11,7 +11,7 @@ use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 
-use rustic_sdk::rbus::Value;
+use rustic_sdk::rbus::{CallRequest, RBusError, Value};
 
 use crate::daemon::SshBus;
 use crate::exec::{
@@ -25,12 +25,20 @@ pub(crate) const DEFAULT_PUBLIC_REPO_URL: &str =
 pub(crate) const DEFAULT_LAN_REPO_URL: &str = "https://ota.rustic.local:8443/repo/index.sig";
 const DEFAULT_OTA_PORT: u16 = 443;
 const DEFAULT_OTA_INDEX_PATH: &str = "/repo/index.sig";
+/// Maximum kernel ticks (100 Hz = 120s) without progress before `ota upgrade` times out.
+const MAX_OTA_NO_PROGRESS_TICKS: u64 = 12_000;
+/// Maximum total kernel ticks (100 Hz = 300s) for a foreground polled `ota upgrade`.
+const MAX_OTA_TOTAL_TICKS: u64 = 30_000;
+/// Hard iteration bound for `pkg.ota_poll` loops (protects against stalled clocks).
+const MAX_OTA_POLL_ITERS: u64 = 3_600;
 
 const OTA_USAGE: &str = "\
-usage: ota <status|check|upgrade|confirm|rollback> [args]
+usage: ota <status|check|upgrade|progress|cancel|confirm|rollback> [args]
   ota status
   ota check [public|lan|<https://url>] [ip=<ip>] [pkg=<name>] [pubkey=<path>]
-  ota upgrade [public|lan|<https://url>|</local/path.rpkg>] [ip=<ip>] [pkg=<name>] [pubkey=<path>]
+  ota upgrade [public|lan|<https://url>|</local/path.rpkg>] [ip=<ip>] [pkg=<name>] [pubkey=<path>] [--bg]
+  ota progress
+  ota cancel
   ota confirm
   ota rollback
 ";
@@ -381,7 +389,89 @@ fn build_https_pkg_args(
     args
 }
 
-/// Executes `ota [status|check|upgrade|confirm|rollback]` over `RBus`.
+fn rbus_call_raw(
+    bus: &mut impl SshBus,
+    service: &str,
+    action: &str,
+    resource: &str,
+    args: Vec<(String, Value)>,
+) -> Result<Value, (RBusError, String)> {
+    let req = CallRequest {
+        service: String::from(service),
+        action: String::from(action),
+        resource: String::from(resource),
+        args,
+        expected_version: None,
+        idempotency_key: None,
+        confirmed: false,
+    };
+    let resp = bus.call(&req).map_err(|e| (e, format!("{e}")))?;
+    match resp.status {
+        Ok(()) => Ok(resp.payload),
+        Err(err) => {
+            let msg = if let Some(detail) = resp.payload.get("error").and_then(Value::as_str)
+                && !detail.is_empty()
+            {
+                format!("{} ({detail})", err.as_str())
+            } else {
+                String::from(err.as_str())
+            };
+            Err((err, msg))
+        }
+    }
+}
+
+fn ota_poll_yield(bus: &mut impl SshBus) {
+    #[cfg(all(target_arch = "x86_64", target_os = "none"))]
+    {
+        let target = bus.clock_ticks().saturating_add(10);
+        for _ in 0..32 {
+            if bus.is_closed() || bus.clock_ticks() >= target {
+                break;
+            }
+            bus.sleep_tick();
+        }
+    }
+    #[cfg(not(all(target_arch = "x86_64", target_os = "none")))]
+    {
+        bus.sleep_tick();
+    }
+}
+
+fn format_ota_upgrade_ok(p: &Value) -> String {
+    format!(
+        "ota upgrade ok active_slot={} boot_active_slot={} boot_pending_slot={} esp_flashed={} reboot_required={} os_version={} kernel_sha256={}\n",
+        s_or(p, "active_slot", "?"),
+        s_or(p, "boot_active_slot", s_or(p, "active_slot", "?")),
+        s_or(p, "boot_pending_slot", s_or(p, "pending_slot", "-")),
+        b_flag(p, "esp_flashed"),
+        b_flag(p, "reboot_required"),
+        s_or(p, "os_version", s_or(p, "active_version", "?")),
+        s_or(p, "kernel_sha256", "-"),
+    )
+}
+
+fn format_ota_progress_line(p: &Value) -> String {
+    format!(
+        "ota state={} pkg={} version={} downloaded={}/{} ({}%) error={}\n",
+        s_or(p, "state", "idle"),
+        s_or(p, "pkg_name", "-"),
+        s_or(p, "target_version", s_or(p, "os_version", "-")),
+        u_or(p, "downloaded_bytes"),
+        u_or(p, "total_bytes"),
+        u_or(p, "percent"),
+        s_or(p, "error", "-"),
+    )
+}
+
+fn is_ota_terminal(p: &Value) -> bool {
+    let done = p.get("done").and_then(Value::as_bool).unwrap_or(false);
+    let running = p.get("running").and_then(Value::as_bool).unwrap_or(!done);
+    let st = s_or(p, "state", "idle");
+    done || !running || matches!(st, "done" | "failed" | "cancelled" | "idle")
+}
+
+/// Executes `ota [status|check|upgrade|progress|cancel|confirm|rollback]` over `RBus`.
 pub(crate) fn cmd_ota(args: &[String], ctx: &ExecContext, bus: &mut impl SshBus) -> ExecOutput {
     let sub = args.first().map(String::as_str).unwrap_or("status");
     let rest = if args.is_empty() { &[] } else { &args[1..] };
@@ -389,6 +479,8 @@ pub(crate) fn cmd_ota(args: &[String], ctx: &ExecContext, bus: &mut impl SshBus)
         "status" => cmd_ota_status(rest, bus),
         "check" => cmd_ota_check(rest, ctx, bus),
         "upgrade" => cmd_ota_upgrade(rest, ctx, bus),
+        "progress" => cmd_ota_progress(rest, bus),
+        "cancel" => cmd_ota_cancel(rest, bus),
         "confirm" => cmd_ota_confirm(rest, bus),
         "rollback" => cmd_ota_rollback(rest, bus),
         _ => err_out(String::from(OTA_USAGE), 2),
@@ -406,7 +498,7 @@ fn cmd_ota_status(rest: &[String], bus: &mut impl SshBus) -> ExecOutput {
     let (cfg, conf_present) = load_ota_config(bus);
     let pub_status = read_trusted_pub_status(bus);
 
-    let out = format!(
+    let mut out = format!(
         "ota active_slot={} boot_active_slot={} boot_pending_slot={} health_confirmed={} os_version={} esp_mounted={}\n\
          ota channel={} conf={} auto_check={} auto_confirm={} trusted_pub={pub_status}\n\
          ota public={}\n\
@@ -433,6 +525,25 @@ fn cmd_ota_status(rest: &[String], bus: &mut impl SshBus) -> ExecOutput {
         cfg.lan_url,
         cfg.lan_ip.as_deref().unwrap_or("-"),
     );
+
+    if let Ok(job) = rbus_call_raw(bus, "pkg", "ota_poll", "service:pkg", Vec::new()) {
+        let st = s_or(&job, "state", "idle");
+        let running = job.get("running").and_then(Value::as_bool).unwrap_or(false);
+        let job_id = u_or(&job, "job_id");
+        if running || st != "idle" || job_id != 0 {
+            out.push_str(&format!(
+                "ota job state={} percent={} downloaded={}/{} pkg={} version={} error={}\n",
+                st,
+                u_or(&job, "percent"),
+                u_or(&job, "downloaded_bytes"),
+                u_or(&job, "total_bytes"),
+                s_or(&job, "pkg_name", "-"),
+                s_or(&job, "target_version", s_or(&job, "os_version", "-")),
+                s_or(&job, "error", "-"),
+            ));
+        }
+    }
+
     ok_out(out)
 }
 
@@ -474,9 +585,19 @@ fn cmd_ota_check(rest: &[String], ctx: &ExecContext, bus: &mut impl SshBus) -> E
 }
 
 fn cmd_ota_upgrade(rest: &[String], ctx: &ExecContext, bus: &mut impl SshBus) -> ExecOutput {
-    let (target, opt_tokens) = match rest.first() {
-        Some(first) if !is_ota_option(first) => (Some(first.as_str()), &rest[1..]),
-        _ => (None, rest),
+    let mut background = false;
+    let mut filtered: Vec<String> = Vec::with_capacity(rest.len());
+    for tok in rest {
+        if tok == "--bg" || tok == "async" {
+            background = true;
+        } else {
+            filtered.push(tok.clone());
+        }
+    }
+
+    let (target, opt_tokens) = match filtered.first() {
+        Some(first) if !is_ota_option(first) => (Some(first.as_str()), &filtered[1..]),
+        _ => (None, filtered.as_slice()),
     };
     let opts = match parse_ota_options(&ctx.cwd, opt_tokens, "ota upgrade") {
         Ok(o) => o,
@@ -514,24 +635,170 @@ fn cmd_ota_upgrade(rest: &[String], ctx: &ExecContext, bus: &mut impl SshBus) ->
         (build_https_pkg_args(&url, ip.as_deref(), &opts), eg)
     };
 
-    match rbus_call(bus, "pkg", "sys_upgrade", "service:pkg", req_args) {
-        Ok(p) => ok_out(format!(
-            "ota upgrade ok active_slot={} boot_active_slot={} boot_pending_slot={} esp_flashed={} reboot_required={} os_version={} kernel_sha256={}\n",
-            s_or(&p, "active_slot", "?"),
-            s_or(&p, "boot_active_slot", s_or(&p, "active_slot", "?")),
-            s_or(&p, "boot_pending_slot", s_or(&p, "pending_slot", "-")),
-            b_flag(&p, "esp_flashed"),
-            b_flag(&p, "reboot_required"),
-            s_or(&p, "os_version", s_or(&p, "active_version", "?")),
-            s_or(&p, "kernel_sha256", "-"),
-        )),
-        Err(err) => {
+    match rbus_call_raw(bus, "pkg", "ota_start", "service:pkg", req_args.clone()) {
+        Ok(initial) => {
+            if background {
+                return format_bg_ota_start(&initial);
+            }
+            poll_ota_until_done(bus, initial, egress_err.as_deref())
+        }
+        Err((RBusError::NotFound | RBusError::Unsupported, err)) => {
+            if background {
+                return err_out(format!("ota upgrade --bg: {err}\n"), 1);
+            }
+            match rbus_call(bus, "pkg", "sys_upgrade", "service:pkg", req_args) {
+                Ok(p) => ok_out(format_ota_upgrade_ok(&p)),
+                Err(sync_err) => {
+                    if let Some(eg) = egress_err {
+                        err_out(format!("ota upgrade: {sync_err} (allow_egress: {eg})\n"), 1)
+                    } else {
+                        err_out(format!("ota upgrade: {sync_err}\n"), 1)
+                    }
+                }
+            }
+        }
+        Err((_, err)) => {
             if let Some(eg) = egress_err {
                 err_out(format!("ota upgrade: {err} (allow_egress: {eg})\n"), 1)
             } else {
                 err_out(format!("ota upgrade: {err}\n"), 1)
             }
         }
+    }
+}
+
+fn format_bg_ota_start(status: &Value) -> ExecOutput {
+    let st = s_or(status, "state", "downloading");
+    if st == "failed" {
+        return err_out(
+            format!("ota upgrade failed: {}\n", s_or(status, "error", "unknown")),
+            1,
+        );
+    }
+    if st == "cancelled" {
+        return err_out(String::from("ota upgrade cancelled\n"), 1);
+    }
+    if is_ota_terminal(status) && st == "done" {
+        return ok_out(format_ota_upgrade_ok(status));
+    }
+    ok_out(format!(
+        "ota upgrade started job_id={} state={} pkg={} version={} downloaded={}/{} ({}%)\n",
+        u_or(status, "job_id"),
+        st,
+        s_or(status, "pkg_name", "-"),
+        s_or(status, "target_version", s_or(status, "os_version", "-")),
+        u_or(status, "downloaded_bytes"),
+        u_or(status, "total_bytes"),
+        u_or(status, "percent"),
+    ))
+}
+
+fn poll_ota_until_done(
+    bus: &mut impl SshBus,
+    mut status: Value,
+    egress_err: Option<&str>,
+) -> ExecOutput {
+    let start_tick = bus.clock_ticks();
+    let mut last_progress_tick = start_tick;
+    let mut last_key = (
+        String::from(s_or(&status, "state", "")),
+        u_or(&status, "downloaded_bytes"),
+        u_or(&status, "percent"),
+    );
+
+    if !is_ota_terminal(&status) {
+        for _ in 0..MAX_OTA_POLL_ITERS {
+            if bus.is_closed() {
+                return err_out(String::from("ota upgrade: connection closed\n"), 1);
+            }
+            ota_poll_yield(bus);
+            match rbus_call_raw(bus, "pkg", "ota_poll", "service:pkg", Vec::new()) {
+                Ok(polled) => {
+                    status = polled;
+                    if is_ota_terminal(&status) {
+                        break;
+                    }
+                    let now = bus.clock_ticks();
+                    let key = (
+                        String::from(s_or(&status, "state", "")),
+                        u_or(&status, "downloaded_bytes"),
+                        u_or(&status, "percent"),
+                    );
+                    if key != last_key {
+                        last_key = key;
+                        last_progress_tick = now;
+                    }
+                    if now.saturating_sub(last_progress_tick) >= MAX_OTA_NO_PROGRESS_TICKS {
+                        return err_out(
+                            format!(
+                                "ota upgrade failed: timeout (no progress in state={} downloaded={}/{})\n",
+                                s_or(&status, "state", "unknown"),
+                                u_or(&status, "downloaded_bytes"),
+                                u_or(&status, "total_bytes"),
+                            ),
+                            1,
+                        );
+                    }
+                    if now.saturating_sub(start_tick) >= MAX_OTA_TOTAL_TICKS {
+                        return err_out(
+                            format!(
+                                "ota upgrade failed: timeout (exceeded max duration in state={})\n",
+                                s_or(&status, "state", "unknown"),
+                            ),
+                            1,
+                        );
+                    }
+                }
+                Err((_, err)) => {
+                    return err_out(format!("ota upgrade: poll failed: {err}\n"), 1);
+                }
+            }
+        }
+    }
+
+    match s_or(&status, "state", "unknown") {
+        "done" => ok_out(format_ota_upgrade_ok(&status)),
+        "failed" => {
+            let reason = s_or(&status, "error", "unknown");
+            if let Some(eg) = egress_err {
+                err_out(
+                    format!("ota upgrade failed: {reason} (allow_egress: {eg})\n"),
+                    1,
+                )
+            } else {
+                err_out(format!("ota upgrade failed: {reason}\n"), 1)
+            }
+        }
+        "cancelled" => err_out(String::from("ota upgrade cancelled\n"), 1),
+        other => err_out(
+            format!("ota upgrade failed: timed out waiting for background job (state={other})\n"),
+            1,
+        ),
+    }
+}
+
+fn cmd_ota_progress(rest: &[String], bus: &mut impl SshBus) -> ExecOutput {
+    if !rest.is_empty() {
+        return err_out(String::from("usage: ota progress\n"), 2);
+    }
+    match rbus_call(bus, "pkg", "ota_poll", "service:pkg", Vec::new()) {
+        Ok(p) => ok_out(format_ota_progress_line(&p)),
+        Err(err) => err_out(format!("ota progress: {err}\n"), 1),
+    }
+}
+
+fn cmd_ota_cancel(rest: &[String], bus: &mut impl SshBus) -> ExecOutput {
+    if !rest.is_empty() {
+        return err_out(String::from("usage: ota cancel\n"), 2);
+    }
+    match rbus_call(bus, "pkg", "ota_cancel", "service:pkg", Vec::new()) {
+        Ok(p) => ok_out(format!(
+            "ota cancel state={} job_id={} error={}\n",
+            s_or(&p, "state", "cancelled"),
+            u_or(&p, "job_id"),
+            s_or(&p, "error", "-"),
+        )),
+        Err(err) => err_out(format!("ota cancel: {err}\n"), 1),
     }
 }
 
@@ -610,7 +877,7 @@ pub(crate) fn cmd_poweroff(args: &[String], bus: &mut impl SshBus) -> ExecOutput
 mod tests {
     use super::*;
     use crate::exec::execute_command_line;
-    use alloc::collections::BTreeMap;
+    use alloc::collections::{BTreeMap, VecDeque};
     use rustic_sdk::rbus::{CallRequest, CallResponse, RBusError};
 
     struct MockOtaBus {
@@ -620,6 +887,12 @@ mod tests {
         power_actions: Vec<String>,
         fail_pkg_action: Option<(&'static str, RBusError, &'static str)>,
         fail_power: bool,
+        async_ota_enabled: bool,
+        ota_start_reply: Option<Value>,
+        ota_poll_queue: VecDeque<Value>,
+        ota_last_status: Option<Value>,
+        clock: u64,
+        tick_step: u64,
     }
 
     impl MockOtaBus {
@@ -648,8 +921,67 @@ mod tests {
                 power_actions: Vec::new(),
                 fail_pkg_action: None,
                 fail_power: false,
+                async_ota_enabled: false,
+                ota_start_reply: None,
+                ota_poll_queue: VecDeque::new(),
+                ota_last_status: None,
+                clock: 1000,
+                tick_step: 10,
             }
         }
+    }
+
+    fn mock_ota_job_status(
+        job_id: u64,
+        state: &str,
+        progress: (u64, u64, u64),
+        error: &str,
+    ) -> Value {
+        let (downloaded, total, percent) = progress;
+        let done = matches!(state, "done" | "failed" | "cancelled");
+        let running = matches!(state, "downloading" | "verifying" | "installing");
+        Value::Map(vec![
+            kv("job_id", Value::U64(job_id)),
+            kv("state", Value::Str(String::from(state))),
+            kv("running", Value::Bool(running)),
+            kv("done", Value::Bool(done)),
+            kv("pkg_name", Value::Str(String::from("sys-update"))),
+            kv("target_version", Value::Str(String::from("4.2.0"))),
+            kv("downloaded_bytes", Value::U64(downloaded)),
+            kv("total_bytes", Value::U64(total)),
+            kv("percent", Value::U64(percent)),
+            kv("error", Value::Str(String::from(error))),
+            kv("esp_flashed", Value::Bool(state == "done")),
+            kv("reboot_required", Value::Bool(state == "done")),
+            kv(
+                "active_slot",
+                Value::Str(String::from(if state == "done" { "B" } else { "A" })),
+            ),
+            kv(
+                "boot_active_slot",
+                Value::Str(String::from(if state == "done" { "B" } else { "A" })),
+            ),
+            kv(
+                "boot_pending_slot",
+                Value::Str(String::from(if state == "done" { "B" } else { "-" })),
+            ),
+            kv(
+                "os_version",
+                Value::Str(String::from(if state == "done" {
+                    "4.2.0"
+                } else {
+                    "4.1.0"
+                })),
+            ),
+            kv(
+                "kernel_sha256",
+                Value::Str(String::from(if state == "done" {
+                    "cafebabe01234567"
+                } else {
+                    ""
+                })),
+            ),
+        ])
     }
 
     impl SshBus for MockOtaBus {
@@ -723,6 +1055,34 @@ mod tests {
                         ),
                     ]))
                 }
+                ("pkg", "ota_start") if self.async_ota_enabled => {
+                    self.pkg_calls.push((req.action.clone(), req.args.clone()));
+                    let status = self.ota_start_reply.clone().unwrap_or_else(|| {
+                        mock_ota_job_status(1, "downloading", (0, 10_000_000, 0), "")
+                    });
+                    self.ota_last_status = Some(status.clone());
+                    ok(status)
+                }
+                ("pkg", "ota_poll") if self.async_ota_enabled => {
+                    self.pkg_calls.push((req.action.clone(), req.args.clone()));
+                    let status = if let Some(next) = self.ota_poll_queue.pop_front() {
+                        self.ota_last_status = Some(next.clone());
+                        next
+                    } else if let Some(last) = self.ota_last_status.clone() {
+                        last
+                    } else {
+                        mock_ota_job_status(0, "idle", (0, 0, 0), "")
+                    };
+                    ok(status)
+                }
+                ("pkg", "ota_cancel") if self.async_ota_enabled => {
+                    self.pkg_calls.push((req.action.clone(), req.args.clone()));
+                    let status =
+                        mock_ota_job_status(1, "cancelled", (4_200_000, 10_000_000, 42), "");
+                    self.ota_last_status = Some(status.clone());
+                    self.ota_poll_queue.clear();
+                    ok(status)
+                }
                 ("pkg", "sys_upgrade") => {
                     self.pkg_calls.push((req.action.clone(), req.args.clone()));
                     ok(Value::Map(vec![
@@ -777,12 +1137,14 @@ mod tests {
         }
 
         fn clock_ticks(&self) -> u64 {
-            1000
+            self.clock
         }
         fn my_pid(&self) -> u64 {
             42
         }
-        fn sleep_tick(&mut self) {}
+        fn sleep_tick(&mut self) {
+            self.clock = self.clock.saturating_add(self.tick_step);
+        }
     }
 
     #[test]
@@ -949,6 +1311,138 @@ mod tests {
         let help = execute_command_line("help", &mut ctx, &mut bus);
         assert_eq!(help.exit_code, 0);
         assert!(help.stdout.contains("ota "));
+        assert!(help.stdout.contains("progress"));
+        assert!(help.stdout.contains("cancel"));
         assert!(help.stdout.contains("reboot"));
+    }
+
+    #[test]
+    fn executes_async_ota_upgrade_polling_bg_progress_cancel_and_errors() {
+        let mut bus = MockOtaBus::new();
+        bus.async_ota_enabled = true;
+        let mut ctx = ExecContext::new("joe");
+
+        // 1. Foreground `ota upgrade lan` starts async job and polls downloading -> verifying -> installing -> done.
+        bus.ota_start_reply = Some(mock_ota_job_status(
+            7,
+            "downloading",
+            (0, 11_200_000, 0),
+            "",
+        ));
+        bus.ota_poll_queue.push_back(mock_ota_job_status(
+            7,
+            "downloading",
+            (4_200_000, 11_200_000, 37),
+            "",
+        ));
+        bus.ota_poll_queue.push_back(mock_ota_job_status(
+            7,
+            "verifying",
+            (11_200_000, 11_200_000, 100),
+            "",
+        ));
+        bus.ota_poll_queue.push_back(mock_ota_job_status(
+            7,
+            "installing",
+            (11_200_000, 11_200_000, 100),
+            "",
+        ));
+        bus.ota_poll_queue.push_back(mock_ota_job_status(
+            7,
+            "done",
+            (11_200_000, 11_200_000, 100),
+            "",
+        ));
+
+        let res = execute_command_line("ota upgrade lan", &mut ctx, &mut bus);
+        assert_eq!(res.exit_code, 0, "stdout: {}", res.stdout);
+        assert!(res.stdout.contains("ota upgrade ok active_slot=B"));
+        assert!(
+            res.stdout
+                .contains("esp_flashed=1 reboot_required=1 os_version=4.2.0")
+        );
+        assert!(res.stdout.contains("kernel_sha256=cafebabe01234567"));
+        assert!(bus.pkg_calls.iter().any(|(a, _)| a == "ota_start"));
+        assert_eq!(
+            bus.pkg_calls
+                .iter()
+                .filter(|(a, _)| a == "ota_poll")
+                .count(),
+            4
+        );
+        assert!(!bus.pkg_calls.iter().any(|(a, _)| a == "sys_upgrade"));
+
+        // 2. `ota upgrade lan --bg` returns immediately; `ota progress`, `ota status`, and `ota cancel` work.
+        bus.pkg_calls.clear();
+        bus.ota_start_reply = Some(mock_ota_job_status(
+            8,
+            "downloading",
+            (1_048_576, 10_485_760, 10),
+            "",
+        ));
+        bus.ota_poll_queue.push_back(mock_ota_job_status(
+            8,
+            "downloading",
+            (4_194_304, 10_485_760, 40),
+            "",
+        ));
+        let bg = execute_command_line("ota upgrade lan --bg", &mut ctx, &mut bus);
+        assert_eq!(bg.exit_code, 0, "stdout: {}", bg.stdout);
+        assert!(
+            bg.stdout
+                .contains("ota upgrade started job_id=8 state=downloading")
+        );
+        assert!(!bus.pkg_calls.iter().any(|(a, _)| a == "ota_poll"));
+
+        let prog = execute_command_line("ota progress", &mut ctx, &mut bus);
+        assert_eq!(prog.exit_code, 0);
+        assert_eq!(
+            prog.stdout,
+            "ota state=downloading pkg=sys-update version=4.2.0 downloaded=4194304/10485760 (40%) error=-\n"
+        );
+
+        let st = execute_command_line("ota status", &mut ctx, &mut bus);
+        assert_eq!(st.exit_code, 0);
+        assert!(st.stdout.contains("ota job state=downloading percent=40"));
+
+        let cancel = execute_command_line("ota cancel", &mut ctx, &mut bus);
+        assert_eq!(cancel.exit_code, 0);
+        assert!(cancel.stdout.contains("ota cancel state=cancelled"));
+
+        // 3. `ota upgrade async` alias also starts in background.
+        let bg_alias = execute_command_line("ota upgrade async public", &mut ctx, &mut bus);
+        assert_eq!(bg_alias.exit_code, 0);
+        assert!(bg_alias.stdout.contains("ota upgrade started"));
+
+        // 4. `ota_start` broker failure surfaces cleanly without falling back to `sys_upgrade`.
+        bus.pkg_calls.clear();
+        bus.fail_pkg_action = Some(("ota_start", RBusError::Conflict, "ota_already_running"));
+        let start_err = execute_command_line("ota upgrade public", &mut ctx, &mut bus);
+        assert_eq!(start_err.exit_code, 1);
+        assert!(start_err.stdout.contains("ota_already_running"));
+        assert!(!bus.pkg_calls.iter().any(|(a, _)| a == "sys_upgrade"));
+
+        // 5. Async job transitioning to `failed` reports the error cleanly with non-zero exit code.
+        bus.fail_pkg_action = None;
+        bus.ota_start_reply = Some(mock_ota_job_status(
+            9,
+            "downloading",
+            (0, 10_000_000, 0),
+            "",
+        ));
+        bus.ota_poll_queue.clear();
+        bus.ota_poll_queue.push_back(mock_ota_job_status(
+            9,
+            "failed",
+            (512_000, 10_000_000, 5),
+            "ed25519_sig_invalid",
+        ));
+        let fail_res = execute_command_line("ota upgrade lan", &mut ctx, &mut bus);
+        assert_eq!(fail_res.exit_code, 1);
+        assert!(
+            fail_res
+                .stdout
+                .contains("ota upgrade failed: ed25519_sig_invalid")
+        );
     }
 }

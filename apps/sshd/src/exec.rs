@@ -542,7 +542,7 @@ fn cmd_help() -> ExecOutput {
          \x20 ping <host|ip> [N]   ICMP Echo probe (default 4, max 8)\n\
          \x20 https <url>          TLS 1.3 HTTPS GET status and preview\n\
          \x20 pkg [list|slots]     Installed packages and A/B update slots\n\
-         \x20 ota [status|check|upgrade|confirm|rollback] Signed A/B OTA updates\n\
+         \x20 ota [status|check|upgrade|progress|cancel|confirm|rollback] Signed A/B OTA updates\n\
          \x20 reboot | poweroff    Clean ACPI system reboot or poweroff\n\
          \x20 ai [info|infer ...]  On-device quantized Q8 local AI\n\
          \x20 audit [N]            Recent RBus audit log entries\n\

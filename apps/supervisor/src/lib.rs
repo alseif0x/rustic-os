@@ -35,3 +35,6 @@ mod ios_app_domain;
 mod mac_app_domain;
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
 pub mod services;
+#[cfg(test)]
+#[path = "services/ssh_ctl.rs"]
+mod ssh_ctl;

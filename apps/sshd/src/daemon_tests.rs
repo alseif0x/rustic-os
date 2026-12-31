@@ -38,6 +38,9 @@ struct MockDaemonBus {
     runtime_logins: u64,
     runtime_failed: u64,
     sleeps: u64,
+    async_ota_enabled: bool,
+    ota_poll_queue: VecDeque<Value>,
+    ota_last_status: Option<Value>,
 }
 
 impl MockDaemonBus {
@@ -60,6 +63,9 @@ impl MockDaemonBus {
             runtime_logins: 0,
             runtime_failed: 0,
             sleeps: 0,
+            async_ota_enabled: false,
+            ota_poll_queue: VecDeque::new(),
+            ota_last_status: None,
         }
     }
 
@@ -249,6 +255,34 @@ impl SshBus for MockDaemonBus {
                 kv("size_bytes", Value::U64(12_000_000)),
                 kv("sha256", Value::Str(String::from("abcdef0123456789"))),
             ])),
+            ("pkg", "ota_start") if self.async_ota_enabled => {
+                let status = self
+                    .ota_poll_queue
+                    .pop_front()
+                    .unwrap_or_else(|| self.ota_last_status.clone().unwrap_or(Value::Null));
+                self.ota_last_status = Some(status.clone());
+                ok(status)
+            }
+            ("pkg", "ota_poll") if self.async_ota_enabled => {
+                let status = self
+                    .ota_poll_queue
+                    .pop_front()
+                    .unwrap_or_else(|| self.ota_last_status.clone().unwrap_or(Value::Null));
+                self.ota_last_status = Some(status.clone());
+                ok(status)
+            }
+            ("pkg", "ota_cancel") if self.async_ota_enabled => {
+                let status = Value::Map(vec![
+                    kv("job_id", Value::U64(3)),
+                    kv("state", Value::Str(String::from("cancelled"))),
+                    kv("running", Value::Bool(false)),
+                    kv("done", Value::Bool(true)),
+                    kv("error", Value::Str(String::new())),
+                ]);
+                self.ota_last_status = Some(status.clone());
+                self.ota_poll_queue.clear();
+                ok(status)
+            }
             ("pkg", "sys_upgrade") => ok(Value::Map(vec![
                 kv("active_slot", Value::Str(String::from("B"))),
                 kv("boot_active_slot", Value::Str(String::from("B"))),
@@ -780,5 +814,212 @@ fn daemon_exec_runs_ota_lifecycle_and_reboot_over_ssh() {
     assert!(stdout.contains("esp_flashed=1 reboot_required=1"));
     assert!(stdout.contains("ota confirm ok active_slot=B"));
     assert!(stdout.contains("reboot scheduled"));
+    daemon.shutdown(&mut bus);
+}
+
+#[test]
+fn daemon_exec_runs_async_ota_bg_progress_cancel_and_polled_upgrade_over_ssh() {
+    let mk_job = |state: &str, running: bool, done: bool, dl: u64, total: u64, pct: u64| {
+        Value::Map(vec![
+            kv("job_id", Value::U64(3)),
+            kv("state", Value::Str(String::from(state))),
+            kv("running", Value::Bool(running)),
+            kv("done", Value::Bool(done)),
+            kv("pkg_name", Value::Str(String::from("sys-update"))),
+            kv("target_version", Value::Str(String::from("4.2.0"))),
+            kv("downloaded_bytes", Value::U64(dl)),
+            kv("total_bytes", Value::U64(total)),
+            kv("percent", Value::U64(pct)),
+            kv("error", Value::Str(String::new())),
+            kv("esp_flashed", Value::Bool(state == "done")),
+            kv("reboot_required", Value::Bool(state == "done")),
+            kv(
+                "active_slot",
+                Value::Str(String::from(if state == "done" { "B" } else { "A" })),
+            ),
+            kv(
+                "boot_active_slot",
+                Value::Str(String::from(if state == "done" { "B" } else { "A" })),
+            ),
+            kv(
+                "boot_pending_slot",
+                Value::Str(String::from(if state == "done" { "B" } else { "-" })),
+            ),
+            kv(
+                "os_version",
+                Value::Str(String::from(if state == "done" {
+                    "4.2.0"
+                } else {
+                    "4.1.0"
+                })),
+            ),
+            kv(
+                "kernel_sha256",
+                Value::Str(String::from(if state == "done" {
+                    "abcd998877665544"
+                } else {
+                    ""
+                })),
+            ),
+        ])
+    };
+
+    let mut bus = MockDaemonBus::new();
+    bus.async_ota_enabled = true;
+    bus.files.insert(
+        String::from("/etc/pkg/ota.conf"),
+        String::from(
+            "channel=lan\nlan_url=https://ota.rustic.local:8443/repo/index.sig\nlan_ip=192.168.1.50\n",
+        ),
+    );
+    // Queue for `ota upgrade lan --bg` -> `ota progress` -> `ota cancel`,
+    // then foreground polled `ota upgrade lan` (`downloading -> verifying -> installing -> done`).
+    bus.ota_poll_queue
+        .push_back(mk_job("downloading", true, false, 500_000, 10_000_000, 5));
+    bus.ota_poll_queue.push_back(mk_job(
+        "downloading",
+        true,
+        false,
+        3_700_000,
+        10_000_000,
+        37,
+    ));
+    bus.ota_poll_queue
+        .push_back(mk_job("downloading", true, false, 0, 10_000_000, 0));
+    bus.ota_poll_queue.push_back(mk_job(
+        "verifying",
+        true,
+        false,
+        10_000_000,
+        10_000_000,
+        100,
+    ));
+    bus.ota_poll_queue.push_back(mk_job(
+        "installing",
+        true,
+        false,
+        10_000_000,
+        10_000_000,
+        100,
+    ));
+    bus.ota_poll_queue
+        .push_back(mk_job("done", false, true, 10_000_000, 10_000_000, 100));
+
+    let mut daemon = SshDaemon::start(&mut bus, 22).unwrap();
+    let mut client = TestSshClient::new();
+    client.handshake(&mut daemon, &mut bus, 29);
+
+    let mut pw = SshWriter::new();
+    pw.write_u8(50);
+    pw.write_str("joe");
+    pw.write_str("ssh-connection");
+    pw.write_str("password");
+    pw.write_bool(false);
+    pw.write_str("rustic-admin-pw");
+
+    let mut open = SshWriter::new();
+    open.write_u8(90);
+    open.write_str("session");
+    open.write_u32(0);
+    open.write_u32(65536);
+    open.write_u32(32768);
+
+    let mut exec_req = SshWriter::new();
+    exec_req.write_u8(98);
+    exec_req.write_u32(0);
+    exec_req.write_str("exec");
+    exec_req.write_bool(true);
+    exec_req.write_str("ota upgrade lan --bg && ota progress && ota cancel");
+
+    let mut batch = client.send_pkt(pw.as_slice());
+    batch.extend_from_slice(&client.send_pkt(open.as_slice()));
+    batch.extend_from_slice(&client.send_pkt(exec_req.as_slice()));
+    bus.conns
+        .get_mut(&29)
+        .unwrap()
+        .c2s
+        .extend_from_slice(&batch);
+
+    daemon.step(&mut bus);
+    daemon.step(&mut bus);
+    client.rx_buf.extend_from_slice(&bus.take_s2c(29));
+
+    assert_eq!(client.recv_pkt(), [52]);
+    assert_eq!(client.recv_pkt()[0], 91);
+    assert_eq!(client.recv_pkt()[0], 99);
+    let data_pkt = client.recv_pkt();
+    assert_eq!(data_pkt[0], 94);
+    let mut dr = SshReader::new(&data_pkt[1..]);
+    let _peer_ch = dr.read_u32().unwrap();
+    let stdout = core::str::from_utf8(dr.read_string().unwrap()).unwrap();
+    assert!(stdout.contains("ota upgrade started job_id=3 state=downloading"));
+    assert!(stdout.contains(
+        "ota state=downloading pkg=sys-update version=4.2.0 downloaded=3700000/10000000 (37%)"
+    ));
+    assert!(stdout.contains("ota cancel state=cancelled"));
+
+    // Now test synchronous async-polled `ota upgrade lan` over a second channel!
+    bus.ota_poll_queue
+        .push_back(mk_job("downloading", true, false, 0, 10_000_000, 0));
+    bus.ota_poll_queue.push_back(mk_job(
+        "verifying",
+        true,
+        false,
+        10_000_000,
+        10_000_000,
+        100,
+    ));
+    bus.ota_poll_queue.push_back(mk_job(
+        "installing",
+        true,
+        false,
+        10_000_000,
+        10_000_000,
+        100,
+    ));
+    bus.ota_poll_queue
+        .push_back(mk_job("done", false, true, 10_000_000, 10_000_000, 100));
+
+    let mut open2 = SshWriter::new();
+    open2.write_u8(90);
+    open2.write_str("session");
+    open2.write_u32(1);
+    open2.write_u32(65536);
+    open2.write_u32(32768);
+
+    let mut exec2 = SshWriter::new();
+    exec2.write_u8(98);
+    exec2.write_u32(1);
+    exec2.write_str("exec");
+    exec2.write_bool(true);
+    exec2.write_str("ota upgrade lan");
+
+    let mut batch2 = client.send_pkt(open2.as_slice());
+    batch2.extend_from_slice(&client.send_pkt(exec2.as_slice()));
+    bus.conns
+        .get_mut(&29)
+        .unwrap()
+        .c2s
+        .extend_from_slice(&batch2);
+
+    daemon.step(&mut bus);
+    daemon.step(&mut bus);
+    client.rx_buf.extend_from_slice(&bus.take_s2c(29));
+    // Drain remaining close/eof packets from channel 0 before channel 1 packets.
+    let mut found_ok = false;
+    while !client.rx_buf.is_empty() {
+        let pkt = client.recv_pkt();
+        if pkt[0] == 94 {
+            let mut r = SshReader::new(&pkt[1..]);
+            let _ch = r.read_u32().unwrap();
+            let s = core::str::from_utf8(r.read_string().unwrap()).unwrap();
+            if s.contains("ota upgrade ok active_slot=B")
+                && s.contains("kernel_sha256=abcd998877665544")
+            {
+                found_ok = true;
+            }
+        }
+    }
+    assert!(found_ok, "expected async-polled ota upgrade ok output");
     daemon.shutdown(&mut bus);
 }
