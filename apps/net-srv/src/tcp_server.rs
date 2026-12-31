@@ -33,8 +33,8 @@ pub const TCP_STATE_CLOSED: u64 = 3;
 pub const TCP_STATE_SYN_SENT: u64 = 4;
 
 /// Short Ring-3 IPC wait timeout (ticks) while passive TCP listeners or closing
-/// connections are active so incoming `SYN` frames receive immediate `SYN-ACK`.
-pub const TCP_LISTEN_WAIT_TICKS: u64 = 2;
+/// connections are active so incoming `SYN` / ICMP frames receive prompt replies (10 ms).
+pub const TCP_LISTEN_WAIT_TICKS: u64 = 1;
 
 const MAX_CLOSING_TCP_CONNS: usize = 32;
 const TCP_CLOSE_LINGER_TICKS: u64 = 500;

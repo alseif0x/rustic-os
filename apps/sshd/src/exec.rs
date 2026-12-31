@@ -13,7 +13,7 @@ use alloc::vec::Vec;
 use rustic_sdk::rbus::{CallRequest, CallResponse, RBusError, Value, normalize_workspace_path};
 
 use crate::daemon::SshBus;
-use crate::exec_net::{cmd_bt, cmd_https, cmd_net, cmd_ping, cmd_ps, cmd_wifi};
+use crate::exec_net::{cmd_audio, cmd_bt, cmd_https, cmd_net, cmd_ping, cmd_ps, cmd_wifi};
 use crate::exec_ota::{cmd_ota, cmd_poweroff, cmd_reboot};
 
 /// Per-channel execution context for remote SSH sessions.
@@ -493,6 +493,7 @@ fn dispatch_command(
         "net" => cmd_net(args, bus),
         "wifi" => cmd_wifi(args, bus),
         "bt" => cmd_bt(args, bus),
+        "audio" => cmd_audio(args, bus),
         "ui" => cmd_ui(args, bus),
         "ping" => cmd_ping(args, bus),
         "https" => cmd_https(args, bus),
@@ -550,6 +551,7 @@ fn cmd_help() -> ExecOutput {
          \x20 net [info|rules|ntp] IPv4/IPv6 config, egress rules, and NTP sync\n\
          \x20 wifi [status|scan|log [N]] Wi-Fi Driver Domain status, APs, and guest log\n\
          \x20 bt [status|scan]     Bluetooth HCI status and device scan\n\
+         \x20 audio [info|vol|mute|beep] Audio output status, volume, mute, and tone\n\
          \x20 ui [info|windows]    Compositor display info and open windows\n\
          \x20 ping <host|ip> [N]   ICMP Echo probe (default 4, max 8)\n\
          \x20 https <url>          TLS 1.3 HTTPS GET status and preview\n\

@@ -399,6 +399,7 @@ impl<N: NicTransport, R: RngTransport, C: ClockSource> NetService<N, R, C> {
                     &headers,
                     &body,
                     effective_now,
+                    Some(out_len_cap),
                 ) {
                     Ok(outcome) => {
                         if outcome.response.body.len() > out_len_cap {
@@ -546,6 +547,7 @@ impl<N: NicTransport, R: RngTransport, C: ClockSource> NetService<N, R, C> {
                     &payload.path,
                     &payload.body,
                     effective_now,
+                    Some(out_len_cap),
                 ) {
                     Ok(outcome) => {
                         if outcome.response.body.len() > out_len_cap {

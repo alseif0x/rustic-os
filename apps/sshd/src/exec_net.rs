@@ -440,6 +440,114 @@ pub(crate) fn cmd_bt(args: &[String], bus: &mut impl SshBus) -> ExecOutput {
     }
 }
 
+pub(crate) fn cmd_audio(args: &[String], bus: &mut impl SshBus) -> ExecOutput {
+    let sub = args.first().map(String::as_str).unwrap_or("info");
+    match sub {
+        "info" if args.len() <= 1 => {
+            match rbus_call(bus, "audio", "info", "service:audio", Vec::new()) {
+                Ok(p) => {
+                    let mut out = format!(
+                        "audio streams={} out={} vol={}% muted={} rate={}Hz ch={} tones={} frames={}\n",
+                        u_or(&p, "streams"),
+                        u_or(&p, "output_stream"),
+                        u_or(&p, "volume"),
+                        b_flag(&p, "muted"),
+                        u_or(&p, "sample_rate"),
+                        u_or(&p, "channels"),
+                        u_or(&p, "tones"),
+                        u_or(&p, "frames"),
+                    );
+                    if let Ok(cap) =
+                        rbus_call(bus, "audio", "capture_info", "service:audio", Vec::new())
+                    {
+                        out.push_str(&format!(
+                            "capture active={} rate={}Hz ch={} frames={}\n",
+                            b_flag(&cap, "capturing"),
+                            u_or(&cap, "sample_rate"),
+                            u_or(&cap, "channels"),
+                            u_or(&cap, "captured_frames"),
+                        ));
+                    }
+                    ok_out(out)
+                }
+                Err(err) => err_out(format!("audio: {err}\n"), 1),
+            }
+        }
+        "vol" | "volume" if args.len() <= 2 => {
+            let req_args = match args.get(1) {
+                None => Vec::new(),
+                Some(raw) => match raw.trim().parse::<u64>() {
+                    Ok(v) if v <= 100 => vec![kv("level", Value::U64(v))],
+                    _ => return err_out(String::from("usage: audio vol [0..100]\n"), 2),
+                },
+            };
+            match rbus_call(bus, "audio", "volume", "service:audio", req_args) {
+                Ok(p) => ok_out(format!("audio vol={}%\n", u_or(&p, "volume"))),
+                Err(err) => err_out(format!("audio vol: {err}\n"), 1),
+            }
+        }
+        "mute" if args.len() <= 2 => {
+            let req_args = match args.get(1).map(|s| s.trim()) {
+                None => Vec::new(),
+                Some("on" | "1" | "true") => vec![kv("muted", Value::Bool(true))],
+                Some("off" | "0" | "false") => vec![kv("muted", Value::Bool(false))],
+                Some(_) => return err_out(String::from("usage: audio mute [on|off]\n"), 2),
+            };
+            match rbus_call(bus, "audio", "mute", "service:audio", req_args) {
+                Ok(p) => ok_out(format!(
+                    "audio muted={} vol={}%\n",
+                    b_flag(&p, "muted"),
+                    u_or(&p, "volume"),
+                )),
+                Err(err) => err_out(format!("audio mute: {err}\n"), 1),
+            }
+        }
+        "beep" | "tone" if args.len() <= 3 => {
+            let mut req_args = Vec::new();
+            if let Some(raw_hz) = args.get(1) {
+                match raw_hz.trim().parse::<u64>() {
+                    Ok(hz) if (60..=8000).contains(&hz) => {
+                        req_args.push(kv("freq_hz", Value::U64(hz)))
+                    }
+                    _ => {
+                        return err_out(
+                            String::from("usage: audio beep [60..8000] [10..2000]\n"),
+                            2,
+                        );
+                    }
+                }
+            }
+            if let Some(raw_ms) = args.get(2) {
+                match raw_ms.trim().parse::<u64>() {
+                    Ok(ms) if (10..=2000).contains(&ms) => {
+                        req_args.push(kv("duration_ms", Value::U64(ms)))
+                    }
+                    _ => {
+                        return err_out(
+                            String::from("usage: audio beep [60..8000] [10..2000]\n"),
+                            2,
+                        );
+                    }
+                }
+            }
+            match rbus_call(bus, "audio", "tone", "service:audio", req_args) {
+                Ok(p) => ok_out(format!(
+                    "audio tone freq={}Hz duration={}ms frames={} tones={}\n",
+                    u_or(&p, "freq_hz"),
+                    u_or(&p, "duration_ms"),
+                    u_or(&p, "frames"),
+                    u_or(&p, "tones"),
+                )),
+                Err(err) => err_out(format!("audio beep: {err}\n"), 1),
+            }
+        }
+        _ => err_out(
+            String::from("usage: audio [info|vol [0..100]|mute [on|off]|beep [hz] [ms]]\n"),
+            2,
+        ),
+    }
+}
+
 pub(crate) fn cmd_ping(args: &[String], bus: &mut impl SshBus) -> ExecOutput {
     let (target, count) = match args {
         [t] if !t.trim().is_empty() => (t.trim(), DEFAULT_PING_COUNT),
@@ -962,6 +1070,49 @@ mod tests {
                         ),
                     ]))
                 }
+                ("audio", "info") => ok(Value::Map(vec![
+                    kv("streams", Value::U64(1)),
+                    kv("output_stream", Value::U64(0)),
+                    kv("volume", Value::U64(75)),
+                    kv("muted", Value::Bool(false)),
+                    kv("sample_rate", Value::U64(48_000)),
+                    kv("channels", Value::U64(2)),
+                    kv("tones", Value::U64(1)),
+                    kv("frames", Value::U64(5_760)),
+                ])),
+                ("audio", "capture_info") => ok(Value::Map(vec![
+                    kv("capturing", Value::Bool(false)),
+                    kv("sample_rate", Value::U64(48_000)),
+                    kv("channels", Value::U64(2)),
+                    kv("captured_frames", Value::U64(0)),
+                ])),
+                ("audio", "volume") => {
+                    let level = req.arg("level").and_then(Value::as_u64).unwrap_or(75);
+                    ok(Value::Map(vec![kv("volume", Value::U64(level))]))
+                }
+                ("audio", "mute") => {
+                    let muted = req.arg("muted").and_then(Value::as_bool).unwrap_or(true);
+                    ok(Value::Map(vec![
+                        kv("muted", Value::Bool(muted)),
+                        kv("volume", Value::U64(75)),
+                    ]))
+                }
+                ("audio", "tone") => ok(Value::Map(vec![
+                    kv(
+                        "freq_hz",
+                        Value::U64(req.arg("freq_hz").and_then(Value::as_u64).unwrap_or(440)),
+                    ),
+                    kv(
+                        "duration_ms",
+                        Value::U64(
+                            req.arg("duration_ms")
+                                .and_then(Value::as_u64)
+                                .unwrap_or(120),
+                        ),
+                    ),
+                    kv("frames", Value::U64(5_760)),
+                    kv("tones", Value::U64(2)),
+                ])),
                 ("sys", "telemetry") => ok(Value::Map(vec![
                     kv("free_frames", Value::U64(3_800_000)),
                     kv("total_frames", Value::U64(4_000_000)),
@@ -1310,5 +1461,27 @@ mod tests {
                 .stdout
                 .contains("AA:BB:CC:DD:EE:FF name=LegacyHeadset rssi=-61dBm paired=1")
         );
+
+        // 4. `audio` remote diagnostics: info, volume, mute, beep, and invalid bounds rejection.
+        let a_info = execute_command_line("audio info", &mut ctx, &mut bus);
+        assert_eq!(a_info.exit_code, 0);
+        assert!(
+            a_info
+                .stdout
+                .contains("audio streams=1 out=0 vol=75% muted=0 rate=48000Hz ch=2")
+        );
+        assert!(a_info.stdout.contains("capture active=0 rate=48000Hz ch=2"));
+        let a_vol = execute_command_line("audio vol 60", &mut ctx, &mut bus);
+        assert_eq!(a_vol.stdout, "audio vol=60%\n");
+        let a_mute = execute_command_line("audio mute on", &mut ctx, &mut bus);
+        assert_eq!(a_mute.stdout, "audio muted=1 vol=75%\n");
+        let a_beep = execute_command_line("audio beep 880 80", &mut ctx, &mut bus);
+        assert!(
+            a_beep
+                .stdout
+                .contains("audio tone freq=880Hz duration=80ms")
+        );
+        let a_bad = execute_command_line("audio vol 150", &mut ctx, &mut bus);
+        assert_eq!(a_bad.exit_code, 2);
     }
 }

@@ -46,15 +46,20 @@ fn timezone_offset_secs(tz: &str) -> i64 {
     }
 }
 
-fn format_clock_and_date(state: &LoginState, es: bool) -> (String, String) {
+pub(crate) fn format_clock_and_date(state: &LoginState, es: bool) -> (String, String) {
     if state.wall_secs == 0 {
         return (
             String::from("00:00"),
             format!("RusticOS · {} · {}", state.hostname, state.timezone),
         );
     }
+    let tz_secs = state
+        .tz_offset_min
+        .map(|mins| mins.saturating_mul(60))
+        .unwrap_or_else(|| timezone_offset_secs(&state.timezone));
     let shifted = (state.wall_secs as i64)
-        .saturating_add(timezone_offset_secs(&state.timezone))
+        .saturating_add(state.ntp_offset_secs)
+        .saturating_add(tz_secs)
         .max(0) as u64;
     let dt = unix_secs_to_utc(shifted);
     let days_since_epoch = shifted / 86_400;

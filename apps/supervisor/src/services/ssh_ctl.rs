@@ -229,6 +229,11 @@ pub(crate) fn ssh_daemon_grants() -> Vec<(ResourceScope, ActionMask, Confirmatio
             ConfirmationPolicy::None,
         ),
         (
+            ResourceScope::Service(String::from("audio")),
+            ActionMask::READ | ActionMask::WRITE,
+            ConfirmationPolicy::None,
+        ),
+        (
             ResourceScope::Service(String::from("audit")),
             ActionMask::READ | ActionMask::AUDIT_READ,
             ConfirmationPolicy::None,

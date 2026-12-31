@@ -331,6 +331,31 @@ impl H2Client {
         res
     }
 
+    /// Returns `true` when `stream_id` has completed response headers for a non-redirect
+    /// response whose declared `content-length` or buffered payload already exceeds
+    /// `max_body_bytes` so single-shot callers can fail fast before buffering huge bodies.
+    pub fn stream_exceeds_body_cap(&self, stream_id: u32, max_body_bytes: usize) -> bool {
+        let Some(st) = self.streams.get(&stream_id) else {
+            return false;
+        };
+        if !st.headers_complete || matches!(st.status, Some(301 | 302 | 303 | 307 | 308)) {
+            return false;
+        }
+        if compressed_content_encoding(&st.headers).is_some() {
+            return st.body.len() > max_body_bytes.saturating_add(4096);
+        }
+        if st
+            .headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("content-length"))
+            .and_then(|(_, v)| v.trim().parse::<usize>().ok())
+            .is_some_and(|cl| cl > max_body_bytes)
+        {
+            return true;
+        }
+        st.body.len() > max_body_bytes
+    }
+
     /// Takes the completed response (or stream error) for `stream_id`, if ready.
     pub fn take_completed(&mut self, stream_id: u32) -> Option<Result<HttpResponse, NetError>> {
         self.completed.remove(&stream_id)

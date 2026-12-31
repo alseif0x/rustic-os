@@ -21,11 +21,53 @@ use crate::service::{
     TCP_CONNECT_TIMEOUT_TICKS, TLS_HANDSHAKE_TIMEOUT_TICKS, map_crypto_error,
 };
 use crate::wire::{
-    STATUS_DNS_NXDOMAIN, STATUS_DNS_SERVFAIL, STATUS_EGRESS_DENIED, STATUS_HTTP_ERROR,
-    STATUS_INVALID, STATUS_IO, STATUS_REDIRECT_BLOCKED, STATUS_TIMEOUT, STATUS_TLS_ERROR,
+    STATUS_BOUNDS, STATUS_DNS_NXDOMAIN, STATUS_DNS_SERVFAIL, STATUS_EGRESS_DENIED,
+    STATUS_HTTP_ERROR, STATUS_INVALID, STATUS_IO, STATUS_REDIRECT_BLOCKED, STATUS_TIMEOUT,
+    STATUS_TLS_ERROR,
 };
 
 const ALPN_H2_H1: &[&[u8]] = &[b"h2", b"http/1.1"];
+
+fn h1_exceeds_body_cap(buf: &[u8], max_body_bytes: usize) -> bool {
+    let Some(hdr_end) = buf.windows(4).position(|w| w == b"\r\n\r\n") else {
+        return false;
+    };
+    let head = core::str::from_utf8(&buf[..hdr_end]).unwrap_or("");
+    let mut lines = head.split("\r\n");
+    let status = lines
+        .next()
+        .and_then(|s| s.split_whitespace().nth(1))
+        .and_then(|c| c.parse::<u16>().ok())
+        .unwrap_or(0);
+    if matches!(status, 301 | 302 | 303 | 307 | 308) {
+        return false;
+    }
+    let mut compressed = false;
+    let mut content_len: Option<usize> = None;
+    for line in lines {
+        if let Some((k, v)) = line.split_once(':') {
+            let key = k.trim();
+            let val = v.trim();
+            if key.eq_ignore_ascii_case("content-encoding")
+                && (val.eq_ignore_ascii_case("gzip")
+                    || val.eq_ignore_ascii_case("x-gzip")
+                    || val.eq_ignore_ascii_case("deflate"))
+            {
+                compressed = true;
+            } else if key.eq_ignore_ascii_case("content-length") {
+                content_len = val.parse::<usize>().ok();
+            }
+        }
+    }
+    let body_so_far = buf.len().saturating_sub(hdr_end + 4);
+    if compressed {
+        return body_so_far > max_body_bytes.saturating_add(4096);
+    }
+    if content_len.is_some_and(|cl| cl > max_body_bytes) {
+        return true;
+    }
+    body_so_far > max_body_bytes
+}
 
 impl<N: NicTransport, R: RngTransport, C: ClockSource> NetService<N, R, C> {
     /// Executes an HTTPS request with up to `MAX_REDIRECTS` egress-checked hops,
@@ -41,6 +83,7 @@ impl<N: NicTransport, R: RngTransport, C: ClockSource> NetService<N, R, C> {
         initial_headers: &[(String, String)],
         initial_body: &[u8],
         now_unix_secs: i64,
+        max_body_bytes: Option<usize>,
     ) -> Result<HttpsOutcome, u64> {
         let mut method = initial_method;
         let mut host = String::from(initial_host);
@@ -78,6 +121,7 @@ impl<N: NicTransport, R: RngTransport, C: ClockSource> NetService<N, R, C> {
                 &hdr_refs,
                 now_unix_secs,
                 true,
+                max_body_bytes,
             )?;
             for set_cookie in outcome.response.headers_all("set-cookie") {
                 self.cookies
@@ -135,6 +179,7 @@ impl<N: NicTransport, R: RngTransport, C: ClockSource> NetService<N, R, C> {
         path: &str,
         body: &[u8],
         now_unix_secs: i64,
+        max_body_bytes: Option<usize>,
     ) -> Result<HttpsOutcome, u64> {
         self.policy
             .check_v6(Some(host), Some(target_ip6), Protocol::Https, port)
@@ -150,6 +195,7 @@ impl<N: NicTransport, R: RngTransport, C: ClockSource> NetService<N, R, C> {
             &[],
             now_unix_secs,
             true,
+            max_body_bytes,
         )
     }
 
@@ -182,6 +228,7 @@ impl<N: NicTransport, R: RngTransport, C: ClockSource> NetService<N, R, C> {
             &extra_headers,
             now_unix,
             false,
+            None,
         )?;
         if outcome.response.status != 200 {
             return Err(STATUS_DNS_SERVFAIL);
@@ -223,6 +270,7 @@ impl<N: NicTransport, R: RngTransport, C: ClockSource> NetService<N, R, C> {
             &extra_headers,
             now_unix,
             false,
+            None,
         )?;
         if outcome.response.status != 200 {
             return Err(STATUS_DNS_SERVFAIL);
@@ -248,6 +296,7 @@ impl<N: NicTransport, R: RngTransport, C: ClockSource> NetService<N, R, C> {
         extra_headers: &[(&str, &str)],
         now_unix_secs: i64,
         include_cookies: bool,
+        max_body_bytes: Option<usize>,
     ) -> Result<HttpsOutcome, u64> {
         let key = match target {
             PoolTarget::V4(ip) => PoolKey::v4(host, ip, port),
@@ -289,7 +338,7 @@ impl<N: NicTransport, R: RngTransport, C: ClockSource> NetService<N, R, C> {
                 }
             }
             if still_ok {
-                match self.exchange_on_slot(slot, &http_req, true) {
+                match self.exchange_on_slot(slot, &http_req, true, max_body_bytes) {
                     Ok(outcome) => {
                         self.stats.pool_hits = self.stats.pool_hits.saturating_add(1);
                         if outcome.is_h2 {
@@ -299,6 +348,7 @@ impl<N: NicTransport, R: RngTransport, C: ClockSource> NetService<N, R, C> {
                         }
                         return Ok(outcome);
                     }
+                    Err(STATUS_BOUNDS) => return Err(STATUS_BOUNDS),
                     Err(_) => {
                         // Peer closed idle keep-alive socket concurrently; fall through to fresh dial.
                     }
@@ -313,7 +363,7 @@ impl<N: NicTransport, R: RngTransport, C: ClockSource> NetService<N, R, C> {
         // 2. Pool miss: dial fresh TCP + TLS 1.3 offering ALPN [h2, http/1.1].
         self.stats.pool_misses = self.stats.pool_misses.saturating_add(1);
         let slot = self.dial_tls_slot(key, host, target, port, now_unix_secs)?;
-        let outcome = self.exchange_on_slot(slot, &http_req, false)?;
+        let outcome = self.exchange_on_slot(slot, &http_req, false, max_body_bytes)?;
         if outcome.is_h2 {
             self.stats.h2_requests = self.stats.h2_requests.saturating_add(1);
         } else {
@@ -494,12 +544,13 @@ impl<N: NicTransport, R: RngTransport, C: ClockSource> NetService<N, R, C> {
         mut slot: PooledConn,
         req: &HttpRequest,
         reused: bool,
+        max_body_bytes: Option<usize>,
     ) -> Result<HttpsOutcome, u64> {
         let is_h2 = slot.is_h2();
         let exch = if is_h2 {
-            self.exchange_h2(&mut slot, req)
+            self.exchange_h2(&mut slot, req, max_body_bytes)
         } else {
-            self.exchange_h1(&mut slot, req)
+            self.exchange_h1(&mut slot, req, max_body_bytes)
         };
 
         match exch {
@@ -532,6 +583,7 @@ impl<N: NicTransport, R: RngTransport, C: ClockSource> NetService<N, R, C> {
         &mut self,
         slot: &mut PooledConn,
         req: &HttpRequest,
+        max_body_bytes: Option<usize>,
     ) -> Result<(HttpResponse, bool), u64> {
         let PooledProto::Http2(ref mut h2) = slot.proto else {
             return Err(STATUS_HTTP_ERROR);
@@ -574,6 +626,11 @@ impl<N: NicTransport, R: RngTransport, C: ClockSource> NetService<N, R, C> {
                     && self.stack.tcp_state(slot.conn) == TcpState::Established;
                 return Ok((resp, reusable));
             }
+            if let Some(cap) = max_body_bytes
+                && h2.stream_exceeds_body_cap(stream_id, cap)
+            {
+                return Err(STATUS_BOUNDS);
+            }
 
             let peer_eof = slot.tls.is_closed()
                 || self.stack.tcp_is_reset(slot.conn)
@@ -604,6 +661,7 @@ impl<N: NicTransport, R: RngTransport, C: ClockSource> NetService<N, R, C> {
         &mut self,
         slot: &mut PooledConn,
         req: &HttpRequest,
+        max_body_bytes: Option<usize>,
     ) -> Result<(HttpResponse, bool), u64> {
         let mut ka_req = req.clone();
         if !ka_req
@@ -647,7 +705,13 @@ impl<N: NicTransport, R: RngTransport, C: ClockSource> NetService<N, R, C> {
                     return Ok((resp, reusable));
                 }
                 Ok(None) if peer_eof => return Err(STATUS_HTTP_ERROR),
-                Ok(None) => {}
+                Ok(None) => {
+                    if let Some(cap) = max_body_bytes
+                        && h1_exceeds_body_cap(&http_buf, cap)
+                    {
+                        return Err(STATUS_BOUNDS);
+                    }
+                }
                 Err(_) => return Err(STATUS_HTTP_ERROR),
             }
 

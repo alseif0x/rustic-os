@@ -390,3 +390,40 @@ fn h2_poll_stream_chunk_buffers_gzip_until_end_stream_and_decompresses() {
     assert_eq!(p2.data, b"data: chunk2\n\n");
     assert!(p2.done);
 }
+
+#[test]
+fn h2_stream_exceeds_body_cap_detects_oversized_content_length_and_ignores_redirects() {
+    let mut client = H2Client::new();
+    let _ = client.take_outgoing();
+    let sid = client
+        .open_request(&HttpRequest::get("cdn.rustic.test", "/large.bin"))
+        .unwrap();
+    let _ = client.take_outgoing();
+
+    let mut srv_enc = HpackEncoder::new();
+    let mut rx = Vec::new();
+    let hdr = srv_enc.encode(&[
+        (":status", "200"),
+        ("content-type", "application/octet-stream"),
+        ("content-length", "1048576"),
+    ]);
+    encode_frame(&mut rx, FRAME_HEADERS, FLAG_END_HEADERS, sid, &hdr);
+    client.feed_bytes(&rx).unwrap();
+    assert!(client.stream_exceeds_body_cap(sid, 262_144));
+    assert!(!client.stream_exceeds_body_cap(sid, 2 * 1024 * 1024));
+
+    // 302 redirects must not be rejected early even with a large content-length header.
+    let sid_redir = client
+        .open_request(&HttpRequest::get("cdn.rustic.test", "/redir"))
+        .unwrap();
+    let _ = client.take_outgoing();
+    let mut rx2 = Vec::new();
+    let hdr2 = srv_enc.encode(&[
+        (":status", "302"),
+        ("location", "https://cdn.rustic.test/other"),
+        ("content-length", "1048576"),
+    ]);
+    encode_frame(&mut rx2, FRAME_HEADERS, FLAG_END_HEADERS, sid_redir, &hdr2);
+    client.feed_bytes(&rx2).unwrap();
+    assert!(!client.stream_exceeds_body_cap(sid_redir, 262_144));
+}
