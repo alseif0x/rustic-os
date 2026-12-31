@@ -83,6 +83,7 @@ impl Desktop {
         if !pressed {
             return;
         }
+        self.m92.max_hover_dwell = None;
         // Standard OS function-key shortcuts (handled directly on evdev keycode across all keymaps).
         if code == KEY_F4 && self.modifiers.alt && !self.modifiers.ctrl && !self.modifiers.meta {
             if let Some(win_id) = self.active_window_id()
@@ -118,13 +119,73 @@ impl Desktop {
         else {
             return;
         };
+        match kind {
+            KeyKind::VolumeMute => {
+                if self.volume_pct == 0 {
+                    self.volume_pct = self.last_unmuted_volume.max(50);
+                } else {
+                    self.last_unmuted_volume = self.volume_pct;
+                    self.volume_pct = 0;
+                }
+                self.show_osd(OsdKind::Volume {
+                    pct: self.volume_pct,
+                    muted: self.volume_pct == 0,
+                });
+                self.mark_shell_bars_dirty();
+                outcomes.push(DesktopOutcome::LaunchRequested(String::from("vol_mute")));
+                return;
+            }
+            KeyKind::VolumeDown => {
+                self.volume_pct = self.volume_pct.saturating_sub(5);
+                if self.volume_pct > 0 {
+                    self.last_unmuted_volume = self.volume_pct;
+                }
+                self.show_osd(OsdKind::Volume {
+                    pct: self.volume_pct,
+                    muted: self.volume_pct == 0,
+                });
+                self.mark_shell_bars_dirty();
+                outcomes.push(DesktopOutcome::LaunchRequested(String::from("vol_down")));
+                return;
+            }
+            KeyKind::VolumeUp => {
+                self.volume_pct = self.volume_pct.saturating_add(5).min(100);
+                self.last_unmuted_volume = self.volume_pct;
+                self.show_osd(OsdKind::Volume {
+                    pct: self.volume_pct,
+                    muted: false,
+                });
+                self.mark_shell_bars_dirty();
+                outcomes.push(DesktopOutcome::LaunchRequested(String::from("vol_up")));
+                return;
+            }
+            KeyKind::BrightnessDown => {
+                let next = self.brightness_pct().saturating_sub(10).clamp(15, 100);
+                self.set_brightness_pct(next);
+                self.show_osd(OsdKind::Brightness { pct: next });
+                outcomes.push(DesktopOutcome::LaunchRequested(String::from(
+                    "brightness_down",
+                )));
+                return;
+            }
+            KeyKind::BrightnessUp => {
+                let next = self.brightness_pct().saturating_add(10).clamp(15, 100);
+                self.set_brightness_pct(next);
+                self.show_osd(OsdKind::Brightness { pct: next });
+                outcomes.push(DesktopOutcome::LaunchRequested(String::from(
+                    "brightness_up",
+                )));
+                return;
+            }
+            _ => {}
+        }
         if kind == KeyKind::Escape {
             if let Some(menu) = self.context_menu.take() {
                 self.hovered_context_item = None;
                 self.mark_shadowed_dirty(menu.rect, crate::shadow::ShadowElevation::Floating);
                 return;
             }
-            if self.dismiss_window_menu() {
+            if self.dismiss_window_menu() || self.dismiss_dock_menu() {
                 return;
             }
             if self.dismiss_tray_popup() {
@@ -172,6 +233,14 @@ impl Desktop {
             outcomes.push(DesktopOutcome::LaunchRequested(String::from("lock")));
             return;
         }
+        if matches!(kind, KeyKind::Char('t' | 'T'))
+            && self.modifiers.ctrl
+            && self.modifiers.alt
+            && !self.modifiers.meta
+        {
+            outcomes.push(DesktopOutcome::LaunchRequested(String::from("terminal")));
+            return;
+        }
         if kind == KeyKind::Char(' ')
             && (self.modifiers.alt || self.modifiers.meta)
             && !self.modifiers.ctrl
@@ -181,6 +250,22 @@ impl Desktop {
         }
         if self.modifiers.meta && !self.modifiers.ctrl && !self.modifiers.alt {
             match kind {
+                KeyKind::Char('l' | 'L') => {
+                    outcomes.push(DesktopOutcome::LaunchRequested(String::from("lock")));
+                    return;
+                }
+                KeyKind::Char('e' | 'E') => {
+                    outcomes.push(DesktopOutcome::LaunchRequested(String::from("files")));
+                    return;
+                }
+                KeyKind::Enter => {
+                    outcomes.push(DesktopOutcome::LaunchRequested(String::from("terminal")));
+                    return;
+                }
+                KeyKind::Char('i' | 'I') => {
+                    outcomes.push(DesktopOutcome::LaunchRequested(String::from("settings")));
+                    return;
+                }
                 KeyKind::Char('d' | 'D') => {
                     let minimized = self.toggle_show_desktop();
                     if !minimized && let Some(aid) = self.active_window_id() {
@@ -205,8 +290,10 @@ impl Desktop {
                 _ => {}
             }
         }
-        // Ctrl+Alt+1..4 switches virtual desktop; Ctrl+Alt+Shift+1..4 moves active window.
-        if self.modifiers.ctrl && self.modifiers.alt {
+        // Ctrl+Alt+1..4 or Super+1..4 switches virtual desktop; with Shift moves active window.
+        if (self.modifiers.ctrl && self.modifiers.alt && !self.modifiers.meta)
+            || (self.modifiers.meta && !self.modifiers.ctrl && !self.modifiers.alt)
+        {
             let target_ws = match code {
                 crate::input::KEY_1 => Some(0u8),
                 crate::input::KEY_2 => Some(1u8),
@@ -521,7 +608,12 @@ impl Desktop {
             | KeyKind::Right
             | KeyKind::PageUp
             | KeyKind::PageDown
-            | KeyKind::PrintScreen => {
+            | KeyKind::PrintScreen
+            | KeyKind::VolumeMute
+            | KeyKind::VolumeDown
+            | KeyKind::VolumeUp
+            | KeyKind::BrightnessDown
+            | KeyKind::BrightnessUp => {
                 let base = match kind {
                     KeyKind::Escape => "Escape",
                     KeyKind::Delete => "Delete",

@@ -5,12 +5,12 @@ mod a11y_display;
 mod hidpi;
 mod lifecycle;
 mod scene_v5;
+mod scene_v6;
 mod trusted;
 
 pub use lifecycle::InputBackoffState;
 
 use alloc::collections::{BTreeMap, VecDeque};
-use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
@@ -19,14 +19,13 @@ use rustic_ui::compositor::hidpi::{
     unscale_u32,
 };
 use rustic_ui::{
-    ABS_MAX, ABS_X, ABS_Y, ActionEvent, Color, DEFAULT_MONO_FONT_PX, DEFAULT_UI_FONT_PX, Desktop,
-    DesktopOutcome, EV_ABS, EV_REL, EV_SYN, FontFamily, InputEvent, InputOrigin, Keymap, NodeId,
-    PixelFormat, REL_X, REL_Y, Rect, SemanticTree, ShellConfig, Surface, UiError, WindowId,
-    decode_evdev, scaled_px_size,
+    ABS_MAX, ABS_X, ABS_Y, ActionEvent, Color, Desktop, DesktopOutcome, EV_ABS, EV_REL, EV_SYN,
+    InputEvent, InputOrigin, Keymap, NodeId, PixelFormat, REL_HWHEEL, REL_WHEEL, REL_X, REL_Y,
+    Rect, SemanticTree, ShellConfig, Surface, UiError, WindowId, decode_evdev,
 };
 
 use crate::wire::{
-    MAX_TITLE_BYTES, PresentRectArgs, Reply, Request, SceneCmd, UI_STATUS_BOUNDS, UI_STATUS_DENIED,
+    MAX_TITLE_BYTES, PresentRectArgs, Reply, Request, UI_STATUS_BOUNDS, UI_STATUS_DENIED,
     UI_STATUS_FULL, UI_STATUS_INVALID, UI_STATUS_NO_VMO, UI_STATUS_NOT_FOUND,
     UI_STATUS_OUT_OF_BOUNDS, UI_STATUS_UNAUTHORIZED, UI_STATUS_UNSUPPORTED, decode_action_payload,
     decode_scene, encode_action_payload, encode_windows, pack_event_origin_flags,
@@ -146,6 +145,8 @@ pub struct CompositorService<S: BlitSink> {
     abs_pending: bool,
     rel_dx: i32,
     rel_dy: i32,
+    rel_wheel: i32,
+    rel_hwheel: i32,
     row_u32: Vec<u32>,
     row_bytes: Vec<u8>,
     scene_v5: scene_v5::SceneV5State,
@@ -182,6 +183,8 @@ impl<S: BlitSink> CompositorService<S> {
             abs_pending: false,
             rel_dx: 0,
             rel_dy: 0,
+            rel_wheel: 0,
+            rel_hwheel: 0,
             row_u32: Vec::new(),
             row_bytes: Vec::new(),
             scene_v5: scene_v5::SceneV5State::new(),
@@ -205,28 +208,8 @@ impl<S: BlitSink> CompositorService<S> {
         self.sync_active_window_focus_events(origin);
         for outcome in outcomes {
             match outcome {
-                DesktopOutcome::Action(mut ev) => {
-                    hidpi::unscale_action_event(&mut ev, self.desktop.display_scale());
-                    let queued = QueuedEvent {
-                        event: ev,
-                        origin,
-                        admin_synthetic: false,
-                    };
-                    let win_id = queued.event.window_id;
-                    if self.desktop.window(win_id).is_some() {
-                        let q = self.events.entry(win_id).or_default();
-                        if q.len() >= MAX_EVENTS_PER_WINDOW {
-                            let _ = q.pop_front();
-                        }
-                        q.push_back(queued);
-                    } else {
-                        let owner_pid = self
-                            .window_owners
-                            .remove(&win_id)
-                            .or_else(|| self.closed_events.get(&win_id).map(|(pid, _)| *pid))
-                            .unwrap_or(0);
-                        self.record_closed_event(win_id, owner_pid, queued);
-                    }
+                DesktopOutcome::Action(ev) => {
+                    scene_v6::enqueue_window_action(self, ev, origin);
                 }
                 DesktopOutcome::WindowClosed(win_id) => {
                     self.events.remove(&win_id);
@@ -288,10 +271,21 @@ impl<S: BlitSink> CompositorService<S> {
         self.events_received = self.events_received.saturating_add(1);
         if ev_type == EV_REL && (code == REL_X || code == REL_Y) {
             self.flush_pending_abs();
+            self.flush_pending_wheel();
             if code == REL_X {
                 self.rel_dx = self.rel_dx.saturating_add(value as i32);
             } else {
                 self.rel_dy = self.rel_dy.saturating_add(value as i32);
+            }
+            return;
+        }
+        if ev_type == EV_REL && (code == REL_WHEEL || code == REL_HWHEEL) {
+            self.flush_pending_abs();
+            self.flush_pending_rel_xy();
+            if code == REL_WHEEL {
+                self.rel_wheel = self.rel_wheel.saturating_add(value as i32);
+            } else {
+                self.rel_hwheel = self.rel_hwheel.saturating_add(value as i32);
             }
             return;
         }
@@ -1015,76 +1009,13 @@ impl<S: BlitSink> CompositorService<S> {
                 }
                 _ => Surface::new(client_rect.w, client_rect.h, bg),
             };
-            let dsu = u32::from(ds);
-            for raw_cmd in cmds {
-                match hidpi::scale_scene_cmd(raw_cmd, ds) {
-                    SceneCmd::FillRect { x, y, w, h, color } => {
-                        surface.fill_rect(Rect::new(x, y, w, h), Color::from_argb_u32(color));
-                    }
-                    SceneCmd::Border { x, y, w, h, color } => {
-                        surface.draw_rect_outline(
-                            Rect::new(x, y, w, h),
-                            dsu,
-                            Color::from_argb_u32(color),
-                        );
-                    }
-                    SceneCmd::Text { x, y, color, text } => {
-                        let stats = self.desktop.draw_scene_text(
-                            &mut surface,
-                            FontFamily::Sans,
-                            DEFAULT_UI_FONT_PX.saturating_mul(dsu),
-                            x,
-                            y,
-                            Color::from_argb_u32(color),
-                            &text,
-                            None,
-                        );
-                        replaced_chars =
-                            replaced_chars.saturating_add(u64::from(stats.replaced_count));
-                    }
-                    SceneCmd::TextScaled {
-                        x,
-                        y,
-                        color,
-                        scale,
-                        text,
-                    } => {
-                        let stats = self.desktop.draw_scene_text(
-                            &mut surface,
-                            FontFamily::Sans,
-                            scaled_px_size(scale).saturating_mul(dsu),
-                            x,
-                            y,
-                            Color::from_argb_u32(color),
-                            &text,
-                            None,
-                        );
-                        replaced_chars =
-                            replaced_chars.saturating_add(u64::from(stats.replaced_count));
-                    }
-                    SceneCmd::TextMono { x, y, color, text } => {
-                        let stats = self.desktop.draw_scene_text(
-                            &mut surface,
-                            FontFamily::Mono,
-                            DEFAULT_MONO_FONT_PX.saturating_mul(dsu),
-                            x,
-                            y,
-                            Color::from_argb_u32(color),
-                            &text,
-                            None,
-                        );
-                        replaced_chars =
-                            replaced_chars.saturating_add(u64::from(stats.replaced_count));
-                    }
-                    SceneCmd::Image { x, y, w, h, argb } => {
-                        surface.blit_argb_slice(x, y, w, h, &argb, None);
-                    }
-                    other => {
-                        let rep = self.scene_v5.rasterize_cmd(&mut surface, other);
-                        replaced_chars = replaced_chars.saturating_add(rep);
-                    }
-                }
-            }
+            replaced_chars = scene_v6::rasterize_scene(
+                &mut self.desktop,
+                &mut self.scene_v5,
+                &mut surface,
+                cmds,
+                ds,
+            );
             if self.desktop.set_window_surface(window_id, surface).is_err() {
                 return Reply::error(UI_STATUS_NOT_FOUND);
             }
@@ -1177,7 +1108,8 @@ impl<S: BlitSink> CompositorService<S> {
             client_rect,
             self.desktop.display_scale(),
         );
-        let surface = hidpi::build_presented_surface(client_rect, width, height, &argb, factor);
+        let bg = self.desktop.shell_palette().window_bg;
+        let surface = hidpi::build_presented_surface(client_rect, width, height, &argb, factor, bg);
         if self.desktop.set_window_surface(window_id, surface).is_err() {
             return Reply::error(UI_STATUS_NOT_FOUND);
         }
@@ -1408,39 +1340,7 @@ impl<S: BlitSink> CompositorService<S> {
     }
 
     pub(super) fn push_window_resize_event(&mut self, window_id: WindowId) {
-        let Some(client) = self
-            .desktop
-            .window(window_id)
-            .map(|w| self.desktop.window_client_rect(w))
-        else {
-            return;
-        };
-        let ds = self.desktop.display_scale();
-        let q = self.events.entry(window_id).or_default();
-        let arg = format!(
-            "{}x{}",
-            unscale_u32(client.w, ds),
-            unscale_u32(client.h, ds)
-        );
-        if let Some(last) = q.back_mut()
-            && last.event.action == "resize"
-        {
-            last.event.arg = arg;
-            return;
-        }
-        if q.len() >= MAX_EVENTS_PER_WINDOW {
-            let _ = q.pop_front();
-        }
-        q.push_back(QueuedEvent {
-            event: ActionEvent {
-                window_id,
-                node_id: 0,
-                action: String::from("resize"),
-                arg,
-            },
-            origin: InputOrigin::Hardware,
-            admin_synthetic: false,
-        });
+        scene_v6::push_window_resize_event(self, window_id);
     }
 
     fn handle_resize_window(&mut self, window_id: WindowId, w: u32, h: u32) -> Reply {

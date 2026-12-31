@@ -30,6 +30,105 @@ const WIN_MENU_ROW_H_DP: u32 = 28;
 const WIN_MENU_PAD_DP: u32 = 6;
 const WIN_MENU_SEP_H_DP: u32 = 7;
 
+/// Interactive action inside a right-clicked Dock tile context menu.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum DockMenuAction {
+    Focus,
+    NewWindow,
+    Close,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct DockContextMenu {
+    pub(super) rect: Rect,
+    pub(super) scale_pct: u32,
+    pub(super) launch_id: String,
+    pub(super) target_win: Option<WindowId>,
+    pub(super) pinned_idx: Option<usize>,
+    pub(super) actions: Vec<DockMenuAction>,
+}
+
+const DOCK_MENU_W_DP: u32 = 168;
+
+impl DockContextMenu {
+    pub(super) fn anchored(
+        tile: Rect,
+        launch_id: String,
+        target_win: Option<WindowId>,
+        pinned_idx: Option<usize>,
+        desk_w: u32,
+        desk_h: u32,
+        scale_pct: u32,
+    ) -> Self {
+        let mut actions = Vec::with_capacity(3);
+        if target_win.is_some() {
+            actions.push(DockMenuAction::Focus);
+        }
+        if !launch_id.is_empty() {
+            actions.push(DockMenuAction::NewWindow);
+        }
+        if target_win.is_some() {
+            actions.push(DockMenuAction::Close);
+        }
+        let w = dp(DOCK_MENU_W_DP, scale_pct).min(desk_w.saturating_sub(12).max(110));
+        let pad = dp(WIN_MENU_PAD_DP, scale_pct);
+        let row_h = dp(WIN_MENU_ROW_H_DP, scale_pct);
+        let total_h = pad * 2 + row_h * (actions.len().max(1) as u32);
+        let margin = dp(6, scale_pct) as i32;
+        let center_x = tile.x + (tile.w / 2) as i32;
+        let max_x = (desk_w as i32)
+            .saturating_sub(w as i32 + margin)
+            .max(margin);
+        let x = (center_x - (w as i32 / 2)).clamp(margin, max_x);
+        let y = tile
+            .y
+            .saturating_sub(total_h as i32 + dp(8, scale_pct) as i32)
+            .clamp(
+                margin,
+                (desk_h as i32)
+                    .saturating_sub(total_h as i32 + margin)
+                    .max(margin),
+            );
+        Self {
+            rect: Rect::new(x, y, w, total_h),
+            scale_pct,
+            launch_id,
+            target_win,
+            pinned_idx,
+            actions,
+        }
+    }
+
+    pub(super) fn row_rect(&self, idx: usize) -> Rect {
+        let pad = dp(WIN_MENU_PAD_DP, self.scale_pct);
+        let row_h = dp(WIN_MENU_ROW_H_DP, self.scale_pct);
+        let y = self.rect.y + pad as i32 + (idx as i32) * (row_h as i32);
+        Rect::new(
+            self.rect.x + pad as i32,
+            y,
+            self.rect.w.saturating_sub(pad * 2),
+            row_h,
+        )
+    }
+
+    pub(super) fn action_rect(&self, action: DockMenuAction) -> Option<Rect> {
+        let pos = self.actions.iter().position(|&a| a == action)?;
+        Some(self.row_rect(pos))
+    }
+
+    pub(super) fn hit_action(&self, px: i32, py: i32) -> Option<DockMenuAction> {
+        if !self.rect.contains_point(px, py) {
+            return None;
+        }
+        for (idx, &act) in self.actions.iter().enumerate() {
+            if self.row_rect(idx).contains_point(px, py) {
+                return Some(act);
+            }
+        }
+        None
+    }
+}
+
 /// Interactive action inside a decorated window's titlebar right-click context menu.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum WindowMenuAction {
@@ -478,6 +577,192 @@ impl Desktop {
                     clip,
                 );
             }
+        }
+    }
+
+    /// Returns whether the Dock tile right-click context menu is currently open.
+    pub const fn dock_menu_open(&self) -> bool {
+        self.dock_menu.is_some()
+    }
+
+    /// Returns the bounding rectangle of the currently open Dock context menu, if any.
+    pub fn dock_menu_rect(&self) -> Option<Rect> {
+        self.dock_menu.as_ref().map(|m| m.rect)
+    }
+
+    /// Returns the clickable rectangle for `"focus"`, `"new_window"`, or `"close"` inside the open
+    /// Dock context menu.
+    pub fn dock_menu_item_rect(&self, id: &str) -> Option<Rect> {
+        let menu = self.dock_menu.as_ref()?;
+        let act = match id {
+            "focus" => DockMenuAction::Focus,
+            "new_window" => DockMenuAction::NewWindow,
+            "close" => DockMenuAction::Close,
+            _ => return None,
+        };
+        menu.action_rect(act)
+    }
+
+    pub(super) fn open_dock_menu(
+        &mut self,
+        tile: Rect,
+        launch_id: String,
+        target_win: Option<WindowId>,
+        pinned_idx: Option<usize>,
+    ) {
+        self.dismiss_dock_menu();
+        let menu = DockContextMenu::anchored(
+            tile,
+            launch_id,
+            target_win,
+            pinned_idx,
+            self.width(),
+            self.height(),
+            self.chrome_scale_pct(),
+        );
+        if menu.actions.is_empty() {
+            return;
+        }
+        self.hovered_dock_menu_item = menu.hit_action(self.pointer.x, self.pointer.y);
+        let rect = menu.rect;
+        self.dock_menu = Some(menu);
+        self.mark_shadowed_dirty(rect, ShadowElevation::Floating);
+    }
+
+    pub(super) fn dismiss_dock_menu(&mut self) -> bool {
+        self.hovered_dock_menu_item = None;
+        if let Some(menu) = self.dock_menu.take() {
+            self.mark_shadowed_dirty(menu.rect, ShadowElevation::Floating);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(super) fn handle_dock_menu_click(
+        &mut self,
+        px: i32,
+        py: i32,
+        outcomes: &mut Vec<DesktopOutcome>,
+    ) -> bool {
+        let Some(menu) = self.dock_menu.take() else {
+            return false;
+        };
+        self.hovered_dock_menu_item = None;
+        self.mark_shadowed_dirty(menu.rect, ShadowElevation::Floating);
+        if !menu.rect.contains_point(px, py) {
+            return false;
+        }
+        let Some(action) = menu.hit_action(px, py) else {
+            return true;
+        };
+        match action {
+            DockMenuAction::Focus => {
+                if let Some(wid) = menu.target_win
+                    && self.activate_window(wid).is_ok()
+                {
+                    outcomes.push(DesktopOutcome::WindowActivated(wid));
+                } else if let Some(idx) = menu.pinned_idx {
+                    self.trigger_pinned_app(idx, &menu.launch_id, false, outcomes);
+                }
+            }
+            DockMenuAction::NewWindow => {
+                if !menu.launch_id.is_empty() {
+                    let cmd = if menu.launch_id == "terminal" && menu.target_win.is_some() {
+                        String::from("new_terminal")
+                    } else {
+                        menu.launch_id
+                    };
+                    outcomes.push(DesktopOutcome::LaunchRequested(cmd));
+                }
+            }
+            DockMenuAction::Close => {
+                if let Some(wid) = menu.target_win
+                    && self.close_window(wid).is_ok()
+                {
+                    outcomes.push(DesktopOutcome::Action(ActionEvent {
+                        window_id: wid,
+                        node_id: 0,
+                        action: String::from("close"),
+                        arg: String::new(),
+                    }));
+                    outcomes.push(DesktopOutcome::WindowClosed(wid));
+                }
+            }
+        }
+        true
+    }
+
+    pub(super) fn render_dock_menu(&mut self) {
+        let clip = self.surface.bounds();
+        self.render_dock_menu_clipped(clip);
+    }
+
+    pub(super) fn render_dock_menu_clipped(&mut self, clip: Rect) {
+        let Some(menu) = self.dock_menu.clone() else {
+            return;
+        };
+        let Some(clip) = clip.intersect(self.surface.bounds()) else {
+            return;
+        };
+        if ShadowElevation::Floating
+            .expand_bounds_scaled(menu.rect, self.display_scale)
+            .intersect(clip)
+            .is_none()
+        {
+            return;
+        }
+        let s = menu.scale_pct;
+        let pal = self.shell_palette();
+        draw_frosted_card_clipped(self, menu.rect, dp(12, s), ShadowElevation::Floating, clip);
+        if menu.rect.intersect(clip).is_none() {
+            return;
+        }
+        let hovered = self.hovered_dock_menu_item;
+        let font_px = dp(12, s);
+        let row_r = dp(6, s);
+        for (idx, &action) in menu.actions.iter().enumerate() {
+            let ir = menu.row_rect(idx);
+            if ir.intersect(clip).is_none() {
+                continue;
+            }
+            let is_close = action == DockMenuAction::Close;
+            let is_hov = hovered == Some(action);
+            if is_hov {
+                let fill = if is_close {
+                    pal.capsule_close_hover
+                } else {
+                    pal.accent_subtle
+                };
+                fill_rounded_rect_clipped(&mut self.surface, ir, row_r, fill, clip);
+            }
+            let label = match action {
+                DockMenuAction::Focus => "Focus",
+                DockMenuAction::NewWindow => "New Window",
+                DockMenuAction::Close => "Close",
+            };
+            let text_c = if is_close && is_hov {
+                Color::WHITE
+            } else if is_close {
+                pal.danger
+            } else {
+                pal.text_primary
+            };
+            let weight = if is_hov {
+                FontWeight::Medium
+            } else {
+                FontWeight::Regular
+            };
+            draw_vcentered_clipped(
+                self,
+                ir,
+                ir.x + dp(12, s) as i32,
+                weight,
+                font_px,
+                text_c,
+                label,
+                clip,
+            );
         }
     }
 }

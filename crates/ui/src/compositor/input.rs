@@ -62,28 +62,10 @@ impl Desktop {
                 self.update_pointer_pos(px, py, &mut outcomes);
             }
             InputEvent::PointerScroll { delta } => {
-                if delta != 0 {
-                    let (px, py) = (self.pointer.x, self.pointer.y);
-                    let target = self
-                        .windows
-                        .iter()
-                        .rev()
-                        .find(|w| {
-                            w.visible
-                                && w.workspace == self.active_workspace
-                                && w.bounds.contains_point(px, py)
-                        })
-                        .map(|w| w.id)
-                        .or_else(|| self.active_window_id());
-                    if let Some(win_id) = target {
-                        outcomes.push(DesktopOutcome::Action(ActionEvent {
-                            window_id: win_id,
-                            node_id: 0,
-                            action: String::from("scroll"),
-                            arg: format!("{delta}"),
-                        }));
-                    }
-                }
+                self.handle_scroll_event("scroll", delta, &mut outcomes);
+            }
+            InputEvent::PointerScrollH { delta } => {
+                self.handle_scroll_event("scroll_h", delta, &mut outcomes);
             }
             InputEvent::PointerButton {
                 button: MouseButton::Left,
@@ -92,6 +74,7 @@ impl Desktop {
                 self.pointer.left_down = true;
                 self.pointer.visible = true;
                 self.super_tap_clean = false;
+                self.m92.max_hover_dwell = None;
                 if let Some((pwid, pnid)) = self.pressed_node.take() {
                     self.mark_node_dirty(pwid, pnid);
                 }
@@ -99,7 +82,7 @@ impl Desktop {
                 self.mark_cursor_dirty();
                 let (px, py) = (self.pointer.x, self.pointer.y);
 
-                // 0. Handle or dismiss active desktop right-click context menu & window menu first.
+                // 0. Handle or dismiss active desktop right-click context menu, window menu, & dock menu first.
                 if let Some(menu) = self.context_menu.take() {
                     self.hovered_context_item = None;
                     self.mark_shadowed_dirty(menu.rect, crate::shadow::ShadowElevation::Floating);
@@ -109,7 +92,9 @@ impl Desktop {
                         return outcomes;
                     }
                 }
-                if self.handle_window_menu_click(px, py, &mut outcomes) {
+                if self.handle_window_menu_click(px, py, &mut outcomes)
+                    || self.handle_dock_menu_click(px, py, &mut outcomes)
+                {
                     self.last_titlebar_click = None;
                     return outcomes;
                 }
@@ -224,9 +209,19 @@ impl Desktop {
                     let frameless = (win_flags
                         & (WIN_FLAG_FRAMELESS | WIN_FLAG_FULLSCREEN | WIN_FLAG_OVERLAY))
                         != 0;
+                    let is_csd = super::chrome_csd::is_unified_header(win_flags);
+                    let in_header_drag = if is_csd {
+                        super::chrome_csd::csd_header_rect(win_bounds, scale).contains_point(px, py)
+                            && self.window(win_id).is_some_and(|w| {
+                                !super::chrome_csd::csd_hits_interactive_node(w, win_client, px, py)
+                            })
+                    } else {
+                        WindowChrome::v5_title_bar_rect(win_bounds, scale).contains_point(px, py)
+                    };
                     if !frameless
-                        && let Some(btn) =
-                            WindowChrome::v5_hit_button(win_bounds, px, py, side, scale)
+                        && let Some(btn) = super::chrome_csd::window_hit_button(
+                            win_bounds, win_flags, px, py, side, scale,
+                        )
                     {
                         self.last_titlebar_click = None;
                         match btn {
@@ -276,9 +271,7 @@ impl Desktop {
                             self.set_cursor_shape(edge.cursor_shape());
                             outcomes.push(DesktopOutcome::WindowActivated(win_id));
                         }
-                    } else if !frameless
-                        && WindowChrome::v5_title_bar_rect(win_bounds, scale).contains_point(px, py)
-                    {
+                    } else if !frameless && in_header_drag {
                         let now = self.clock_ms;
                         let tol = 6i32.saturating_mul(i32::from(self.display_scale));
                         let is_double_click = self.last_titlebar_click.is_some_and(
@@ -498,6 +491,7 @@ impl Desktop {
             } => {
                 self.pointer.visible = true;
                 self.super_tap_clean = false;
+                self.m92.max_hover_dwell = None;
                 if let Some((pwid, pnid)) = self.pressed_node.take() {
                     self.mark_node_dirty(pwid, pnid);
                 }
@@ -510,6 +504,7 @@ impl Desktop {
                     self.mark_shadowed_dirty(prev.rect, crate::shadow::ShadowElevation::Floating);
                 }
                 self.dismiss_window_menu();
+                self.dismiss_dock_menu();
                 self.last_titlebar_click = None;
                 self.dismiss_tray_popup();
                 if self.m92.active_overlay != ShellOverlayKind::None {
@@ -518,8 +513,11 @@ impl Desktop {
                 if self
                     .top_bar_rect()
                     .is_some_and(|r| r.contains_point(px, py))
-                    || self.dock_rect().is_some_and(|r| r.contains_point(px, py))
                 {
+                    return outcomes;
+                }
+                if self.dock_rect().is_some_and(|r| r.contains_point(px, py)) {
+                    self.handle_dock_right_click(px, py);
                     return outcomes;
                 }
                 let scale = self.chrome_scale_pct();
@@ -543,19 +541,28 @@ impl Desktop {
                         & (WIN_FLAG_FRAMELESS | WIN_FLAG_FULLSCREEN | WIN_FLAG_OVERLAY))
                         != 0;
                     if !frameless
-                        && WindowChrome::v5_hit_button(win_bounds, px, py, side, scale)
-                            == Some(ChromeButton::Maximize)
+                        && super::chrome_csd::window_hit_button(
+                            win_bounds, win_flags, px, py, side, scale,
+                        ) == Some(ChromeButton::Maximize)
                     {
-                        let anchor = WindowChrome::v5_button_rects(win_bounds, side, scale)
-                            .into_iter()
-                            .find(|&(b, _)| b == ChromeButton::Maximize)
-                            .map(|(_, r)| r);
+                        let anchor = super::chrome_csd::window_button_rects(
+                            win_bounds, win_flags, side, scale,
+                        )
+                        .into_iter()
+                        .find(|&(b, _)| b == ChromeButton::Maximize)
+                        .map(|(_, r)| r);
                         self.open_snap_picker(win_id, anchor);
                         return outcomes;
                     }
-                    if !frameless
-                        && WindowChrome::v5_title_bar_rect(win_bounds, scale).contains_point(px, py)
-                    {
+                    let in_header_menu = if super::chrome_csd::is_unified_header(win_flags) {
+                        super::chrome_csd::csd_header_rect(win_bounds, scale).contains_point(px, py)
+                            && self.window(win_id).is_some_and(|w| {
+                                !super::chrome_csd::csd_hits_interactive_node(w, client, px, py)
+                            })
+                    } else {
+                        WindowChrome::v5_title_bar_rect(win_bounds, scale).contains_point(px, py)
+                    };
+                    if !frameless && in_header_menu {
                         self.open_window_menu(win_id, px, py);
                         return outcomes;
                     }
@@ -872,6 +879,122 @@ impl Desktop {
         }
         true
     }
+
+    fn handle_dock_right_click(&mut self, px: i32, py: i32) {
+        for idx in 0..DOCK_PINNED_APPS.len() {
+            if let Some(tile) = self.dock_launcher_rect(idx)
+                && tile.contains_point(px, py)
+            {
+                let launch_id = String::from(dock_pinned_id(idx));
+                let target_win = self
+                    .windows
+                    .iter()
+                    .rev()
+                    .find(|w| {
+                        (w.flags & WIN_FLAG_FULLSCREEN) == 0
+                            && (idx == 0 || (w.flags & WIN_FLAG_OVERLAY) == 0)
+                            && pinned_index_for_window(&w.title) == Some(idx)
+                    })
+                    .map(|w| w.id);
+                self.open_dock_menu(tile, launch_id, target_win, Some(idx));
+                return;
+            }
+        }
+        for (wid, tile) in unpinned_tile_rects(self) {
+            if tile.contains_point(px, py) {
+                self.open_dock_menu(tile, String::new(), Some(wid), None);
+                return;
+            }
+        }
+    }
+
+    fn handle_scroll_event(
+        &mut self,
+        action: &'static str,
+        delta: i32,
+        outcomes: &mut Vec<DesktopOutcome>,
+    ) {
+        if delta == 0 {
+            return;
+        }
+        let (px, py) = (self.pointer.x, self.pointer.y);
+        // Route/consume scroll on open overlays first so wheel input never leaks into background windows.
+        let overlay_hits = match self.m92.active_overlay {
+            ShellOverlayKind::MissionControl => true,
+            ShellOverlayKind::ControlCenter => self
+                .control_center_rect()
+                .is_some_and(|r| r.contains_point(px, py)),
+            ShellOverlayKind::QuickAccessDrawer => self
+                .quick_drawer_rect()
+                .is_some_and(|r| r.contains_point(px, py)),
+            ShellOverlayKind::SnapLayoutsPicker => self
+                .snap_picker_rect()
+                .is_some_and(|r| r.contains_point(px, py)),
+            ShellOverlayKind::ClipboardHistory => self
+                .clipboard_popup_rect()
+                .is_some_and(|r| r.contains_point(px, py)),
+            ShellOverlayKind::None => {
+                self.active_tray_popup_rect()
+                    .is_some_and(|r| r.contains_point(px, py))
+                    || self
+                        .window_menu
+                        .is_some_and(|m| m.rect.contains_point(px, py))
+                    || self
+                        .dock_menu
+                        .as_ref()
+                        .is_some_and(|m| m.rect.contains_point(px, py))
+            }
+        };
+        if overlay_hits {
+            return;
+        }
+        let target = self
+            .windows
+            .iter()
+            .rev()
+            .find(|w| {
+                w.visible && w.workspace == self.active_workspace && w.bounds.contains_point(px, py)
+            })
+            .map(|w| (w.id, self.window_client_rect(w)))
+            .or_else(|| {
+                self.active_window_id()
+                    .and_then(|id| self.window(id).map(|w| (id, self.window_client_rect(w))))
+            });
+        if let Some((win_id, client)) = target {
+            let node_id = if client.contains_point(px, py) {
+                let cx = px.saturating_sub(client.x);
+                let cy = py.saturating_sub(client.y);
+                self.window(win_id)
+                    .map_or(0, |w| hit_test_scroll_node(&w.tree, cx, cy, action))
+            } else {
+                0
+            };
+            outcomes.push(DesktopOutcome::Action(ActionEvent {
+                window_id: win_id,
+                node_id,
+                action: String::from(action),
+                arg: format!("{delta}"),
+            }));
+        }
+    }
+}
+
+fn hit_test_scroll_node(tree: &SemanticTree, cx: i32, cy: i32, action: &str) -> NodeId {
+    let mut best_explicit: Option<NodeId> = None;
+    let mut best_any: Option<NodeId> = None;
+    for id in tree.ordered_ids() {
+        let Some(node) = tree.get(id) else {
+            continue;
+        };
+        if node.is_disabled() || !node.bounds.contains_point(cx, cy) {
+            continue;
+        }
+        if node.actions.iter().any(|a| a == action || a == "scroll") {
+            best_explicit = Some(id);
+        }
+        best_any = Some(id);
+    }
+    best_explicit.or(best_any).unwrap_or(0)
 }
 
 pub(super) fn hit_test_node(tree: &SemanticTree, cx: i32, cy: i32) -> Option<NodeId> {

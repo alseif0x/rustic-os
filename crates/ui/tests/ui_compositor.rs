@@ -979,14 +979,11 @@ fn interactive_window_resize_grip_and_taskbar_launcher_buttons() {
     });
     assert_eq!(
         resized,
-        vec![
-            DesktopOutcome::WindowResized {
-                id: w1,
-                w: 300,
-                h: 200
-            },
-            expected_resize.clone(),
-        ]
+        vec![DesktopOutcome::WindowResized {
+            id: w1,
+            w: 300,
+            h: 200
+        }]
     );
     assert_eq!(
         win1.tree.get(win1.tree.root).unwrap().bounds,
@@ -997,7 +994,17 @@ fn interactive_window_resize_grip_and_taskbar_launcher_buttons() {
         button: MouseButton::Left,
         pressed: false,
     });
-    assert_eq!(release, vec![expected_resize]);
+    assert_eq!(
+        release,
+        vec![
+            DesktopOutcome::WindowResized {
+                id: w1,
+                w: 300,
+                h: 200
+            },
+            expected_resize
+        ]
+    );
 
     // Clamping: resize below minimum clamps to MIN_WINDOW_WIDTH x MIN_WINDOW_HEIGHT,
     // and oversized height clamps cleanly to work_area().bottom()!

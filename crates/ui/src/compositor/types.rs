@@ -268,6 +268,12 @@ pub const WIN_FLAG_OVERLAY: u8 = 1 << 2;
 pub const WIN_FLAG_CENTERED: u8 = 1 << 3;
 /// Window style/placement bitflag: keep pinned above standard windows in z-order.
 pub const WIN_FLAG_ALWAYS_ON_TOP: u8 = 1 << 4;
+/// Window style/placement bitflag: Client-Side Decorated (CSD) unified headerbar window.
+///
+/// Exposes a full-height interior (`1px` inset border when floating, full bounds when maximized)
+/// while the compositor overlays Forge Capsules, rounded frame corners, dual drop shadow,
+/// hairline rim, and a top `46dp` empty-area drag/double-click/menu band.
+pub const WIN_FLAG_UNIFIED_HEADER: u8 = 1 << 5;
 
 /// Typed bitmask wrapper around `WIN_FLAG_*` window style and placement flags.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -280,6 +286,7 @@ impl WindowFlags {
     pub const OVERLAY: Self = Self(WIN_FLAG_OVERLAY);
     pub const CENTERED: Self = Self(WIN_FLAG_CENTERED);
     pub const ALWAYS_ON_TOP: Self = Self(WIN_FLAG_ALWAYS_ON_TOP);
+    pub const UNIFIED_HEADER: Self = Self(WIN_FLAG_UNIFIED_HEADER);
 
     /// Wraps raw `WIN_FLAG_*` bits into a [`WindowFlags`] value.
     pub const fn from_bits(bits: u8) -> Self {
@@ -314,6 +321,10 @@ impl WindowFlags {
 
     pub const fn is_always_on_top(self) -> bool {
         (self.0 & WIN_FLAG_ALWAYS_ON_TOP) != 0
+    }
+
+    pub const fn is_unified_header(self) -> bool {
+        (self.0 & WIN_FLAG_UNIFIED_HEADER) != 0
     }
 }
 

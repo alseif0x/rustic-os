@@ -2,8 +2,10 @@
 //! Unit tests for `CompositorService`.
 
 use super::*;
-use crate::wire::{UI_STATUS_OK, decode_action_payload, encode_action_payload, encode_scene};
-use alloc::vec;
+use crate::wire::{
+    SceneCmd, UI_STATUS_OK, decode_action_payload, encode_action_payload, encode_scene,
+};
+use alloc::{format, vec};
 use rustic_ui::WindowChrome;
 use rustic_ui::{Role, SemanticNode};
 

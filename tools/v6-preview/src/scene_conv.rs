@@ -5,9 +5,10 @@
 
 use rustic_compositor::wire::{
     FONT_FAMILY_MONO, FONT_FAMILY_SANS, FONT_WEIGHT_BOLD, FONT_WEIGHT_MEDIUM, FONT_WEIGHT_REGULAR,
-    GRADIENT_DIR_DIAGONAL, GRADIENT_DIR_HORIZONTAL, GRADIENT_DIR_VERTICAL,
+    FONT_WEIGHT_SEMIBOLD, GRADIENT_DIR_DIAGONAL, GRADIENT_DIR_HORIZONTAL, GRADIENT_DIR_VERTICAL,
     SHADOW_ELEV_ACTIVE_WINDOW, SHADOW_ELEV_CARD, SHADOW_ELEV_FLOATING, SHADOW_ELEV_WINDOW,
-    SceneCmd,
+    SceneCmd, TEXT_ALIGN_CENTER, TEXT_ALIGN_LEFT, TEXT_ALIGN_RIGHT, TEXT_FLAG_ELLIPSIS,
+    decode_scene,
 };
 use rustic_sdk::rbus::Value;
 use rustic_ui::{Rect, Role, SemanticNode};
@@ -165,21 +166,186 @@ pub fn convert_cmds(raw_cmds: &[Value]) -> Vec<SceneCmd> {
                 x: u_field(c, "x") as i32,
                 y: u_field(c, "y") as i32,
                 px_size: u_field(c, "px_size") as u16,
-                weight: match u_field(c, "weight") {
-                    1 => FONT_WEIGHT_MEDIUM,
-                    2 => FONT_WEIGHT_BOLD,
-                    _ => FONT_WEIGHT_REGULAR,
-                },
-                family: match u_field(c, "family") {
-                    1 => FONT_FAMILY_MONO,
-                    _ => FONT_FAMILY_SANS,
-                },
+                weight: parse_weight(c),
+                family: parse_family(c),
                 color: u_field(c, "color") as u32,
                 text: s_field(c, "text"),
             },
+            "push_clip" => SceneCmd::PushClip {
+                x: u_field(c, "x") as i32,
+                y: u_field(c, "y") as i32,
+                w: u_field(c, "w") as u32,
+                h: u_field(c, "h") as u32,
+                radius: u_field(c, "radius") as u16,
+            },
+            "pop_clip" => SceneCmd::PopClip,
+            "circle" => SceneCmd::Circle {
+                cx: u_field(c, "cx") as i32,
+                cy: u_field(c, "cy") as i32,
+                radius: u_field(c, "radius") as u16,
+                color: u_field(c, "color") as u32,
+            },
+            "circle_stroke" => SceneCmd::CircleStroke {
+                cx: u_field(c, "cx") as i32,
+                cy: u_field(c, "cy") as i32,
+                radius: u_field(c, "radius") as u16,
+                thickness: u_field(c, "thickness").max(1) as u8,
+                color: u_field(c, "color") as u32,
+            },
+            "line" => SceneCmd::Line {
+                x0: u_field(c, "x0") as i32,
+                y0: u_field(c, "y0") as i32,
+                x1: u_field(c, "x1") as i32,
+                y1: u_field(c, "y1") as i32,
+                thickness: u_field(c, "thickness").max(1) as u8,
+                color: u_field(c, "color") as u32,
+            },
+            "text_v6" => {
+                let mut flags = (u_field(c, "flags") as u8) & TEXT_FLAG_ELLIPSIS;
+                if b_field(c, "ellipsis") {
+                    flags |= TEXT_FLAG_ELLIPSIS;
+                }
+                SceneCmd::TextV6 {
+                    x: u_field(c, "x") as i32,
+                    y: u_field(c, "y") as i32,
+                    max_w: u_field(c, "max_w") as u16,
+                    px_size: u_field(c, "px_size").max(8) as u16,
+                    weight: parse_weight(c),
+                    family: parse_family(c),
+                    align: parse_align(c),
+                    flags,
+                    color: u_field(c, "color") as u32,
+                    text: s_field(c, "text"),
+                }
+            }
             _ => continue,
         };
         out.push(cmd);
     }
     out
+}
+
+fn parse_weight(c: &Value) -> u8 {
+    match c.get("weight") {
+        Some(Value::U64(1)) => FONT_WEIGHT_MEDIUM,
+        Some(Value::U64(2)) => FONT_WEIGHT_BOLD,
+        Some(Value::U64(3)) => FONT_WEIGHT_SEMIBOLD,
+        Some(Value::Str(s)) if s.eq_ignore_ascii_case("medium") => FONT_WEIGHT_MEDIUM,
+        Some(Value::Str(s)) if s.eq_ignore_ascii_case("bold") => FONT_WEIGHT_BOLD,
+        Some(Value::Str(s))
+            if s.eq_ignore_ascii_case("semibold") || s.eq_ignore_ascii_case("semi_bold") =>
+        {
+            FONT_WEIGHT_SEMIBOLD
+        }
+        _ => FONT_WEIGHT_REGULAR,
+    }
+}
+
+fn parse_family(c: &Value) -> u8 {
+    match c.get("family").or_else(|| c.get("font")) {
+        Some(Value::U64(1)) => FONT_FAMILY_MONO,
+        Some(Value::Str(s)) if s.eq_ignore_ascii_case("mono") => FONT_FAMILY_MONO,
+        _ => FONT_FAMILY_SANS,
+    }
+}
+
+fn parse_align(c: &Value) -> u8 {
+    match c.get("align") {
+        Some(Value::U64(1)) => TEXT_ALIGN_CENTER,
+        Some(Value::U64(2)) => TEXT_ALIGN_RIGHT,
+        Some(Value::Str(s)) if s.eq_ignore_ascii_case("center") => TEXT_ALIGN_CENTER,
+        Some(Value::Str(s)) if s.eq_ignore_ascii_case("right") => TEXT_ALIGN_RIGHT,
+        _ => TEXT_ALIGN_LEFT,
+    }
+}
+
+/// Decodes a Desktop v6 binary `scene_bin` buffer (`[cmd_count: u32 LE || cmds...]`) into typed
+/// `SceneCmd`s via the exact compositor wire decoder.
+#[allow(dead_code)]
+pub fn decode_scene_bin(scene_bin: &[u8]) -> Result<Vec<SceneCmd>, u64> {
+    let mut payload = Vec::with_capacity(4 + scene_bin.len());
+    payload.extend_from_slice(&0u32.to_le_bytes());
+    payload.extend_from_slice(scene_bin);
+    decode_scene(&payload).map(|(_, cmds)| cmds)
+}
+
+/// Converts a scene payload that may provide either `scene_bin` or legacy map `cmds`.
+#[allow(dead_code)]
+pub fn convert_scene_payload(
+    raw_nodes: &[Value],
+    raw_cmds: Option<&[Value]>,
+    scene_bin: Option<&[u8]>,
+) -> (Vec<SemanticNode>, Vec<SceneCmd>) {
+    let nodes = convert_nodes(raw_nodes);
+    let cmds = if let Some(bin) = scene_bin {
+        decode_scene_bin(bin).unwrap_or_default()
+    } else if let Some(list) = raw_cmds {
+        convert_cmds(list)
+    } else {
+        Vec::new()
+    };
+    (nodes, cmds)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rustic_compositor::wire::encode_scene;
+
+    #[test]
+    fn converts_v6_map_cmds_and_decodes_scene_bin() {
+        let s = |v: &str| Value::Str(String::from(v));
+        let map_cmds = vec![
+            Value::Map(vec![
+                (String::from("kind"), s("push_clip")),
+                (String::from("x"), Value::U64(4)),
+                (String::from("y"), Value::U64(8)),
+                (String::from("w"), Value::U64(200)),
+                (String::from("h"), Value::U64(100)),
+                (String::from("radius"), Value::U64(10)),
+            ]),
+            Value::Map(vec![
+                (String::from("kind"), s("circle")),
+                (String::from("cx"), Value::U64(30)),
+                (String::from("cy"), Value::U64(40)),
+                (String::from("radius"), Value::U64(12)),
+                (String::from("color"), Value::U64(0xFF35_84E4)),
+            ]),
+            Value::Map(vec![
+                (String::from("kind"), s("circle_stroke")),
+                (String::from("cx"), Value::U64(60)),
+                (String::from("cy"), Value::U64(40)),
+                (String::from("radius"), Value::U64(12)),
+                (String::from("thickness"), Value::U64(2)),
+                (String::from("color"), Value::U64(0xFFFF_FFFF)),
+            ]),
+            Value::Map(vec![
+                (String::from("kind"), s("line")),
+                (String::from("x0"), Value::U64(10)),
+                (String::from("y0"), Value::U64(10)),
+                (String::from("x1"), Value::U64(90)),
+                (String::from("y1"), Value::U64(60)),
+                (String::from("thickness"), Value::U64(2)),
+                (String::from("color"), Value::U64(0xFFAA_BBCC)),
+            ]),
+            Value::Map(vec![
+                (String::from("kind"), s("text_v6")),
+                (String::from("x"), Value::U64(16)),
+                (String::from("y"), Value::U64(20)),
+                (String::from("max_w"), Value::U64(150)),
+                (String::from("px_size"), Value::U64(14)),
+                (String::from("weight"), Value::U64(3)),
+                (String::from("align"), Value::U64(1)),
+                (String::from("flags"), Value::U64(1)),
+                (String::from("color"), Value::U64(0xFFFF_FFFF)),
+                (String::from("text"), s("Preview v6")),
+            ]),
+            Value::Map(vec![(String::from("kind"), s("pop_clip"))]),
+        ];
+        let cmds = convert_cmds(&map_cmds);
+        assert_eq!(cmds.len(), 6);
+        let full = encode_scene(&[], &cmds).unwrap();
+        let (_, roundtrip) = convert_scene_payload(&[], None, Some(&full[4..]));
+        assert_eq!(roundtrip, cmds);
+    }
 }

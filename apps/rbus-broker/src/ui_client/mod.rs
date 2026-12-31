@@ -4,9 +4,11 @@
 pub mod ext;
 pub mod trusted;
 pub mod v5_wire;
+pub mod v6_wire;
 pub use ext::*;
 pub use trusted::*;
 pub use v5_wire::*;
+pub use v6_wire::*;
 
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -175,6 +177,47 @@ pub enum UiSceneCmd {
         color: u32,
         text: String,
     },
+    PushClip {
+        x: i32,
+        y: i32,
+        w: u32,
+        h: u32,
+        radius: u16,
+    },
+    PopClip,
+    Circle {
+        cx: i32,
+        cy: i32,
+        radius: u16,
+        color: u32,
+    },
+    CircleStroke {
+        cx: i32,
+        cy: i32,
+        radius: u16,
+        thickness: u8,
+        color: u32,
+    },
+    Line {
+        x0: i32,
+        y0: i32,
+        x1: i32,
+        y1: i32,
+        thickness: u8,
+        color: u32,
+    },
+    TextV6 {
+        x: i32,
+        y: i32,
+        max_w: u16,
+        px_size: u16,
+        weight: u8,
+        family: u8,
+        align: u8,
+        flags: u8,
+        color: u32,
+        text: String,
+    },
 }
 
 /// Result metrics returned by [`UiBackend::set_scene`].
@@ -260,6 +303,19 @@ pub trait UiBackend {
         nodes: &[UiNode],
         cmds: &[UiSceneCmd],
     ) -> Result<UiSceneResult, UiCallError>;
+    /// Fast-path `UI_OP_SET_SCENE` forwarding pre-encoded `[cmd_count: u32 LE || cmds...]`
+    /// without decoding `Value::Map` commands.
+    fn set_scene_raw_cmds(
+        &mut self,
+        window_id: u32,
+        caller_pid: u64,
+        is_admin: bool,
+        nodes: &[UiNode],
+        cmds_bin: &[u8],
+    ) -> Result<UiSceneResult, UiCallError> {
+        let _ = encode_scene_payload_raw_cmds(nodes, cmds_bin)?;
+        self.set_scene(window_id, caller_pid, is_admin, nodes, &[])
+    }
     fn get_tree(&mut self, window_id: u32) -> Result<Vec<UiNode>, UiCallError>;
     fn dispatch_action(
         &mut self,
@@ -533,8 +589,8 @@ const WIN_FLAG_ACTIVE: u8 = 1 << 0;
 const WIN_FLAG_VISIBLE: u8 = 1 << 1;
 
 const MAX_TITLE_BYTES: usize = 255;
-const MAX_NODES: usize = 512;
-const MAX_CMDS: usize = 1024;
+pub(super) const MAX_NODES: usize = 512;
+pub(super) const MAX_CMDS: usize = 2048;
 const MAX_NODE_ACTIONS: usize = 16;
 const MAX_NODE_CHILDREN: usize = 256;
 const MAX_STR_BYTES: usize = 4096;
@@ -840,7 +896,7 @@ fn write_str(out: &mut Vec<u8>, s: &str, max_len: usize) -> Result<(), UiCallErr
     Ok(())
 }
 
-fn write_node(out: &mut Vec<u8>, node: &UiNode) -> Result<(), UiCallError> {
+pub(super) fn write_node(out: &mut Vec<u8>, node: &UiNode) -> Result<(), UiCallError> {
     if node.actions.len() > MAX_NODE_ACTIONS || node.children.len() > MAX_NODE_CHILDREN {
         return Err(UiCallError::new(RBusError::TooLarge, "node_too_large"));
     }

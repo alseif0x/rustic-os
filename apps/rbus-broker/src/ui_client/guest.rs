@@ -354,6 +354,38 @@ impl UiBackend for CompositorClient {
         })
     }
 
+    fn set_scene_raw_cmds(
+        &mut self,
+        window_id: u32,
+        caller_pid: u64,
+        is_admin: bool,
+        nodes: &[UiNode],
+        cmds_bin: &[u8],
+    ) -> Result<UiSceneResult, UiCallError> {
+        let encoded = encode_scene_payload_raw_cmds(nodes, cmds_bin)?;
+        let (off, len) = self.write_in(&encoded)?;
+        let reply = self.rpc(
+            [
+                UI_OP_SET_SCENE,
+                u64::from(window_id),
+                caller_pid,
+                u64::from(is_admin),
+                off,
+                len,
+                0,
+                0,
+            ],
+            RPC_TIMEOUT_TICKS,
+        )?;
+        if reply[0] != UI_STATUS_OK {
+            return Err(map_ui_status(reply[0]));
+        }
+        Ok(UiSceneResult {
+            replaced_chars: reply[1],
+            blits: reply[2],
+        })
+    }
+
     fn get_tree(&mut self, window_id: u32) -> Result<Vec<UiNode>, UiCallError> {
         let reply = self.rpc(
             [

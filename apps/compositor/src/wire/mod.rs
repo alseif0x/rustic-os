@@ -5,9 +5,11 @@
 pub mod ext;
 pub mod trusted;
 pub mod v5_scene;
+pub mod v6_scene;
 pub use ext::*;
 pub use trusted::*;
 pub use v5_scene::*;
+pub use v6_scene::*;
 
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -68,7 +70,7 @@ pub const WIN_FLAG_VISIBLE: u8 = 1 << 1;
 /// Wire safety bounds guarding against malformed VMO payloads and OOM bombs.
 pub const MAX_TITLE_BYTES: usize = 255;
 pub const MAX_NODES: usize = 512;
-pub const MAX_CMDS: usize = 1024;
+pub const MAX_CMDS: usize = 2048;
 pub const MAX_NODE_ACTIONS: usize = 16;
 pub const MAX_NODE_CHILDREN: usize = 256;
 pub const MAX_STR_BYTES: usize = 4096;
@@ -1429,17 +1431,17 @@ impl<'a> Reader<'a> {
         Ok(self.read_exact(1)?[0])
     }
 
-    fn read_u16(&mut self) -> Result<u16, u64> {
+    pub(super) fn read_u16(&mut self) -> Result<u16, u64> {
         let s = self.read_exact(2)?;
         Ok(u16::from_le_bytes([s[0], s[1]]))
     }
 
-    fn read_u32(&mut self) -> Result<u32, u64> {
+    pub(super) fn read_u32(&mut self) -> Result<u32, u64> {
         let s = self.read_exact(4)?;
         Ok(u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
     }
 
-    fn read_i32(&mut self) -> Result<i32, u64> {
+    pub(super) fn read_i32(&mut self) -> Result<i32, u64> {
         let s = self.read_exact(4)?;
         Ok(i32::from_le_bytes([s[0], s[1], s[2], s[3]]))
     }

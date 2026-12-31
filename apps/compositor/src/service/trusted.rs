@@ -20,13 +20,29 @@ impl<S: BlitSink> CompositorService<S> {
         }
     }
 
-    /// Dispatches any coalesced relative pointer delta accumulated across `EV_REL` bursts.
-    pub fn flush_pending_rel(&mut self) {
+    pub(super) fn flush_pending_rel_xy(&mut self) {
         if self.rel_dx != 0 || self.rel_dy != 0 {
             let dx = core::mem::replace(&mut self.rel_dx, 0);
             let dy = core::mem::replace(&mut self.rel_dy, 0);
             self.handle_input_event_deferred(rustic_ui::InputEvent::PointerMoveRel { dx, dy });
         }
+    }
+
+    pub(super) fn flush_pending_wheel(&mut self) {
+        if self.rel_wheel != 0 {
+            let delta = core::mem::replace(&mut self.rel_wheel, 0);
+            self.handle_input_event_deferred(rustic_ui::InputEvent::PointerScroll { delta });
+        }
+        if self.rel_hwheel != 0 {
+            let delta = core::mem::replace(&mut self.rel_hwheel, 0);
+            self.handle_input_event_deferred(rustic_ui::InputEvent::PointerScrollH { delta });
+        }
+    }
+
+    /// Dispatches any coalesced relative pointer/wheel deltas accumulated across `EV_REL` bursts.
+    pub fn flush_pending_rel(&mut self) {
+        self.flush_pending_rel_xy();
+        self.flush_pending_wheel();
     }
 
     /// Synchronizes the compositor's live monotonic clock (`ms`) used for the 800 ms trusted

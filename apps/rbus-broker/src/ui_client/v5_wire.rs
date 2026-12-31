@@ -6,6 +6,7 @@ use alloc::vec::Vec;
 
 use rustic_rbus::RBusError;
 
+use super::v6_wire::{FONT_WEIGHT_SEMIBOLD, encode_v6_scene_cmd};
 use super::{MAX_STR_BYTES, UiCallError, UiSceneCmd, write_str};
 
 /// M90 v5 scene draw-command discriminants (`7..=12`, backwards-compatible with `1..=6`).
@@ -143,7 +144,7 @@ pub(super) fn encode_v5_scene_cmd(out: &mut Vec<u8>, cmd: &UiSceneCmd) -> Result
             color,
             text,
         } => {
-            if *weight > FONT_WEIGHT_BOLD {
+            if *weight > FONT_WEIGHT_SEMIBOLD {
                 return Err(UiCallError::new(RBusError::Invalid, "invalid_weight"));
             }
             if *family > FONT_FAMILY_MONO {
@@ -159,7 +160,7 @@ pub(super) fn encode_v5_scene_cmd(out: &mut Vec<u8>, cmd: &UiSceneCmd) -> Result
             write_str(out, text, MAX_STR_BYTES)?;
             Ok(())
         }
-        _ => Err(UiCallError::new(RBusError::Invalid, "invalid_cmd")),
+        other => encode_v6_scene_cmd(out, other),
     }
 }
 
@@ -320,6 +321,21 @@ mod tests {
             ),
             Err(UiCallError::new(RBusError::Invalid, "invalid_elevation"))
         );
+        assert!(
+            encode_scene_payload(
+                &[],
+                &[UiSceneCmd::TextPx {
+                    x: 0,
+                    y: 0,
+                    px_size: 13,
+                    weight: FONT_WEIGHT_SEMIBOLD,
+                    family: 0,
+                    color: 0,
+                    text: String::from("x"),
+                }],
+            )
+            .is_ok()
+        );
         assert_eq!(
             encode_scene_payload(
                 &[],
@@ -327,7 +343,7 @@ mod tests {
                     x: 0,
                     y: 0,
                     px_size: 13,
-                    weight: 3,
+                    weight: 4,
                     family: 0,
                     color: 0,
                     text: String::from("x"),

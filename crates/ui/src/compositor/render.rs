@@ -119,8 +119,14 @@ pub(super) fn draw_frosted_card_clipped(
     let pal = desktop.shell_palette();
     let r = radius.min(64);
     if !desktop.a11y.high_contrast {
-        if elev.expand_bounds(rect).intersect(clip).is_some() {
-            desktop.shadow_cache.select_or_bake(r, elev);
+        if elev
+            .expand_bounds_scaled(rect, desktop.display_scale)
+            .intersect(clip)
+            .is_some()
+        {
+            desktop
+                .shadow_cache
+                .select_or_bake_scaled(r, elev, desktop.display_scale);
             desktop.shadow_cache.draw(&mut desktop.surface, rect, clip);
         }
         if rect.intersect(clip).is_none() {
@@ -384,20 +390,23 @@ pub(super) fn render_v5_window_complete(
         client_opaque,
         clip,
     );
-    let client_rect =
-        if (win.flags & (WIN_FLAG_FRAMELESS | WIN_FLAG_FULLSCREEN | WIN_FLAG_OVERLAY)) != 0 {
-            win.bounds
-        } else if corner_mode == WindowCornerMode::Maximized {
-            let bar = WindowChrome::v5_title_bar_rect(win.bounds, scale);
-            Rect::new(
-                win.bounds.x,
-                win.bounds.y.saturating_add_unsigned(bar.h),
-                win.bounds.w,
-                win.bounds.h.saturating_sub(bar.h),
-            )
-        } else {
-            WindowChrome::v5_client_rect(win.bounds, scale)
-        };
+    let client_rect = if (win.flags & (WIN_FLAG_FRAMELESS | WIN_FLAG_FULLSCREEN | WIN_FLAG_OVERLAY))
+        != 0
+    {
+        win.bounds
+    } else if super::chrome_csd::is_unified_header(win.flags) {
+        super::chrome_csd::csd_client_rect(win.bounds, corner_mode == WindowCornerMode::Maximized)
+    } else if corner_mode == WindowCornerMode::Maximized {
+        let bar = WindowChrome::v5_title_bar_rect(win.bounds, scale);
+        Rect::new(
+            win.bounds.x,
+            win.bounds.y.saturating_add_unsigned(bar.h),
+            win.bounds.w,
+            win.bounds.h.saturating_sub(bar.h),
+        )
+    } else {
+        WindowChrome::v5_client_rect(win.bounds, scale)
+    };
     if let Some(vis_client) = client_rect.intersect(clip) {
         if win.client_surface.is_some() {
             if win.active {
@@ -481,6 +490,21 @@ pub(super) fn render_v5_window_complete(
             }
         }
     }
+    if super::chrome_csd::is_unified_header(win.flags) {
+        let radii = super::chrome::v5_window_radii(win.flags, corner_mode, scale);
+        let csd_ctx = super::chrome::FrameCtx {
+            palette,
+            win,
+            is_active: win.active,
+            corner_mode,
+            side: controls_side,
+            hovered_btn: interaction.hovered_btn,
+            scale_pct: scale,
+            client_opaque,
+            clip,
+        };
+        super::chrome_csd::overlay_csd_capsules_and_rim(target, icons, &csd_ctx, radii);
+    }
     if a11y.high_contrast
         && win.active
         && (win.flags & WIN_FLAG_FULLSCREEN) == 0
@@ -547,27 +571,23 @@ fn draw_node_interactive_overlay(
     pressed: bool,
     scale_pct: u16,
 ) {
-    let radius = dp(6, u32::from(scale_pct)).min(abs.w / 2).min(abs.h / 2);
-    let (fill, border) = if pressed {
-        let f = if palette.is_light() {
-            Color::rgba(0x0F, 0x17, 0x2A, 40)
-        } else {
-            Color::rgba(0x00, 0x00, 0x00, 42)
-        };
-        (f, palette.accent.with_alpha(96))
-    } else if palette.is_light() {
-        (
-            Color::rgba(0x0F, 0x17, 0x2A, 18),
-            Color::rgba(0x0F, 0x17, 0x2A, 42),
-        )
+    let radius = if abs.w.abs_diff(abs.h) <= 2 {
+        abs.w.min(abs.h) / 2
     } else {
-        (
-            Color::rgba(0xFF, 0xFF, 0xFF, 24),
-            Color::rgba(0xFF, 0xFF, 0xFF, 48),
-        )
+        dp(6, u32::from(scale_pct)).min(abs.w / 2).min(abs.h / 2)
+    };
+    let fill = if palette.is_light() {
+        if pressed {
+            Color::rgba(0x00, 0x00, 0x00, 18)
+        } else {
+            Color::rgba(0x00, 0x00, 0x00, 10)
+        }
+    } else if pressed {
+        Color::rgba(0xFF, 0xFF, 0xFF, 24)
+    } else {
+        Color::rgba(0xFF, 0xFF, 0xFF, 14)
     };
     fill_rounded_rect_clipped(target, abs, radius, fill, vis_client);
-    stroke_rounded_rect(target, abs, radius, 1, border, vis_client);
 }
 
 #[allow(clippy::too_many_arguments)]

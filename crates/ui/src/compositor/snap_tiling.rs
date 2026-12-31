@@ -1057,11 +1057,6 @@ impl Desktop {
                     y: actual.y,
                 });
             }
-            outcomes.push(DesktopOutcome::WindowResized {
-                id,
-                w: actual.w,
-                h: actual.h,
-            });
         }
     }
 

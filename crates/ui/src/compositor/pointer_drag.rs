@@ -68,8 +68,13 @@ impl Desktop {
             }
             Some(DragMode::Resize { id, .. }) => {
                 if let Some((bounds, flags)) = self.window(id).map(|w| (w.bounds, w.flags)) {
-                    // Erase the floating resize dimension badge on release.
+                    // Erase the floating resize dimension badge on release and emit immediate final resize.
                     self.mark_window_dirty(bounds, flags);
+                    outcomes.push(DesktopOutcome::WindowResized {
+                        id,
+                        w: bounds.w,
+                        h: bounds.h,
+                    });
                     let client = self.window_client_rect_scaled(id, bounds);
                     outcomes.push(DesktopOutcome::Action(ActionEvent {
                         window_id: id,
@@ -81,6 +86,11 @@ impl Desktop {
                 let partners = core::mem::take(&mut self.paired_resize_partners);
                 for pid in partners {
                     if let Some(bounds) = self.window(pid).map(|w| w.bounds) {
+                        outcomes.push(DesktopOutcome::WindowResized {
+                            id: pid,
+                            w: bounds.w,
+                            h: bounds.h,
+                        });
                         let client = self.window_client_rect_scaled(pid, bounds);
                         outcomes.push(DesktopOutcome::Action(ActionEvent {
                             window_id: pid,
@@ -265,6 +275,10 @@ impl Desktop {
                 .window_menu
                 .is_some_and(|m| m.rect.contains_point(px, py))
             || self
+                .dock_menu
+                .as_ref()
+                .is_some_and(|m| m.rect.contains_point(px, py))
+            || self
                 .active_tray_popup_rect()
                 .is_some_and(|r| r.contains_point(px, py));
 
@@ -288,8 +302,9 @@ impl Desktop {
                 (flags & (WIN_FLAG_FRAMELESS | WIN_FLAG_FULLSCREEN | WIN_FLAG_OVERLAY)) == 0;
             decorated
                 .then(|| {
-                    WindowChrome::v5_hit_button(
+                    super::chrome_csd::window_hit_button(
                         bounds,
+                        flags,
                         px,
                         py,
                         self.shell_config.controls_side,
@@ -303,12 +318,20 @@ impl Desktop {
         if next_chrome_btn != self.hovered_chrome_btn {
             let old = self.hovered_chrome_btn;
             self.hovered_chrome_btn = next_chrome_btn;
+            self.m92.max_hover_dwell = match next_chrome_btn {
+                Some((wid, ChromeButton::Maximize))
+                    if self.m92.active_overlay == ShellOverlayKind::None =>
+                {
+                    Some((wid, self.clock_ms, 0))
+                }
+                _ => None,
+            };
             for wid in [old.map(|(id, _)| id), next_chrome_btn.map(|(id, _)| id)]
                 .into_iter()
                 .flatten()
             {
-                if let Some(bounds) = self.window(wid).map(|w| w.bounds) {
-                    let bar = WindowChrome::v5_title_bar_rect(bounds, scale);
+                if let Some((bounds, flags)) = self.window(wid).map(|w| (w.bounds, w.flags)) {
+                    let bar = super::chrome_csd::window_header_rect(bounds, flags, scale);
                     self.mark_clamped_dirty(bar);
                 }
             }
@@ -344,9 +367,13 @@ impl Desktop {
             if over_shell_bar || over_popup || next_chrome_btn.is_some() || resize_edge.is_some() {
                 (None, CursorShape::Arrow)
             } else if let Some((wid, bounds, flags, _)) = top_win {
-                let frameless =
-                    (flags & (WIN_FLAG_FRAMELESS | WIN_FLAG_FULLSCREEN | WIN_FLAG_OVERLAY)) != 0;
-                if !frameless
+                let frameless_or_csd = (flags
+                    & (WIN_FLAG_FRAMELESS
+                        | WIN_FLAG_FULLSCREEN
+                        | WIN_FLAG_OVERLAY
+                        | WIN_FLAG_UNIFIED_HEADER))
+                    != 0;
+                if !frameless_or_csd
                     && WindowChrome::v5_title_bar_rect(bounds, scale).contains_point(px, py)
                 {
                     (None, CursorShape::Arrow)
@@ -388,6 +415,7 @@ impl Desktop {
         let next_cursor = if over_popup {
             if self.hovered_context_item.is_some()
                 || self.hovered_window_menu_item.is_some()
+                || self.hovered_dock_menu_item.is_some()
                 || self.hovered_tray_popup_btn.is_some()
             {
                 CursorShape::Hand
@@ -435,6 +463,15 @@ impl Desktop {
                 self.hovered_window_menu_item = next;
                 self.mark_shadowed_dirty(wmenu.rect, crate::shadow::ShadowElevation::Floating);
             }
+        }
+        if let Some((drect, next)) = self
+            .dock_menu
+            .as_ref()
+            .map(|m| (m.rect, m.hit_action(px, py)))
+            && next != self.hovered_dock_menu_item
+        {
+            self.hovered_dock_menu_item = next;
+            self.mark_shadowed_dirty(drect, crate::shadow::ShadowElevation::Floating);
         }
         if let Some(popup_rect) = self.active_tray_popup_rect() {
             let next = self.hit_tray_popup_btn(px, py);
@@ -591,17 +628,23 @@ impl Desktop {
                 self.apply_paired_edge_resize(id, edge, old_bounds, new_bounds, outcomes);
                 if let Some(actual) = self.window(id).map(|w| w.bounds) {
                     let (lw, lh) = last_resize_emit_size;
-                    let dw = actual.w.abs_diff(lw);
-                    let dh = actual.h.abs_diff(lh);
                     let dt = self.clock_ms.saturating_sub(last_resize_emit_ms);
-                    if (actual.w != lw || actual.h != lh) && (dt >= 60 || dw >= 16 || dh >= 16) {
-                        let client = self.window_client_rect_scaled(id, actual);
-                        outcomes.push(DesktopOutcome::Action(ActionEvent {
-                            window_id: id,
-                            node_id: 0,
-                            action: String::from("resize"),
-                            arg: format!("{}x{}", client.w, client.h),
-                        }));
+                    let zero_clock_test = self.clock_ms == 0 && last_resize_emit_ms == 0;
+                    if (actual.w != lw || actual.h != lh) && (dt >= 33 || zero_clock_test) {
+                        outcomes.push(DesktopOutcome::WindowResized {
+                            id,
+                            w: actual.w,
+                            h: actual.h,
+                        });
+                        for &pid in &self.paired_resize_partners {
+                            if let Some(pb) = self.window(pid).map(|w| w.bounds) {
+                                outcomes.push(DesktopOutcome::WindowResized {
+                                    id: pid,
+                                    w: pb.w,
+                                    h: pb.h,
+                                });
+                            }
+                        }
                         if let Some(DragMode::Resize {
                             last_resize_emit_ms: ref mut em_ms,
                             last_resize_emit_size: ref mut em_sz,

@@ -2,7 +2,7 @@
 //! Precision Touchpad behavior against a descriptor shaped like real laptop pads: a legacy
 //! mouse collection first, vendor blobs, five `Finger` slots and the mode switches.
 use super::*;
-use crate::input::{BTN_LEFT, BTN_RIGHT, EV_KEY, EV_REL, REL_WHEEL, REL_X, REL_Y};
+use crate::input::{BTN_LEFT, BTN_RIGHT, EV_KEY, EV_REL, REL_HWHEEL, REL_WHEEL, REL_X, REL_Y};
 use alloc::{vec, vec::Vec};
 
 const TOUCH_REPORT: u8 = 4;
@@ -369,6 +369,25 @@ fn two_fingers_scroll_naturally_without_moving_or_clicking() {
     let mut up = pad.frame(&[at(0, 500, 900), at(1, 900, 900)]);
     up.extend(pad.frame(&[at(0, 500, 790), at(1, 900, 790)]));
     assert_eq!(rel(&up, REL_WHEEL), -1);
+}
+
+#[test]
+fn two_fingers_horizontal_swipe_emits_rel_hwheel_without_pointer_motion() {
+    let mut pad = Pad::new(5);
+    let mut out = pad.frame(&[at(0, 500, 800), at(1, 900, 800)]);
+    for step in 1..=10 {
+        let dx = step * 30;
+        out.extend(pad.frame(&[at(0, 500 + dx, 800), at(1, 900 + dx, 800)]));
+    }
+    assert!(rel(&out, REL_HWHEEL) > 0, "expected positive REL_HWHEEL");
+    assert_eq!(rel(&out, REL_WHEEL), 0);
+    assert_eq!((rel(&out, REL_X), rel(&out, REL_Y)), (0, 0));
+    out.extend(pad.frame(&[lifted(at(0, 800, 800)), lifted(at(1, 1200, 800))]));
+    assert!(keys(&out).is_empty());
+
+    let mut left = pad.frame(&[at(0, 1000, 800), at(1, 1400, 800)]);
+    left.extend(pad.frame(&[at(0, 800, 800), at(1, 1200, 800)]));
+    assert!(rel(&left, REL_HWHEEL) < 0, "expected negative REL_HWHEEL");
 }
 
 #[test]

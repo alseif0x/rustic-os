@@ -582,8 +582,9 @@ impl Desktop {
                 self.super_tap_clean = false;
                 self.cursor_only_dirty = true;
             }
-            InputEvent::PointerButton { pressed: false, .. } | InputEvent::PointerScroll { .. } => {
-            }
+            InputEvent::PointerButton { pressed: false, .. }
+            | InputEvent::PointerScroll { .. }
+            | InputEvent::PointerScrollH { .. } => {}
             InputEvent::Key { code, pressed } => {
                 // Track modifier releases cleanly so keys never stick, while suppressing every
                 // shell/global shortcut (`Super`, `Alt+Tab`, Control Center, Mission Control, etc.).

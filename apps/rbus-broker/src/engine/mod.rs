@@ -31,6 +31,7 @@ mod schema;
 mod ssh_ops;
 mod ui_a11y_ops;
 mod ui_ops;
+mod ui_scene_bin;
 mod ui_shell_ops;
 mod ui_surface_ops;
 mod vfs_ops;

@@ -12,6 +12,7 @@ mod assistant_launch;
 mod assistant_policy;
 mod child_binding;
 mod desktop;
+mod desktop_actions;
 mod disk_probe;
 mod driver_probe;
 mod driver_vm;

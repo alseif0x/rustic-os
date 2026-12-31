@@ -213,6 +213,7 @@ impl<S: BlitSink> CompositorService<S> {
             SHELL_CTRL_SET_BRIGHTNESS if (15..=100).contains(&arg1) && arg2 == 0 => {
                 let pct = arg1 as u8;
                 self.brightness_pct = pct;
+                self.desktop.set_brightness_pct(pct);
                 self.sink.set_brightness_pct(pct);
                 self.desktop.mark_full_dirty();
             }

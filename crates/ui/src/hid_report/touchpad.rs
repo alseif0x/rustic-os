@@ -8,7 +8,9 @@
 use alloc::vec::Vec;
 
 use super::{HidEvdevEvent, SYN_REPORT};
-use crate::input::{BTN_LEFT, BTN_RIGHT, EV_KEY, EV_REL, EV_SYN, REL_WHEEL, REL_X, REL_Y};
+use crate::input::{
+    BTN_LEFT, BTN_RIGHT, EV_KEY, EV_REL, EV_SYN, REL_HWHEEL, REL_WHEEL, REL_X, REL_Y,
+};
 
 pub(super) const MAX_CONTACTS: usize = 10;
 
@@ -150,6 +152,7 @@ pub(super) struct TouchTracker {
     /// Sub-pixel remainders, so slow movement is never rounded away.
     remainder: (i64, i64),
     scroll: i32,
+    scroll_h: i32,
 }
 
 impl TouchTracker {
@@ -309,6 +312,7 @@ impl TouchTracker {
         self.held = (0, 0);
         self.remainder = (0, 0);
         self.scroll = 0;
+        self.scroll_h = 0;
     }
 
     fn move_pointer(&mut self, out: &mut Vec<HidEvdevEvent>) {
@@ -337,14 +341,28 @@ impl TouchTracker {
         }
     }
 
-    /// Natural scrolling: content follows the fingers, so moving them down scrolls up.
+    /// Natural scrolling: content follows the fingers, so moving them down scrolls up
+    /// (`REL_WHEEL > 0`) and moving them right scrolls left (`REL_HWHEEL < 0`) / left scrolls right.
     fn scroll(&mut self, out: &mut Vec<HidEvdevEvent>) {
-        let fingers = self.contacts.iter().filter(|c| !c.palm);
-        self.scroll += fingers.map(|c| c.dy).sum::<i32>() / 2;
-        let detents = self.scroll / SCROLL_STEP;
-        if detents != 0 {
-            self.scroll -= detents * SCROLL_STEP;
-            out.push(HidEvdevEvent::new(EV_REL, REL_WHEEL, detents as u32));
+        let mut sum_dx = 0i32;
+        let mut sum_dy = 0i32;
+        for c in self.contacts.iter().filter(|c| !c.palm) {
+            sum_dx = sum_dx.saturating_add(c.dx);
+            sum_dy = sum_dy.saturating_add(c.dy);
+        }
+        let avg_dx = sum_dx / 2;
+        let avg_dy = sum_dy / 2;
+        self.scroll = self.scroll.saturating_add(avg_dy);
+        self.scroll_h = self.scroll_h.saturating_add(avg_dx);
+        let detents_v = self.scroll / SCROLL_STEP;
+        if detents_v != 0 {
+            self.scroll -= detents_v * SCROLL_STEP;
+            out.push(HidEvdevEvent::new(EV_REL, REL_WHEEL, detents_v as u32));
+        }
+        let detents_h = self.scroll_h / SCROLL_STEP;
+        if detents_h != 0 {
+            self.scroll_h -= detents_h * SCROLL_STEP;
+            out.push(HidEvdevEvent::new(EV_REL, REL_HWHEEL, detents_h as u32));
         }
     }
 }

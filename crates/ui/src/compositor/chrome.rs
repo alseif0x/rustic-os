@@ -53,6 +53,8 @@ pub const fn v5_window_radii(flags: u8, mode: WindowCornerMode, scale_pct: u32) 
 pub const fn v5_client_rect(bounds: Rect, flags: u8, scale_pct: u32) -> Rect {
     if (flags & (WIN_FLAG_FRAMELESS | WIN_FLAG_FULLSCREEN)) != 0 {
         bounds
+    } else if super::chrome_csd::is_unified_header(flags) {
+        super::chrome_csd::csd_client_rect(bounds, false)
     } else {
         WindowChrome::v5_client_rect(bounds, scale_pct)
     }
@@ -109,16 +111,16 @@ impl WindowChrome {
     }
 }
 
-struct FrameCtx<'a> {
-    palette: &'a ShellPalette,
-    win: &'a Window,
-    is_active: bool,
-    corner_mode: WindowCornerMode,
-    side: WindowControlsSide,
-    hovered_btn: Option<ChromeButton>,
-    scale_pct: u32,
-    client_opaque: bool,
-    clip: Rect,
+pub(super) struct FrameCtx<'a> {
+    pub(super) palette: &'a ShellPalette,
+    pub(super) win: &'a Window,
+    pub(super) is_active: bool,
+    pub(super) corner_mode: WindowCornerMode,
+    pub(super) side: WindowControlsSide,
+    pub(super) hovered_btn: Option<ChromeButton>,
+    pub(super) scale_pct: u32,
+    pub(super) client_opaque: bool,
+    pub(super) clip: Rect,
 }
 
 /// Renders an Aurora Forge v5 window onto `surface`, resolving maximized vs top-snapped corners
@@ -228,12 +230,14 @@ pub(super) fn render_v5_window_with_mode_opt(
         render_fullscreen(surface, &ctx);
     } else if (win.flags & (WIN_FLAG_FRAMELESS | WIN_FLAG_OVERLAY)) != 0 {
         render_frameless(surface, shadow_cache, &ctx);
+    } else if super::chrome_csd::is_unified_header(win.flags) {
+        super::chrome_csd::render_csd_window(surface, icons, shadow_cache, &ctx);
     } else {
         render_decorated(surface, typography, icons, shadow_cache, &ctx);
     }
 }
 
-fn draw_cached_shadow(
+pub(super) fn draw_cached_shadow(
     surface: &mut Surface,
     cache: &mut ShadowCache,
     bounds: Rect,
@@ -247,7 +251,7 @@ fn draw_cached_shadow(
     cache.draw(surface, bounds, clip);
 }
 
-fn draw_frame_rim(surface: &mut Surface, radii: [u32; 4], ctx: &FrameCtx<'_>) {
+pub(super) fn draw_frame_rim(surface: &mut Surface, radii: [u32; 4], ctx: &FrameCtx<'_>) {
     let b = ctx.win.bounds;
     if b.w >= 3 && b.h >= 3 {
         let inner = Rect::new(
@@ -591,12 +595,22 @@ fn render_title_content(
 }
 
 fn render_forge_capsules(surface: &mut Surface, icons: &mut IconAtlas, ctx: &FrameCtx<'_>) {
+    let btns = WindowChrome::v5_button_rects(ctx.win.bounds, ctx.side, ctx.scale_pct);
+    render_forge_capsules_rects(surface, icons, ctx, btns);
+}
+
+pub(super) fn render_forge_capsules_rects(
+    surface: &mut Surface,
+    icons: &mut IconAtlas,
+    ctx: &FrameCtx<'_>,
+    btns: [(ChromeButton, Rect); 3],
+) {
     let capsule_r = dp(WindowChrome::V5_CAPSULE_RADIUS, ctx.scale_pct);
     let glyph_sz = dp(12, ctx.scale_pct).clamp(MIN_ICON_SIZE_PX, MAX_ICON_SIZE_PX);
     let max_icon =
         ctx.win.restore_bounds.is_some() || ctx.corner_mode == WindowCornerMode::Maximized;
 
-    for (btn, rect) in WindowChrome::v5_button_rects(ctx.win.bounds, ctx.side, ctx.scale_pct) {
+    for (btn, rect) in btns {
         let Some(btn_clip) = rect.intersect(ctx.clip) else {
             continue;
         };
@@ -650,7 +664,7 @@ const fn capsule_colors(
     }
 }
 
-fn blit_client_rounded(
+pub(super) fn blit_client_rounded(
     dst: &mut Surface,
     src: &Surface,
     target: Rect,

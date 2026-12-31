@@ -445,34 +445,54 @@ fn live_throttled_resize_and_dimension_badge_pill() {
     });
     assert!(desktop.resize_dimension_pill_rect().is_some());
 
-    // Tiny drag (+6px, +4px) within 20ms -> NO throttled Action("resize") yet!
+    // Drag within < 33ms -> throttled (no WindowResized, no duplicate Action("resize"))!
     desktop.sync_clock_ms(1_020);
-    let small_out = move_abs(&mut desktop, init.right() - 2 + 6, init.bottom() - 2 + 4);
+    let small_out = move_abs(&mut desktop, init.right() - 2 + 24, init.bottom() - 2 + 20);
+    assert!(
+        !small_out
+            .iter()
+            .any(|o| matches!(o, DesktopOutcome::WindowResized { .. })),
+        "rapid drag under 33ms must throttle WindowResized"
+    );
     assert!(
         !small_out
             .iter()
             .any(|o| matches!(o, DesktopOutcome::Action(ev) if ev.action == "resize")),
-        "small rapid drag must throttle resize action"
+        "live drag must never emit duplicate Action(\"resize\")"
     );
 
-    // Crossing >= 16px delta emits live throttled Action("resize") immediately!
-    desktop.sync_clock_ms(1_030);
-    let big_out = move_abs(&mut desktop, init.right() - 2 + 24, init.bottom() - 2 + 20);
+    // After >= 33ms (30 Hz) -> emits WindowResized (and zero duplicate Action("resize"))!
+    desktop.sync_clock_ms(1_035);
+    let hz30_out = move_abs(&mut desktop, init.right() - 2 + 28, init.bottom() - 2 + 24);
     assert!(
-        big_out
+        hz30_out
+            .iter()
+            .any(|o| matches!(o, DesktopOutcome::WindowResized { id, .. } if *id == wid)),
+        "dt >= 33ms must emit live 30 Hz WindowResized"
+    );
+    assert!(
+        !hz30_out
             .iter()
             .any(|o| matches!(o, DesktopOutcome::Action(ev) if ev.action == "resize")),
-        "delta >= 16px must emit live resize action"
+        "live drag must not emit duplicate Action(\"resize\")"
     );
 
-    // Small delta (+4px) after >= 60ms also emits live throttled Action("resize")!
-    desktop.sync_clock_ms(1_100);
-    let timed_out = move_abs(&mut desktop, init.right() - 2 + 28, init.bottom() - 2 + 20);
+    // Another rapid move 15ms later is throttled; 35ms later emits again.
+    desktop.sync_clock_ms(1_050);
+    let fast_out = move_abs(&mut desktop, init.right() - 2 + 32, init.bottom() - 2 + 24);
+    assert!(
+        !fast_out
+            .iter()
+            .any(|o| matches!(o, DesktopOutcome::WindowResized { .. })),
+        "dt < 33ms after last emit must throttle"
+    );
+    desktop.sync_clock_ms(1_070);
+    let timed_out = move_abs(&mut desktop, init.right() - 2 + 36, init.bottom() - 2 + 28);
     assert!(
         timed_out
             .iter()
-            .any(|o| matches!(o, DesktopOutcome::Action(ev) if ev.action == "resize")),
-        "dt >= 60ms must emit live resize action"
+            .any(|o| matches!(o, DesktopOutcome::WindowResized { id, .. } if *id == wid)),
+        "dt >= 33ms must emit next 30 Hz WindowResized"
     );
 
     // Dimension pill is centered inside resized window and renders cleanly.
@@ -483,12 +503,17 @@ fn live_throttled_resize_and_dimension_badge_pill() {
     assert!(win_b.contains_rect(pill));
     let _ = desktop.render();
 
-    // Mouse-up clears dimension pill and emits final exact Action("resize").
+    // Mouse-up clears dimension pill and emits immediate final WindowResized + Action("resize").
     let up_out = desktop.handle_input(InputEvent::PointerButton {
         button: MouseButton::Left,
         pressed: false,
     });
     assert_eq!(desktop.resize_dimension_pill_rect(), None);
+    assert!(up_out.iter().any(|o| matches!(
+        o,
+        DesktopOutcome::WindowResized { id, w, h }
+            if *id == wid && *w == win_b.w && *h == win_b.h
+    )));
     let final_client = v5_client_rect(win_b, 0, 100);
     assert!(up_out.iter().any(|o| matches!(
         o,

@@ -37,6 +37,12 @@ impl<F: BrokerFs> BrokerEngine<F> {
             nodes.push(parse_ui_node(item)?);
         }
 
+        if let Some(fast) =
+            super::ui_scene_bin::try_exec_scene_bin(self, caller, window_id, &nodes, req)?
+        {
+            return Ok(fast);
+        }
+
         let raw_cmds = match req.arg("cmds") {
             None | Some(Value::Null) => &[][..],
             Some(Value::List(list)) => list.as_slice(),
@@ -466,14 +472,11 @@ pub(super) fn parse_ui_cmd(val: &Value) -> Result<UiSceneCmd, ExecFailure> {
                 text,
             })
         }
-        _ => Err(ExecFailure::with_detail(
-            RBusError::Invalid,
-            "unknown_cmd_kind",
-        )),
+        other => super::ui_scene_bin::parse_v6_ui_cmd(other, val),
     }
 }
 
-fn map_req_u16(map: &Value, key: &str) -> Result<u16, ExecFailure> {
+pub(super) fn map_req_u16(map: &Value, key: &str) -> Result<u16, ExecFailure> {
     match map.get(key) {
         Some(Value::U64(n)) => u16::try_from(*n)
             .map_err(|_| ExecFailure::with_detail(RBusError::Invalid, "invalid_field")),
@@ -484,7 +487,11 @@ fn map_req_u16(map: &Value, key: &str) -> Result<u16, ExecFailure> {
     }
 }
 
-fn map_opt_u16_default(map: &Value, key: &str, default: u16) -> Result<u16, ExecFailure> {
+pub(super) fn map_opt_u16_default(
+    map: &Value,
+    key: &str,
+    default: u16,
+) -> Result<u16, ExecFailure> {
     match map.get(key) {
         None | Some(Value::Null) => Ok(default),
         Some(Value::U64(n)) => u16::try_from(*n)
@@ -496,7 +503,7 @@ fn map_opt_u16_default(map: &Value, key: &str, default: u16) -> Result<u16, Exec
     }
 }
 
-fn map_opt_u8_default(map: &Value, key: &str, default: u8) -> Result<u8, ExecFailure> {
+pub(super) fn map_opt_u8_default(map: &Value, key: &str, default: u8) -> Result<u8, ExecFailure> {
     match map.get(key) {
         None | Some(Value::Null) => Ok(default),
         Some(Value::U64(n)) => u8::try_from(*n)
@@ -538,13 +545,18 @@ fn parse_shadow_elevation(map: &Value) -> Result<u8, ExecFailure> {
     }
 }
 
-fn parse_font_weight(map: &Value) -> Result<u8, ExecFailure> {
+pub(super) fn parse_font_weight(map: &Value) -> Result<u8, ExecFailure> {
     match map.get("weight") {
         None | Some(Value::Null) => Ok(0),
-        Some(Value::U64(n)) if *n <= 2 => Ok(*n as u8),
+        Some(Value::U64(n)) if *n <= 3 => Ok(*n as u8),
         Some(Value::Str(s)) if s.eq_ignore_ascii_case("regular") => Ok(0),
         Some(Value::Str(s)) if s.eq_ignore_ascii_case("medium") => Ok(1),
         Some(Value::Str(s)) if s.eq_ignore_ascii_case("bold") => Ok(2),
+        Some(Value::Str(s))
+            if s.eq_ignore_ascii_case("semibold") || s.eq_ignore_ascii_case("semi_bold") =>
+        {
+            Ok(3)
+        }
         _ => Err(ExecFailure::with_detail(
             RBusError::Invalid,
             "invalid_weight",
@@ -552,7 +564,7 @@ fn parse_font_weight(map: &Value) -> Result<u8, ExecFailure> {
     }
 }
 
-fn parse_font_family(map: &Value) -> Result<u8, ExecFailure> {
+pub(super) fn parse_font_family(map: &Value) -> Result<u8, ExecFailure> {
     let field = match map.get("family") {
         None | Some(Value::Null) => map.get("font"),
         some => some,

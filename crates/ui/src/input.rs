@@ -14,6 +14,7 @@ pub const EV_ABS: u16 = 3;
 /// Standard Linux evdev relative pointer axes (`REL_*`).
 pub const REL_X: u16 = 0;
 pub const REL_Y: u16 = 1;
+pub const REL_HWHEEL: u16 = 6;
 pub const REL_WHEEL: u16 = 8;
 
 /// Standard Linux evdev absolute tablet axes (`ABS_*`) and QEMU `virtio-tablet` upper bound.
@@ -110,8 +111,13 @@ pub const KEY_END: u16 = 107;
 pub const KEY_DOWN: u16 = 108;
 pub const KEY_PAGEDOWN: u16 = 109;
 pub const KEY_DELETE: u16 = 111;
+pub const KEY_MUTE: u16 = 113;
+pub const KEY_VOLUMEDOWN: u16 = 114;
+pub const KEY_VOLUMEUP: u16 = 115;
 pub const KEY_LEFTMETA: u16 = 125;
 pub const KEY_RIGHTMETA: u16 = 126;
+pub const KEY_BRIGHTNESSDOWN: u16 = 224;
+pub const KEY_BRIGHTNESSUP: u16 = 225;
 
 /// Software pointer arrow sprite width in pixels.
 pub const CURSOR_W: u32 = 12;
@@ -242,6 +248,11 @@ pub enum KeyKind {
     PageUp,
     PageDown,
     PrintScreen,
+    VolumeMute,
+    VolumeDown,
+    VolumeUp,
+    BrightnessDown,
+    BrightnessUp,
 }
 
 /// Origin provenance of an input or UI semantic action event.
@@ -297,6 +308,7 @@ pub enum InputEvent {
     PointerMoveAbs { x_norm: u16, y_norm: u16 },
     PointerMoveRel { dx: i32, dy: i32 },
     PointerScroll { delta: i32 },
+    PointerScrollH { delta: i32 },
     PointerButton { button: MouseButton, pressed: bool },
     Key { code: u16, pressed: bool },
 }
@@ -378,6 +390,9 @@ pub const fn decode_evdev(ev_type: u16, code: u16, value: u32) -> Option<InputEv
             REL_WHEEL => Some(InputEvent::PointerScroll {
                 delta: value as i32,
             }),
+            REL_HWHEEL => Some(InputEvent::PointerScrollH {
+                delta: value as i32,
+            }),
             _ => None,
         },
         _ => None,
@@ -401,6 +416,11 @@ pub const fn evdev_key_to_kind(code: u16, shift: bool) -> Option<KeyKind> {
         KEY_LEFT => Some(KeyKind::Left),
         KEY_RIGHT => Some(KeyKind::Right),
         KEY_SYSRQ => Some(KeyKind::PrintScreen),
+        KEY_MUTE => Some(KeyKind::VolumeMute),
+        KEY_VOLUMEDOWN => Some(KeyKind::VolumeDown),
+        KEY_VOLUMEUP => Some(KeyKind::VolumeUp),
+        KEY_BRIGHTNESSDOWN => Some(KeyKind::BrightnessDown),
+        KEY_BRIGHTNESSUP => Some(KeyKind::BrightnessUp),
         KEY_SPACE => Some(KeyKind::Char(' ')),
         KEY_1 => Some(KeyKind::Char(if shift { '!' } else { '1' })),
         KEY_2 => Some(KeyKind::Char(if shift { '@' } else { '2' })),

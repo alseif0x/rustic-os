@@ -12,9 +12,9 @@ use rustic_ui::shadow::{ShadowCache, ShadowElevation};
 use rustic_ui::{Color, Rect, Surface};
 
 use crate::wire::{
-    FONT_FAMILY_MONO, FONT_WEIGHT_BOLD, FONT_WEIGHT_MEDIUM, GRADIENT_DIR_DIAGONAL,
-    GRADIENT_DIR_HORIZONTAL, SHADOW_ELEV_ACTIVE_WINDOW, SHADOW_ELEV_FLOATING, SHADOW_ELEV_WINDOW,
-    SceneCmd,
+    FONT_FAMILY_MONO, FONT_WEIGHT_BOLD, FONT_WEIGHT_MEDIUM, FONT_WEIGHT_SEMIBOLD,
+    GRADIENT_DIR_DIAGONAL, GRADIENT_DIR_HORIZONTAL, SHADOW_ELEV_ACTIVE_WINDOW,
+    SHADOW_ELEV_FLOATING, SHADOW_ELEV_WINDOW, SceneCmd,
 };
 
 const MAX_SHADOW_CACHES: usize = 16;
@@ -37,9 +37,19 @@ impl SceneV5State {
         }
     }
 
-    /// Rasterizes one M90 v5 [`SceneCmd`] onto `surface`, returning `replaced_chars` count.
-    pub(super) fn rasterize_cmd(&mut self, surface: &mut Surface, cmd: SceneCmd) -> u64 {
-        let clip = surface.bounds();
+    /// Lazily initializes and borrows the weighted [`TypographyEngine`] cache.
+    pub(super) fn typography_mut(&mut self) -> &mut TypographyEngine {
+        self.typography.get_or_insert_with(TypographyEngine::new)
+    }
+
+    /// Rasterizes one M90 v5 [`SceneCmd`] onto `surface` clipped to `clip`, returning
+    /// `replaced_chars` count.
+    pub(super) fn rasterize_cmd(
+        &mut self,
+        surface: &mut Surface,
+        cmd: SceneCmd,
+        clip: Rect,
+    ) -> u64 {
         match cmd {
             SceneCmd::RoundedRect {
                 x,
@@ -157,7 +167,7 @@ impl SceneV5State {
                     y,
                     &text,
                     Color::from_argb_u32(color),
-                    None,
+                    Some(clip),
                 );
                 u64::from(stats.replaced_count)
             }
@@ -200,15 +210,16 @@ const fn decode_shadow_elevation(elevation: u8) -> ShadowElevation {
     }
 }
 
-const fn decode_font_weight(weight: u8) -> FontWeight {
+pub(super) const fn decode_font_weight(weight: u8) -> FontWeight {
     match weight {
         FONT_WEIGHT_MEDIUM => FontWeight::Medium,
         FONT_WEIGHT_BOLD => FontWeight::Bold,
+        FONT_WEIGHT_SEMIBOLD => FontWeight::SemiBold,
         _ => FontWeight::Regular,
     }
 }
 
-const fn decode_font_family(family: u8) -> FontFamily {
+pub(super) const fn decode_font_family(family: u8) -> FontFamily {
     match family {
         FONT_FAMILY_MONO => FontFamily::Mono,
         _ => FontFamily::Sans,
@@ -232,6 +243,7 @@ mod tests {
         let bg = Color::rgb(0xF0, 0xF0, 0xF4);
 
         let mut s = Surface::new(64, 64, bg);
+        let clip = s.bounds();
         st.rasterize_cmd(
             &mut s,
             SceneCmd::RoundedRect {
@@ -242,6 +254,7 @@ mod tests {
                 radius: 10,
                 color: 0xFF22_66CC,
             },
+            clip,
         );
         assert_eq!(
             (s.get_pixel(28, 24), s.get_pixel(8, 8)),
@@ -249,6 +262,7 @@ mod tests {
         );
 
         let mut s = Surface::new(64, 64, bg);
+        let clip = s.bounds();
         st.rasterize_cmd(
             &mut s,
             SceneCmd::RoundedBorder {
@@ -260,6 +274,7 @@ mod tests {
                 thickness: 2,
                 color: 0xFFCC_3344,
             },
+            clip,
         );
         assert_eq!(
             (s.get_pixel(28, 8), s.get_pixel(28, 24)),
@@ -267,6 +282,7 @@ mod tests {
         );
 
         let mut s = Surface::new(64, 32, bg);
+        let clip = s.bounds();
         st.rasterize_cmd(
             &mut s,
             SceneCmd::Gradient {
@@ -279,6 +295,7 @@ mod tests {
                 c0: 0xFF10_2030,
                 c1: 0xFFEA_8040,
             },
+            clip,
         );
         assert!(s.get_pixel(57, 16).unwrap().r > s.get_pixel(6, 16).unwrap().r + 120);
 
@@ -291,7 +308,8 @@ mod tests {
             radius: 8,
             elevation: SHADOW_ELEV_CARD,
         };
-        st.rasterize_cmd(&mut s, sh.clone());
+        let s_bounds = s.bounds();
+        st.rasterize_cmd(&mut s, sh.clone(), s_bounds);
         let ref_bounds = s_ref.bounds();
         draw_drop_shadow(
             &mut s_ref,
@@ -301,10 +319,11 @@ mod tests {
             ref_bounds,
         );
         assert_eq!(s.pixels(), s_ref.pixels());
-        st.rasterize_cmd(&mut s, sh);
+        st.rasterize_cmd(&mut s, sh, s_bounds);
         assert_eq!(st.shadow_caches.len(), 1);
 
         let mut s = Surface::new(48, 48, bg);
+        let clip = s.bounds();
         let ic = SceneCmd::Icon {
             x: 8,
             y: 8,
@@ -312,8 +331,8 @@ mod tests {
             icon_id: IconId::HexLogo as u16,
             color: 0xFF00_99EE,
         };
-        st.rasterize_cmd(&mut s, ic.clone());
-        st.rasterize_cmd(&mut s, ic);
+        st.rasterize_cmd(&mut s, ic.clone(), clip);
+        st.rasterize_cmd(&mut s, ic, clip);
         assert!(s.pixels().iter().any(|&p| p != bg.to_argb_u32()));
         assert_eq!((st.icon_atlas.misses(), st.icon_atlas.hits()), (1, 1));
 
@@ -327,8 +346,9 @@ mod tests {
             text: String::from("RusticOS"),
         };
         let (mut s0, mut s1) = (Surface::new(160, 48, bg), Surface::new(160, 48, bg));
-        let r0 = st.rasterize_cmd(&mut s0, text_cmd(FONT_WEIGHT_REGULAR));
-        let r1 = st.rasterize_cmd(&mut s1, text_cmd(FONT_WEIGHT_BOLD));
+        let (c0, c1) = (s0.bounds(), s1.bounds());
+        let r0 = st.rasterize_cmd(&mut s0, text_cmd(FONT_WEIGHT_REGULAR), c0);
+        let r1 = st.rasterize_cmd(&mut s1, text_cmd(FONT_WEIGHT_BOLD), c1);
         let ink = |u: &Surface| {
             u.pixels()
                 .iter()

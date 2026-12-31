@@ -67,15 +67,20 @@ impl Desktop {
             return None;
         }
         let radii = chrome::v5_window_radii(win.flags, corner_mode, scale);
+        let top_inset = if super::chrome_csd::is_unified_header(win.flags) {
+            shell_theme::dp(super::chrome_csd::CSD_HEADER_HEIGHT_DP, scale)
+        } else {
+            0
+        };
         let bot_r = radii[2].max(radii[3]);
-        if client_rect.h <= bot_r {
+        if client_rect.h <= top_inset.saturating_add(bot_r) {
             return None;
         }
         Some(Rect::new(
             client_rect.x,
-            client_rect.y,
+            client_rect.y.saturating_add_unsigned(top_inset),
             client_rect.w,
-            client_rect.h - bot_r,
+            client_rect.h - top_inset - bot_r,
         ))
     }
 
@@ -186,12 +191,20 @@ impl Desktop {
             });
             let wmenu_bounds = self.window_menu.and_then(|m| {
                 ShadowElevation::Floating
-                    .expand_bounds(m.rect)
+                    .expand_bounds_scaled(m.rect, self.display_scale)
                     .intersect(screen)
             });
-            let tray_bounds = self
-                .active_tray_popup_rect()
-                .and_then(|r| ShadowElevation::Floating.expand_bounds(r).intersect(screen));
+            let dmenu_bounds = self.dock_menu.as_ref().and_then(|m| {
+                ShadowElevation::Floating
+                    .expand_bounds_scaled(m.rect, self.display_scale)
+                    .intersect(screen)
+            });
+            let osd_bounds = self.osd_shadow_bounds();
+            let tray_bounds = self.active_tray_popup_rect().and_then(|r| {
+                ShadowElevation::Floating
+                    .expand_bounds_scaled(r, self.display_scale)
+                    .intersect(screen)
+            });
             let dirty_rects = self.last_damage.clone();
 
             for clip in dirty_rects {
@@ -275,8 +288,14 @@ impl Desktop {
                 if wmenu_bounds.is_some_and(|b| b.intersect(clip).is_some()) {
                     self.render_window_menu_clipped(clip);
                 }
+                if dmenu_bounds.is_some_and(|b| b.intersect(clip).is_some()) {
+                    self.render_dock_menu_clipped(clip);
+                }
                 if tray_bounds.is_some_and(|b| b.intersect(clip).is_some()) {
                     self.render_tray_popup_clipped(clip);
+                }
+                if osd_bounds.is_some_and(|b| b.intersect(clip).is_some()) {
+                    self.render_osd_clipped(clip);
                 }
             }
             self.finish_full_render_cursor();
@@ -341,7 +360,9 @@ impl Desktop {
         self.render_alt_tab_switcher();
         self.render_context_menu();
         self.render_window_menu();
+        self.render_dock_menu();
         self.render_tray_popup();
+        self.render_osd();
         self.render_a11y_pill();
         self.render_magnifier_lens();
         self.render_file_drag_ghost();

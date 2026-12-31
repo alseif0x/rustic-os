@@ -4,6 +4,7 @@
 
 mod a11y;
 pub mod chrome;
+pub mod chrome_csd;
 pub mod control_center;
 pub mod damage_render;
 mod frame_render;
@@ -11,6 +12,7 @@ pub mod hidpi;
 mod input;
 mod keyboard_focus;
 pub mod mission_control;
+pub mod osd;
 mod overlays;
 mod pointer_drag;
 pub mod quick_drawer;
@@ -27,15 +29,17 @@ mod window_ops;
 
 pub use a11y::*;
 pub use chrome::*;
+pub use chrome_csd::*;
 pub use control_center::*;
 pub use hidpi::*;
+pub use osd::*;
 pub use quick_drawer::*;
 pub use shell_bar::*;
 pub use shell_state::*;
 pub use shell_theme::*;
 pub use trusted::*;
 pub use types::*;
-pub use window_menu::WindowMenuAction;
+pub use window_menu::{DockMenuAction, WindowMenuAction};
 
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -96,6 +100,7 @@ pub struct Desktop {
     hovered_top_bar_item: Option<u8>,
     hovered_context_item: Option<usize>,
     hovered_window_menu_item: Option<WindowMenuAction>,
+    hovered_dock_menu_item: Option<DockMenuAction>,
     hovered_tray_popup_btn: Option<u8>,
     dock_edge_reveal: bool,
     clipboard: String,
@@ -108,6 +113,9 @@ pub struct Desktop {
     alt_tab: Option<AltTabState>,
     context_menu: Option<DesktopContextMenu>,
     window_menu: Option<window_menu::WindowContextMenu>,
+    dock_menu: Option<window_menu::DockContextMenu>,
+    osd: Option<osd::OsdState>,
+    brightness_pct: u8,
     tray_popup: Option<TrayPopup>,
     last_titlebar_click: Option<(WindowId, u64, i32, i32)>,
     last_client_click: Option<(WindowId, NodeId, u64, i32, i32)>,
@@ -184,6 +192,7 @@ impl Desktop {
             hovered_top_bar_item: None,
             hovered_context_item: None,
             hovered_window_menu_item: None,
+            hovered_dock_menu_item: None,
             hovered_tray_popup_btn: None,
             dock_edge_reveal: false,
             clipboard: String::new(),
@@ -196,6 +205,9 @@ impl Desktop {
             alt_tab: None,
             context_menu: None,
             window_menu: None,
+            dock_menu: None,
+            osd: None,
+            brightness_pct: 100,
             tray_popup: None,
             last_titlebar_click: None,
             last_client_click: None,
@@ -358,6 +370,11 @@ impl Desktop {
         let scale = self.chrome_scale_pct();
         if (win.flags & (WIN_FLAG_FRAMELESS | WIN_FLAG_FULLSCREEN | WIN_FLAG_OVERLAY)) != 0 {
             win.bounds
+        } else if chrome_csd::is_unified_header(win.flags) {
+            chrome_csd::csd_client_rect(
+                win.bounds,
+                self.window_corner_mode(win) == WindowCornerMode::Maximized,
+            )
         } else if self.window_corner_mode(win) == WindowCornerMode::Maximized {
             let bar = WindowChrome::v5_title_bar_rect(win.bounds, scale);
             Rect::new(
@@ -662,6 +679,15 @@ impl Desktop {
         let prev_caret_vis = self.caret_blink_visible_at(prev_ms);
         let mut changed = self.set_trusted_prompt_clock_ms(now_ms);
         self.clock_ms = now_ms;
+        if self.tick_osd_clock(now_ms) {
+            changed = true;
+        }
+        if let Some((wid, start_ms, _)) = self.m92.max_hover_dwell
+            && now_ms.saturating_sub(start_ms) >= SNAP_HOVER_DWELL_MS
+            && self.trigger_snap_dwell_if_ready(wid)
+        {
+            changed = true;
+        }
         if !self.m92.reduced_motion
             && prev_caret_vis != self.caret_blink_visible_at(now_ms)
             && let Some(active_wid) = self.active_window_id()
@@ -780,6 +806,7 @@ impl Desktop {
         self.cursor_save.clear();
         self.context_menu = None;
         self.window_menu = None;
+        self.dock_menu = None;
         self.tray_popup = None;
         self.snap_preview = None;
         self.hovered_chrome_btn = None;
@@ -790,7 +817,9 @@ impl Desktop {
         self.hovered_top_bar_item = None;
         self.hovered_context_item = None;
         self.hovered_window_menu_item = None;
+        self.hovered_dock_menu_item = None;
         self.hovered_tray_popup_btn = None;
+        self.m92.max_hover_dwell = None;
         self.last_titlebar_click = None;
         self.last_client_click = None;
         self.dock_edge_reveal = false;
@@ -964,7 +993,7 @@ impl Desktop {
 
     /// Marks `rect` expanded by its rendered [`ShadowElevation`] drop-shadow halo dirty.
     pub(super) fn mark_shadowed_dirty(&mut self, rect: Rect, elev: ShadowElevation) {
-        self.mark_clamped_dirty(elev.expand_bounds(rect));
+        self.mark_clamped_dirty(elev.expand_bounds_scaled(rect, self.display_scale));
     }
 
     /// Marks a window's full visual footprint (outer chrome + elevation drop shadow) dirty so

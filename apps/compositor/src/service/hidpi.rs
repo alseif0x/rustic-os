@@ -202,6 +202,76 @@ pub(super) fn scale_scene_cmd(cmd: SceneCmd, ds: u8) -> SceneCmd {
             color,
             text,
         },
+        SceneCmd::PushClip { x, y, w, h, radius } => SceneCmd::PushClip {
+            x: scale_i32(x, ds),
+            y: scale_i32(y, ds),
+            w: scale_u32(w, ds),
+            h: scale_u32(h, ds),
+            radius: scale_u16(radius, ds),
+        },
+        SceneCmd::PopClip => SceneCmd::PopClip,
+        SceneCmd::Circle {
+            cx,
+            cy,
+            radius,
+            color,
+        } => SceneCmd::Circle {
+            cx: scale_i32(cx, ds),
+            cy: scale_i32(cy, ds),
+            radius: scale_u16(radius, ds),
+            color,
+        },
+        SceneCmd::CircleStroke {
+            cx,
+            cy,
+            radius,
+            thickness,
+            color,
+        } => SceneCmd::CircleStroke {
+            cx: scale_i32(cx, ds),
+            cy: scale_i32(cy, ds),
+            radius: scale_u16(radius, ds),
+            thickness: scale_u8(thickness, ds),
+            color,
+        },
+        SceneCmd::Line {
+            x0,
+            y0,
+            x1,
+            y1,
+            thickness,
+            color,
+        } => SceneCmd::Line {
+            x0: scale_i32(x0, ds),
+            y0: scale_i32(y0, ds),
+            x1: scale_i32(x1, ds),
+            y1: scale_i32(y1, ds),
+            thickness: scale_u8(thickness, ds),
+            color,
+        },
+        SceneCmd::TextV6 {
+            x,
+            y,
+            max_w,
+            px_size,
+            weight,
+            family,
+            align,
+            flags,
+            color,
+            text,
+        } => SceneCmd::TextV6 {
+            x: scale_i32(x, ds),
+            y: scale_i32(y, ds),
+            max_w: scale_u16(max_w, ds),
+            px_size: scale_u16(px_size, ds),
+            weight,
+            family,
+            align,
+            flags,
+            color,
+            text,
+        },
     }
 }
 
@@ -232,19 +302,16 @@ pub(super) const fn effective_surface_scale(
     }
 }
 
-/// Blits `argb` (`width x height`) onto a newly allocated client [`Surface`] using `factor`.
+/// Blits `argb` (`width x height`) onto a newly allocated client [`Surface`] using `factor` and `bg`.
 pub(super) fn build_presented_surface(
     client_rect: Rect,
     width: u32,
     height: u32,
     argb: &[u32],
     factor: u32,
+    bg: Color,
 ) -> Surface {
-    let mut surface = Surface::new(
-        client_rect.w,
-        client_rect.h,
-        Color::from_argb_u32(0xFF14_1922),
-    );
+    let mut surface = Surface::new(client_rect.w, client_rect.h, bg);
     if factor <= 1 {
         surface.blit_argb_slice(0, 0, width, height, argb, None);
     } else if let Some((sw, sh, scaled)) = upscale_argb(width, height, argb, factor as u8) {

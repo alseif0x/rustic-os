@@ -22,6 +22,9 @@ mod app_lifecycle;
 mod assistant_policy;
 pub mod control;
 #[cfg(test)]
+#[path = "services/desktop_actions.rs"]
+mod desktop_actions;
+#[cfg(test)]
 #[path = "services/driver_vm.rs"]
 mod driver_vm;
 #[cfg(test)]

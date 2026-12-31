@@ -5,6 +5,7 @@
 use alloc::string::String;
 use alloc::vec::Vec;
 
+use super::v6_scene::{FONT_WEIGHT_SEMIBOLD, decode_v6_cmd, encode_v6_cmd};
 use super::{MAX_STR_BYTES, Reader, UI_STATUS_INVALID, write_str};
 
 /// M90 v5 scene draw-command discriminants (`7..=12`, backwards-compatible with `1..=6`).
@@ -129,6 +130,47 @@ pub enum SceneCmd {
         color: u32,
         text: String,
     },
+    PushClip {
+        x: i32,
+        y: i32,
+        w: u32,
+        h: u32,
+        radius: u16,
+    },
+    PopClip,
+    Circle {
+        cx: i32,
+        cy: i32,
+        radius: u16,
+        color: u32,
+    },
+    CircleStroke {
+        cx: i32,
+        cy: i32,
+        radius: u16,
+        thickness: u8,
+        color: u32,
+    },
+    Line {
+        x0: i32,
+        y0: i32,
+        x1: i32,
+        y1: i32,
+        thickness: u8,
+        color: u32,
+    },
+    TextV6 {
+        x: i32,
+        y: i32,
+        max_w: u16,
+        px_size: u16,
+        weight: u8,
+        family: u8,
+        align: u8,
+        flags: u8,
+        color: u32,
+        text: String,
+    },
 }
 
 fn push_rect_r(out: &mut Vec<u8>, tag: u8, x: i32, y: i32, w: u32, h: u32, radius: u16) {
@@ -232,7 +274,7 @@ pub(super) fn encode_v5_cmd(out: &mut Vec<u8>, cmd: &SceneCmd) -> Result<(), u64
             color,
             text,
         } => {
-            if *weight > FONT_WEIGHT_BOLD || *family > FONT_FAMILY_MONO {
+            if *weight > FONT_WEIGHT_SEMIBOLD || *family > FONT_FAMILY_MONO {
                 return Err(UI_STATUS_INVALID);
             }
             out.push(CMD_TEXT_PX);
@@ -244,7 +286,7 @@ pub(super) fn encode_v5_cmd(out: &mut Vec<u8>, cmd: &SceneCmd) -> Result<(), u64
             out.extend_from_slice(&color.to_le_bytes());
             write_str(out, text, MAX_STR_BYTES)?;
         }
-        _ => return Err(UI_STATUS_INVALID),
+        other => encode_v6_cmd(out, other)?,
     }
     Ok(())
 }
@@ -317,7 +359,7 @@ pub(super) fn decode_v5_cmd(kind: u8, r: &mut Reader<'_>) -> Result<SceneCmd, u6
         CMD_TEXT_PX => {
             let (x, y, px_size) = (r.read_i32()?, r.read_i32()?, r.read_u16()?);
             let (weight, family) = (r.read_u8()?, r.read_u8()?);
-            if weight > FONT_WEIGHT_BOLD || family > FONT_FAMILY_MONO {
+            if weight > FONT_WEIGHT_SEMIBOLD || family > FONT_FAMILY_MONO {
                 return Err(UI_STATUS_INVALID);
             }
             Ok(SceneCmd::TextPx {
@@ -330,7 +372,7 @@ pub(super) fn decode_v5_cmd(kind: u8, r: &mut Reader<'_>) -> Result<SceneCmd, u6
                 text: r.read_str(MAX_STR_BYTES)?,
             })
         }
-        _ => Err(UI_STATUS_INVALID),
+        other => decode_v6_cmd(other, r),
     }
 }
 

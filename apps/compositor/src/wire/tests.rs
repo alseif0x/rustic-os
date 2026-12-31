@@ -308,7 +308,7 @@ fn v5_scene_golden_bytes_invalid_discriminants_and_open_window_flags() {
             x: 0,
             y: 0,
             px_size: 13,
-            weight: 3,
+            weight: 4,
             family: 0,
             color: 0,
             text: String::from("a"),

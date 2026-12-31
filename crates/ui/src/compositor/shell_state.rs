@@ -16,6 +16,8 @@ use crate::universal_clipboard::{Sensitivity, is_excluded_secret_text, wipe_stri
 pub const MAX_CLIPBOARD_HISTORY: usize = 8;
 /// Maximum notifications retained in the Quick Access Drawer inbox.
 pub const MAX_INBOX_NOTIFICATIONS: usize = 16;
+/// Hover dwell threshold (`350 ms`) over a window's Maximize Forge Capsule to open Snap Layouts.
+pub const SNAP_HOVER_DWELL_MS: u64 = 350;
 
 /// Active Aurora Forge v5 shell overlay (`M92`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -335,6 +337,8 @@ pub struct ShellOverlayState {
     pub clipboard_history: Vec<String>,
     pub snap_picker_win: Option<WindowId>,
     pub snap_picker_anchor: Option<Rect>,
+    /// Active hover-dwell timer over a window's Maximize Forge Capsule: `(wid, start_clock_ms, elapsed_tick_ms)`.
+    pub max_hover_dwell: Option<(WindowId, u64, u64)>,
     pub snap_assist: Option<SnapAssistState>,
     pub top_snap_bar_active: bool,
     pub top_snap_bar_hover: Option<ExtendedSnapZone>,
@@ -361,6 +365,7 @@ impl Default for ShellOverlayState {
             clipboard_history: Vec::new(),
             snap_picker_win: None,
             snap_picker_anchor: None,
+            max_hover_dwell: None,
             snap_assist: None,
             top_snap_bar_active: false,
             top_snap_bar_hover: None,
@@ -551,7 +556,10 @@ impl Desktop {
         self.hovered_context_item = None;
         self.window_menu = None;
         self.hovered_window_menu_item = None;
+        self.dock_menu = None;
+        self.hovered_dock_menu_item = None;
         self.alt_tab = None;
+        self.m92.max_hover_dwell = None;
         self.m92.snap_assist = None;
         self.m92.overview_drag = None;
         self.m92.overview_hover_win = None;
@@ -779,29 +787,65 @@ impl Desktop {
         next
     }
 
-    /// Returns whether any shell overlay animation (e.g., Quick Access Drawer slide or
-    /// trusted system prompt arming countdown) is active.
-    pub const fn has_active_animations(&self) -> bool {
-        self.m92.drawer_progress.active || self.trusted_prompt_needs_arming_tick()
-    }
-
-    /// Advances M92 shell overlay animations (e.g. Quick Access Drawer slide) without advancing
-    /// the trusted prompt clock (for guest loops that drive trusted prompt time from wall clock).
-    pub fn tick_m92_animations(&mut self, dt_ms: u32) -> bool {
-        self.m92.anim_clock_ms = self
-            .m92
-            .anim_clock_ms
-            .saturating_add(u64::from(dt_ms.max(1)));
-        if !self.m92.drawer_progress.active {
+    /// Opens the Snap Layouts Picker anchored to `wid`'s Maximize Forge Capsule if still valid.
+    pub(super) fn trigger_snap_dwell_if_ready(&mut self, wid: WindowId) -> bool {
+        if self.m92.active_overlay != ShellOverlayKind::None || self.drag.is_some() {
+            self.m92.max_hover_dwell = None;
             return false;
         }
-        let now = self.m92.anim_clock_ms;
-        if self.m92.drawer_progress.step(now) {
-            self.mark_full_dirty();
-            true
-        } else {
-            false
+        let Some((bounds, flags)) = self
+            .window(wid)
+            .filter(|w| w.visible && w.workspace == self.active_workspace)
+            .map(|w| (w.bounds, w.flags))
+        else {
+            self.m92.max_hover_dwell = None;
+            return false;
+        };
+        let scale = self.chrome_scale_pct();
+        let side = self.shell_config.controls_side;
+        let anchor = super::chrome_csd::window_button_rects(bounds, flags, side, scale)
+            .into_iter()
+            .find(|&(b, _)| b == super::ChromeButton::Maximize)
+            .map(|(_, r)| r);
+        self.m92.max_hover_dwell = None;
+        self.open_snap_picker(wid, anchor);
+        true
+    }
+
+    /// Returns whether any shell overlay animation (e.g., Quick Access Drawer slide,
+    /// trusted system prompt arming countdown, Maximize hover-dwell, or OSD timer) is active.
+    pub const fn has_active_animations(&self) -> bool {
+        self.m92.drawer_progress.active
+            || self.trusted_prompt_needs_arming_tick()
+            || self.m92.max_hover_dwell.is_some()
+            || self.osd.is_some()
+    }
+
+    /// Advances M92 shell overlay animations (e.g. Quick Access Drawer slide, 350 ms Snap hover
+    /// dwell, and OSD auto-dismiss) without advancing the trusted prompt clock.
+    pub fn tick_m92_animations(&mut self, dt_ms: u32) -> bool {
+        let step = u64::from(dt_ms.max(1));
+        self.m92.anim_clock_ms = self.m92.anim_clock_ms.saturating_add(step);
+        let mut dirty = false;
+        if let Some((wid, start_ms, acc)) = self.m92.max_hover_dwell {
+            let next_acc = acc.saturating_add(step);
+            if next_acc >= SNAP_HOVER_DWELL_MS {
+                dirty |= self.trigger_snap_dwell_if_ready(wid);
+            } else {
+                self.m92.max_hover_dwell = Some((wid, start_ms, next_acc));
+            }
         }
+        if self.tick_osd_dt(dt_ms) {
+            dirty = true;
+        }
+        if self.m92.drawer_progress.active {
+            let now = self.m92.anim_clock_ms;
+            if self.m92.drawer_progress.step(now) {
+                self.mark_full_dirty();
+                dirty = true;
+            }
+        }
+        dirty
     }
 
     /// Advances active shell animations and trusted prompt arming clock by `dt_ms` milliseconds,
