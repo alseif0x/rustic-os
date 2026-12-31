@@ -154,7 +154,39 @@ pub(super) fn dock_nominal_top_y(desktop: &Desktop) -> i32 {
     }
 }
 
+/// Returns the nominal centered Floating Dock rectangle (ignoring hide/dodge state).
+fn floating_dock_nominal_rect(desktop: &Desktop) -> Option<Rect> {
+    if desktop.shell_config.layout_mode != ShellLayoutMode::FloatingDock
+        || desktop.width() == 0
+        || desktop.height() == 0
+    {
+        return None;
+    }
+    let s = u32::from(desktop.scale_pct);
+    let h = dp(DOCK_HEIGHT_DP, s).min(desktop.height());
+    let y = desktop
+        .height()
+        .saturating_sub(h.saturating_add(dp(DOCK_BOTTOM_MARGIN_DP, s))) as i32;
+    let mx = dp(8, s);
+    let max_w = desktop.width().saturating_sub(mx * 2).max(1);
+    let unp = unpinned_workspace_windows(desktop);
+    let (dt, dg, dp_x) = (dp(DOCK_TILE_DP, s), dp(6, s), dp(10, s));
+    let bar_w = layout_tile_strip(&unp, mx as i32, max_w, y, h, dt, dg, dp_x, s)
+        .content_w
+        .min(max_w);
+    Some(Rect::new(
+        (desktop.width().saturating_sub(bar_w) / 2) as i32,
+        y,
+        bar_w,
+        h,
+    ))
+}
+
 /// Returns `true` when the Floating Dock (or Full Taskbar on fullscreen) is hidden.
+///
+/// In `FloatingDock` mode, Intelligent 2D Dodge hides the Dock ONLY when a fullscreen window is
+/// active, a visible window on the active workspace is maximized, or a visible non-overlay window
+/// actually intersects in 2D with the nominal centered Floating Dock footprint.
 pub fn dock_is_hidden(desktop: &Desktop) -> bool {
     if has_active_fullscreen(desktop) {
         return true;
@@ -163,13 +195,20 @@ pub fn dock_is_hidden(desktop: &Desktop) -> bool {
     {
         return false;
     }
-    let dock_y = dock_nominal_top_y(desktop);
+    let Some(nominal) = floating_dock_nominal_rect(desktop) else {
+        return false;
+    };
+    let dodge_zone = Rect::new(
+        nominal.x,
+        nominal.y,
+        nominal.w,
+        (desktop.height() as i32 - nominal.y).max(0) as u32,
+    );
     desktop.windows.iter().any(|w| {
         w.visible
             && w.workspace == desktop.active_workspace
             && (w.flags & (WIN_FLAG_OVERLAY | WIN_FLAG_FULLSCREEN)) == 0
-            && (is_window_maximized(desktop, w)
-                || w.bounds.y.saturating_add_unsigned(w.bounds.h) > dock_y)
+            && (is_window_maximized(desktop, w) || w.bounds.intersect(dodge_zone).is_some())
     })
 }
 
@@ -283,16 +322,21 @@ fn compute_ws_dots(
     (dots, x - gap)
 }
 
-fn tray_slot_widths(s: u32) -> [u32; TRAY_COUNT] {
+fn tray_slot_widths(desktop: &Desktop, s: u32) -> [u32; TRAY_COUNT] {
     let w = dp(24, s);
-    [w, w, w, dp(28, s), w, w]
+    let bat_w = if desktop.power_status.is_some_and(|p| p.battery_present) {
+        dp(56, s)
+    } else {
+        dp(28, s)
+    };
+    [w, w, w, bat_w, w, w]
 }
 
 fn compute_top_bar_layout(desktop: &Desktop) -> Option<TopBarLayout> {
     let bar = top_bar_rect(desktop)?;
     let s = u32::from(desktop.scale_pct);
     let (pad_x, gap, tgap) = (dp(10, s) as i32, dp(6, s) as i32, dp(4, s) as i32);
-    let slot_ws = tray_slot_widths(s);
+    let slot_ws = tray_slot_widths(desktop, s);
     let ih = dp(24, s).min(bar.h.saturating_sub(4).max(1));
     let iy = bar.y + (bar.h.saturating_sub(ih) / 2) as i32;
 
@@ -307,12 +351,13 @@ fn compute_top_bar_layout(desktop: &Desktop) -> Option<TopBarLayout> {
     }
     let right_lim = tray[0].x - gap;
     let compact_clock = bar.w < dp(760, s);
-    let ov_s = dp(24, s).min(bar.h.saturating_sub(4).max(1));
+    let ov_h = dp(24, s).min(bar.h.saturating_sub(4).max(1));
+    let ov_w = if bar.w >= dp(860, s) { dp(62, s) } else { ov_h };
     let overview = Rect::new(
         bar.x + pad_x,
-        bar.y + (bar.h.saturating_sub(ov_s) / 2) as i32,
-        ov_s,
-        ov_s,
+        bar.y + (bar.h.saturating_sub(ov_h) / 2) as i32,
+        ov_w,
+        ov_h,
     );
     let ws_w = dp(18, s) + dp(10, s) * 3 + dp(4, s) * 3;
     let tiling_on = desktop.workspace_tiling_enabled();
@@ -509,7 +554,7 @@ fn compute_full_taskbar_layout(desktop: &Desktop) -> Option<FullTaskbarLayout> {
         s,
     );
 
-    let slot_ws = tray_slot_widths(s);
+    let slot_ws = tray_slot_widths(desktop, s);
     let ih = dp(26, s).min(h.saturating_sub(6).max(1));
     let iy = bar.y + (h.saturating_sub(ih) / 2) as i32;
     let mut tray = [Rect::default(); TRAY_COUNT];
@@ -547,6 +592,63 @@ pub fn dock_rect(desktop: &Desktop) -> Option<Rect> {
     match desktop.shell_config.layout_mode {
         ShellLayoutMode::FloatingDock => compute_floating_dock_layout(desktop).map(|l| l.bar),
         ShellLayoutMode::FullTaskbar => compute_full_taskbar_layout(desktop).map(|l| l.bar),
+    }
+}
+
+pub(super) fn hit_shell_bar_hover_item(desktop: &Desktop, px: i32, py: i32) -> Option<u8> {
+    match desktop.shell_config.layout_mode {
+        ShellLayoutMode::FloatingDock => {
+            let layout = compute_top_bar_layout(desktop)?;
+            if !layout.bar.contains_point(px, py) {
+                return None;
+            }
+            if layout.overview.contains_point(px, py) {
+                return Some(1);
+            }
+            for (ws, r) in layout.ws_dots.into_iter().enumerate() {
+                if r.contains_point(px, py) {
+                    return Some(2 + ws as u8);
+                }
+            }
+            if !layout.tiling_pill.is_empty() && layout.tiling_pill.contains_point(px, py) {
+                return Some(6);
+            }
+            if !layout.clock.is_empty() && layout.clock.contains_point(px, py) {
+                return Some(7);
+            }
+            for (idx, r) in layout.tray.into_iter().enumerate() {
+                if r.contains_point(px, py) {
+                    return Some(8 + idx as u8);
+                }
+            }
+            None
+        }
+        ShellLayoutMode::FullTaskbar => {
+            let layout = compute_full_taskbar_layout(desktop)?;
+            if !layout.bar.contains_point(px, py) {
+                return None;
+            }
+            if layout.overview.contains_point(px, py) {
+                return Some(1);
+            }
+            if layout.search.contains_point(px, py) {
+                return Some(15);
+            }
+            for (ws, r) in layout.ws_dots.into_iter().enumerate() {
+                if r.contains_point(px, py) {
+                    return Some(2 + ws as u8);
+                }
+            }
+            if layout.clock.contains_point(px, py) {
+                return Some(7);
+            }
+            for (idx, r) in layout.tray.into_iter().enumerate() {
+                if r.contains_point(px, py) {
+                    return Some(8 + idx as u8);
+                }
+            }
+            None
+        }
     }
 }
 
@@ -768,23 +870,80 @@ pub(super) fn render_top_bar_clipped(desktop: &mut Desktop, clip: Rect) {
     if layout.bar.intersect(clip).is_none() {
         return;
     }
-    if desktop.m92.active_overlay == super::ShellOverlayKind::MissionControl {
+    let ov_active = desktop.m92.active_overlay == super::ShellOverlayKind::MissionControl;
+    let ov_hov = layout
+        .overview
+        .contains_point(desktop.pointer.x, desktop.pointer.y);
+    if ov_active || ov_hov {
         crate::draw::fill_rounded_rect_clipped(
             &mut desktop.surface,
             layout.overview,
             dp(6, s),
-            pal.accent_subtle,
+            if ov_active {
+                pal.accent_subtle
+            } else {
+                pal.capsule_hover
+            },
             clip,
         );
     }
-    draw_centered_icon_clipped(
-        desktop,
-        layout.overview,
-        IconId::HexLogo,
-        dp(16, s),
-        pal.accent,
-        clip,
-    );
+    if layout.overview.w >= dp(52, s) {
+        let icon_box = Rect::new(
+            layout.overview.x + dp(4, s) as i32,
+            layout.overview.y,
+            dp(18, s),
+            layout.overview.h,
+        );
+        draw_centered_icon_clipped(
+            desktop,
+            icon_box,
+            IconId::HexLogo,
+            dp(15, s),
+            pal.accent,
+            clip,
+        );
+        let lx = icon_box.right() + dp(3, s) as i32;
+        let lw = layout
+            .overview
+            .right()
+            .saturating_sub(lx + dp(4, s) as i32)
+            .max(0) as u32;
+        if lw >= 12
+            && let Some(lclip) =
+                Rect::new(lx, layout.overview.y, lw, layout.overview.h).intersect(clip)
+        {
+            let lpx = dp(11, s).min(layout.overview.h.saturating_sub(4).max(8));
+            let ly = layout.overview.y
+                + desktop
+                    .typography
+                    .vertical_center_y(FontFamily::Sans, lpx, 0, layout.overview.h)
+                    as i32;
+            let _ = desktop.typography.draw_text_weighted(
+                &mut desktop.surface,
+                FontFamily::Sans,
+                FontWeight::Medium,
+                lpx,
+                lx,
+                ly,
+                "Apps",
+                if ov_active {
+                    pal.accent
+                } else {
+                    pal.text_primary
+                },
+                Some(lclip),
+            );
+        }
+    } else {
+        draw_centered_icon_clipped(
+            desktop,
+            layout.overview,
+            IconId::HexLogo,
+            dp(16, s),
+            pal.accent,
+            clip,
+        );
+    }
 
     if let Some(tclip) = layout.title_rect.intersect(clip) {
         let title = String::from(active_app_title(desktop));
@@ -860,6 +1019,23 @@ pub(super) fn render_full_taskbar_clipped(desktop: &mut Desktop, clip: Rect) {
     let s = u32::from(desktop.scale_pct);
     let pal = desktop.shell_palette();
     draw_glass_surface_clipped(desktop, layout.bar, [0; 4], None, &pal, clip);
+    let ov_active = desktop.m92.active_overlay == super::ShellOverlayKind::MissionControl;
+    let ov_hov = layout
+        .overview
+        .contains_point(desktop.pointer.x, desktop.pointer.y);
+    if ov_active || ov_hov {
+        crate::draw::fill_rounded_rect_clipped(
+            &mut desktop.surface,
+            layout.overview,
+            dp(6, s),
+            if ov_active {
+                pal.accent_subtle
+            } else {
+                pal.capsule_hover
+            },
+            clip,
+        );
+    }
     draw_centered_icon_clipped(
         desktop,
         layout.overview,
@@ -868,6 +1044,18 @@ pub(super) fn render_full_taskbar_clipped(desktop: &mut Desktop, clip: Rect) {
         pal.accent,
         clip,
     );
+    if layout
+        .search
+        .contains_point(desktop.pointer.x, desktop.pointer.y)
+    {
+        crate::draw::fill_rounded_rect_clipped(
+            &mut desktop.surface,
+            layout.search,
+            dp(6, s),
+            pal.capsule_hover,
+            clip,
+        );
+    }
     draw_centered_icon_clipped(
         desktop,
         layout.search,

@@ -254,11 +254,18 @@ fn draw_frame_rim(surface: &mut Surface, radii: [u32; 4], ctx: &FrameCtx<'_>) {
             b.w - 2,
             b.h - 2,
         );
+        let spec = if ctx.is_active {
+            ctx.palette.specular_top
+        } else {
+            ctx.palette
+                .specular_top
+                .with_alpha(div255_round(ctx.palette.specular_top.a as u32 * 110))
+        };
         draw_top_specular_rim(
             surface,
             inner,
             radii.map(|r| r.saturating_sub(1)),
-            ctx.palette.specular_top,
+            spec,
             ctx.clip,
         );
     }
@@ -268,6 +275,40 @@ fn draw_frame_rim(surface: &mut Surface, radii: [u32; 4], ctx: &FrameCtx<'_>) {
         ctx.palette.border_inactive
     };
     stroke_rounded_rect_corners(surface, b, radii, 1, border, ctx.clip);
+}
+
+fn fill_titlebar_gradient_corners(
+    surface: &mut Surface,
+    rect: Rect,
+    radii: [u32; 4],
+    top: Color,
+    bottom: Color,
+    clip: Rect,
+) {
+    let h_den = rect.h.saturating_sub(1).max(1);
+    walk_rounded_rect(
+        surface,
+        rect,
+        radii,
+        clip,
+        |span, _, ly, _, _| {
+            let t = ((ly.saturating_mul(255) + h_den / 2) / h_den).min(255) as u8;
+            let c = top.lerp(bottom, t);
+            if c.a == 255 {
+                span.fill(c.to_argb_u32());
+            } else {
+                let argb = c.to_argb_u32();
+                for px in span.iter_mut() {
+                    *px = blend_argb(argb, *px);
+                }
+            }
+        },
+        |px, _, ly, _, _, cov| {
+            let t = ((ly.saturating_mul(255) + h_den / 2) / h_den).min(255) as u8;
+            let c = top.lerp(bottom, t);
+            blend_argb_cov(px, c.to_argb_u32(), cov);
+        },
+    );
 }
 
 fn render_fullscreen(surface: &mut Surface, ctx: &FrameCtx<'_>) {
@@ -393,18 +434,46 @@ fn render_decorated(
     }
 
     if !title_bar.is_empty() && title_bar.intersect(ctx.clip).is_some() {
-        let header_bg = if ctx.is_active {
-            ctx.palette.title_active
+        if ctx.is_active && !ctx.palette.is_high_contrast() {
+            // Subtle vertical sheen on active titlebar (lighter top -> deeper bottom)
+            // clearly distinguishable from matte flat inactive titlebars.
+            let top_c = ctx.palette.title_active.lighten(10);
+            let bot_c = ctx.palette.title_active.darken(10);
+            fill_titlebar_gradient_corners(
+                surface,
+                title_bar,
+                [radii[0], radii[1], 0, 0],
+                top_c,
+                bot_c,
+                ctx.clip,
+            );
+            if ctx.corner_mode == WindowCornerMode::Maximized
+                && title_bar.h >= 2
+                && let Some(spec_vis) =
+                    Rect::new(title_bar.x, title_bar.y, title_bar.w, 1).intersect(ctx.clip)
+            {
+                let spec_argb = ctx.palette.specular_top.to_argb_u32();
+                let stride = surface.width() as usize;
+                let pixels = surface.pixels_mut();
+                let row_off = (spec_vis.y as usize) * stride + (spec_vis.x as usize);
+                for px in &mut pixels[row_off..row_off + spec_vis.w as usize] {
+                    *px = blend_argb(spec_argb, *px);
+                }
+            }
         } else {
-            ctx.palette.title_inactive
-        };
-        fill_rounded_rect_corners(
-            surface,
-            title_bar,
-            [radii[0], radii[1], 0, 0],
-            header_bg,
-            ctx.clip,
-        );
+            let header_bg = if ctx.is_active {
+                ctx.palette.title_active
+            } else {
+                ctx.palette.title_inactive
+            };
+            fill_rounded_rect_corners(
+                surface,
+                title_bar,
+                [radii[0], radii[1], 0, 0],
+                header_bg,
+                ctx.clip,
+            );
+        }
         if title_bar.h >= 2 && title_bar.w > 2 {
             let div = Rect::new(
                 title_bar.x.saturating_add(1),

@@ -74,9 +74,10 @@ pub use compositor::{
     TrustedPromptDecision, TrustedPromptKind, TrustedPromptRequest, TrustedPromptState, UiError,
     WIN_FLAG_ALWAYS_ON_TOP, WIN_FLAG_CENTERED, WIN_FLAG_FRAMELESS, WIN_FLAG_FULLSCREEN,
     WIN_FLAG_OVERLAY, WORKSPACE_COUNT, Window, WindowChrome, WindowControlsSide, WindowCornerMode,
-    WindowFlags, WindowSnap, WindowSummary, dock_is_hidden, dock_rect, dp, render_floating_dock,
-    render_full_taskbar, render_top_bar, render_v5_window, render_v5_window_with_mode,
-    top_bar_is_docked, top_bar_is_hidden, top_bar_rect, v5_client_rect, v5_window_radii, work_area,
+    WindowFlags, WindowMenuAction, WindowSnap, WindowSummary, dock_is_hidden, dock_rect, dp,
+    render_floating_dock, render_full_taskbar, render_top_bar, render_v5_window,
+    render_v5_window_with_mode, top_bar_is_docked, top_bar_is_hidden, top_bar_rect, v5_client_rect,
+    v5_window_radii, work_area,
 };
 pub use draw::{
     blit_rounded, draw_line_aa, fill_circle, fill_hexagon, fill_rounded_rect,
@@ -103,10 +104,11 @@ pub use icons::{
 };
 pub use input::{
     ABS_MAX, ABS_X, ABS_Y, BTN_LEFT, BTN_MIDDLE, BTN_RIGHT, CURSOR_H, CURSOR_W, DeadKey, EV_ABS,
-    EV_KEY, EV_REL, EV_SYN, InputEvent, InputOrigin, KEY_DELETE, KEY_END, KEY_HOME, KEY_LEFTMETA,
-    KEY_PAGEDOWN, KEY_PAGEUP, KEY_RIGHTMETA, KEY_SYSRQ, KeyKind, Keymap, Modifiers, MouseButton,
-    PointerState, REL_WHEEL, REL_X, REL_Y, decode_evdev, draw_cursor, evdev_key_to_kind,
-    translate_key,
+    EV_KEY, EV_REL, EV_SYN, InputEvent, InputOrigin, KEY_DELETE, KEY_END, KEY_F1, KEY_F2, KEY_F3,
+    KEY_F4, KEY_F5, KEY_F6, KEY_F7, KEY_F8, KEY_F9, KEY_F10, KEY_F11, KEY_F12, KEY_HOME,
+    KEY_LEFTMETA, KEY_PAGEDOWN, KEY_PAGEUP, KEY_RIGHTMETA, KEY_SYSRQ, KeyKind, Keymap, Modifiers,
+    MouseButton, PointerState, REL_WHEEL, REL_X, REL_Y, decode_evdev, draw_cursor,
+    evdev_key_to_kind, translate_key,
 };
 pub use png_enc::{encode_rgb_png, encode_surface_png};
 pub use ps2::{Ps2Decoder, Ps2MouseDecoder, Ps2MousePacket};

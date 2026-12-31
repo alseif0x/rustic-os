@@ -123,13 +123,25 @@ pub(super) fn draw_ws_dots_clipped(
         if rect.is_empty() || rect.intersect(clip).is_none() {
             continue;
         }
+        let hov = rect.contains_point(desktop.pointer.x, desktop.pointer.y);
+        if hov {
+            fill_rounded_rect_clipped(
+                &mut desktop.surface,
+                rect,
+                dp(5, s),
+                palette.capsule_hover,
+                clip,
+            );
+        }
         let cy = rect.y + (rect.h / 2) as i32;
         if ws as u8 == desktop.active_workspace {
             let pill = Rect::new(rect.x, cy - (dot_h / 2) as i32, rect.w, dot_h);
             fill_rounded_rect_clipped(&mut desktop.surface, pill, dot_r, palette.accent, clip);
         } else {
             let has_win = desktop.windows.iter().any(|w| w.workspace == ws as u8);
-            let fg = if has_win {
+            let fg = if hov {
+                palette.text_primary
+            } else if has_win {
                 palette.text_secondary
             } else {
                 palette.text_muted.with_alpha(130)
@@ -222,11 +234,46 @@ fn draw_battery_icon_clipped(
         );
         return;
     };
-    let bw = dp(18, s).min(rect.w.saturating_sub(4).max(8));
-    let bh = dp(10, s).min(rect.h.saturating_sub(4).max(6));
+    let icon_rect = if pwr.battery_present && rect.w >= dp(46, s) {
+        let icon_w = dp(26, s);
+        let text_w = rect.w.saturating_sub(icon_w + dp(2, s));
+        let pct_label = format!("{}%", pwr.battery_pct.min(100));
+        let fpx = dp(11, s).min(rect.h.saturating_sub(4).max(8));
+        let (tw, _) = desktop
+            .typography
+            .measure_text(FontFamily::Sans, fpx, &pct_label);
+        let tx = rect.x + (text_w.saturating_sub(tw) / 2) as i32 + dp(2, s) as i32;
+        let ty = rect.y
+            + desktop
+                .typography
+                .vertical_center_y(FontFamily::Sans, fpx, 0, rect.h) as i32;
+        let fg = if !pwr.ac_online && pwr.battery_pct < 20 {
+            pal.danger
+        } else {
+            pal.text_primary
+        };
+        if let Some(tclip) = Rect::new(rect.x, rect.y, text_w + dp(2, s), rect.h).intersect(clip) {
+            let _ = desktop.typography.draw_text_weighted(
+                &mut desktop.surface,
+                FontFamily::Sans,
+                FontWeight::Medium,
+                fpx,
+                tx,
+                ty,
+                &pct_label,
+                fg,
+                Some(tclip),
+            );
+        }
+        Rect::new(rect.right() - icon_w as i32, rect.y, icon_w, rect.h)
+    } else {
+        rect
+    };
+    let bw = dp(18, s).min(icon_rect.w.saturating_sub(4).max(8));
+    let bh = dp(10, s).min(icon_rect.h.saturating_sub(4).max(6));
     let (cw, ch) = (dp(2, s).max(1), (bh / 2).max(2));
-    let bx = rect.x + (rect.w.saturating_sub(bw + cw + 1) / 2) as i32;
-    let by = rect.y + (rect.h.saturating_sub(bh) / 2) as i32;
+    let bx = icon_rect.x + (icon_rect.w.saturating_sub(bw + cw + 1) / 2) as i32;
+    let by = icon_rect.y + (icon_rect.h.saturating_sub(bh) / 2) as i32;
     let body = Rect::new(bx, by, bw, bh);
     stroke_rounded_rect(
         &mut desktop.surface,
@@ -367,12 +414,17 @@ pub(super) fn draw_clock_pill_clipped(
         return;
     };
     let is_open = desktop.tray_popup == Some(TrayPopup::Calendar);
-    if is_open {
+    let is_hov = rect.contains_point(desktop.pointer.x, desktop.pointer.y);
+    if is_open || is_hov {
         fill_rounded_rect_clipped(
             &mut desktop.surface,
             rect,
             dp(6, s),
-            pal.accent_subtle,
+            if is_open {
+                pal.accent_subtle
+            } else {
+                pal.capsule_hover
+            },
             clip,
         );
     }
@@ -415,6 +467,26 @@ pub(super) fn draw_clock_pill_clipped(
     );
 }
 
+const fn tile_accent_color(icon: IconId, pal: &ShellPalette) -> Color {
+    match icon {
+        IconId::Terminal => Color::rgb(0x10, 0xB9, 0x81),
+        IconId::Browser => Color::rgb(0x0E, 0xA5, 0xE9),
+        IconId::Files => Color::rgb(0x3B, 0x82, 0xF6),
+        IconId::Editor => Color::rgb(0xF5, 0x9E, 0x0B),
+        IconId::Store => Color::rgb(0x63, 0x66, 0xF1),
+        IconId::Copilot => Color::rgb(0xA8, 0x55, 0xF7),
+        IconId::ShieldCheck | IconId::Shield => Color::rgb(0x22, 0xC5, 0x5E),
+        IconId::Settings => Color::rgb(0x94, 0xA3, 0xB8),
+        IconId::SysMon => Color::rgb(0x38, 0xBD, 0xF8),
+        IconId::HwDiag => Color::rgb(0xFB, 0x92, 0x3C),
+        IconId::Inspector => Color::rgb(0xEC, 0x48, 0x99),
+        IconId::Viewer => Color::rgb(0x14, 0xB8, 0xA6),
+        IconId::Installer => Color::rgb(0xF9, 0x73, 0x16),
+        IconId::Ssh => Color::rgb(0x84, 0xCC, 0x16),
+        _ => pal.accent,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn draw_tile_clipped(
     desktop: &mut Desktop,
@@ -424,6 +496,7 @@ fn draw_tile_clipped(
     hovered: bool,
     running: bool,
     active: bool,
+    minimized_only: bool,
     bar: Rect,
     full_tb: bool,
     pal: &ShellPalette,
@@ -439,45 +512,96 @@ fn draw_tile_clipped(
     if tile_band.intersect(clip).is_none() {
         return;
     }
-    let fill = if hovered {
-        pal.accent_subtle
+    let tile_c = tile_accent_color(icon, pal);
+    let hc = desktop.a11y.high_contrast;
+    let light = pal.is_light();
+    let fill = if hc {
+        if hovered {
+            pal.accent_subtle
+        } else if active {
+            pal.capsule_hover
+        } else {
+            pal.capsule_bg
+        }
+    } else if hovered {
+        tile_c.with_alpha(if light { 76 } else { 96 })
     } else if active {
-        pal.capsule_hover
+        tile_c.with_alpha(if light { 58 } else { 76 })
+    } else if running {
+        tile_c.with_alpha(if light { 42 } else { 54 })
     } else {
-        pal.capsule_bg
+        tile_c.with_alpha(if light { 28 } else { 36 })
     };
     fill_rounded_rect_clipped(&mut desktop.surface, rect, r, fill, clip);
-    if hovered || active {
-        let b = if hovered {
+
+    let border_c = if hc {
+        if hovered || active {
             pal.accent
         } else {
             pal.glass_border
-        };
-        stroke_rounded_rect(&mut desktop.surface, rect, r, 1, b, clip);
-    }
-    let fg = if active || hovered {
-        pal.accent
+        }
+    } else if hovered {
+        tile_c.lighten(42).with_alpha(230)
+    } else if active {
+        tile_c.with_alpha(165)
     } else {
-        pal.text_primary
+        tile_c.with_alpha(if light { 72 } else { 82 })
+    };
+    stroke_rounded_rect(&mut desktop.surface, rect, r, 1, border_c, clip);
+
+    let fg = if hc {
+        if active || hovered {
+            pal.accent
+        } else {
+            pal.text_primary
+        }
+    } else if light {
+        if hovered || active {
+            tile_c.darken(75)
+        } else {
+            tile_c.darken(48)
+        }
+    } else if hovered || active {
+        Color::WHITE
+    } else {
+        tile_c.lerp(Color::WHITE, 168)
     };
     draw_centered_icon_clipped(desktop, rect, icon, (rect.w * 56) / 100, fg, clip);
     if !running {
         return;
     }
-    let iy = (rect.bottom() + dp(2, s) as i32).min(bar.bottom() - dp(3, s) as i32);
+    let iy = (rect.bottom() + dp(2, s) as i32).min(bar.bottom() - dp(4, s) as i32);
     if full_tb {
-        let (w, h) = (dp(if active { 16 } else { 6 }, s), dp(2, s).max(2));
+        let (w, h) = (dp(if active { 16 } else { 8 }, s), dp(3, s).max(2));
         let ix = rect.x + (rect.w.saturating_sub(w) / 2) as i32;
-        let c = if active { pal.accent } else { pal.text_muted };
-        fill_rounded_rect_clipped(&mut desktop.surface, Rect::new(ix, iy, w, h), 1, c, clip);
+        let ind = Rect::new(ix, iy, w, h);
+        if active {
+            fill_rounded_rect_clipped(&mut desktop.surface, ind, 1, pal.accent, clip);
+        } else if minimized_only {
+            stroke_rounded_rect(&mut desktop.surface, ind, 1, 1, pal.warn, clip);
+        } else {
+            fill_rounded_rect_clipped(&mut desktop.surface, ind, 1, pal.text_secondary, clip);
+        }
     } else if active {
-        let (w, h) = (dp(8, s), dp(3, s).max(2));
+        let (w, h) = (dp(10, s), dp(3, s).max(2));
         let ix = rect.x + (rect.w.saturating_sub(w) / 2) as i32;
         fill_rounded_rect_clipped(
             &mut desktop.surface,
             Rect::new(ix, iy, w, h),
             1,
             pal.accent,
+            clip,
+        );
+    } else if minimized_only {
+        // Distinct hollow amber pill indicator when all window(s) for this app are minimized.
+        let (w, h) = (dp(8, s), dp(4, s).max(3));
+        let ix = rect.x + (rect.w.saturating_sub(w) / 2) as i32;
+        stroke_rounded_rect(
+            &mut desktop.surface,
+            Rect::new(ix, iy, w, h),
+            2,
+            1,
+            pal.warn,
             clip,
         );
     } else {
@@ -511,15 +635,18 @@ pub(super) fn draw_app_tiles_clipped(
         if rect.is_empty() {
             continue;
         }
-        let (mut run, mut act) = (false, false);
+        let (mut run, mut act, mut any_visible, mut any_minimized) = (false, false, false, false);
         for w in &desktop.windows {
             let allow_flag = (w.flags & WIN_FLAG_FULLSCREEN) == 0
                 && (idx == 0 || (w.flags & WIN_FLAG_OVERLAY) == 0);
             if w.workspace == ws && allow_flag && pinned_index_for_window(&w.title) == Some(idx) {
                 run = true;
                 act |= w.active && w.visible;
+                any_visible |= w.visible;
+                any_minimized |= !w.visible;
             }
         }
+        let minimized_only = run && !act && any_minimized && !any_visible;
         let hov = desktop.hovered_dock_idx == Some(idx);
         draw_tile_clipped(
             desktop,
@@ -529,6 +656,7 @@ pub(super) fn draw_app_tiles_clipped(
             hov,
             run,
             act,
+            minimized_only,
             bar,
             full_tb,
             pal,
@@ -548,17 +676,30 @@ pub(super) fn draw_app_tiles_clipped(
         if rect.is_empty() {
             continue;
         }
-        let Some((icon, act)) = desktop.window(wid).map(|w| {
+        let Some((icon, act, minimized_only)) = desktop.window(wid).map(|w| {
             (
                 WindowChrome::app_icon_for_title(&w.title),
                 w.active && w.visible,
+                !w.visible,
             )
         }) else {
             continue;
         };
         let hov = desktop.hovered_dock_idx == Some(DOCK_PINNED_APPS.len() + j);
         draw_tile_clipped(
-            desktop, rect, r, icon, hov, true, act, bar, full_tb, pal, s, clip,
+            desktop,
+            rect,
+            r,
+            icon,
+            hov,
+            true,
+            act,
+            minimized_only,
+            bar,
+            full_tb,
+            pal,
+            s,
+            clip,
         );
     }
 }

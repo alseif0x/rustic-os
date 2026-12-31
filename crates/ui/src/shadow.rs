@@ -48,9 +48,9 @@ impl ShadowElevation {
     pub const fn params(self) -> (u32, i32, i32, u8) {
         match self {
             Self::Card => (6, 0, 2, 48),
-            Self::Window => (14, 0, 6, 76),
-            Self::ActiveWindow => (22, 2, 10, 112),
-            Self::Floating => (28, 2, 12, 132),
+            Self::Window => (16, 0, 7, 92),
+            Self::ActiveWindow => (26, 2, 12, 142),
+            Self::Floating => (30, 2, 14, 152),
         }
     }
 

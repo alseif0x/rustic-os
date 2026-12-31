@@ -84,10 +84,9 @@ fn multi_window_z_order_activation_close_and_damage() {
         let w3_title = WindowChrome::title_bar_rect(Rect::new(120, 230, 240, 160));
         let w1_min = WindowChrome::minimize_button_rect(Rect::new(20, 84, 200, 140));
         let w3_min = WindowChrome::minimize_button_rect(Rect::new(120, 230, 240, 160));
-        assert_eq!(
-            surf.get_pixel(w1_min.x - 4, w1_title.y + 4),
-            Some(pal.title_active)
-        );
+        let w1_top = surf.get_pixel(w1_min.x - 4, w1_title.y + 4).unwrap();
+        let w1_bot = surf.get_pixel(w1_min.x - 4, w1_title.bottom() - 4).unwrap();
+        assert!(w1_top != pal.title_inactive && w1_top.r > w1_bot.r);
         assert_eq!(
             surf.get_pixel(w3_min.x - 4, w3_title.y + 4),
             Some(pal.title_inactive)
@@ -980,17 +979,26 @@ fn interactive_window_resize_grip_and_taskbar_launcher_buttons() {
     assert_eq!(desktop.active_window_id(), Some(w1));
 
     let resized = desktop.handle_input(InputEvent::PointerMoveRel { dx: 60, dy: 40 });
-    assert_eq!(
-        resized,
-        vec![DesktopOutcome::WindowResized {
-            id: w1,
-            w: 300,
-            h: 200,
-        }]
-    );
     let win1 = desktop.window(w1).unwrap();
     assert_eq!(win1.bounds, Rect::new(100, 80, 300, 200));
     let expected_client = win1.client_rect();
+    let expected_resize = DesktopOutcome::Action(ActionEvent {
+        window_id: w1,
+        node_id: 0,
+        action: String::from("resize"),
+        arg: format!("{}x{}", expected_client.w, expected_client.h),
+    });
+    assert_eq!(
+        resized,
+        vec![
+            DesktopOutcome::WindowResized {
+                id: w1,
+                w: 300,
+                h: 200
+            },
+            expected_resize.clone(),
+        ]
+    );
     assert_eq!(
         win1.tree.get(win1.tree.root).unwrap().bounds,
         Rect::new(0, 0, expected_client.w, expected_client.h)
@@ -1000,15 +1008,7 @@ fn interactive_window_resize_grip_and_taskbar_launcher_buttons() {
         button: MouseButton::Left,
         pressed: false,
     });
-    assert_eq!(
-        release,
-        vec![DesktopOutcome::Action(ActionEvent {
-            window_id: w1,
-            node_id: 0,
-            action: String::from("resize"),
-            arg: format!("{}x{}", expected_client.w, expected_client.h),
-        })]
-    );
+    assert_eq!(release, vec![expected_resize]);
 
     // Clamping: resize below minimum clamps to MIN_WINDOW_WIDTH x MIN_WINDOW_HEIGHT,
     // and oversized height clamps cleanly to work_area().bottom()!

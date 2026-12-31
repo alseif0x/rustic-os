@@ -12,7 +12,7 @@ use crate::icons::CursorShape;
 
 use super::shell_bar::{
     DOCK_EDGE_REVEAL_PX, dock_hover_dirty_rect, dock_nominal_top_y, has_active_fullscreen,
-    hit_dock_tile_index, is_window_maximized,
+    hit_dock_tile_index, hit_shell_bar_hover_item, is_window_maximized,
 };
 use super::shell_theme::{ShellLayoutMode, dp};
 use super::snap_tiling::{compute_edge_resize_bounds, edge_snap_at};
@@ -42,18 +42,7 @@ impl Desktop {
                         win.restore_bounds = Some(origin_bounds);
                     }
                     if let Ok(new_bounds) = self.snap_window_extended(id, ext_zone, true) {
-                        let client = WindowChrome::client_rect(new_bounds);
-                        outcomes.push(DesktopOutcome::WindowResized {
-                            id,
-                            w: new_bounds.w,
-                            h: new_bounds.h,
-                        });
-                        outcomes.push(DesktopOutcome::Action(ActionEvent {
-                            window_id: id,
-                            node_id: 0,
-                            action: String::from("resize"),
-                            arg: format!("{}x{}", client.w, client.h),
-                        }));
+                        self.emit_window_resize_outcomes(id, new_bounds, outcomes);
                     }
                 } else if let Some(snap) = preview {
                     self.mark_full_dirty();
@@ -63,26 +52,17 @@ impl Desktop {
                         win.restore_bounds = Some(origin_bounds);
                     }
                     if let Ok(new_bounds) = self.snap_window(id, snap) {
-                        let client = WindowChrome::client_rect(new_bounds);
-                        outcomes.push(DesktopOutcome::WindowResized {
-                            id,
-                            w: new_bounds.w,
-                            h: new_bounds.h,
-                        });
-                        outcomes.push(DesktopOutcome::Action(ActionEvent {
-                            window_id: id,
-                            node_id: 0,
-                            action: String::from("resize"),
-                            arg: format!("{}x{}", client.w, client.h),
-                        }));
+                        self.emit_window_resize_outcomes(id, new_bounds, outcomes);
                     }
                 } else if top_bar_was_active {
                     self.mark_full_dirty();
                 }
             }
             Some(DragMode::Resize { id, .. }) => {
-                if let Some(win) = self.window(id) {
-                    let client = win.client_rect();
+                if let Some((bounds, flags)) = self.window(id).map(|w| (w.bounds, w.flags)) {
+                    // Erase the floating resize dimension badge on release.
+                    self.mark_window_dirty(bounds, flags);
+                    let client = self.window_client_rect_scaled(id, bounds);
                     outcomes.push(DesktopOutcome::Action(ActionEvent {
                         window_id: id,
                         node_id: 0,
@@ -92,8 +72,8 @@ impl Desktop {
                 }
                 let partners = core::mem::take(&mut self.paired_resize_partners);
                 for pid in partners {
-                    if let Some(win) = self.window(pid) {
-                        let client = win.client_rect();
+                    if let Some(bounds) = self.window(pid).map(|w| w.bounds) {
+                        let client = self.window_client_rect_scaled(pid, bounds);
                         outcomes.push(DesktopOutcome::Action(ActionEvent {
                             window_id: pid,
                             node_id: 0,
@@ -185,13 +165,50 @@ impl Desktop {
             }
         }
 
+        // 2b. Top Bar / FullTaskbar interactive pill hover transition (overview, ws dots,
+        //     tiling pill, clock, tray icons); only repaints the bar when hovered target changes.
+        let top_band_bottom = dp(TOP_BAR_HEIGHT_DP + TOP_BAR_FLOAT_MARGIN_DP + 2, scale) as i32;
+        let in_bar_band = match self.shell_config.layout_mode {
+            ShellLayoutMode::FloatingDock => py <= top_band_bottom,
+            ShellLayoutMode::FullTaskbar => py >= dock_band_top,
+        };
+        let next_bar_hover = if !in_bar_band && self.hovered_top_bar_item.is_none() {
+            None
+        } else {
+            hit_shell_bar_hover_item(self, px, py)
+        };
+        if next_bar_hover != self.hovered_top_bar_item {
+            self.hovered_top_bar_item = next_bar_hover;
+            match self.shell_config.layout_mode {
+                ShellLayoutMode::FloatingDock => {
+                    if let Some(r) = self.top_bar_rect() {
+                        self.mark_clamped_dirty(r);
+                    }
+                }
+                ShellLayoutMode::FullTaskbar => {
+                    if let Some(r) = self.dock_rect() {
+                        self.mark_clamped_dirty(r);
+                    }
+                }
+            }
+        }
+
         let over_shell_bar = self
             .top_bar_rect()
             .is_some_and(|r| r.contains_point(px, py))
             || (py >= dock_band_top && self.dock_rect().is_some_and(|r| r.contains_point(px, py)));
+        let over_popup = self
+            .context_menu
+            .is_some_and(|m| m.rect.contains_point(px, py))
+            || self
+                .window_menu
+                .is_some_and(|m| m.rect.contains_point(px, py))
+            || self
+                .active_tray_popup_rect()
+                .is_some_and(|r| r.contains_point(px, py));
 
         // 3. Forge Capsules hover + dynamic 8-edge/4-corner resize CursorShape.
-        let top_win = if over_shell_bar {
+        let top_win = if over_shell_bar || over_popup {
             None
         } else {
             self.windows
@@ -236,7 +253,7 @@ impl Desktop {
             }
         }
 
-        let next_cursor = if next_chrome_btn.is_some() || over_shell_bar {
+        let next_cursor = if next_chrome_btn.is_some() || over_shell_bar || over_popup {
             CursorShape::Arrow
         } else if let Some((_, bounds, flags, is_max)) = top_win {
             let decorated =
@@ -267,10 +284,25 @@ impl Desktop {
             self.cursor_only_dirty = true;
         }
         if let Some(menu) = self.context_menu {
-            self.mark_shadowed_dirty(menu.rect, crate::shadow::ShadowElevation::Floating);
+            let next = menu.hit_item_index(px, py);
+            if next != self.hovered_context_item {
+                self.hovered_context_item = next;
+                self.mark_shadowed_dirty(menu.rect, crate::shadow::ShadowElevation::Floating);
+            }
+        }
+        if let Some(wmenu) = self.window_menu {
+            let next = wmenu.hit_action(px, py);
+            if next != self.hovered_window_menu_item {
+                self.hovered_window_menu_item = next;
+                self.mark_shadowed_dirty(wmenu.rect, crate::shadow::ShadowElevation::Floating);
+            }
         }
         if let Some(popup_rect) = self.active_tray_popup_rect() {
-            self.mark_shadowed_dirty(popup_rect, crate::shadow::ShadowElevation::Floating);
+            let next = self.hit_tray_popup_btn(px, py);
+            if next != self.hovered_tray_popup_btn {
+                self.hovered_tray_popup_btn = next;
+                self.mark_shadowed_dirty(popup_rect, crate::shadow::ShadowElevation::Floating);
+            }
         }
         if self.a11y.magnifier_pct > 100 {
             self.mark_magnifier_dirty();
@@ -356,14 +388,14 @@ impl Desktop {
                 }
                 let target_x = px.saturating_sub(off_x);
                 let target_y = py.saturating_sub(off_y);
+                let prev_origin = self.window(id).map(|w| (w.bounds.x, w.bounds.y));
                 if self.move_window(id, target_x, target_y).is_ok()
-                    && let Some(win) = self.window(id)
+                    && let Some((wx, wy)) = self.window(id).map(|w| (w.bounds.x, w.bounds.y))
                 {
-                    outcomes.push(DesktopOutcome::WindowMoved {
-                        id,
-                        x: win.bounds.x,
-                        y: win.bounds.y,
-                    });
+                    if prev_origin != Some((wx, wy)) {
+                        self.last_titlebar_click = None;
+                    }
+                    outcomes.push(DesktopOutcome::WindowMoved { id, x: wx, y: wy });
                 }
                 self.update_top_snap_bar_drag(px, py);
                 let next_preview = edge_snap_at(px, py, self.work_area());
@@ -378,6 +410,8 @@ impl Desktop {
                 start_px,
                 start_py,
                 start_bounds,
+                last_resize_emit_ms,
+                last_resize_emit_size,
             }) => {
                 let Some(old_bounds) = self.window(id).map(|w| w.bounds) else {
                     return;
@@ -388,6 +422,30 @@ impl Desktop {
                 let new_bounds =
                     compute_edge_resize_bounds(start_bounds, edge, dx, dy, self.width(), work);
                 self.apply_paired_edge_resize(id, edge, old_bounds, new_bounds, outcomes);
+                if let Some(actual) = self.window(id).map(|w| w.bounds) {
+                    let (lw, lh) = last_resize_emit_size;
+                    let dw = actual.w.abs_diff(lw);
+                    let dh = actual.h.abs_diff(lh);
+                    let dt = self.clock_ms.saturating_sub(last_resize_emit_ms);
+                    if (actual.w != lw || actual.h != lh) && (dt >= 60 || dw >= 16 || dh >= 16) {
+                        let client = self.window_client_rect_scaled(id, actual);
+                        outcomes.push(DesktopOutcome::Action(ActionEvent {
+                            window_id: id,
+                            node_id: 0,
+                            action: String::from("resize"),
+                            arg: format!("{}x{}", client.w, client.h),
+                        }));
+                        if let Some(DragMode::Resize {
+                            last_resize_emit_ms: ref mut em_ms,
+                            last_resize_emit_size: ref mut em_sz,
+                            ..
+                        }) = self.drag
+                        {
+                            *em_ms = self.clock_ms;
+                            *em_sz = (actual.w, actual.h);
+                        }
+                    }
+                }
             }
             Some(DragMode::CanvasSelect {
                 id,

@@ -85,13 +85,19 @@ impl Desktop {
                 self.mark_cursor_dirty();
                 let (px, py) = (self.pointer.x, self.pointer.y);
 
-                // 0. Handle or dismiss active desktop right-click context menu first.
+                // 0. Handle or dismiss active desktop right-click context menu & window menu first.
                 if let Some(menu) = self.context_menu.take() {
+                    self.hovered_context_item = None;
                     self.mark_shadowed_dirty(menu.rect, crate::shadow::ShadowElevation::Floating);
                     if let Some(action_id) = menu.hit_item(px, py) {
+                        self.last_titlebar_click = None;
                         outcomes.push(DesktopOutcome::LaunchRequested(String::from(action_id)));
                         return outcomes;
                     }
+                }
+                if self.handle_window_menu_click(px, py, &mut outcomes) {
+                    self.last_titlebar_click = None;
+                    return outcomes;
                 }
 
                 // 0b. Handle clicks inside an open taskbar Volume or Calendar popup.
@@ -160,6 +166,7 @@ impl Desktop {
                     || (self.shell_config.layout_mode == ShellLayoutMode::FloatingDock
                         && self.handle_dock_click(px, py, &mut outcomes))
                 {
+                    self.last_titlebar_click = None;
                     return outcomes;
                 }
 
@@ -207,6 +214,7 @@ impl Desktop {
                         && let Some(btn) =
                             WindowChrome::v5_hit_button(win_bounds, px, py, side, scale)
                     {
+                        self.last_titlebar_click = None;
                         match btn {
                             ChromeButton::Close => {
                                 if self.close_window(win_id).is_ok() {
@@ -226,18 +234,7 @@ impl Desktop {
                                     outcomes.push(DesktopOutcome::WindowActivated(win_id));
                                 }
                                 if let Ok(bounds) = self.toggle_maximize_window(win_id) {
-                                    let client = WindowChrome::client_rect(bounds);
-                                    outcomes.push(DesktopOutcome::WindowResized {
-                                        id: win_id,
-                                        w: bounds.w,
-                                        h: bounds.h,
-                                    });
-                                    outcomes.push(DesktopOutcome::Action(ActionEvent {
-                                        window_id: win_id,
-                                        node_id: 0,
-                                        action: String::from("resize"),
-                                        arg: format!("{}x{}", client.w, client.h),
-                                    }));
+                                    self.emit_window_resize_outcomes(win_id, bounds, &mut outcomes);
                                 }
                             }
                             ChromeButton::Minimize => {
@@ -249,6 +246,7 @@ impl Desktop {
                         && let Some(edge) =
                             WindowChrome::v5_hit_resize_edge(win_bounds, px, py, scale)
                     {
+                        self.last_titlebar_click = None;
                         if self.activate_window(win_id).is_ok() {
                             self.paired_resize_partners.clear();
                             self.drag = Some(DragMode::Resize {
@@ -257,26 +255,52 @@ impl Desktop {
                                 start_px: px,
                                 start_py: py,
                                 start_bounds: win_bounds,
+                                last_resize_emit_ms: self.clock_ms,
+                                last_resize_emit_size: (win_bounds.w, win_bounds.h),
                             });
+                            self.mark_window_dirty(win_bounds, win_flags);
                             self.set_cursor_shape(edge.cursor_shape());
                             outcomes.push(DesktopOutcome::WindowActivated(win_id));
                         }
                     } else if !frameless
                         && WindowChrome::v5_title_bar_rect(win_bounds, scale).contains_point(px, py)
                     {
-                        if self.activate_window(win_id).is_ok() {
-                            self.drag = Some(DragMode::Move {
-                                id: win_id,
-                                off_x: px.saturating_sub(win_bounds.x),
-                                off_y: py.saturating_sub(win_bounds.y),
-                                origin_bounds: win_bounds,
-                                start_px: px,
-                                start_py: py,
-                                started_maximized: is_max,
-                            });
-                            outcomes.push(DesktopOutcome::WindowActivated(win_id));
+                        let now = self.clock_ms;
+                        let is_double_click = self.last_titlebar_click.is_some_and(
+                            |(prev_id, prev_ms, prev_x, prev_y)| {
+                                prev_id == win_id
+                                    && now.saturating_sub(prev_ms) <= 400
+                                    && (px - prev_x).abs() <= 6
+                                    && (py - prev_y).abs() <= 6
+                            },
+                        );
+                        if is_double_click {
+                            self.last_titlebar_click = None;
+                            if self.active_window_id() != Some(win_id)
+                                && self.activate_window(win_id).is_ok()
+                            {
+                                outcomes.push(DesktopOutcome::WindowActivated(win_id));
+                            }
+                            if let Ok(bounds) = self.toggle_maximize_window(win_id) {
+                                self.emit_window_resize_outcomes(win_id, bounds, &mut outcomes);
+                            }
+                        } else {
+                            self.last_titlebar_click = Some((win_id, now, px, py));
+                            if self.activate_window(win_id).is_ok() {
+                                self.drag = Some(DragMode::Move {
+                                    id: win_id,
+                                    off_x: px.saturating_sub(win_bounds.x),
+                                    off_y: py.saturating_sub(win_bounds.y),
+                                    origin_bounds: win_bounds,
+                                    start_px: px,
+                                    start_py: py,
+                                    started_maximized: is_max,
+                                });
+                                outcomes.push(DesktopOutcome::WindowActivated(win_id));
+                            }
                         }
                     } else {
+                        self.last_titlebar_click = None;
                         let was_active = self.active_window_id() == Some(win_id);
                         if self.activate_window(win_id).is_ok() && !was_active {
                             outcomes.push(DesktopOutcome::WindowActivated(win_id));
@@ -365,8 +389,11 @@ impl Desktop {
                 let (px, py) = (self.pointer.x, self.pointer.y);
 
                 if let Some(prev) = self.context_menu.take() {
+                    self.hovered_context_item = None;
                     self.mark_shadowed_dirty(prev.rect, crate::shadow::ShadowElevation::Floating);
                 }
+                self.dismiss_window_menu();
+                self.last_titlebar_click = None;
                 self.dismiss_tray_popup();
                 if self.m92.active_overlay != ShellOverlayKind::None {
                     self.set_shell_overlay(ShellOverlayKind::None);
@@ -416,6 +443,12 @@ impl Desktop {
                         self.open_snap_picker(win_id, anchor);
                         return outcomes;
                     }
+                    if !frameless
+                        && WindowChrome::v5_title_bar_rect(win_bounds, scale).contains_point(px, py)
+                    {
+                        self.open_window_menu(win_id, px, py);
+                        return outcomes;
+                    }
                     if client.contains_point(px, py) {
                         let cx = px.saturating_sub(client.x);
                         let cy = py.saturating_sub(client.y);
@@ -432,6 +465,7 @@ impl Desktop {
                     }
                 } else {
                     let menu = DesktopContextMenu::at(px, py, self.work_area());
+                    self.hovered_context_item = menu.hit_item_index(px, py);
                     self.mark_shadowed_dirty(menu.rect, crate::shadow::ShadowElevation::Floating);
                     self.context_menu = Some(menu);
                 }
@@ -456,6 +490,7 @@ impl Desktop {
         }
         self.dismiss_tray_popup();
         self.tray_popup = Some(popup);
+        self.hovered_tray_popup_btn = self.hit_tray_popup_btn(self.pointer.x, self.pointer.y);
         if let Some(pr) = self.active_tray_popup_rect() {
             self.mark_shadowed_dirty(pr, crate::shadow::ShadowElevation::Floating);
         }

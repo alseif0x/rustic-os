@@ -546,7 +546,11 @@ impl Desktop {
             return;
         }
         self.tray_popup = None;
+        self.hovered_tray_popup_btn = None;
         self.context_menu = None;
+        self.hovered_context_item = None;
+        self.window_menu = None;
+        self.hovered_window_menu_item = None;
         self.alt_tab = None;
         self.m92.snap_assist = None;
         self.m92.overview_drag = None;

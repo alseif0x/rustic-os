@@ -524,16 +524,20 @@ fn render_v5_windows_floating_maximized_overlay_fullscreen_dark_and_light() {
                 surf.get_pixel(bounds.x + 210, bounds.y),
                 Some(palette.border_active)
             );
-            // Interior header strip (clear of title & capsules) gets exact title_active.
+            // Interior active header strip renders subtle vertical gradient (lighter top -> deeper bottom)
+            // distinctly separated from flat inactive matte.
             let clear_x = if side == WindowControlsSide::Right {
                 bounds.x + 260
             } else {
                 bounds.right() - 40
             };
-            assert_eq!(
-                surf.get_pixel(clear_x, bounds.y + 12),
-                Some(palette.title_active)
+            let hdr_top = surf.get_pixel(clear_x, bounds.y + 4).unwrap();
+            let hdr_bot = surf.get_pixel(clear_x, bounds.y + 28).unwrap();
+            assert!(
+                luma(hdr_top) > luma(hdr_bot),
+                "active titlebar must render top-to-bottom vertical sheen"
             );
+            assert_ne!(hdr_top, palette.title_inactive);
             // Client interior gets exact client_color.
             assert_eq!(
                 surf.get_pixel(bounds.x + 200, bounds.y + 140),
@@ -565,7 +569,7 @@ fn render_v5_windows_floating_maximized_overlay_fullscreen_dark_and_light() {
             );
         }
 
-        // 2. Maximized window: 0px top corners, zero drop shadow, exact title_active at (0, 0).
+        // 2. Maximized window: 0px top corners (square fill matching left/right), zero drop shadow.
         let mut max_surf = Surface::new(640, 400, palette.canvas_bg);
         let max_bounds = Rect::new(0, 0, 640, 360);
         let max_win = make_window("Browser", max_bounds, 0, Some(client_color));
@@ -584,15 +588,17 @@ fn render_v5_windows_floating_maximized_overlay_fullscreen_dark_and_light() {
             100,
             max_clip,
         );
-        assert_eq!(max_surf.get_pixel(0, 0), Some(palette.title_active));
-        assert_eq!(max_surf.get_pixel(639, 0), Some(palette.title_active));
+        let max_tl = max_surf.get_pixel(0, 0).unwrap();
+        let max_tr = max_surf.get_pixel(639, 0).unwrap();
+        assert_eq!(max_tl, max_tr);
+        assert_ne!(max_tl, palette.canvas_bg);
         // Below maximized window remains pure canvas_bg (no drop shadow).
         assert_eq!(max_surf.get_pixel(320, 365), Some(palette.canvas_bg));
 
-        // 3. Top-snapped window: square top corners, rounded bottom corners [0, 0, r, r].
+        // 3. Top-snapped window: square top corners, 12dp rounded bottom corners [0, 0, 12, 12].
         assert_eq!(
             v5_window_radii(0, WindowCornerMode::TopSnapped, 100),
-            [0, 0, 8, 8]
+            [0, 0, 12, 12]
         );
         let mut snap_surf = Surface::new(640, 400, palette.canvas_bg);
         let snap_bounds = Rect::new(0, 0, 320, 340);

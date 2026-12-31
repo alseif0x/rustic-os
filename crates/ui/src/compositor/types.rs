@@ -422,9 +422,9 @@ impl WindowChrome {
 
     /// Aurora Forge v5 logical title bar (`34dp`), floating radius (`12dp`), and resize band (`6dp`).
     pub const V5_TITLE_BAR_HEIGHT: u32 = 34;
-    pub const V5_CORNER_RADIUS: u32 = 8;
+    pub const V5_CORNER_RADIUS: u32 = 12;
     pub const V5_RESIZE_EDGE_PX: i32 = 6;
-    pub const V5_OVERLAY_CORNER_RADIUS: u32 = 10;
+    pub const V5_OVERLAY_CORNER_RADIUS: u32 = 14;
     pub const V5_CAPSULE_WIDTH: u32 = 26;
     pub const V5_CAPSULE_HEIGHT: u32 = 22;
     pub const V5_CAPSULE_RADIUS: u32 = 6;
@@ -687,6 +687,8 @@ pub(super) enum DragMode {
         start_px: i32,
         start_py: i32,
         start_bounds: Rect,
+        last_resize_emit_ms: u64,
+        last_resize_emit_size: (u32, u32),
     },
     CanvasSelect {
         id: WindowId,
@@ -826,12 +828,12 @@ impl DesktopContextMenu {
     }
 
     pub(super) fn hit_item(&self, px: i32, py: i32) -> Option<&'static str> {
-        for (idx, item) in DESKTOP_CONTEXT_ITEMS.iter().enumerate() {
-            if self.item_rect(idx).contains_point(px, py) {
-                return Some(item.id);
-            }
-        }
-        None
+        self.hit_item_index(px, py)
+            .map(|idx| DESKTOP_CONTEXT_ITEMS[idx].id)
+    }
+
+    pub(super) fn hit_item_index(&self, px: i32, py: i32) -> Option<usize> {
+        (0..DESKTOP_CONTEXT_ITEMS.len()).find(|&idx| self.item_rect(idx).contains_point(px, py))
     }
 }
 

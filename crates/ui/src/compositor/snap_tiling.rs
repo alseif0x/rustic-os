@@ -3,8 +3,6 @@
 //! right-click Maximize capsule), Snap Assist, Shared Divider Paired Resize, and Per-Workspace
 //! Master-Stack Auto-Tiling (`Super+T`) (`M92`).
 
-use alloc::format;
-use alloc::string::String;
 use alloc::vec::Vec;
 
 use crate::draw::{fill_rounded_rect_clipped, stroke_rounded_rect};
@@ -18,9 +16,8 @@ use super::render::{draw_frosted_card, draw_vcentered, draw_window_thumbnail};
 use super::shell_bar_draw::draw_centered_icon;
 use super::shell_theme::{ShellPalette, dp};
 use super::{
-    ActionEvent, Desktop, DesktopOutcome, ExtendedSnapZone, MIN_WINDOW_HEIGHT, MIN_WINDOW_WIDTH,
-    ResizeEdge, ShellOverlayKind, SnapAssistState, UiError, WIN_FLAG_FULLSCREEN, WIN_FLAG_OVERLAY,
-    WindowChrome, WindowSnap,
+    Desktop, DesktopOutcome, ExtendedSnapZone, MIN_WINDOW_HEIGHT, MIN_WINDOW_WIDTH, ResizeEdge,
+    ShellOverlayKind, SnapAssistState, UiError, WIN_FLAG_FULLSCREEN, WIN_FLAG_OVERLAY, WindowSnap,
 };
 
 const SEAM_SNAP_TOLERANCE_PX: i32 = 8;
@@ -655,18 +652,7 @@ impl Desktop {
             if let Some(wid) = target_win
                 && let Ok(bounds) = self.snap_window_extended(wid, slot.zone, true)
             {
-                let client = WindowChrome::client_rect(bounds);
-                outcomes.push(DesktopOutcome::WindowResized {
-                    id: wid,
-                    w: bounds.w,
-                    h: bounds.h,
-                });
-                outcomes.push(DesktopOutcome::Action(ActionEvent {
-                    window_id: wid,
-                    node_id: 0,
-                    action: String::from("resize"),
-                    arg: format!("{}x{}", client.w, client.h),
-                }));
+                self.emit_window_resize_outcomes(wid, bounds, outcomes);
             }
         }
         true
@@ -850,18 +836,7 @@ impl Desktop {
                 if self.activate_window(wid).is_ok() {
                     outcomes.push(DesktopOutcome::WindowActivated(wid));
                 }
-                let client = WindowChrome::client_rect(bounds);
-                outcomes.push(DesktopOutcome::WindowResized {
-                    id: wid,
-                    w: bounds.w,
-                    h: bounds.h,
-                });
-                outcomes.push(DesktopOutcome::Action(ActionEvent {
-                    window_id: wid,
-                    node_id: 0,
-                    action: String::from("resize"),
-                    arg: format!("{}x{}", client.w, client.h),
-                }));
+                self.emit_window_resize_outcomes(wid, bounds, outcomes);
             }
             self.mark_full_dirty();
             return true;

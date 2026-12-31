@@ -9,8 +9,8 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use crate::input::{
-    KEY_CAPSLOCK, KEY_LEFTALT, KEY_LEFTCTRL, KEY_LEFTMETA, KEY_LEFTSHIFT, KEY_RIGHTALT,
-    KEY_RIGHTCTRL, KEY_RIGHTMETA, KEY_RIGHTSHIFT, KeyKind, translate_key,
+    KEY_CAPSLOCK, KEY_F4, KEY_F10, KEY_F11, KEY_LEFTALT, KEY_LEFTCTRL, KEY_LEFTMETA, KEY_LEFTSHIFT,
+    KEY_RIGHTALT, KEY_RIGHTCTRL, KEY_RIGHTMETA, KEY_RIGHTSHIFT, KeyKind, translate_key,
 };
 use crate::semantic::{Role, SemanticNode, WindowId};
 
@@ -83,13 +83,48 @@ impl Desktop {
         if !pressed {
             return;
         }
+        // Standard OS function-key shortcuts (handled directly on evdev keycode across all keymaps).
+        if code == KEY_F4 && self.modifiers.alt && !self.modifiers.ctrl && !self.modifiers.meta {
+            if let Some(win_id) = self.active_window_id()
+                && self.close_window(win_id).is_ok()
+            {
+                outcomes.push(DesktopOutcome::Action(ActionEvent {
+                    window_id: win_id,
+                    node_id: 0,
+                    action: String::from("close"),
+                    arg: String::new(),
+                }));
+                outcomes.push(DesktopOutcome::WindowClosed(win_id));
+            }
+            return;
+        }
+        if code == KEY_F10 && self.modifiers.alt && !self.modifiers.ctrl && !self.modifiers.meta {
+            if let Some(win_id) = self.active_window_id()
+                && let Ok(bounds) = self.toggle_maximize_window(win_id)
+            {
+                self.emit_window_resize_outcomes(win_id, bounds, outcomes);
+            }
+            return;
+        }
+        if code == KEY_F11 && !self.modifiers.ctrl && !self.modifiers.alt && !self.modifiers.meta {
+            if let Some(win_id) = self.active_window_id()
+                && let Ok(bounds) = self.toggle_fullscreen_window(win_id)
+            {
+                self.emit_window_resize_outcomes(win_id, bounds, outcomes);
+            }
+            return;
+        }
         let Some(kind) = translate_key(self.keymap, code, self.modifiers, &mut self.dead_key)
         else {
             return;
         };
         if kind == KeyKind::Escape {
             if let Some(menu) = self.context_menu.take() {
+                self.hovered_context_item = None;
                 self.mark_shadowed_dirty(menu.rect, crate::shadow::ShadowElevation::Floating);
+                return;
+            }
+            if self.dismiss_window_menu() {
                 return;
             }
             if self.dismiss_tray_popup() {
@@ -137,9 +172,38 @@ impl Desktop {
             outcomes.push(DesktopOutcome::LaunchRequested(String::from("lock")));
             return;
         }
-        if kind == KeyKind::Char(' ') && self.modifiers.alt && !self.modifiers.ctrl {
+        if kind == KeyKind::Char(' ')
+            && (self.modifiers.alt || self.modifiers.meta)
+            && !self.modifiers.ctrl
+        {
             self.trigger_pinned_app(0, "launcher", true, outcomes);
             return;
+        }
+        if self.modifiers.meta && !self.modifiers.ctrl && !self.modifiers.alt {
+            match kind {
+                KeyKind::Char('d' | 'D') => {
+                    let minimized = self.toggle_show_desktop();
+                    if !minimized && let Some(aid) = self.active_window_id() {
+                        outcomes.push(DesktopOutcome::WindowActivated(aid));
+                    }
+                    return;
+                }
+                KeyKind::Char('m' | 'M') => {
+                    if let Some(win_id) = self.active_window_id()
+                        && let Ok(bounds) = self.toggle_maximize_window(win_id)
+                    {
+                        self.emit_window_resize_outcomes(win_id, bounds, outcomes);
+                    }
+                    return;
+                }
+                KeyKind::Char('h' | 'H') => {
+                    if let Some(win_id) = self.active_window_id() {
+                        let _ = self.minimize_window(win_id);
+                    }
+                    return;
+                }
+                _ => {}
+            }
         }
         // Ctrl+Alt+1..4 switches virtual desktop; Ctrl+Alt+Shift+1..4 moves active window.
         if self.modifiers.ctrl && self.modifiers.alt {
@@ -181,18 +245,7 @@ impl Desktop {
             if let Some(win_id) = self.active_window_id()
                 && let Ok(new_bounds) = self.snap_window(win_id, snap)
             {
-                let client = WindowChrome::client_rect(new_bounds);
-                outcomes.push(DesktopOutcome::WindowResized {
-                    id: win_id,
-                    w: new_bounds.w,
-                    h: new_bounds.h,
-                });
-                outcomes.push(DesktopOutcome::Action(ActionEvent {
-                    window_id: win_id,
-                    node_id: 0,
-                    action: String::from("resize"),
-                    arg: format!("{}x{}", client.w, client.h),
-                }));
+                self.emit_window_resize_outcomes(win_id, new_bounds, outcomes);
             }
             return;
         }

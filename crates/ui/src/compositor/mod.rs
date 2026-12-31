@@ -20,6 +20,7 @@ pub mod shell_theme;
 pub mod snap_tiling;
 pub mod trusted;
 mod types;
+mod window_menu;
 mod window_ops;
 
 pub use a11y::*;
@@ -31,6 +32,7 @@ pub use shell_state::*;
 pub use shell_theme::*;
 pub use trusted::*;
 pub use types::*;
+pub use window_menu::WindowMenuAction;
 
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -85,6 +87,10 @@ pub struct Desktop {
     wallpaper_explicit: bool,
     hovered_chrome_btn: Option<(WindowId, ChromeButton)>,
     hovered_dock_idx: Option<usize>,
+    hovered_top_bar_item: Option<u8>,
+    hovered_context_item: Option<usize>,
+    hovered_window_menu_item: Option<WindowMenuAction>,
+    hovered_tray_popup_btn: Option<u8>,
     dock_edge_reveal: bool,
     clipboard: String,
     theme: ThemeMode,
@@ -95,7 +101,11 @@ pub struct Desktop {
     status_text: String,
     alt_tab: Option<AltTabState>,
     context_menu: Option<DesktopContextMenu>,
+    window_menu: Option<window_menu::WindowContextMenu>,
     tray_popup: Option<TrayPopup>,
+    last_titlebar_click: Option<(WindowId, u64, i32, i32)>,
+    show_desktop_restore: Vec<WindowId>,
+    fullscreen_restore: Vec<(WindowId, Rect)>,
     volume_pct: u8,
     last_unmuted_volume: u8,
     cal_year: u16,
@@ -150,6 +160,10 @@ impl Desktop {
             wallpaper_explicit: false,
             hovered_chrome_btn: None,
             hovered_dock_idx: None,
+            hovered_top_bar_item: None,
+            hovered_context_item: None,
+            hovered_window_menu_item: None,
+            hovered_tray_popup_btn: None,
             dock_edge_reveal: false,
             clipboard: String::new(),
             theme: ThemeMode::Dark,
@@ -160,7 +174,11 @@ impl Desktop {
             status_text: String::new(),
             alt_tab: None,
             context_menu: None,
+            window_menu: None,
             tray_popup: None,
+            last_titlebar_click: None,
+            show_desktop_restore: Vec::new(),
+            fullscreen_restore: Vec::new(),
             volume_pct: 80,
             last_unmuted_volume: 80,
             cal_year: 2026,
@@ -591,10 +609,16 @@ impl Desktop {
         self.pointer.y = self.pointer.y.clamp(0, height.saturating_sub(1) as i32);
         self.cursor_save.clear();
         self.context_menu = None;
+        self.window_menu = None;
         self.tray_popup = None;
         self.snap_preview = None;
         self.hovered_chrome_btn = None;
         self.hovered_dock_idx = None;
+        self.hovered_top_bar_item = None;
+        self.hovered_context_item = None;
+        self.hovered_window_menu_item = None;
+        self.hovered_tray_popup_btn = None;
+        self.last_titlebar_click = None;
         self.dock_edge_reveal = false;
         self.m92.snap_assist = None;
         self.m92.top_snap_bar_active = false;
@@ -765,8 +789,6 @@ impl Desktop {
             || self.m92.drawer_slide_q16() > 0
             || self.m92.perf_hud_enabled
             || self.alt_tab.is_some()
-            || self.context_menu.is_some()
-            || self.tray_popup.is_some()
             || self.snap_preview.is_some()
             || self.has_trusted_prompt()
             || matches!(self.drag, Some(DragMode::FileDrop { active: true, .. }))
@@ -852,6 +874,20 @@ impl Desktop {
             let top_bounds = shell_bar::top_bar_shadow_bounds(self);
             let dock_bounds = shell_bar::dock_shadow_bounds(self);
             let notif_bounds = self.notifications_shadow_bounds();
+            let resize_pill_bounds = self.resize_dimension_pill_shadow_bounds();
+            let ctx_bounds = self.context_menu.and_then(|m| {
+                ShadowElevation::Floating
+                    .expand_bounds(m.rect)
+                    .intersect(screen)
+            });
+            let wmenu_bounds = self.window_menu.and_then(|m| {
+                ShadowElevation::Floating
+                    .expand_bounds(m.rect)
+                    .intersect(screen)
+            });
+            let tray_bounds = self
+                .active_tray_popup_rect()
+                .and_then(|r| ShadowElevation::Floating.expand_bounds(r).intersect(screen));
             let dirty_rects = self.last_damage.clone();
 
             for clip in dirty_rects {
@@ -912,6 +948,9 @@ impl Desktop {
                         clip,
                     );
                 }
+                if resize_pill_bounds.is_some_and(|b| b.intersect(clip).is_some()) {
+                    self.render_resize_dimension_pill_clipped(clip);
+                }
                 if top_bounds.is_some_and(|b| b.intersect(clip).is_some())
                     && self.shell_config.layout_mode == ShellLayoutMode::FloatingDock
                 {
@@ -929,6 +968,15 @@ impl Desktop {
                 }
                 if notif_bounds.is_some_and(|b| b.intersect(clip).is_some()) {
                     self.render_notifications_clipped(clip);
+                }
+                if ctx_bounds.is_some_and(|b| b.intersect(clip).is_some()) {
+                    self.render_context_menu_clipped(clip);
+                }
+                if wmenu_bounds.is_some_and(|b| b.intersect(clip).is_some()) {
+                    self.render_window_menu_clipped(clip);
+                }
+                if tray_bounds.is_some_and(|b| b.intersect(clip).is_some()) {
+                    self.render_tray_popup_clipped(clip);
                 }
             }
             self.finish_full_render_cursor();
@@ -982,6 +1030,7 @@ impl Desktop {
                     );
                 }
             }
+            self.render_resize_dimension_pill();
             self.render_snap_preview();
             self.render_snap_assist();
             self.render_top_snap_bar();
@@ -991,6 +1040,7 @@ impl Desktop {
         self.render_m92_overlays();
         self.render_alt_tab_switcher();
         self.render_context_menu();
+        self.render_window_menu();
         self.render_tray_popup();
         self.render_a11y_pill();
         self.render_magnifier_lens();

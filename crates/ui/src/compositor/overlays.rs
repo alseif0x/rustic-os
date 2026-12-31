@@ -15,7 +15,7 @@ use crate::surface::Rect;
 use super::chrome::v5_client_rect;
 use super::render::{
     days_in_month, draw_frosted_card, draw_frosted_card_clipped, draw_text_w, draw_vcentered,
-    month_name, split_status_clock, weekday_mon0,
+    draw_vcentered_clipped, month_name, split_status_clock, weekday_mon0,
 };
 use super::shell_theme::{ShellLayoutMode, dp};
 use super::*;
@@ -80,7 +80,23 @@ impl Desktop {
         }
     }
 
+    pub(super) fn hit_tray_popup_btn(&self, px: i32, py: i32) -> Option<u8> {
+        if self.tray_popup != Some(TrayPopup::Volume) {
+            return None;
+        }
+        for (idx, id) in ["vol_down", "vol_mute", "vol_up"].into_iter().enumerate() {
+            if self
+                .volume_popup_button_rect(id)
+                .is_some_and(|r| r.contains_point(px, py))
+            {
+                return Some(idx as u8);
+            }
+        }
+        None
+    }
+
     pub(super) fn dismiss_tray_popup(&mut self) -> bool {
+        self.hovered_tray_popup_btn = None;
         if let Some(rect) = self.active_tray_popup_rect() {
             self.tray_popup = None;
             self.mark_shadowed_dirty(rect, ShadowElevation::Floating);
@@ -90,6 +106,83 @@ impl Desktop {
             self.tray_popup = None;
             false
         }
+    }
+
+    /// Returns the bounding rectangle of the centered live resize dimension pill (`"{w} × {h}"`)
+    /// while an interactive edge/corner resize drag is active.
+    pub fn resize_dimension_pill_rect(&self) -> Option<Rect> {
+        self.resize_dimension_pill_layout().map(|(r, _)| r)
+    }
+
+    fn resize_dimension_pill_layout(&self) -> Option<(Rect, String)> {
+        let Some(DragMode::Resize { id, .. }) = self.drag else {
+            return None;
+        };
+        let win = self.window(id)?;
+        if !win.visible || win.workspace != self.active_workspace {
+            return None;
+        }
+        let s = u32::from(self.scale_pct);
+        let label = format!("{} × {}", win.bounds.w, win.bounds.h);
+        let px = dp(13, s);
+        let (lw, lh) = self.typography.measure_text(FontFamily::Sans, px, &label);
+        let pw = lw
+            .saturating_add(dp(24, s))
+            .min(win.bounds.w.saturating_sub(dp(12, s)).max(48));
+        let ph = lh.saturating_add(dp(12, s));
+        let rect = Rect::new(
+            win.bounds.x + (win.bounds.w.saturating_sub(pw) / 2) as i32,
+            win.bounds.y + (win.bounds.h.saturating_sub(ph) / 2) as i32,
+            pw,
+            ph,
+        );
+        Some((rect, label))
+    }
+
+    pub(super) fn resize_dimension_pill_shadow_bounds(&self) -> Option<Rect> {
+        let (pill, _) = self.resize_dimension_pill_layout()?;
+        ShadowElevation::Card
+            .expand_bounds(pill)
+            .intersect(self.surface.bounds())
+    }
+
+    pub(super) fn render_resize_dimension_pill(&mut self) {
+        let clip = self.surface.bounds();
+        self.render_resize_dimension_pill_clipped(clip);
+    }
+
+    pub(super) fn render_resize_dimension_pill_clipped(&mut self, clip: Rect) {
+        let Some((pill, label)) = self.resize_dimension_pill_layout() else {
+            return;
+        };
+        let Some(clip) = clip.intersect(self.surface.bounds()) else {
+            return;
+        };
+        if ShadowElevation::Card
+            .expand_bounds(pill)
+            .intersect(clip)
+            .is_none()
+        {
+            return;
+        }
+        let s = u32::from(self.scale_pct);
+        let pal = self.shell_palette();
+        let px = dp(13, s);
+        draw_frosted_card_clipped(self, pill, dp(10, s), ShadowElevation::Card, clip);
+        if pill.intersect(clip).is_none() {
+            return;
+        }
+        let (lw, _) = self.typography.measure_text(FontFamily::Sans, px, &label);
+        draw_vcentered_clipped(
+            self,
+            pill,
+            pill.x + (pill.w.saturating_sub(lw) / 2) as i32,
+            FontWeight::Bold,
+            px,
+            pal.text_primary,
+            &label,
+            clip,
+        );
     }
 
     pub(super) fn render_snap_preview(&mut self) {
@@ -356,16 +449,37 @@ impl Desktop {
     }
 
     pub(super) fn render_context_menu(&mut self) {
+        let clip = self.surface.bounds();
+        self.render_context_menu_clipped(clip);
+    }
+
+    pub(super) fn render_context_menu_clipped(&mut self, clip: Rect) {
         let Some(menu) = self.context_menu else {
             return;
         };
+        let Some(clip) = clip.intersect(self.surface.bounds()) else {
+            return;
+        };
+        if ShadowElevation::Floating
+            .expand_bounds(menu.rect)
+            .intersect(clip)
+            .is_none()
+        {
+            return;
+        }
         let s = u32::from(self.scale_pct);
         let pal = self.shell_palette();
-        let clip = self.surface.bounds();
-        draw_frosted_card(self, menu.rect, dp(12, s), ShadowElevation::Floating);
+        draw_frosted_card_clipped(self, menu.rect, dp(12, s), ShadowElevation::Floating, clip);
+        if menu.rect.intersect(clip).is_none() {
+            return;
+        }
         for (idx, item) in DESKTOP_CONTEXT_ITEMS.iter().enumerate() {
             let ir = menu.item_rect(idx);
-            let hov = ir.contains_point(self.pointer.x, self.pointer.y);
+            if ir.intersect(clip).is_none() {
+                continue;
+            }
+            let hov = self.hovered_context_item == Some(idx)
+                || ir.contains_point(self.pointer.x, self.pointer.y);
             if hov {
                 fill_rounded_rect_clipped(&mut self.surface, ir, dp(6, s), pal.accent_subtle, clip);
             }
@@ -382,7 +496,7 @@ impl Desktop {
             } else {
                 FontWeight::Regular
             };
-            draw_vcentered(
+            draw_vcentered_clipped(
                 self,
                 ir,
                 ir.x + 13,
@@ -390,6 +504,7 @@ impl Desktop {
                 DEFAULT_UI_FONT_PX,
                 pal.text_primary,
                 item.label,
+                clip,
             );
         }
     }
@@ -499,20 +614,37 @@ impl Desktop {
     }
 
     pub(super) fn render_tray_popup(&mut self) {
+        let clip = self.surface.bounds();
+        self.render_tray_popup_clipped(clip);
+    }
+
+    pub(super) fn render_tray_popup_clipped(&mut self, clip: Rect) {
         match self.tray_popup {
-            Some(TrayPopup::Volume) => self.render_volume_popup(),
-            Some(TrayPopup::Calendar) => self.render_calendar_popup(),
+            Some(TrayPopup::Volume) => self.render_volume_popup_clipped(clip),
+            Some(TrayPopup::Calendar) => self.render_calendar_popup_clipped(clip),
             None => {}
         }
     }
 
-    fn render_volume_popup(&mut self) {
+    fn render_volume_popup_clipped(&mut self, clip: Rect) {
         let Some(rect) = self.volume_popup_rect() else {
             return;
         };
+        let Some(clip) = clip.intersect(self.surface.bounds()) else {
+            return;
+        };
+        if ShadowElevation::Floating
+            .expand_bounds(rect)
+            .intersect(clip)
+            .is_none()
+        {
+            return;
+        }
         let pal = self.shell_palette();
-        let clip = self.surface.bounds();
-        draw_frosted_card(self, rect, 14, ShadowElevation::Floating);
+        draw_frosted_card_clipped(self, rect, 14, ShadowElevation::Floating, clip);
+        let Some(vis_rect) = rect.intersect(clip) else {
+            return;
+        };
         draw_text_w(
             &mut self.surface,
             &mut self.typography,
@@ -522,7 +654,7 @@ impl Desktop {
             rect.y + 10,
             pal.text_primary,
             "Audio Volume",
-            Some(rect),
+            Some(vis_rect),
         );
         let pct_str = if self.volume_pct == 0 {
             String::from("MUTED")
@@ -545,7 +677,7 @@ impl Desktop {
                 pal.success
             },
             &pct_str,
-            Some(rect),
+            Some(vis_rect),
         );
         let track = Rect::new(rect.x + 12, rect.y + 38, rect.w.saturating_sub(24), 16);
         fill_rounded_rect_clipped(&mut self.surface, track, 8, pal.capsule_bg, clip);
@@ -570,13 +702,19 @@ impl Desktop {
         } else {
             "Mute"
         };
-        for (id, label, is_acc) in [
+        for (idx, (id, label, is_acc)) in [
             ("vol_down", "-10", false),
             ("vol_mute", mute_lbl, self.volume_pct == 0),
             ("vol_up", "+10", true),
-        ] {
-            if let Some(br) = self.volume_popup_button_rect(id) {
-                let hov = br.contains_point(self.pointer.x, self.pointer.y);
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            if let Some(br) = self.volume_popup_button_rect(id)
+                && br.intersect(clip).is_some()
+            {
+                let hov = self.hovered_tray_popup_btn == Some(idx as u8)
+                    || br.contains_point(self.pointer.x, self.pointer.y);
                 let muted_btn = id == "vol_mute" && self.volume_pct == 0;
                 let fill = if hov {
                     pal.accent_hover
@@ -596,7 +734,7 @@ impl Desktop {
                 let (lw, _) =
                     self.typography
                         .measure_text(FontFamily::Sans, DEFAULT_UI_FONT_PX, label);
-                draw_vcentered(
+                draw_vcentered_clipped(
                     self,
                     br,
                     br.x + (br.w.saturating_sub(lw) / 2) as i32,
@@ -604,18 +742,31 @@ impl Desktop {
                     DEFAULT_UI_FONT_PX,
                     fg,
                     label,
+                    clip,
                 );
             }
         }
     }
 
-    fn render_calendar_popup(&mut self) {
+    fn render_calendar_popup_clipped(&mut self, clip: Rect) {
         let Some(rect) = self.calendar_popup_rect() else {
             return;
         };
+        let Some(clip) = clip.intersect(self.surface.bounds()) else {
+            return;
+        };
+        if ShadowElevation::Floating
+            .expand_bounds(rect)
+            .intersect(clip)
+            .is_none()
+        {
+            return;
+        }
         let pal = self.shell_palette();
-        let clip = self.surface.bounds();
-        draw_frosted_card(self, rect, 14, ShadowElevation::Floating);
+        draw_frosted_card_clipped(self, rect, 14, ShadowElevation::Floating, clip);
+        let Some(vis_rect) = rect.intersect(clip) else {
+            return;
+        };
         let header = format!("{} {}", month_name(self.cal_month), self.cal_year);
         let (hw, _) = self
             .typography
@@ -629,7 +780,7 @@ impl Desktop {
             rect.y + 10,
             pal.text_primary,
             &header,
-            Some(rect),
+            Some(vis_rect),
         );
         let (col_w, gx, dow_y) = (30i32, rect.x + 13, rect.y + 36);
         for (i, lbl) in ["Mo", "Tu", "We", "Th", "Fr", "Sa", "Su"]
@@ -646,13 +797,14 @@ impl Desktop {
                 dow_y,
                 fg,
                 lbl,
-                Some(rect),
+                Some(vis_rect),
             );
         }
-        self.surface.fill_rect(
-            Rect::new(rect.x + 10, rect.y + 54, rect.w.saturating_sub(20), 1),
-            pal.border_inactive,
-        );
+        if let Some(sep) =
+            Rect::new(rect.x + 10, rect.y + 54, rect.w.saturating_sub(20), 1).intersect(clip)
+        {
+            self.surface.fill_rect(sep, pal.border_inactive);
+        }
         let first_dow = weekday_mon0(self.cal_year, self.cal_month, 1) as i32;
         for d in 1..=days_in_month(self.cal_year, self.cal_month) {
             let slot = first_dow + i32::from(d - 1);
@@ -662,6 +814,9 @@ impl Desktop {
                 26,
                 19,
             );
+            let Some(vis_cell) = cell.intersect(clip) else {
+                continue;
+            };
             let today = d == self.cal_day;
             if today {
                 fill_rounded_rect_clipped(&mut self.surface, cell, 6, pal.accent, clip);
@@ -681,14 +836,15 @@ impl Desktop {
                 cell.y + 2,
                 fg,
                 &ds,
-                Some(cell),
+                Some(vis_cell),
             );
         }
         let fy = rect.bottom() - 24;
-        self.surface.fill_rect(
-            Rect::new(rect.x + 10, fy - 4, rect.w.saturating_sub(20), 1),
-            pal.border_inactive,
-        );
+        if let Some(sep) =
+            Rect::new(rect.x + 10, fy - 4, rect.w.saturating_sub(20), 1).intersect(clip)
+        {
+            self.surface.fill_rect(sep, pal.border_inactive);
+        }
         let (_, tok) = split_status_clock(&self.status_text);
         let footer = format!(
             "{:04}-{:02}-{:02} | {}",
@@ -709,7 +865,7 @@ impl Desktop {
             fy,
             pal.text_secondary,
             &footer,
-            Some(rect),
+            Some(vis_rect),
         );
     }
 

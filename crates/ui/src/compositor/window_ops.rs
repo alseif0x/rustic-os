@@ -4,6 +4,7 @@
 
 #![forbid(unsafe_code)]
 
+use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
@@ -12,11 +13,14 @@ use crate::semantic::{NodeId, Role, SemanticTree, WindowId};
 use crate::surface::{Rect, Surface};
 
 use super::damage_render::{
-    insert_window_z_order, resolve_window_bounds, validate_window_bounds_with_flags,
+    cascade_window_bounds, clamp_normal_window_bounds, insert_window_z_order,
+    resolve_window_bounds, validate_window_bounds_with_flags,
 };
 use super::{
-    ActionEvent, Desktop, DragMode, MAX_WINDOWS, MIN_WINDOW_HEIGHT, MIN_WINDOW_WIDTH, UiError,
-    WORKSPACE_COUNT, Window, WindowSnap, WindowSummary, chrome,
+    ActionEvent, Desktop, DesktopOutcome, DragMode, MAX_WINDOWS, MIN_WINDOW_HEIGHT,
+    MIN_WINDOW_WIDTH, UiError, WIN_FLAG_ALWAYS_ON_TOP, WIN_FLAG_CENTERED, WIN_FLAG_FRAMELESS,
+    WIN_FLAG_FULLSCREEN, WIN_FLAG_OVERLAY, WORKSPACE_COUNT, Window, WindowChrome, WindowSnap,
+    WindowSummary, chrome,
 };
 
 impl Desktop {
@@ -30,6 +34,10 @@ impl Desktop {
         self.drag = None;
         self.snap_preview = None;
         self.alt_tab = None;
+        self.window_menu = None;
+        self.hovered_window_menu_item = None;
+        self.last_titlebar_click = None;
+        self.show_desktop_restore.clear();
         for w in &mut self.windows {
             w.active = false;
         }
@@ -133,8 +141,18 @@ impl Desktop {
         if self.windows.len() >= MAX_WINDOWS {
             return Err(UiError::TooManyWindows);
         }
-        let bounds = resolve_window_bounds(self.width(), self.height(), x, y, w, h, flags);
+        let mut bounds = resolve_window_bounds(self.width(), self.height(), x, y, w, h, flags);
         validate_window_bounds_with_flags(bounds, flags)?;
+        let normal_decorated = (flags
+            & (WIN_FLAG_FULLSCREEN | WIN_FLAG_CENTERED | WIN_FLAG_OVERLAY | WIN_FLAG_FRAMELESS))
+            == 0;
+        if normal_decorated {
+            let work = self.work_area();
+            if self.width() >= 800 && self.height() >= 600 {
+                bounds = clamp_normal_window_bounds(bounds, work);
+            }
+            bounds = cascade_window_bounds(bounds, &self.windows, self.active_workspace, work);
+        }
 
         let id = self.next_window_id;
         self.next_window_id = self
@@ -232,6 +250,15 @@ impl Desktop {
         if self.hovered_chrome_btn.is_some_and(|(wid, _)| wid == id) {
             self.hovered_chrome_btn = None;
         }
+        if self.window_menu.is_some_and(|m| m.window_id == id) {
+            self.dismiss_window_menu();
+        }
+        if self
+            .last_titlebar_click
+            .is_some_and(|(wid, _, _, _)| wid == id)
+        {
+            self.last_titlebar_click = None;
+        }
         self.mark_window_dirty(old_bounds, old_flags);
         if let Some(next) = self
             .windows
@@ -273,6 +300,147 @@ impl Desktop {
         self.mark_window_dirty(new_bounds, flags);
         self.mark_shell_bars_dirty();
         Ok(new_bounds)
+    }
+
+    /// Toggles `WIN_FLAG_ALWAYS_ON_TOP` on window `id`, reorders z-order immediately, and returns
+    /// the new pinned state (`true` = always on top).
+    pub fn toggle_always_on_top(&mut self, id: WindowId) -> Result<bool, UiError> {
+        let pos = self
+            .windows
+            .iter()
+            .position(|w| w.id == id)
+            .ok_or(UiError::WindowNotFound)?;
+        let mut win = self.windows.remove(pos);
+        let now_on_top = (win.flags & WIN_FLAG_ALWAYS_ON_TOP) == 0;
+        if now_on_top {
+            win.flags |= WIN_FLAG_ALWAYS_ON_TOP;
+        } else {
+            win.flags &= !WIN_FLAG_ALWAYS_ON_TOP;
+        }
+        insert_window_z_order(&mut self.windows, win);
+        self.mark_full_dirty();
+        Ok(now_on_top)
+    }
+
+    /// Toggles `WIN_FLAG_FULLSCREEN` on window `id` (`F11`), saving/restoring bounds cleanly,
+    /// updating Top Bar & Dock visibility, and returning the new outer bounds.
+    pub fn toggle_fullscreen_window(&mut self, id: WindowId) -> Result<Rect, UiError> {
+        let pos = self
+            .windows
+            .iter()
+            .position(|w| w.id == id)
+            .ok_or(UiError::WindowNotFound)?;
+        let was_fullscreen = (self.windows[pos].flags & WIN_FLAG_FULLSCREEN) != 0;
+        let old_bounds = self.windows[pos].bounds;
+        let new_bounds = if was_fullscreen {
+            self.windows[pos].flags &= !WIN_FLAG_FULLSCREEN;
+            let saved = self
+                .fullscreen_restore
+                .iter()
+                .position(|&(wid, _)| wid == id)
+                .map(|idx| self.fullscreen_restore.remove(idx).1);
+            saved
+                .or_else(|| self.windows[pos].restore_bounds.take())
+                .unwrap_or_else(|| self.work_area())
+        } else {
+            self.fullscreen_restore.retain(|&(wid, _)| wid != id);
+            self.fullscreen_restore.push((id, old_bounds));
+            self.windows[pos].flags |= WIN_FLAG_FULLSCREEN;
+            Rect::new(0, 0, self.surface.width(), self.surface.height())
+        };
+        let new_flags = self.windows[pos].flags;
+        let scale = u32::from(self.scale_pct);
+        self.windows[pos].bounds = new_bounds;
+        self.windows[pos].visible = true;
+        let new_client = chrome::v5_client_rect(new_bounds, new_flags, scale);
+        let root_id = self.windows[pos].tree.root;
+        if let Some(root_node) = self.windows[pos].tree.get_mut(root_id) {
+            root_node.bounds = Rect::new(0, 0, new_client.w, new_client.h);
+        }
+        self.hovered_chrome_btn = None;
+        self.hovered_dock_idx = None;
+        self.dock_edge_reveal = false;
+        self.mark_full_dirty();
+        Ok(new_bounds)
+    }
+
+    /// Toggles Show Desktop (`Super+D`): minimizes all visible non-overlay windows on the active
+    /// workspace and remembers them; calling again restores those windows and re-activates the top one.
+    ///
+    /// Returns `true` when windows were minimized to show the desktop, or `false` when restored
+    /// (or when there was nothing to toggle).
+    pub fn toggle_show_desktop(&mut self) -> bool {
+        let visible_ids: Vec<WindowId> = self
+            .windows
+            .iter()
+            .filter(|w| {
+                w.visible
+                    && w.workspace == self.active_workspace
+                    && (w.flags & WIN_FLAG_OVERLAY) == 0
+            })
+            .map(|w| w.id)
+            .collect();
+        if !visible_ids.is_empty() {
+            self.show_desktop_restore = visible_ids;
+            for w in &mut self.windows {
+                if self.show_desktop_restore.contains(&w.id) {
+                    w.visible = false;
+                    w.active = false;
+                }
+            }
+            self.hovered_chrome_btn = None;
+            self.dismiss_window_menu();
+            self.mark_full_dirty();
+            true
+        } else if !self.show_desktop_restore.is_empty() {
+            let restore = core::mem::take(&mut self.show_desktop_restore);
+            let mut last_restored: Option<WindowId> = None;
+            for wid in restore {
+                if let Some(w) = self
+                    .windows
+                    .iter_mut()
+                    .find(|w| w.id == wid && w.workspace == self.active_workspace)
+                {
+                    w.visible = true;
+                    last_restored = Some(wid);
+                }
+            }
+            if let Some(top_id) = last_restored {
+                for w in &mut self.windows {
+                    w.active = w.id == top_id;
+                }
+            }
+            self.maybe_apply_workspace_tiling();
+            self.mark_full_dirty();
+            false
+        } else {
+            false
+        }
+    }
+
+    pub(super) fn window_client_rect_scaled(&self, id: WindowId, bounds: Rect) -> Rect {
+        let flags = self.window(id).map_or(0, |w| w.flags);
+        chrome::v5_client_rect(bounds, flags, u32::from(self.scale_pct))
+    }
+
+    pub(super) fn emit_window_resize_outcomes(
+        &self,
+        id: WindowId,
+        bounds: Rect,
+        outcomes: &mut Vec<DesktopOutcome>,
+    ) {
+        let client = self.window_client_rect_scaled(id, bounds);
+        outcomes.push(DesktopOutcome::WindowResized {
+            id,
+            w: bounds.w,
+            h: bounds.h,
+        });
+        outcomes.push(DesktopOutcome::Action(ActionEvent {
+            window_id: id,
+            node_id: 0,
+            action: String::from("resize"),
+            arg: format!("{}x{}", client.w, client.h),
+        }));
     }
 
     /// Snaps window `id` to half-screen, quadrant, maximized workspace, or restores pre-snap bounds.
@@ -353,6 +521,17 @@ impl Desktop {
         if self.hovered_chrome_btn.is_some_and(|(wid, _)| wid == id) {
             self.hovered_chrome_btn = None;
         }
+        if self.window_menu.is_some_and(|m| m.window_id == id) {
+            self.dismiss_window_menu();
+        }
+        if self
+            .last_titlebar_click
+            .is_some_and(|(wid, _, _, _)| wid == id)
+        {
+            self.last_titlebar_click = None;
+        }
+        self.show_desktop_restore.retain(|&wid| wid != id);
+        self.fullscreen_restore.retain(|&(wid, _)| wid != id);
         self.opaque_clients.retain(|&wid| wid != id);
         self.m92.window_snaps.retain(|&(wid, _)| wid != id);
         self.paired_resize_partners.retain(|&wid| wid != id);
@@ -406,8 +585,13 @@ impl Desktop {
         let work = self.work_area();
         let old_bounds = self.windows[pos].bounds;
         let flags = self.windows[pos].flags;
-        let max_x = self.surface.width().saturating_sub(40) as i32;
-        let max_y = work.bottom().saturating_sub(40).max(work.y);
+        let keep_x = 120u32.min(old_bounds.w).min(self.surface.width());
+        let max_x = self.surface.width().saturating_sub(keep_x) as i32;
+        let keep_y =
+            super::shell_theme::dp(WindowChrome::V5_TITLE_BAR_HEIGHT, u32::from(self.scale_pct))
+                .max(40)
+                .min(work.h.max(1)) as i32;
+        let max_y = work.bottom().saturating_sub(keep_y).max(work.y);
         let min_y = work.y.min(old_bounds.y);
         let clamped_x = x.clamp(0, max_x);
         let clamped_y = y.clamp(min_y, max_y);

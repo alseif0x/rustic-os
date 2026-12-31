@@ -61,6 +61,24 @@ pub(super) fn draw_vcentered(
     fg: Color,
     text: &str,
 ) {
+    let clip = desktop.surface.bounds();
+    draw_vcentered_clipped(desktop, rect, x, w, px, fg, text, clip);
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn draw_vcentered_clipped(
+    desktop: &mut Desktop,
+    rect: Rect,
+    x: i32,
+    w: FontWeight,
+    px: u32,
+    fg: Color,
+    text: &str,
+    clip: Rect,
+) {
+    let Some(vis) = rect.intersect(clip) else {
+        return;
+    };
     let ty = rect.y
         + desktop
             .typography
@@ -74,7 +92,7 @@ pub(super) fn draw_vcentered(
         ty,
         fg,
         text,
-        Some(rect),
+        Some(vis),
     );
 }
 

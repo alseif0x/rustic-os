@@ -250,6 +250,70 @@ pub(super) fn resolve_window_bounds(
     }
 }
 
+/// Clamps a normal decorated window's size and origin so oversized or off-edge windows stay
+/// inside `work` without spawning past any screen edge, while preserving explicit in-screen
+/// coordinates (such as low-level `ui open` / authorized `ui capture` API calls).
+pub(super) fn clamp_normal_window_bounds(mut bounds: Rect, work: Rect) -> Rect {
+    let max_w = work.w.max(1);
+    let max_h = work.h.max(1);
+    let oversized_h = bounds.h >= max_h;
+    if bounds.w > max_w {
+        bounds.w = max_w;
+    }
+    if bounds.h > max_h {
+        bounds.h = max_h;
+    }
+    let max_x = work.right().saturating_sub(bounds.w as i32).max(work.x);
+    let max_y = work.bottom().saturating_sub(bounds.h as i32).max(work.y);
+    bounds.x = bounds.x.clamp(work.x, max_x);
+    if bounds.y < 0 || oversized_h {
+        bounds.y = work.y;
+    } else if bounds.y > max_y {
+        bounds.y = max_y;
+    }
+    bounds
+}
+
+/// Smart-cascades `bounds` by `(+28, +28)` (wrapping cleanly inside `work`) whenever another
+/// visible non-overlay window on `active_workspace` already occupies the exact same `(x, y)`.
+pub(super) fn cascade_window_bounds(
+    mut bounds: Rect,
+    windows: &[Window],
+    active_workspace: u8,
+    work: Rect,
+) -> Rect {
+    const CASCADE_STEP: i32 = 28;
+    let max_x = work.right().saturating_sub(bounds.w as i32).max(work.x);
+    let max_y = work.bottom().saturating_sub(bounds.h as i32).max(work.y);
+    let span_x = (max_x - work.x + 1).max(1);
+    let span_y = (max_y - work.y + 1).max(1);
+    for _ in 0..super::MAX_WINDOWS {
+        let collides = windows.iter().any(|existing| {
+            existing.visible
+                && existing.workspace == active_workspace
+                && (existing.flags & WIN_FLAG_OVERLAY) == 0
+                && existing.bounds.x == bounds.x
+                && existing.bounds.y == bounds.y
+        });
+        if !collides {
+            break;
+        }
+        let next_x = bounds.x.saturating_add(CASCADE_STEP);
+        let next_y = bounds.y.saturating_add(CASCADE_STEP);
+        bounds.x = if next_x <= max_x {
+            next_x
+        } else {
+            work.x + (next_x - work.x).rem_euclid(span_x)
+        };
+        bounds.y = if next_y <= max_y {
+            next_y
+        } else {
+            work.y + (next_y - work.y).rem_euclid(span_y)
+        };
+    }
+    bounds
+}
+
 /// Validates window outer bounds against standard chrome minimums (or `1x1` for frameless/overlay).
 pub(super) fn validate_window_bounds_with_flags(bounds: Rect, flags: u8) -> Result<(), UiError> {
     let frameless_like =
