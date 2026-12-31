@@ -1,14 +1,17 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Strict ASN.1 DER X.509 v3 certificate parser, PEM/DER CA bundle loader, and
-//! Ed25519 / ECDSA P-256 / RSA-SHA256 trust-chain verifier.
+//! Ed25519 / ECDSA P-256 / ECDSA P-384 / RSA (SHA-256/384/512) trust-chain verifier.
 
 use alloc::string::{String, ToString};
 use alloc::vec;
 use alloc::vec::Vec;
+use sha2::{Digest, Sha384};
 
 use crate::curve25519::ed25519_verify;
 use crate::error::CryptoError;
-use crate::p256::{ecdsa_p256_verify_der, parse_p256_public_key};
+use crate::hmac::sha256;
+use crate::p256::{ecdsa_p256_verify_der, ecdsa_p256_verify_digest_der, parse_p256_public_key};
+use crate::p384::{ecdsa_p384_verify_der, ecdsa_p384_verify_digest_der, parse_p384_public_key};
 use crate::rsa::RsaPublicKey;
 
 /// DER-encoded OID value for `id-Ed25519` (`1.3.101.112`).
@@ -20,8 +23,14 @@ pub const OID_EC_PUBLIC_KEY: &[u8] = &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01]
 /// DER-encoded OID value for `secp256r1` / `prime256v1` (`1.2.840.10045.3.1.7`).
 pub const OID_PRIME256V1: &[u8] = &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07];
 
+/// DER-encoded OID value for `secp384r1` (`1.3.132.0.34`).
+pub const OID_SECP384R1: &[u8] = &[0x2b, 0x81, 0x04, 0x00, 0x22];
+
 /// DER-encoded OID value for `ecdsa-with-SHA256` (`1.2.840.10045.4.3.2`).
 pub const OID_ECDSA_WITH_SHA256: &[u8] = &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x02];
+
+/// DER-encoded OID value for `ecdsa-with-SHA384` (`1.2.840.10045.4.3.3`).
+pub const OID_ECDSA_WITH_SHA384: &[u8] = &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x03];
 
 /// DER-encoded OID value for `rsaEncryption` (`1.2.840.113549.1.1.1`).
 pub const OID_RSA_ENCRYPTION: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01];
@@ -29,11 +38,23 @@ pub const OID_RSA_ENCRYPTION: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01
 /// DER-encoded OID value for `sha256WithRSAEncryption` (`1.2.840.113549.1.1.11`).
 pub const OID_SHA256_WITH_RSA: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0b];
 
+/// DER-encoded OID value for `sha384WithRSAEncryption` (`1.2.840.113549.1.1.12`).
+pub const OID_SHA384_WITH_RSA: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0c];
+
+/// DER-encoded OID value for `sha512WithRSAEncryption` (`1.2.840.113549.1.1.13`).
+pub const OID_SHA512_WITH_RSA: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0d];
+
 /// DER-encoded OID value for `id-RSASSA-PSS` (`1.2.840.113549.1.1.10`).
 pub const OID_RSASSA_PSS: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0a];
 
 /// DER-encoded OID value for `id-sha256` (`2.16.840.1.101.3.4.2.1`).
-const OID_SHA256: &[u8] = &[0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01];
+pub const OID_SHA256: &[u8] = &[0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01];
+
+/// DER-encoded OID value for `id-sha384` (`2.16.840.1.101.3.4.2.2`).
+pub const OID_SHA384: &[u8] = &[0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x02];
+
+/// DER-encoded OID value for `id-sha512` (`2.16.840.1.101.3.4.2.3`).
+pub const OID_SHA512: &[u8] = &[0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x03];
 
 /// DER-encoded OID value for `id-mgf1` (`1.2.840.113549.1.1.8`).
 const OID_MGF1: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x08];
@@ -69,6 +90,7 @@ const TAG_CONTEXT_3_CONSTRUCTED: u8 = 0xa3;
 const TAG_CONTEXT_7_PRIMITIVE: u8 = 0x87;
 
 const MAX_CHAIN_DEPTH: usize = 8;
+const MAX_CHAIN_SEARCH_STEPS: usize = 64;
 
 /// Supported X.509 subject public key algorithms.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -77,6 +99,8 @@ pub enum SubjectPublicKey {
     Ed25519([u8; 32]),
     /// Uncompressed 65-byte SEC1 NIST P-256 (`secp256r1`) public key.
     EcdsaP256([u8; 65]),
+    /// Uncompressed 97-byte SEC1 NIST P-384 (`secp384r1`) public key.
+    EcdsaP384([u8; 97]),
     /// Validated RSA public key (1024..=4096 bits).
     Rsa(RsaPublicKey),
 }
@@ -104,7 +128,7 @@ pub struct X509Cert {
     pub not_after: i64,
     /// Subject Ed25519 32-byte public key when SPKI algorithm is `1.3.101.112`.
     pub spki_ed25519_pubkey: Option<[u8; 32]>,
-    /// Parsed subject public key (Ed25519, ECDSA P-256, or RSA).
+    /// Parsed subject public key (Ed25519, ECDSA P-256, ECDSA P-384, or RSA).
     pub spki_key: Option<SubjectPublicKey>,
     /// Whether `BasicConstraints` sets `cA = TRUE`.
     pub is_ca: bool,
@@ -270,10 +294,11 @@ impl X509Cert {
     }
 }
 
-/// Verifies an X.509 v3 Ed25519 certificate chain from `leaf_der` through optional
+/// Verifies an X.509 v3 certificate chain from `leaf_der` through optional
 /// `intermediates_der` up to an explicitly installed trust anchor CA in
-/// `trust_anchors_der`, enforcing validity windows at `now_unix_secs` and DNS
-/// hostname matching for `hostname`.
+/// `trust_anchors_der`, supporting direct anchors and cross-signed multi-intermediate
+/// paths, while enforcing `BasicConstraints`, validity windows at `now_unix_secs`,
+/// and DNS/IP hostname matching for `hostname`.
 pub fn verify_chain(
     leaf_der: &[u8],
     intermediates_der: &[&[u8]],
@@ -297,78 +322,54 @@ pub fn verify_chain(
         intermediates.push(X509Cert::parse_der(inter_der)?);
     }
 
-    // Build and cryptographically verify path: [leaf, inter_0, ..., anchor].
-    let mut chain: Vec<&X509Cert> = Vec::with_capacity(MAX_CHAIN_DEPTH + 1);
+    let mut chain: Vec<&X509Cert> = Vec::with_capacity(MAX_CHAIN_DEPTH + 2);
     chain.push(&leaf);
     let mut used_inter = vec![false; intermediates.len()];
-    let mut anchored = false;
-    let mut saw_sig_failure = false;
-    let mut saw_non_ca_anchor = false;
+    let mut search = ChainSearchState::default();
 
-    for _ in 0..=MAX_CHAIN_DEPTH {
-        let current = *chain.last().ok_or(CryptoError::BadCertChain)?;
+    let found = search_verified_chain(
+        &mut chain,
+        &intermediates,
+        &mut used_inter,
+        &anchors,
+        now_unix_secs,
+        &mut search,
+    )?;
 
-        // Prefer terminating at a trusted CA anchor.
-        for anchor in &anchors {
-            if anchor.subject_raw != current.issuer_raw {
-                continue;
-            }
-            if !anchor.is_ca {
-                saw_non_ca_anchor = true;
-                continue;
-            }
-            match verify_cert_sig(current, anchor) {
-                Ok(()) => {
-                    chain.push(anchor);
-                    anchored = true;
-                    break;
-                }
-                Err(CryptoError::InvalidSignature) => {
-                    saw_sig_failure = true;
-                }
-                Err(err) => return Err(err),
-            }
+    if !found {
+        if let Some(err) = search.first_chain_err {
+            return Err(err);
         }
-        if anchored {
-            break;
-        }
-
-        // Otherwise step through a valid non-self-signed CA intermediate.
-        let mut next_inter: Option<usize> = None;
-        for (idx, inter) in intermediates.iter().enumerate() {
-            if used_inter[idx] {
-                continue;
-            }
-            if !inter.is_ca || inter.subject_raw != current.issuer_raw {
-                continue;
-            }
-            if inter.subject_raw == inter.issuer_raw {
-                continue;
-            }
-            if verify_cert_sig(current, inter).is_ok() {
-                next_inter = Some(idx);
-                break;
-            }
-        }
-
-        if let Some(idx) = next_inter {
-            used_inter[idx] = true;
-            chain.push(&intermediates[idx]);
-        } else {
-            break;
-        }
-    }
-
-    if !anchored {
-        if saw_sig_failure {
+        if search.saw_sig_failure {
             return Err(CryptoError::InvalidSignature);
         }
-        if saw_non_ca_anchor {
+        if search.saw_unsupported {
+            return Err(CryptoError::Unsupported);
+        }
+        if search.saw_non_ca_anchor {
             return Err(CryptoError::BadCertChain);
         }
         return Err(CryptoError::UntrustedCa);
     }
 
+    // Enforce DNS/IP hostname matching on the leaf certificate.
+    if !leaf.matches_hostname(hostname) {
+        return Err(CryptoError::HostnameMismatch);
+    }
+
+    Ok(leaf)
+}
+
+#[derive(Default)]
+struct ChainSearchState {
+    steps: usize,
+    first_chain_err: Option<CryptoError>,
+    saw_sig_failure: bool,
+    saw_unsupported: bool,
+    saw_non_ca_anchor: bool,
+}
+
+fn validate_chain_constraints(chain: &[&X509Cert], now_unix_secs: i64) -> Result<(), CryptoError> {
     // Enforce BasicConstraints.pathLenConstraint for every CA in the chain.
     for (idx, cert) in chain.iter().enumerate().skip(1) {
         let sub_ca_count = idx - 1;
@@ -380,7 +381,7 @@ pub fn verify_chain(
     }
 
     // Enforce notBefore <= now_unix_secs <= notAfter on every certificate in chain.
-    for cert in &chain {
+    for cert in chain {
         if now_unix_secs < cert.not_before {
             return Err(CryptoError::CertNotYetValid);
         }
@@ -388,13 +389,92 @@ pub fn verify_chain(
             return Err(CryptoError::CertExpired);
         }
     }
+    Ok(())
+}
 
-    // Enforce DNS hostname matching on the leaf certificate.
-    if !leaf.matches_hostname(hostname) {
-        return Err(CryptoError::HostnameMismatch);
+fn search_verified_chain<'a>(
+    chain: &mut Vec<&'a X509Cert>,
+    intermediates: &'a [X509Cert],
+    used_inter: &mut [bool],
+    anchors: &'a [X509Cert],
+    now_unix_secs: i64,
+    state: &mut ChainSearchState,
+) -> Result<bool, CryptoError> {
+    if state.steps >= MAX_CHAIN_SEARCH_STEPS {
+        return Ok(false);
+    }
+    state.steps += 1;
+
+    let current = *chain.last().ok_or(CryptoError::BadCertChain)?;
+
+    // Prefer terminating directly at a trusted CA anchor before walking intermediates.
+    for anchor in anchors {
+        if anchor.subject_raw != current.issuer_raw {
+            continue;
+        }
+        if !anchor.is_ca {
+            state.saw_non_ca_anchor = true;
+            continue;
+        }
+        match verify_cert_sig(current, anchor) {
+            Ok(()) => {
+                chain.push(anchor);
+                match validate_chain_constraints(chain, now_unix_secs) {
+                    Ok(()) => return Ok(true),
+                    Err(err) => {
+                        if state.first_chain_err.is_none() {
+                            state.first_chain_err = Some(err);
+                        }
+                        chain.pop();
+                    }
+                }
+            }
+            Err(CryptoError::InvalidSignature) => state.saw_sig_failure = true,
+            Err(CryptoError::Unsupported) => state.saw_unsupported = true,
+            Err(err) => return Err(err),
+        }
     }
 
-    Ok(leaf)
+    if chain.len() > MAX_CHAIN_DEPTH {
+        return Ok(false);
+    }
+
+    // Otherwise try each unused non-self-signed CA intermediate whose subject matches issuer.
+    for (idx, inter) in intermediates.iter().enumerate() {
+        if used_inter[idx] {
+            continue;
+        }
+        if !inter.is_ca || inter.subject_raw != current.issuer_raw {
+            continue;
+        }
+        if inter.subject_raw == inter.issuer_raw {
+            continue;
+        }
+        match verify_cert_sig(current, inter) {
+            Ok(()) => {
+                used_inter[idx] = true;
+                chain.push(inter);
+                let found = search_verified_chain(
+                    chain,
+                    intermediates,
+                    used_inter,
+                    anchors,
+                    now_unix_secs,
+                    state,
+                )?;
+                if found {
+                    return Ok(true);
+                }
+                chain.pop();
+                used_inter[idx] = false;
+            }
+            Err(CryptoError::InvalidSignature) => state.saw_sig_failure = true,
+            Err(CryptoError::Unsupported) => state.saw_unsupported = true,
+            Err(err) => return Err(err),
+        }
+    }
+
+    Ok(false)
 }
 
 /// Checks whether a certificate DNS name `pattern` matches `hostname`.
@@ -445,36 +525,94 @@ fn verify_cert_sig(child: &X509Cert, issuer: &X509Cert) -> Result<(), CryptoErro
         sig.copy_from_slice(&child.signature);
         ed25519_verify(pubkey, &child.tbs_raw, &sig)
     } else if child.sig_alg_oid == OID_ECDSA_WITH_SHA256 {
-        let SubjectPublicKey::EcdsaP256(pubkey) = issuer_key else {
-            return Err(CryptoError::InvalidSignature);
-        };
-        ecdsa_p256_verify_der(pubkey, &child.tbs_raw, &child.signature)
+        match issuer_key {
+            SubjectPublicKey::EcdsaP256(pubkey) => {
+                ecdsa_p256_verify_der(pubkey, &child.tbs_raw, &child.signature)
+            }
+            SubjectPublicKey::EcdsaP384(pubkey) => {
+                let digest = sha256(&child.tbs_raw);
+                ecdsa_p384_verify_digest_der(pubkey, &digest, &child.signature)
+            }
+            _ => Err(CryptoError::InvalidSignature),
+        }
+    } else if child.sig_alg_oid == OID_ECDSA_WITH_SHA384 {
+        match issuer_key {
+            SubjectPublicKey::EcdsaP384(pubkey) => {
+                ecdsa_p384_verify_der(pubkey, &child.tbs_raw, &child.signature)
+            }
+            SubjectPublicKey::EcdsaP256(pubkey) => {
+                // FIPS 186-4 Section 6.4: P-256 uses leftmost 32 bytes of SHA-384 digest.
+                let digest: [u8; 48] = Sha384::digest(&child.tbs_raw).into();
+                ecdsa_p256_verify_digest_der(pubkey, &digest, &child.signature)
+            }
+            _ => Err(CryptoError::InvalidSignature),
+        }
     } else if child.sig_alg_oid == OID_SHA256_WITH_RSA {
         let SubjectPublicKey::Rsa(rsa_key) = issuer_key else {
             return Err(CryptoError::InvalidSignature);
         };
         rsa_key.verify_pkcs1_sha256(&child.tbs_raw, &child.signature)
+    } else if child.sig_alg_oid == OID_SHA384_WITH_RSA {
+        let SubjectPublicKey::Rsa(rsa_key) = issuer_key else {
+            return Err(CryptoError::InvalidSignature);
+        };
+        rsa_key.verify_pkcs1_sha384(&child.tbs_raw, &child.signature)
+    } else if child.sig_alg_oid == OID_SHA512_WITH_RSA {
+        let SubjectPublicKey::Rsa(rsa_key) = issuer_key else {
+            return Err(CryptoError::InvalidSignature);
+        };
+        rsa_key.verify_pkcs1_sha512(&child.tbs_raw, &child.signature)
     } else if child.sig_alg_oid == OID_RSASSA_PSS {
         let SubjectPublicKey::Rsa(rsa_key) = issuer_key else {
             return Err(CryptoError::InvalidSignature);
         };
-        let salt_len = parse_rsa_pss_sha256_params(child.sig_alg_params.as_deref())?;
-        rsa_key.verify_pss_sha256(&child.tbs_raw, &child.signature, salt_len)
+        let (pss_hash, salt_len) = parse_rsa_pss_params(child.sig_alg_params.as_deref())?;
+        match pss_hash {
+            RsaPssHash::Sha256 => {
+                rsa_key.verify_pss_sha256(&child.tbs_raw, &child.signature, salt_len)
+            }
+            RsaPssHash::Sha384 => {
+                rsa_key.verify_pss_sha384(&child.tbs_raw, &child.signature, salt_len)
+            }
+            RsaPssHash::Sha512 => {
+                rsa_key.verify_pss_sha512(&child.tbs_raw, &child.signature, salt_len)
+            }
+        }
     } else {
         Err(CryptoError::Unsupported)
     }
 }
 
-/// Validates RFC 4055 `RSASSA-PSS-params` requiring SHA-256 + MGF1-SHA256 and returns `saltLength`.
-fn parse_rsa_pss_sha256_params(params: Option<&[u8]>) -> Result<usize, CryptoError> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RsaPssHash {
+    Sha256,
+    Sha384,
+    Sha512,
+}
+
+fn rsa_pss_hash_from_oid(oid: &[u8]) -> Option<RsaPssHash> {
+    if oid == OID_SHA256 {
+        Some(RsaPssHash::Sha256)
+    } else if oid == OID_SHA384 {
+        Some(RsaPssHash::Sha384)
+    } else if oid == OID_SHA512 {
+        Some(RsaPssHash::Sha512)
+    } else {
+        None
+    }
+}
+
+/// Validates RFC 4055 `RSASSA-PSS-params` requiring matching SHA-256/384/512 hash
+/// and MGF1 hash algorithms, and returns `(hash_alg, saltLength)`.
+fn parse_rsa_pss_params(params: Option<&[u8]>) -> Result<(RsaPssHash, usize), CryptoError> {
     let raw = params.ok_or(CryptoError::Unsupported)?;
     let mut outer = DerReader::new(raw);
     let seq = outer.read_expected(TAG_SEQUENCE)?;
     outer.expect_empty()?;
 
     let mut r = DerReader::new(seq);
-    let mut hash_ok = false;
-    let mut mgf_ok = false;
+    let mut hash_alg: Option<RsaPssHash> = None;
+    let mut mgf_hash_alg: Option<RsaPssHash> = None;
     let mut salt_len: usize = 20;
 
     // [0] hashAlgorithm AlgorithmIdentifier
@@ -483,12 +621,9 @@ fn parse_rsa_pss_sha256_params(params: Option<&[u8]>) -> Result<usize, CryptoErr
         let mut wr = DerReader::new(wrap);
         let (oid, _) = parse_algorithm_id(&mut wr)?;
         wr.expect_empty()?;
-        if oid != OID_SHA256 {
-            return Err(CryptoError::Unsupported);
-        }
-        hash_ok = true;
+        hash_alg = Some(rsa_pss_hash_from_oid(&oid).ok_or(CryptoError::Unsupported)?);
     }
-    // [1] maskGenAlgorithm AlgorithmIdentifier (must be MGF1 with SHA-256)
+    // [1] maskGenAlgorithm AlgorithmIdentifier (must be MGF1 with matching SHA-256/384/512)
     if r.peek_tag() == Some(0xa1) {
         let wrap = r.read_expected(0xa1)?;
         let mut wr = DerReader::new(wrap);
@@ -501,10 +636,7 @@ fn parse_rsa_pss_sha256_params(params: Option<&[u8]>) -> Result<usize, CryptoErr
         let mut pr = DerReader::new(&param_raw);
         let (mgf_hash_oid, _) = parse_algorithm_id(&mut pr)?;
         pr.expect_empty()?;
-        if mgf_hash_oid != OID_SHA256 {
-            return Err(CryptoError::Unsupported);
-        }
-        mgf_ok = true;
+        mgf_hash_alg = Some(rsa_pss_hash_from_oid(&mgf_hash_oid).ok_or(CryptoError::Unsupported)?);
     }
     // [2] saltLength INTEGER DEFAULT 20
     if r.peek_tag() == Some(0xa2) {
@@ -525,10 +657,13 @@ fn parse_rsa_pss_sha256_params(params: Option<&[u8]>) -> Result<usize, CryptoErr
         }
     }
     r.expect_empty()?;
-    if !hash_ok || !mgf_ok {
+    let (Some(h), Some(mh)) = (hash_alg, mgf_hash_alg) else {
+        return Err(CryptoError::Unsupported);
+    };
+    if h != mh {
         return Err(CryptoError::Unsupported);
     }
-    Ok(salt_len)
+    Ok((h, salt_len))
 }
 
 /// Parses a single or multi-certificate CA trust bundle in either PEM
@@ -796,13 +931,19 @@ fn parse_spki(spki_seq: &[u8]) -> Result<Option<SubjectPublicKey>, CryptoError> 
         let mut pr = DerReader::new(&param_raw);
         let curve_oid = pr.read_expected(TAG_OID)?;
         pr.expect_empty()?;
-        if curve_oid != OID_PRIME256V1 {
-            return Ok(None);
+        if curve_oid == OID_PRIME256V1 {
+            let _ = parse_p256_public_key(key_bits)?;
+            let mut pk = [0u8; 65];
+            pk.copy_from_slice(key_bits);
+            Ok(Some(SubjectPublicKey::EcdsaP256(pk)))
+        } else if curve_oid == OID_SECP384R1 {
+            let _ = parse_p384_public_key(key_bits)?;
+            let mut pk = [0u8; 97];
+            pk.copy_from_slice(key_bits);
+            Ok(Some(SubjectPublicKey::EcdsaP384(pk)))
+        } else {
+            Ok(None)
         }
-        let _ = parse_p256_public_key(key_bits)?;
-        let mut pk = [0u8; 65];
-        pk.copy_from_slice(key_bits);
-        Ok(Some(SubjectPublicKey::EcdsaP256(pk)))
     } else if oid == OID_RSA_ENCRYPTION {
         let rsa_key = RsaPublicKey::parse_pkcs1_der(key_bits)?;
         Ok(Some(SubjectPublicKey::Rsa(rsa_key)))

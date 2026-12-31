@@ -548,7 +548,7 @@ fn daemon_full_pubkey_exec_and_graceful_disable_lifecycle() {
     let mut dr = SshReader::new(&data_pkt[1..]);
     let _peer_ch = dr.read_u32().unwrap();
     let stdout = core::str::from_utf8(dr.read_string().unwrap()).unwrap();
-    assert_eq!(stdout, "RusticOS 4.1 x86_64 UEFI\njoe\n");
+    assert_eq!(stdout, "RusticOS 5.3 x86_64 UEFI\njoe\n");
     let exit_pkt = client.recv_pkt();
     assert_eq!(exit_pkt[0], 98); // exit-status
     assert_eq!(client.recv_pkt()[0], 96); // CHANNEL_EOF
@@ -662,6 +662,13 @@ fn daemon_interactive_shell_with_password_auth_and_ctrl_c() {
     assert_eq!(client.recv_pkt()[0], 99); // shell success
     let banner_pkt = client.recv_pkt();
     assert_eq!(banner_pkt[0], 94);
+    let mut br = SshReader::new(&banner_pkt[1..]);
+    let _banner_ch = br.read_u32().unwrap();
+    let banner_text = core::str::from_utf8(br.read_string().unwrap()).unwrap();
+    assert_eq!(
+        banner_text,
+        "RusticOS 5.3 SSH shell (type 'help' or 'exit')\r\nrustic-ssh> "
+    );
 
     // Send interactive input: typo + backspace + Ctrl-C + `pwd\r\n` + `exit\r`.
     let mut input = SshWriter::new();

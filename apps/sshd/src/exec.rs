@@ -516,9 +516,9 @@ fn dispatch_command(
 
 fn cmd_uname(args: &[String]) -> ExecOutput {
     match args.first().map(String::as_str) {
-        None | Some("-a") => ok_out(String::from("RusticOS 4.1 x86_64 UEFI\n")),
+        None | Some("-a") => ok_out(String::from("RusticOS 5.3 x86_64 UEFI\n")),
         Some("-s") => ok_out(String::from("RusticOS\n")),
-        Some("-r") => ok_out(String::from("4.1\n")),
+        Some("-r") => ok_out(String::from("5.3\n")),
         Some("-m") => ok_out(String::from("x86_64\n")),
         Some("-o") => ok_out(String::from("RusticOS UEFI\n")),
         Some(flag) => err_out(format!("uname: unsupported option '{flag}'\n"), 2),
@@ -527,7 +527,7 @@ fn cmd_uname(args: &[String]) -> ExecOutput {
 
 fn cmd_help() -> ExecOutput {
     ok_out(String::from(
-        "RusticOS 4.1 SSH commands:\n\
+        "RusticOS 5.3 SSH commands:\n\
          \x20 uname [-a]           Kernel and platform identification\n\
          \x20 whoami | id | pwd    Session user and working directory\n\
          \x20 cd [path]            Change working directory\n\
@@ -1214,7 +1214,15 @@ mod tests {
 
         let u = execute_command_line("uname -a", &mut ctx, &mut bus);
         assert_eq!(u.exit_code, 0);
-        assert_eq!(u.stdout, "RusticOS 4.1 x86_64 UEFI\n");
+        assert_eq!(u.stdout, "RusticOS 5.3 x86_64 UEFI\n");
+
+        let ur = execute_command_line("uname -r", &mut ctx, &mut bus);
+        assert_eq!(ur.exit_code, 0);
+        assert_eq!(ur.stdout, "5.3\n");
+
+        let help = execute_command_line("help", &mut ctx, &mut bus);
+        assert_eq!(help.exit_code, 0);
+        assert!(help.stdout.starts_with("RusticOS 5.3 SSH commands:\n"));
 
         let dm = execute_command_line("dmesg 1", &mut ctx, &mut bus);
         assert_eq!(dm.exit_code, 0);

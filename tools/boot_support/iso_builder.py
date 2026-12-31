@@ -344,6 +344,7 @@ def verify_bootable_iso(iso_path):
 LIVE_ROOTFS_SIZE_MIB = 16
 MAX_LIVE_ROOTFS_SIZE_MIB = 120
 DEFAULT_OTA_KEYS_DIR = ROOT / "artifacts/ota-keys"
+DEFAULT_OS_VERSION = "5.3.0"
 DEFAULT_OTA_PUBLIC_URL = "https://github.com/alseif0x/rustic-os/releases/latest/download/index.sig"
 DEFAULT_OTA_LAN_URL = "https://ota.rustic.local:8443/repo/index.sig"
 MAX_OTA_CA_BUNDLE_BYTES = 120_000
@@ -717,6 +718,7 @@ def build_bootable_iso(
 
         sys_dir = staging / "etc/sys"
         sys_dir.mkdir(parents=True, exist_ok=True)
+        (staging / "etc/rustic-version").write_text(f"{DEFAULT_OS_VERSION}\n", encoding="utf-8")
         (sys_dir / "live.txt").write_text("live=1\nsource=uefi-iso\n", encoding="utf-8")
         autostart_cfg = (
             HEADLESS_LIVE_AUTOSTART_CFG
@@ -964,6 +966,7 @@ def build_live_image(mode="desktop", output_path=None, profile=None, ota_keys_di
         )
         sys_dir = staging / "etc/sys"
         sys_dir.mkdir(parents=True, exist_ok=True)
+        (staging / "etc/rustic-version").write_text(f"{DEFAULT_OS_VERSION}\n", encoding="utf-8")
         (sys_dir / "boot-ab.txt").write_text(
             f"active=A\nhealthy=A\nkernel_sha256={kernel_sha}\n",
             encoding="utf-8",

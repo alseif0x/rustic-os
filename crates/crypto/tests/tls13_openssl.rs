@@ -1,204 +1,28 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Live RFC 8446 TLS 1.3 interoperability tests against real OpenSSL 3.x via
-//! Python `ssl.SSLContext` using Ed25519 X.509 v3 certificates.
+//! Python `ssl.SSLContext` covering Ed25519, ECDSA P-256/P-384, and RSA
+//! (SHA-256/384/512) X.509 v3 chains.
 
 #![forbid(unsafe_code)]
 
+mod openssl_harness;
+
 use std::fs;
-use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
+use std::io::{Read, Write};
 use std::net::TcpStream;
-use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::path::PathBuf;
 use std::time::Duration;
 
+use openssl_harness::{
+    ServerGuard, TempDir, concat_pems, issue_openssl_cert, run_https_exchange,
+    run_https_exchange_with_cipher, run_https_exchange_with_details, run_openssl,
+};
 use rustic_crypto::error::CryptoError;
 use rustic_crypto::tls13::{
     CIPHER_TLS_AES_128_GCM_SHA256, CIPHER_TLS_CHACHA20_POLY1305_SHA256, GROUP_SECP256R1,
     GROUP_X25519, Tls13Client,
 };
 use rustic_crypto::x509::{X509Cert, verify_chain};
-
-static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
-
-struct TempDir {
-    path: PathBuf,
-}
-
-impl TempDir {
-    fn new(tag: &str) -> Self {
-        let id = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
-            "rustic-crypto-tls13-{tag}-{}-{id}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&path);
-        fs::create_dir_all(&path).expect("failed to create temp dir");
-        Self { path }
-    }
-
-    fn path(&self) -> &Path {
-        &self.path
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
-    }
-}
-
-struct ServerGuard {
-    child: Child,
-    port: u16,
-}
-
-impl ServerGuard {
-    fn spawn(cert_pem: &Path, key_pem: &Path, response_body: &str) -> Self {
-        Self::spawn_with_ciphersuite(cert_pem, key_pem, response_body, None)
-    }
-
-    fn spawn_with_ciphersuite(
-        cert_pem: &Path,
-        key_pem: &Path,
-        response_body: &str,
-        ciphersuite: Option<&str>,
-    ) -> Self {
-        Self::spawn_with_options(cert_pem, key_pem, response_body, ciphersuite, None)
-    }
-
-    fn spawn_with_options(
-        cert_pem: &Path,
-        key_pem: &Path,
-        response_body: &str,
-        ciphersuite: Option<&str>,
-        groups: Option<&str>,
-    ) -> Self {
-        Self::spawn_with_alpn(cert_pem, key_pem, response_body, ciphersuite, groups, None)
-    }
-
-    fn spawn_with_alpn(
-        cert_pem: &Path,
-        key_pem: &Path,
-        response_body: &str,
-        ciphersuite: Option<&str>,
-        groups: Option<&str>,
-        alpn_csv: Option<&str>,
-    ) -> Self {
-        let script = r#"
-import socket, ssl, sys
-
-cert_path, key_path, body = sys.argv[1], sys.argv[2], sys.argv[3].encode("utf-8")
-alpn_csv = sys.argv[4] if len(sys.argv) > 4 else ""
-ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-ctx.minimum_version = ssl.TLSVersion.TLSv1_3
-ctx.maximum_version = ssl.TLSVersion.TLSv1_3
-ctx.load_cert_chain(certfile=cert_path, keyfile=key_path)
-if alpn_csv:
-    ctx.set_alpn_protocols([p for p in alpn_csv.split(",") if p])
-
-srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-srv.bind(("127.0.0.1", 0))
-port = srv.getsockname()[1]
-srv.listen(1)
-srv.settimeout(10.0)
-print(port, flush=True)
-
-try:
-    conn, _ = srv.accept()
-    conn.settimeout(5.0)
-    with ctx.wrap_socket(conn, server_side=True) as tls:
-        _ = tls.recv(4096)
-        sel = tls.selected_alpn_protocol() or "none"
-        payload = body + f"|alpn={sel}".encode("utf-8") if alpn_csv else body
-        resp = (
-            b"HTTP/1.1 200 OK\r\n"
-            + f"Content-Length: {len(payload)}\r\n".encode("ascii")
-            + b"Connection: close\r\n\r\n"
-            + payload
-        )
-        tls.sendall(resp)
-except Exception:
-    pass
-finally:
-    srv.close()
-"#;
-        let mut cmd = Command::new("python3");
-        cmd.arg("-u")
-            .arg("-c")
-            .arg(script)
-            .arg(cert_pem)
-            .arg(key_pem)
-            .arg(response_body)
-            .arg(alpn_csv.unwrap_or(""))
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null());
-
-        if ciphersuite.is_some() || groups.is_some() {
-            let tag = format!(
-                "{}-{}",
-                ciphersuite.unwrap_or("any"),
-                groups.unwrap_or("any")
-            );
-            let conf_path = cert_pem.with_extension(format!("{tag}.openssl.cnf"));
-            let mut conf = String::from(
-                "openssl_conf = openssl_init\n\
-                 [openssl_init]\n\
-                 ssl_conf = ssl_sect\n\
-                 [ssl_sect]\n\
-                 system_default = system_default_sect\n\
-                 [system_default_sect]\n",
-            );
-            if let Some(suite) = ciphersuite {
-                conf.push_str(&format!("Ciphersuites = {suite}\n"));
-            }
-            if let Some(grp) = groups {
-                conf.push_str(&format!("Groups = {grp}\n"));
-            }
-            fs::write(&conf_path, conf).expect("failed to write OpenSSL conf");
-            cmd.env("OPENSSL_CONF", &conf_path);
-        }
-
-        let mut child = cmd
-            .spawn()
-            .expect("failed to launch python3 TLS 1.3 test server");
-
-        let stdout = child.stdout.take().expect("missing stdout");
-        let mut reader = BufReader::new(stdout);
-        let mut line = String::new();
-        reader
-            .read_line(&mut line)
-            .expect("failed to read server port");
-        let port: u16 = line
-            .trim()
-            .parse()
-            .expect("python3 server did not print valid TCP port");
-
-        Self { child, port }
-    }
-}
-
-impl Drop for ServerGuard {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
-}
-
-fn run_openssl(dir: &Path, args: &[&str]) {
-    let out = Command::new("openssl")
-        .args(args)
-        .current_dir(dir)
-        .output()
-        .expect("failed to invoke openssl");
-    assert!(
-        out.status.success(),
-        "openssl {:?} failed: {}",
-        args,
-        String::from_utf8_lossy(&out.stderr)
-    );
-}
 
 struct TestPki {
     dir: TempDir,
@@ -463,101 +287,6 @@ impl TestPki {
             dir,
         }
     }
-}
-
-fn run_https_exchange(
-    port: u16,
-    server_name: &str,
-    trust_anchors_der: Vec<Vec<u8>>,
-    now_unix_secs: i64,
-) -> Result<String, CryptoError> {
-    run_https_exchange_with_cipher(port, server_name, trust_anchors_der, now_unix_secs)
-        .map(|(resp, _)| resp)
-}
-
-fn run_https_exchange_with_details(
-    port: u16,
-    server_name: &str,
-    trust_anchors_der: Vec<Vec<u8>>,
-    now_unix_secs: i64,
-) -> Result<(String, Option<u16>, Option<u16>), CryptoError> {
-    let mut stream =
-        TcpStream::connect(("127.0.0.1", port)).expect("failed to connect to test server");
-    stream
-        .set_read_timeout(Some(Duration::from_secs(5)))
-        .unwrap();
-    stream
-        .set_write_timeout(Some(Duration::from_secs(5)))
-        .unwrap();
-
-    let client_random = [0x37u8; 32];
-    let x25519_secret = [0x5au8; 32];
-    let mut client = Tls13Client::new(
-        server_name,
-        trust_anchors_der,
-        now_unix_secs,
-        client_random,
-        x25519_secret,
-    )?;
-
-    // Send ClientHello
-    let ch = client.take_outgoing();
-    assert!(!ch.is_empty());
-    stream.write_all(&ch).unwrap();
-    stream.flush().unwrap();
-
-    // Drive handshake to completion
-    let mut buf = [0u8; 4096];
-    while !client.is_established() {
-        let n = stream.read(&mut buf).expect("TCP read during handshake");
-        assert!(n > 0, "server closed connection before TLS established");
-        client.feed_bytes(&buf[..n])?;
-    }
-    let negotiated = client.cipher_suite();
-    let group = client.key_exchange_group();
-
-    // Flush Client Finished + HTTP/1.1 GET request
-    let req = format!("GET /status HTTP/1.1\r\nHost: {server_name}\r\nConnection: close\r\n\r\n");
-    client.write_app_data(req.as_bytes())?;
-    let flight = client.take_outgoing();
-    stream.write_all(&flight).unwrap();
-    stream.flush().unwrap();
-
-    // Read encrypted HTTP response until close_notify or EOF
-    let mut response = Vec::new();
-    while !client.is_closed() {
-        match stream.read(&mut buf) {
-            Ok(0) => break,
-            Ok(n) => {
-                client.feed_bytes(&buf[..n])?;
-                response.extend_from_slice(&client.take_app_data());
-            }
-            Err(e) if e.kind() == ErrorKind::WouldBlock || e.kind() == ErrorKind::TimedOut => {
-                panic!("timed out waiting for TLS 1.3 HTTP response");
-            }
-            Err(e) => panic!("unexpected socket error: {e}"),
-        }
-    }
-
-    client.send_close_notify();
-    let _ = stream.write_all(&client.take_outgoing());
-
-    Ok((
-        String::from_utf8(response).expect("HTTP response should be UTF-8"),
-        negotiated,
-        group,
-    ))
-}
-
-fn run_https_exchange_with_cipher(
-    port: u16,
-    server_name: &str,
-    trust_anchors_der: Vec<Vec<u8>>,
-    now_unix_secs: i64,
-) -> Result<(String, Option<u16>), CryptoError> {
-    let (resp, cipher, _group) =
-        run_https_exchange_with_details(port, server_name, trust_anchors_der, now_unix_secs)?;
-    Ok((resp, cipher))
 }
 
 #[test]
@@ -1187,4 +916,447 @@ fn live_openssl_tls13_negotiates_alpn_h2_and_http11() {
     }
 
     let _ = pki.dir.path();
+}
+
+#[test]
+fn live_openssl_p384_multi_intermediate_cross_signed_and_rsa_sha384_512() {
+    use rustic_crypto::p384::parse_p384_public_key;
+    use rustic_crypto::x509::{
+        OID_ECDSA_WITH_SHA256, OID_ECDSA_WITH_SHA384, OID_RSASSA_PSS, OID_SHA384_WITH_RSA,
+        OID_SHA512_WITH_RSA, SubjectPublicKey,
+    };
+
+    let dir = TempDir::new("p384-rsa-chains");
+    let d = dir.path();
+
+    fs::write(
+        d.join("ext.cnf"),
+        "[ca]\nbasicConstraints=critical,CA:TRUE\nkeyUsage=critical,keyCertSign,cRLSign\n\
+         [ca0]\nbasicConstraints=critical,CA:TRUE,pathlen:0\nkeyUsage=critical,keyCertSign,cRLSign\n\
+         [gh_leaf]\nbasicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature\n\
+         subjectAltName=DNS:github.rustic.test,DNS:p384.rustic.test,DNS:rsa-sha.rustic.test\n",
+    )
+    .unwrap();
+
+    for (name, alg_args) in [
+        (
+            "x2.key",
+            vec!["-algorithm", "EC", "-pkeyopt", "ec_paramgen_curve:P-384"],
+        ),
+        (
+            "ye.key",
+            vec!["-algorithm", "EC", "-pkeyopt", "ec_paramgen_curve:P-384"],
+        ),
+        (
+            "ye2.key",
+            vec!["-algorithm", "EC", "-pkeyopt", "ec_paramgen_curve:P-384"],
+        ),
+        (
+            "p384_leaf.key",
+            vec!["-algorithm", "EC", "-pkeyopt", "ec_paramgen_curve:P-384"],
+        ),
+        (
+            "p256_leaf.key",
+            vec!["-algorithm", "EC", "-pkeyopt", "ec_paramgen_curve:P-256"],
+        ),
+        (
+            "rogue_p256.key",
+            vec!["-algorithm", "EC", "-pkeyopt", "ec_paramgen_curve:P-256"],
+        ),
+        (
+            "x1.key",
+            vec!["-algorithm", "RSA", "-pkeyopt", "rsa_keygen_bits:4096"],
+        ),
+        (
+            "rsa_leaf.key",
+            vec!["-algorithm", "RSA", "-pkeyopt", "rsa_keygen_bits:2048"],
+        ),
+    ] {
+        let mut cmd = vec!["genpkey"];
+        cmd.extend(alg_args);
+        cmd.extend(["-out", name]);
+        run_openssl(d, &cmd);
+    }
+
+    // (a) GitHub / Let's Encrypt YE2 topology:
+    //     P-256 leaf -> P-384 YE2 (pathlen:0) -> P-384 ISRG Root YE -> P-384 ISRG Root X2
+    //     AND cross-signed ISRG Root X2 under RSA-4096 ISRG Root X1.
+    let x1_der = issue_openssl_cert(
+        d,
+        "x1.key",
+        "/CN=ISRG Root X1 Test",
+        None,
+        "-sha384",
+        "ext.cnf",
+        "ca",
+        &[],
+        "x1",
+    );
+    let x2_der = issue_openssl_cert(
+        d,
+        "x2.key",
+        "/CN=ISRG Root X2 Test",
+        None,
+        "-sha384",
+        "ext.cnf",
+        "ca",
+        &[],
+        "x2",
+    );
+    let x2_cross_x1_der = issue_openssl_cert(
+        d,
+        "x2.key",
+        "/CN=ISRG Root X2 Test",
+        Some(("x1.pem", "x1.key")),
+        "-sha384",
+        "ext.cnf",
+        "ca",
+        &[],
+        "x2_cross_x1",
+    );
+    let ye_der = issue_openssl_cert(
+        d,
+        "ye.key",
+        "/CN=ISRG Root YE Test",
+        Some(("x2.pem", "x2.key")),
+        "-sha384",
+        "ext.cnf",
+        "ca",
+        &[],
+        "ye",
+    );
+    let ye2_der = issue_openssl_cert(
+        d,
+        "ye2.key",
+        "/CN=Let's Encrypt YE2 Test",
+        Some(("ye.pem", "ye.key")),
+        "-sha384",
+        "ext.cnf",
+        "ca0",
+        &[],
+        "ye2",
+    );
+    let gh_leaf_der = issue_openssl_cert(
+        d,
+        "p256_leaf.key",
+        "/CN=github.rustic.test",
+        Some(("ye2.pem", "ye2.key")),
+        "-sha384",
+        "ext.cnf",
+        "gh_leaf",
+        &[],
+        "gh_leaf",
+    );
+    let p384_leaf_der = issue_openssl_cert(
+        d,
+        "p384_leaf.key",
+        "/CN=p384.rustic.test",
+        Some(("ye2.pem", "ye2.key")),
+        "-sha384",
+        "ext.cnf",
+        "gh_leaf",
+        &[],
+        "p384_leaf",
+    );
+
+    let gh_leaf = X509Cert::parse_der(&gh_leaf_der).unwrap();
+    assert_eq!(gh_leaf.sig_alg_oid, OID_ECDSA_WITH_SHA384);
+    assert!(matches!(
+        gh_leaf.spki_key,
+        Some(SubjectPublicKey::EcdsaP256(_))
+    ));
+    let p384_leaf = X509Cert::parse_der(&p384_leaf_der).unwrap();
+    assert_eq!(p384_leaf.sig_alg_oid, OID_ECDSA_WITH_SHA384);
+    assert!(matches!(
+        p384_leaf.spki_key,
+        Some(SubjectPublicKey::EcdsaP384(_))
+    ));
+    let now = gh_leaf.not_before + 3600;
+
+    // Direct P-384 root anchor (1-intermediate, 2-intermediate, and with cross-sign attached).
+    assert!(
+        verify_chain(
+            &gh_leaf_der,
+            &[&ye2_der],
+            &[&ye_der],
+            "github.rustic.test",
+            now
+        )
+        .is_ok()
+    );
+    assert!(
+        verify_chain(
+            &gh_leaf_der,
+            &[&ye2_der, &ye_der],
+            &[&x2_der],
+            "github.rustic.test",
+            now
+        )
+        .is_ok()
+    );
+    assert!(
+        verify_chain(
+            &gh_leaf_der,
+            &[&ye2_der, &ye_der, &x2_cross_x1_der],
+            &[&x2_der],
+            "github.rustic.test",
+            now
+        )
+        .is_ok()
+    );
+    // Cross-signed under RSA-4096 root anchor (including backtracking past an untrusted cross-sign).
+    let p256_ca_der = issue_openssl_cert(
+        d,
+        "rogue_p256.key",
+        "/CN=Let's Encrypt YE2 Test",
+        None,
+        "-sha384",
+        "ext.cnf",
+        "ca",
+        &[],
+        "rogue_p256_ca",
+    );
+    let x2_cross_rogue_der = issue_openssl_cert(
+        d,
+        "x2.key",
+        "/CN=ISRG Root X2 Test",
+        Some(("rogue_p256_ca.pem", "rogue_p256.key")),
+        "-sha384",
+        "ext.cnf",
+        "ca",
+        &[],
+        "x2_cross_rogue",
+    );
+    assert!(
+        verify_chain(
+            &gh_leaf_der,
+            &[&ye2_der, &ye_der, &x2_cross_rogue_der, &x2_cross_x1_der],
+            &[&x1_der],
+            "github.rustic.test",
+            now
+        )
+        .is_ok()
+    );
+    assert_eq!(
+        verify_chain(
+            &gh_leaf_der,
+            &[&ye2_der],
+            &[&x2_der],
+            "github.rustic.test",
+            now
+        ),
+        Err(CryptoError::UntrustedCa)
+    );
+
+    // Cross-hash ECDSA: P-384 CA signing SHA-256 & P-256 CA signing SHA-384 (FIPS 186-4).
+    let p384_sha256_leaf = issue_openssl_cert(
+        d,
+        "p256_leaf.key",
+        "/CN=github.rustic.test",
+        Some(("x2.pem", "x2.key")),
+        "-sha256",
+        "ext.cnf",
+        "gh_leaf",
+        &[],
+        "p384_sha256_leaf",
+    );
+    assert_eq!(
+        X509Cert::parse_der(&p384_sha256_leaf).unwrap().sig_alg_oid,
+        OID_ECDSA_WITH_SHA256
+    );
+    assert!(
+        verify_chain(
+            &p384_sha256_leaf,
+            &[],
+            &[&x2_der],
+            "github.rustic.test",
+            now
+        )
+        .is_ok()
+    );
+
+    let p256_sha384_leaf = issue_openssl_cert(
+        d,
+        "p256_leaf.key",
+        "/CN=github.rustic.test",
+        Some(("rogue_p256_ca.pem", "rogue_p256.key")),
+        "-sha384",
+        "ext.cnf",
+        "gh_leaf",
+        &[],
+        "p256_sha384_leaf",
+    );
+    assert_eq!(
+        X509Cert::parse_der(&p256_sha384_leaf).unwrap().sig_alg_oid,
+        OID_ECDSA_WITH_SHA384
+    );
+    assert!(
+        verify_chain(
+            &p256_sha384_leaf,
+            &[],
+            &[&p256_ca_der],
+            "github.rustic.test",
+            now
+        )
+        .is_ok()
+    );
+
+    // (b) Live OpenSSL TLS 1.3 handshake with P-384 server cert (ecdsa_secp384r1_sha384)
+    //     over both the direct P-384 root and cross-signed RSA-4096 root.
+    let p384_chain_pem = concat_pems(
+        d,
+        &["p384_leaf.pem", "ye2.pem", "ye.pem", "x2_cross_x1.pem"],
+        "p384_chain.pem",
+    );
+    for (anchor, tag) in [
+        (&x2_der, "p384-direct-ok"),
+        (&x1_der, "p384-cross-rsa4096-ok"),
+    ] {
+        let srv = ServerGuard::spawn(&p384_chain_pem, &d.join("p384_leaf.key"), tag);
+        let resp = run_https_exchange(srv.port, "p384.rustic.test", vec![anchor.clone()], now)
+            .expect("live OpenSSL P-384 TLS 1.3 handshake must succeed");
+        assert!(resp.ends_with(&format!("\r\n\r\n{tag}")), "resp={resp}");
+    }
+
+    // (c) Real OpenSSL RSA-SHA384, RSA-SHA512, RSASSA-PSS-SHA384, and RSASSA-PSS-SHA512 certs
+    //     plus live TLS 1.3 rsa_pss_rsae_sha384 and rsa_pss_rsae_sha512 CertificateVerify handshakes.
+    let rsa_384_der = issue_openssl_cert(
+        d,
+        "rsa_leaf.key",
+        "/CN=rsa-sha.rustic.test",
+        Some(("x1.pem", "x1.key")),
+        "-sha384",
+        "ext.cnf",
+        "gh_leaf",
+        &[],
+        "rsa_384",
+    );
+    let rsa_512_der = issue_openssl_cert(
+        d,
+        "rsa_leaf.key",
+        "/CN=rsa-sha.rustic.test",
+        Some(("x1.pem", "x1.key")),
+        "-sha512",
+        "ext.cnf",
+        "gh_leaf",
+        &[],
+        "rsa_512",
+    );
+    let pss_opts = [
+        "-sigopt",
+        "rsa_padding_mode:pss",
+        "-sigopt",
+        "rsa_pss_saltlen:digest",
+    ];
+    let rsa_pss384_der = issue_openssl_cert(
+        d,
+        "rsa_leaf.key",
+        "/CN=rsa-sha.rustic.test",
+        Some(("x1.pem", "x1.key")),
+        "-sha384",
+        "ext.cnf",
+        "gh_leaf",
+        &pss_opts,
+        "rsa_pss384",
+    );
+    let rsa_pss512_der = issue_openssl_cert(
+        d,
+        "rsa_leaf.key",
+        "/CN=rsa-sha.rustic.test",
+        Some(("x1.pem", "x1.key")),
+        "-sha512",
+        "ext.cnf",
+        "gh_leaf",
+        &pss_opts,
+        "rsa_pss512",
+    );
+    assert_eq!(
+        X509Cert::parse_der(&rsa_384_der).unwrap().sig_alg_oid,
+        OID_SHA384_WITH_RSA
+    );
+    assert_eq!(
+        X509Cert::parse_der(&rsa_512_der).unwrap().sig_alg_oid,
+        OID_SHA512_WITH_RSA
+    );
+    assert_eq!(
+        X509Cert::parse_der(&rsa_pss384_der).unwrap().sig_alg_oid,
+        OID_RSASSA_PSS
+    );
+    assert_eq!(
+        X509Cert::parse_der(&rsa_pss512_der).unwrap().sig_alg_oid,
+        OID_RSASSA_PSS
+    );
+    for cert_der in [&rsa_384_der, &rsa_512_der, &rsa_pss384_der, &rsa_pss512_der] {
+        assert!(verify_chain(cert_der, &[], &[&x1_der], "rsa-sha.rustic.test", now).is_ok());
+    }
+    for (sigalg, tag) in [
+        ("rsa_pss_rsae_sha384", "rsa-pss-384-ok"),
+        ("rsa_pss_rsae_sha512", "rsa-pss-512-ok"),
+    ] {
+        let srv = ServerGuard::spawn_full(
+            &d.join("rsa_512.pem"),
+            &d.join("rsa_leaf.key"),
+            tag,
+            None,
+            None,
+            None,
+            Some(sigalg),
+        );
+        let resp = run_https_exchange(srv.port, "rsa-sha.rustic.test", vec![x1_der.clone()], now)
+            .expect("live OpenSSL RSA-PSS SHA-384/512 TLS 1.3 handshake must succeed");
+        assert!(resp.ends_with(&format!("\r\n\r\n{tag}")), "resp={resp}");
+    }
+
+    // (d) Negative / tampered signature & wrong-curve rejection tests.
+    let mut bad_p384_leaf = p384_leaf_der.clone();
+    *bad_p384_leaf.last_mut().unwrap() ^= 0x01;
+    assert_eq!(
+        verify_chain(
+            &bad_p384_leaf,
+            &[&ye2_der, &ye_der],
+            &[&x2_der],
+            "p384.rustic.test",
+            now
+        ),
+        Err(CryptoError::InvalidSignature)
+    );
+    let mut bad_ye2 = ye2_der.clone();
+    *bad_ye2.last_mut().unwrap() ^= 0x01;
+    assert_eq!(
+        verify_chain(
+            &gh_leaf_der,
+            &[&bad_ye2, &ye_der],
+            &[&x2_der],
+            "github.rustic.test",
+            now
+        ),
+        Err(CryptoError::InvalidSignature)
+    );
+    let mut bad_rsa512 = rsa_512_der.clone();
+    *bad_rsa512.last_mut().unwrap() ^= 0x01;
+    assert_eq!(
+        verify_chain(&bad_rsa512, &[], &[&x1_der], "rsa-sha.rustic.test", now),
+        Err(CryptoError::InvalidSignature)
+    );
+    // Wrong curve: P-384-signed leaf checked against P-256 CA with identical Subject DN,
+    // and 65-byte P-256 SEC1 pubkey rejected by parse_p384_public_key.
+    assert_eq!(
+        verify_chain(
+            &p384_leaf_der,
+            &[],
+            &[&p256_ca_der],
+            "p384.rustic.test",
+            now
+        ),
+        Err(CryptoError::InvalidSignature)
+    );
+    let Some(SubjectPublicKey::EcdsaP256(p256_pk)) = gh_leaf.spki_key else {
+        panic!("expected P-256 leaf key");
+    };
+    assert_eq!(
+        parse_p384_public_key(&p256_pk),
+        Err(CryptoError::InvalidKey)
+    );
+
+    let _ = dir.path();
 }

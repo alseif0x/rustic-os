@@ -399,7 +399,7 @@ class OtaServerTests(unittest.TestCase):
             )
             res = push_ota.push_ota(args)
             self.assertTrue(res["dry_run"])
-            self.assertTrue(res["version"].startswith("4.1.0+"))
+            self.assertTrue(res["version"].startswith("5.3.0+"))
             self.assertTrue((out_dir / "sys-update.rpkg").is_file())
             self.assertTrue((out_dir / "driver-domain.rpkg").is_file())
             self.assertTrue((out_dir / "index.sig").is_file())

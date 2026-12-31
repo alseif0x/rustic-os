@@ -86,7 +86,7 @@ const CHAR_WIDTH: u32 = 7;
 const ROW_HEIGHT: u32 = 24;
 const ROW_STRIDE: u32 = 26;
 const MAX_VISIBLE_ENTRIES: usize = 20;
-const THEME_POLL_INTERVAL: u32 = 24;
+const THEME_POLL_INTERVAL: u32 = 120;
 
 /// Parsed optional `key=value` configuration for `/bin/files.elf`.
 #[derive(Clone, Debug, PartialEq, Eq)]

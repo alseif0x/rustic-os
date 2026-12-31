@@ -607,6 +607,7 @@ pub(super) fn should_skip_idle_audit(
             ("ui", "trusted_prompt_poll") => {
                 payload.get("has_decision").and_then(Value::as_bool) != Some(true)
             }
+            ("ui", "theme") => matches!(req.arg("mode"), None | Some(Value::Null)),
             ("pty", "read") => match payload.get("data") {
                 Some(Value::Bytes(b)) => b.is_empty(),
                 _ => true,
@@ -788,6 +789,32 @@ mod tests {
             &req("apps", "launch", "service:apps"),
             &Value::Null
         ));
+
+        // Read-only `ui.theme` queries skip idle audit persistence unless an approval was consumed,
+        // while mutating `ui.theme(mode=...)` admin calls remain audited.
+        let ui_theme_read = req("ui", "theme", "service:ui");
+        assert!(should_skip_idle_audit(None, &ui_theme_read, &Value::Null));
+        assert!(!should_skip_idle_audit(
+            Some(9),
+            &ui_theme_read,
+            &Value::Null
+        ));
+        let mut ui_theme_write = req("ui", "theme", "service:ui");
+        ui_theme_write
+            .args
+            .push((String::from("mode"), Value::Str(String::from("light"))));
+        assert!(!should_skip_idle_audit(None, &ui_theme_write, &Value::Null));
+
+        let before_theme = engine.audit_log().entries().len();
+        let theme_read_resp = engine.handle_call(ADMIN, &ui_theme_read, 6);
+        assert_eq!(theme_read_resp.status, Ok(()));
+        assert_eq!(theme_read_resp.audit_seq, 0);
+        assert_eq!(engine.audit_log().entries().len(), before_theme);
+
+        let theme_write_resp = engine.handle_call(ADMIN, &ui_theme_write, 7);
+        assert_eq!(theme_write_resp.status, Ok(()));
+        assert!(theme_write_resp.audit_seq > 0);
+        assert_eq!(engine.audit_log().entries().len(), before_theme + 1);
     }
 
     #[test]

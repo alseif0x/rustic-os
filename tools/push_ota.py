@@ -29,11 +29,11 @@ sys.path.insert(0, str(ROOT / "tools"))
 
 import ota_server  # noqa: E402
 
-BASE_OS_VERSION = "4.1.0"
+BASE_OS_VERSION = "5.3.0"
 
 
 def default_version(root: Path = ROOT) -> str:
-    """Return an auto-generated version string like `4.1.0+<shortsha>` (or UTC timestamp)."""
+    """Return an auto-generated version string like `5.3.0+<shortsha>` (or UTC timestamp)."""
     try:
         sha = (
             subprocess.check_output(
@@ -215,7 +215,7 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument(
         "--version",
         default=None,
-        help="Release version string (default: auto 4.1.0+<shortsha>)",
+        help="Release version string (default: auto 5.3.0+<shortsha>)",
     )
     ap.add_argument(
         "--keys-dir",
