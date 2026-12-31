@@ -5,7 +5,7 @@
 //! fixed `Low`/`Medium`/`Total` tiers, separation of authority from autonomy and confirmation,
 //! strict canonical workspace containment, bounded monotonic lifetimes, and O(1) revocation.
 
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, VecDeque};
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::ops::{BitAnd, BitAndAssign, BitOr, BitOrAssign};
@@ -323,11 +323,35 @@ pub struct GrantRecord {
     pub snapshot_name: Option<String>,
 }
 
+/// Bounded FIFO of recent revoked/expired tombstones retained for accurate
+/// `RBusError::Revoked`/`Expired` diagnostics and idempotent `revoke_grant` without
+/// growing memory or `GrantList` VMOs across multi-hour churn.
+const MAX_PRUNED_TOMBSTONES: usize = 128;
+/// Upper bound on retained generation fences for dead subjects with zero active grants.
+const MAX_SUBJECT_FENCES: usize = 256;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PruneReason {
+    Revoked,
+    Expired(u64),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PrunedGrant {
+    id: GrantId,
+    subject: SubjectId,
+    scope: ResourceScope,
+    actions: ActionMask,
+    reason: PruneReason,
+}
+
 /// Central `ADR-0002` authority table enforcing scoped grants, monotonic TTL expiry,
-/// confirmation policy, and instant O(1) grant and subject revocation.
+/// confirmation policy, and bounded active-set pruning on grant/subject revocation.
 #[derive(Clone, Debug)]
 pub struct AuthorityTable {
-    grants: Vec<GrantRecord>,
+    grants: BTreeMap<GrantId, GrantRecord>,
+    active_list: Vec<GrantRecord>,
+    pruned_tombstones: VecDeque<PrunedGrant>,
     next_grant_id: u64,
     next_generation: u64,
     revocation_epoch: u64,
@@ -344,7 +368,9 @@ impl AuthorityTable {
     /// Creates an empty authority table.
     pub const fn new() -> Self {
         Self {
-            grants: Vec::new(),
+            grants: BTreeMap::new(),
+            active_list: Vec::new(),
+            pruned_tombstones: VecDeque::new(),
             next_grant_id: 1,
             next_generation: 1,
             revocation_epoch: 0,
@@ -352,7 +378,70 @@ impl AuthorityTable {
         }
     }
 
-    /// Issues a new scoped grant with monotonic [`GrantId`] and monotonic `generation`.
+    fn record_tombstone(&mut self, grant: GrantRecord, reason: PruneReason) {
+        if self.pruned_tombstones.len() >= MAX_PRUNED_TOMBSTONES {
+            self.pruned_tombstones.pop_front();
+        }
+        self.pruned_tombstones.push_back(PrunedGrant {
+            id: grant.id,
+            subject: grant.subject,
+            scope: grant.scope,
+            actions: grant.actions,
+            reason,
+        });
+    }
+
+    fn maybe_shrink_active_list(&mut self) {
+        if self.active_list.capacity() > 256
+            && self.active_list.len().saturating_mul(4) < self.active_list.capacity()
+        {
+            self.active_list.shrink_to_fit();
+        }
+    }
+
+    fn prune_subject_fences(&mut self) {
+        while self.subject_min_generation.len() > MAX_SUBJECT_FENCES {
+            let oldest = self
+                .subject_min_generation
+                .iter()
+                .filter(|&(&subj, _)| !self.grants.values().any(|g| g.subject == subj))
+                .min_by_key(|&(_, &generation)| generation)
+                .map(|(&subj, _)| subj);
+            match oldest {
+                Some(subj) => {
+                    self.subject_min_generation.remove(&subj);
+                }
+                None => break,
+            }
+        }
+    }
+
+    /// Sweeps all grants whose TTL deadline has elapsed (`expires_tick <= now_tick`)
+    /// from the live table so memory and `GrantList` payloads remain bounded by active
+    /// grants. Returns the number of expired grants pruned.
+    pub fn prune_expired(&mut self, now_tick: u64) -> usize {
+        let expired_ids: Vec<GrantId> = self
+            .grants
+            .iter()
+            .filter_map(|(&id, g)| g.expires_tick.filter(|&exp| now_tick >= exp).map(|_| id))
+            .collect();
+        if expired_ids.is_empty() {
+            return 0;
+        }
+        for &id in &expired_ids {
+            if let Some(grant) = self.grants.remove(&id) {
+                let exp = grant.expires_tick.unwrap_or(now_tick);
+                self.record_tombstone(grant, PruneReason::Expired(exp));
+            }
+        }
+        self.active_list
+            .retain(|g| g.expires_tick.is_none_or(|exp| now_tick < exp));
+        self.maybe_shrink_active_list();
+        expired_ids.len()
+    }
+
+    /// Issues a new scoped grant with strictly monotonic [`GrantId`] and `generation`
+    /// while sweeping any already-expired grants at `issued_tick`.
     #[allow(clippy::too_many_arguments)]
     pub fn issue_grant(
         &mut self,
@@ -365,6 +454,8 @@ impl AuthorityTable {
         expires_tick: Option<u64>,
         snapshot_name: Option<String>,
     ) -> GrantId {
+        self.prune_expired(issued_tick);
+
         let id = GrantId(self.next_grant_id);
         self.next_grant_id = self.next_grant_id.saturating_add(1);
 
@@ -379,7 +470,7 @@ impl AuthorityTable {
             other => other,
         };
 
-        self.grants.push(GrantRecord {
+        let record = GrantRecord {
             id,
             subject,
             scope: canonical_scope,
@@ -392,7 +483,9 @@ impl AuthorityTable {
             revoked: false,
             revoked_tick: None,
             snapshot_name,
-        });
+        };
+        self.grants.insert(id, record.clone());
+        self.active_list.push(record);
 
         id
     }
@@ -423,7 +516,7 @@ impl AuthorityTable {
         let mut saw_confirmation_required = false;
         let mut latest_failure: Option<RBusError> = None;
 
-        for grant in &self.grants {
+        for grant in self.grants.values() {
             if grant.subject != subject {
                 continue;
             }
@@ -453,55 +546,97 @@ impl AuthorityTable {
         if let Some(err) = latest_failure {
             return Err(err);
         }
+
+        let mut tombstone_failure: Option<RBusError> = None;
+        for tomb in &self.pruned_tombstones {
+            if tomb.subject != subject {
+                continue;
+            }
+            if !tomb.scope.covers(scope) || !tomb.actions.contains(required_actions) {
+                continue;
+            }
+            match tomb.reason {
+                PruneReason::Revoked => {
+                    tombstone_failure = Some(RBusError::Revoked);
+                }
+                PruneReason::Expired(exp) if now_tick >= exp => {
+                    tombstone_failure = Some(RBusError::Expired);
+                }
+                PruneReason::Expired(_) => {}
+            }
+        }
+        if let Some(err) = tombstone_failure {
+            return Err(err);
+        }
         Err(RBusError::Denied)
     }
 
-    /// Performs O(1) instant revocation of a single grant. Revoked grants never revive.
+    /// Instantly revokes and prunes a single grant from the active table.
+    /// Revoked grants never revive and [`GrantId`]s are never reused.
     pub fn revoke_grant(&mut self, id: GrantId, now_tick: u64) -> Result<(), RBusError> {
-        let idx =
-            id.0.checked_sub(1)
-                .and_then(|raw| usize::try_from(raw).ok())
-                .ok_or(RBusError::NotFound)?;
-        let grant = self.grants.get_mut(idx).ok_or(RBusError::NotFound)?;
-        if !grant.revoked {
+        if let Some(mut grant) = self.grants.remove(&id) {
+            if let Ok(pos) = self.active_list.binary_search_by_key(&id, |g| g.id) {
+                self.active_list.remove(pos);
+            }
             grant.revoked = true;
             grant.revoked_tick = Some(now_tick);
             self.revocation_epoch = self.revocation_epoch.saturating_add(1);
+            self.record_tombstone(grant, PruneReason::Revoked);
+            self.prune_expired(now_tick);
+            self.maybe_shrink_active_list();
+            return Ok(());
         }
-        Ok(())
+        if let Some(tomb) = self.pruned_tombstones.iter_mut().find(|t| t.id == id) {
+            if tomb.reason != PruneReason::Revoked {
+                tomb.reason = PruneReason::Revoked;
+                self.revocation_epoch = self.revocation_epoch.saturating_add(1);
+            }
+            self.prune_expired(now_tick);
+            return Ok(());
+        }
+        Err(RBusError::NotFound)
     }
 
-    /// Performs O(1) subject-wide revocation by advancing the subject's minimum valid
-    /// generation fence and marking all currently live grants for `subject` revoked.
+    /// Performs subject-wide revocation by advancing the subject's minimum valid
+    /// generation fence and pruning all currently live grants for `subject`.
     ///
     /// Subsequent [`AuthorityTable::issue_grant`] calls for `subject` receive a newer
-    /// generation without reviving any previously revoked grant.
+    /// monotonic [`GrantId`] and generation without reviving any previously revoked grant.
     pub fn revoke_subject(&mut self, subject: SubjectId, now_tick: u64) -> usize {
         let fence_gen = self.next_generation;
         self.subject_min_generation.insert(subject, fence_gen);
         self.revocation_epoch = self.revocation_epoch.saturating_add(1);
 
+        let victim_ids: Vec<GrantId> = self
+            .grants
+            .iter()
+            .filter_map(|(&id, g)| (g.subject == subject).then_some(id))
+            .collect();
         let mut revoked_count = 0usize;
-        for grant in &mut self.grants {
-            if grant.subject == subject && !grant.revoked {
-                grant.revoked = true;
-                grant.revoked_tick = Some(now_tick);
-                revoked_count += 1;
+        for id in victim_ids {
+            if let Some(mut grant) = self.grants.remove(&id) {
+                if !grant.revoked {
+                    grant.revoked = true;
+                    grant.revoked_tick = Some(now_tick);
+                    revoked_count += 1;
+                }
+                self.record_tombstone(grant, PruneReason::Revoked);
             }
         }
+        self.active_list.retain(|g| g.subject != subject);
+        self.prune_expired(now_tick);
+        self.prune_subject_fences();
+        self.maybe_shrink_active_list();
         revoked_count
     }
 
-    /// Looks up a grant record by [`GrantId`] in O(1) time.
+    /// Looks up a currently active grant record by [`GrantId`] in O(log N) time.
     pub fn get_grant(&self, id: GrantId) -> Option<&GrantRecord> {
-        let idx =
-            id.0.checked_sub(1)
-                .and_then(|raw| usize::try_from(raw).ok())?;
-        self.grants.get(idx)
+        self.grants.get(&id)
     }
 
-    /// Returns `true` when grant `id` exists, is neither grant- nor subject-revoked,
-    /// and has not expired at `now_tick` (O(1)).
+    /// Returns `true` when grant `id` exists in the active table, is neither grant- nor
+    /// subject-revoked, and has not expired at `now_tick`.
     pub fn is_grant_live(&self, id: GrantId, now_tick: u64) -> bool {
         let Some(grant) = self.get_grant(id) else {
             return false;
@@ -520,9 +655,14 @@ impl AuthorityTable {
             .unwrap_or(0)
     }
 
-    /// Returns all recorded grants (live, expired, and revoked).
+    /// Returns the number of currently tracked subject revocation fences.
+    pub fn tracked_subject_fences(&self) -> usize {
+        self.subject_min_generation.len()
+    }
+
+    /// Returns all currently active (non-pruned) grants ordered by [`GrantId`].
     pub fn list_grants(&self) -> &[GrantRecord] {
-        &self.grants
+        &self.active_list
     }
 
     /// Returns the monotonic revocation epoch incremented on every revocation event.

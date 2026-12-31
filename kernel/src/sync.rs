@@ -21,6 +21,135 @@ use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 /// Total number of ordered fine-grained kernel subsystem lock levels.
 pub const LOCK_LEVEL_COUNT: usize = 5;
 
+/// Bounded spin-loop iteration cap while waiting for remote TLB/`VMCLEAR` shootdown ACKs.
+///
+/// Prevents a permanent multi-core freeze if CPU 0 has interrupts masked (`IF=0`), which
+/// stalls `VECTOR_BSP_TICK` and stops tick-based deadlines from advancing.
+pub const MAX_SHOOTDOWN_SPINS: u32 = 4_000_000;
+
+const SHOOTDOWN_MASK_BITS: u64 = 0xFFFF;
+const SHOOTDOWN_GEN_SHIFT: u32 = 16;
+const SHOOTDOWN_GEN_MASK: u64 = 0x0000_FFFF_FFFF_FFFF;
+
+/// Lock-free generation-tagged per-CPU pending ACK bitmask for up to 16 CPUs.
+///
+/// State layout: `(generation: u48) << 16 | (pending_mask: u16)`.
+/// Advancing the 48-bit generation on every shootdown ensures a late hardware IPI or
+/// inline poll from a timed-out shootdown can never clear a pending bit belonging to
+/// a newer shootdown or double-count acknowledgments.
+pub struct ShootdownBarrier {
+    state: AtomicU64,
+}
+
+impl ShootdownBarrier {
+    /// Creates an idle shootdown barrier with no pending CPUs.
+    pub const fn new() -> Self {
+        Self {
+            state: AtomicU64::new(0),
+        }
+    }
+
+    /// Computes the bitmask of all online remote CPUs (`0..online_cpus.min(16)`)
+    /// excluding `sender_cpu`.
+    pub const fn target_mask(online_cpus: usize, sender_cpu: usize) -> u16 {
+        let online = if online_cpus > 16 { 16 } else { online_cpus };
+        if online <= 1 {
+            return 0;
+        }
+        let all = if online == 16 {
+            u16::MAX
+        } else {
+            (1u16 << online) - 1
+        };
+        let self_bit = if sender_cpu < 16 {
+            1u16 << sender_cpu
+        } else {
+            0
+        };
+        all & !self_bit
+    }
+
+    /// Publishes a new shootdown generation targeting `target_mask`, returning the
+    /// assigned non-zero generation tag. Caller must hold the shootdown serializer.
+    pub fn arm(&self, target_mask: u16) -> u64 {
+        let prev_gen =
+            (self.state.load(Ordering::Relaxed) >> SHOOTDOWN_GEN_SHIFT) & SHOOTDOWN_GEN_MASK;
+        let mut next_gen = (prev_gen + 1) & SHOOTDOWN_GEN_MASK;
+        if next_gen == 0 {
+            next_gen = 1;
+        }
+        self.state.store(
+            (next_gen << SHOOTDOWN_GEN_SHIFT) | u64::from(target_mask),
+            Ordering::Release,
+        );
+        next_gen
+    }
+
+    /// Returns `true` when zero CPUs still have a pending shootdown bit set.
+    pub fn is_complete(&self) -> bool {
+        (self.state.load(Ordering::Acquire) & SHOOTDOWN_MASK_BITS) == 0
+    }
+
+    /// Returns `Some(generation)` if `cpu_index` (`0..16`) currently has a pending
+    /// shootdown bit set.
+    pub fn pending_for(&self, cpu_index: usize) -> Option<u64> {
+        if cpu_index >= 16 {
+            return None;
+        }
+        let raw = self.state.load(Ordering::Acquire);
+        if (raw & (1u64 << cpu_index)) != 0 {
+            Some(raw >> SHOOTDOWN_GEN_SHIFT)
+        } else {
+            None
+        }
+    }
+
+    /// Atomically clears `cpu_index`'s pending bit strictly if the barrier is still
+    /// on `expected_gen`. Returns `true` iff this call transitioned the bit `1 -> 0`.
+    pub fn acknowledge(&self, cpu_index: usize, expected_gen: u64) -> bool {
+        if cpu_index >= 16 {
+            return false;
+        }
+        let bit = 1u64 << cpu_index;
+        let mut cur = self.state.load(Ordering::Acquire);
+        loop {
+            if (cur >> SHOOTDOWN_GEN_SHIFT) != expected_gen || (cur & bit) == 0 {
+                return false;
+            }
+            match self.state.compare_exchange_weak(
+                cur,
+                cur & !bit,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return true,
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+
+    /// Atomically clears any remaining pending bits for `expected_gen` at shootdown
+    /// completion or timeout. Returns `(acked_count, timed_out_with_missing_acks)`.
+    pub fn finish(&self, expected_gen: u64, target_mask: u16) -> (u64, bool) {
+        let prev = self
+            .state
+            .swap(expected_gen << SHOOTDOWN_GEN_SHIFT, Ordering::AcqRel);
+        let remaining = (prev & SHOOTDOWN_MASK_BITS) as u16 & target_mask;
+        let acked = u64::from(
+            target_mask
+                .count_ones()
+                .saturating_sub(remaining.count_ones()),
+        );
+        (acked, remaining != 0)
+    }
+}
+
+impl Default for ShootdownBarrier {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// Strict ascending lock-ordering hierarchy across kernel subsystems.
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -270,5 +399,52 @@ mod tests {
         cpu1.pop(LockLevel::Vmo);
         assert_eq!(cpu0.held_mask(), 0);
         assert_eq!(cpu1.held_mask(), 0);
+    }
+
+    #[test]
+    fn shootdown_barrier_tracks_16_cpus_fences_stale_generations_and_reports_timeouts() {
+        assert_eq!(ShootdownBarrier::target_mask(1, 0), 0);
+        assert_eq!(ShootdownBarrier::target_mask(2, 0), 0b10);
+        assert_eq!(ShootdownBarrier::target_mask(2, 1), 0b01);
+        assert_eq!(ShootdownBarrier::target_mask(16, 0), 0xFFFE);
+        assert_eq!(ShootdownBarrier::target_mask(16, 5), 0xFFFF ^ (1 << 5));
+        const { assert!(MAX_SHOOTDOWN_SPINS > 0 && MAX_SHOOTDOWN_SPINS <= 10_000_000) };
+
+        let barrier = ShootdownBarrier::new();
+        assert!(barrier.is_complete());
+
+        // Normal full-ack cycle across 4 CPUs initiated by CPU 0.
+        let mask4 = ShootdownBarrier::target_mask(4, 0);
+        assert_eq!(mask4, 0b1110);
+        let gen1 = barrier.arm(mask4);
+        assert!(gen1 >= 1);
+        assert!(!barrier.is_complete());
+        assert_eq!(barrier.pending_for(0), None);
+        for cpu in 1..4 {
+            assert_eq!(barrier.pending_for(cpu), Some(gen1));
+            assert!(barrier.acknowledge(cpu, gen1));
+            // Duplicate acknowledgment (e.g., latched IPI after inline service) is ignored.
+            assert!(!barrier.acknowledge(cpu, gen1));
+        }
+        assert!(barrier.is_complete());
+        assert_eq!(barrier.finish(gen1, mask4), (3, false));
+
+        // Partial timeout cycle: only CPU 1 acks gen2; finish clears CPUs 2 & 3.
+        let gen2 = barrier.arm(mask4);
+        assert!(gen2 > gen1);
+        assert!(barrier.acknowledge(1, gen2));
+        assert!(!barrier.is_complete());
+        assert_eq!(barrier.finish(gen2, mask4), (1, true));
+        assert!(barrier.is_complete());
+
+        // Late ack from timed-out gen2 must NEVER clear a pending bit belonging to gen3!
+        let gen3 = barrier.arm(mask4);
+        assert!(gen3 > gen2);
+        assert!(!barrier.acknowledge(2, gen2));
+        assert_eq!(barrier.pending_for(2), Some(gen3));
+        assert!(barrier.acknowledge(2, gen3));
+        assert!(barrier.acknowledge(1, gen3));
+        assert!(barrier.acknowledge(3, gen3));
+        assert_eq!(barrier.finish(gen3, mask4), (3, false));
     }
 }

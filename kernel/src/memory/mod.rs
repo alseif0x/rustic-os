@@ -6,4 +6,7 @@ mod page;
 pub mod vmo;
 
 pub use frames::{FrameAllocator, FrameError};
-pub use page::{PAGE_SIZE, PagePermissions, VirtualPage, canonical};
+pub use page::{
+    PAGE_SIZE, PagePermissions, VirtualPage, canonical, insert_coalesced_page_range,
+    page_ranges_contain,
+};

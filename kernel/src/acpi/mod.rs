@@ -26,9 +26,11 @@ pub use dmar::{
     DMAR_TYPE_RMRR, DRHD_FLAG_INCLUDE_PCI_ALL, DeviceScope, Dmar, DrhdUnit, RmrrEntry, parse_dmar,
 };
 pub use ec::{
-    BST_STATE_CHARGING, BST_STATE_CRITICAL, BST_STATE_DISCHARGING, EC_CMD_READ, EC_CMD_WRITE,
-    EC_SC_IBF, EC_SC_OBF, EcBatteryMap, EcLiveSnapshot, EcPortIo, ec_read_byte, ec_read_u16,
-    ec_write_byte, evaluate_bif_bst, read_ec_live_snapshot, scan_aml_ec_battery_map,
+    BST_STATE_CHARGING, BST_STATE_CRITICAL, BST_STATE_DISCHARGING, EC_BACKOFF_TICKS_MAX,
+    EC_BACKOFF_TICKS_STEP1, EC_BACKOFF_TICKS_STEP2, EC_CACHE_DROP_TIMEOUTS, EC_CMD_READ,
+    EC_CMD_WRITE, EC_SC_IBF, EC_SC_OBF, EcBackoffState, EcBatteryMap, EcLiveSnapshot, EcPortIo,
+    ec_backoff_ticks, ec_read_byte, ec_read_u16, ec_write_byte, evaluate_bif_bst,
+    read_ec_live_snapshot, read_ec_live_snapshot_checked, scan_aml_ec_battery_map,
 };
 
 pub use fadt::{

@@ -19,9 +19,22 @@ pub(super) const BOOTSTRAP_BYTES: usize = 2 * 1024 * 1024;
 pub(super) const MAX_GROW_BYTES: usize = 64 * 1024 * 1024;
 /// Largest single contiguous frame run requested from `FrameAllocator`.
 pub(super) const MAX_CONTIGUOUS_PAGES: usize = 128;
+/// Free-bytes low-water threshold that triggers out-of-lock dynamic kernel heap growth.
+pub(super) const LOW_WATER_BYTES: usize = 1024 * 1024;
+/// Incremental dynamic heap expansion quantum (2 MiB = 512 x 4 KiB pages).
+pub(super) const DYNAMIC_GROW_PAGES: usize = 512;
 
 const MAX_RANGES: usize = 8192;
-const MAX_REGIONS: usize = 128;
+const MAX_REGIONS: usize = 256;
+
+/// Armed only in interactive/desktop modes so `BootMode::Ok` tests retain exact
+/// bootstrap heap capacity and `free_before == free_after` frame assertions.
+static DYNAMIC_GROWTH_ENABLED: AtomicBool = AtomicBool::new(false);
+/// Lock-free hint set by `KernelAllocator::alloc` when free heap bytes drop below
+/// `LOW_WATER_BYTES` or an allocation fails. Consumed out-of-lock in `smp_sched`
+/// before acquiring `MEM_LOCK (5)` so `ALLOCATOR (6) -> MEM_LOCK (5)` inversion
+/// can NEVER occur.
+static NEEDS_GROWTH: AtomicBool = AtomicBool::new(false);
 
 #[repr(C, align(4096))]
 struct BootstrapArena(UnsafeCell<[u8; BOOTSTRAP_BYTES]>);
@@ -96,14 +109,26 @@ impl KernelAllocator {
     }
 
     fn lock(&self) -> LockGuard<'_> {
-        let mask = Mask::acquire();
-        while self
-            .locked
-            .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
-            .is_err()
-        {
-            core::hint::spin_loop();
-        }
+        let mask = loop {
+            let mask = Mask::acquire();
+            if self
+                .locked
+                .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+                .is_ok()
+            {
+                break mask;
+            }
+            let outer_if_disabled = !mask.was_enabled();
+            // Restore caller IF between failed CAS attempts so CPU 0 keeps servicing
+            // `VECTOR_BSP_TICK` and TLB shootdown IPIs while waiting on heap contention.
+            drop(mask);
+            while self.locked.load(Ordering::Relaxed) {
+                if outer_if_disabled {
+                    let _ = crate::arch::smp::service_pending_shootdown();
+                }
+                core::hint::spin_loop();
+            }
+        };
         LockGuard {
             allocator: self,
             _mask: mask,
@@ -120,7 +145,17 @@ unsafe impl GlobalAlloc for KernelAllocator {
         let mut guard = self.lock();
         let state = guard.state_mut();
         state.ensure_bootstrapped();
-        match state.heap.allocate(layout.size(), layout.align()) {
+        let res = state.heap.allocate(layout.size(), layout.align());
+        // Lock-order invariant: `KernelAllocator` is the leaf lock (Level 6 > `MEM_LOCK` Level 5).
+        // Never touch `MEM_LOCK` from inside `GlobalAlloc::alloc`; publish an atomic hint
+        // consumed at a zero-lock boundary in `smp_sched::complete_slice` instead.
+        if DYNAMIC_GROWTH_ENABLED.load(Ordering::Relaxed)
+            && state.grown_bytes < MAX_GROW_BYTES
+            && (res.is_err() || state.heap.free_bytes() < LOW_WATER_BYTES)
+        {
+            NEEDS_GROWTH.store(true, Ordering::Release);
+        }
+        match res {
             Ok(address) => core::ptr::with_exposed_provenance_mut(address),
             Err(_) => core::ptr::null_mut(),
         }
@@ -178,4 +213,17 @@ pub(super) fn stats() -> Stats {
     let state = guard.state_mut();
     state.ensure_bootstrapped();
     state.heap.stats()
+}
+
+pub(super) fn enable_dynamic_growth() {
+    DYNAMIC_GROWTH_ENABLED.store(true, Ordering::Release);
+}
+
+#[inline]
+pub(super) fn needs_growth() -> bool {
+    DYNAMIC_GROWTH_ENABLED.load(Ordering::Relaxed) && NEEDS_GROWTH.load(Ordering::Acquire)
+}
+
+pub(super) fn clear_growth_hint() {
+    NEEDS_GROWTH.store(false, Ordering::Release);
 }

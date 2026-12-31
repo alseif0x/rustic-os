@@ -289,32 +289,21 @@ fn grant_revocation_is_instant_and_never_revives() {
     );
     assert_eq!(table.revocation_epoch(), 0);
 
-    // O(1) instant revocation.
+    // Instant revocation prunes the dead grant record immediately while preserving Revoked errors.
     assert_eq!(table.revoke_grant(grant_a, 30), Ok(()));
     assert_eq!(table.revocation_epoch(), 1);
     assert!(!table.is_grant_live(grant_a, 30));
-    assert_eq!(
-        table
-            .get_grant(grant_a)
-            .expect("record retained")
-            .revoked_tick,
-        Some(30)
-    );
+    assert!(table.get_grant(grant_a).is_none());
+    assert!(table.list_grants().is_empty());
     assert_eq!(
         table.authorize(subject, &scope_a, ActionMask::READ, 30, true),
         Err(RBusError::Revoked)
     );
 
-    // Re-revoking an already revoked grant is idempotent and preserves original tick/epoch.
+    // Re-revoking an already revoked grant is idempotent without bumping revocation epoch.
     assert_eq!(table.revoke_grant(grant_a, 40), Ok(()));
     assert_eq!(table.revocation_epoch(), 1);
-    assert_eq!(
-        table
-            .get_grant(grant_a)
-            .expect("record retained")
-            .revoked_tick,
-        Some(30)
-    );
+    assert!(table.get_grant(grant_a).is_none());
 
     // Issuing a fresh grant on /work/b never revives the revoked grant on /work/a.
     let grant_b = table.issue_grant(
@@ -376,10 +365,14 @@ fn subject_revocation_fences_old_generations_without_reviving_after_reissue() {
         None,
     );
 
+    let g2_generation = table.get_grant(g2).unwrap().generation;
     let revoked_count = table.revoke_subject(agent, 50);
     assert_eq!(revoked_count, 2);
     assert_eq!(table.revocation_epoch(), 1);
-    assert!(table.subject_min_generation(agent) > table.get_grant(g2).unwrap().generation);
+    assert!(table.subject_min_generation(agent) > g2_generation);
+    assert!(table.get_grant(g1).is_none());
+    assert!(table.get_grant(g2).is_none());
+    assert_eq!(table.list_grants().len(), 1);
 
     // Both old agent grants are immediately revoked.
     assert_eq!(
@@ -587,5 +580,126 @@ fn confirmation_autonomy_snapshot_and_discovery_separation() {
     assert_eq!(
         table.authorize(agent, &scope, ActionMask::NONE, 20, true),
         Err(RBusError::Invalid)
+    );
+}
+
+#[test]
+fn revoked_and_expired_grants_are_pruned_while_grant_ids_stay_strictly_monotonic() {
+    let mut table = AuthorityTable::new();
+    let long_lived_subject = SubjectId::new(1, 1);
+    let persistent_scope = ResourceScope::service("vfs").expect("valid service");
+    let persistent_id = table.issue_grant(
+        long_lived_subject,
+        persistent_scope.clone(),
+        ActionMask::READ,
+        AutonomyMode::Manual,
+        ConfirmationPolicy::None,
+        1,
+        None,
+        None,
+    );
+
+    let mut last_id = persistent_id.raw();
+    let mut tick = 10u64;
+
+    // Simulate 500 ephemeral app lifecycles with mixed subject revocations,
+    // single-grant revocations, and TTL-expiring grants.
+    for pid in 100..600u64 {
+        let subject = SubjectId::new(1, pid);
+        let ws = ResourceScope::workspace("/work/session").expect("valid path");
+
+        let g_perm = table.issue_grant(
+            subject,
+            ws.clone(),
+            ActionMask::READ | ActionMask::WRITE,
+            AutonomyMode::Delegated,
+            ConfirmationPolicy::None,
+            tick,
+            None,
+            None,
+        );
+        assert!(g_perm.raw() > last_id, "GrantId must increase strictly");
+        last_id = g_perm.raw();
+
+        let g_ttl = table.issue_grant(
+            subject,
+            ws.clone(),
+            ActionMask::EXEC,
+            AutonomyMode::Delegated,
+            ConfirmationPolicy::None,
+            tick,
+            Some(tick + 5),
+            None,
+        );
+        assert!(g_ttl.raw() > last_id, "GrantId must increase strictly");
+        last_id = g_ttl.raw();
+
+        let g_single = table.issue_grant(
+            subject,
+            ResourceScope::service("net").expect("valid service"),
+            ActionMask::READ,
+            AutonomyMode::Delegated,
+            ConfirmationPolicy::None,
+            tick,
+            None,
+            None,
+        );
+        assert!(g_single.raw() > last_id, "GrantId must increase strictly");
+        last_id = g_single.raw();
+
+        // Single-grant revoke prunes immediately.
+        assert_eq!(table.revoke_grant(g_single, tick + 1), Ok(()));
+        assert!(table.get_grant(g_single).is_none());
+
+        // Advance past TTL and revoke subject on exit.
+        tick += 10;
+        let _ = table.revoke_subject(subject, tick);
+        assert!(table.get_grant(g_perm).is_none());
+        assert!(table.get_grant(g_ttl).is_none());
+        assert!(!table.is_grant_live(g_perm, tick));
+        assert!(!table.is_grant_live(g_ttl, tick));
+    }
+
+    // Active grant list stays strictly bounded to the 1 live persistent grant!
+    assert_eq!(table.list_grants().len(), 1);
+    assert_eq!(table.list_grants()[0].id, persistent_id);
+    assert!(
+        table.tracked_subject_fences() <= 256,
+        "dead subject fences must stay bounded, saw {}",
+        table.tracked_subject_fences()
+    );
+    assert_eq!(
+        table.authorize(
+            long_lived_subject,
+            &persistent_scope,
+            ActionMask::READ,
+            tick + 1,
+            false
+        ),
+        Ok(persistent_id)
+    );
+
+    // Explicit prune_expired sweeps expired grants and keeps GrantId monotonic.
+    let ttl_subject = SubjectId::new(1, 999);
+    let ttl_scope = ResourceScope::workspace("/work/tmp").expect("valid path");
+    let exp_grant = table.issue_grant(
+        ttl_subject,
+        ttl_scope.clone(),
+        ActionMask::READ,
+        AutonomyMode::Delegated,
+        ConfirmationPolicy::None,
+        tick,
+        Some(tick + 20),
+        None,
+    );
+    assert!(exp_grant.raw() > last_id);
+    assert_eq!(table.list_grants().len(), 2);
+    assert_eq!(table.prune_expired(tick + 19), 0);
+    assert_eq!(table.prune_expired(tick + 20), 1);
+    assert_eq!(table.list_grants().len(), 1);
+    assert!(table.get_grant(exp_grant).is_none());
+    assert_eq!(
+        table.authorize(ttl_subject, &ttl_scope, ActionMask::READ, tick + 20, false),
+        Err(RBusError::Expired)
     );
 }

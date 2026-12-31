@@ -6,14 +6,14 @@
 //! by the pure ACPI parser at boot. All port I/O and CPUID/MSR access lives inside
 //! this narrow Ring-0 boundary.
 
-use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, AtomicU32, AtomicU64, Ordering};
 use rustic_kernel::acpi::{
-    AcpiPlatformTelemetry, AcpiPowerInfo, EcBatteryMap, EcPortIo, NOMINAL_ACPI_TEMP_DECI_C,
-    PM1_CNT_SLP_EN, POWER_MODE_BALANCED, POWER_MODE_PERFORMANCE, POWER_MODE_POWERSAVE,
-    read_ec_live_snapshot,
+    AcpiPlatformTelemetry, AcpiPowerInfo, EC_CACHE_DROP_TIMEOUTS, EcBatteryMap, EcLiveSnapshot,
+    EcPortIo, NOMINAL_ACPI_TEMP_DECI_C, PM1_CNT_SLP_EN, POWER_MODE_BALANCED,
+    POWER_MODE_PERFORMANCE, POWER_MODE_POWERSAVE, ec_backoff_ticks, read_ec_live_snapshot_checked,
 };
 
-use super::{halt, io};
+use super::{halt, interrupts, io};
 
 const QEMU_Q35_PM1A_FALLBACK: u16 = 0x0604;
 const KBD_CTRL_CMD_PORT: u16 = 0x0064;
@@ -48,6 +48,71 @@ static TELEMETRY_META: AtomicU64 = AtomicU64::new(0);
 static TELEMETRY_COUNTS: AtomicU64 = AtomicU64::new(0);
 static TELEMETRY_PORTS: AtomicU64 = AtomicU64::new(0);
 static TELEMETRY_EC_MAP: AtomicU64 = AtomicU64::new(0);
+
+// Lightweight non-IRQ-masking serializer & timeout-backoff cache for ACPI EC port I/O
+// (`0x66`/`0x62`) and Intel HWP MSR updates. Interrupts remain enabled (`IF=1`) while
+// polling the EC so timer ticks, TLB shootdowns, and all sibling CPUs stay responsive.
+static EC_LOCK: AtomicBool = AtomicBool::new(false);
+static HWP_LOCK: AtomicBool = AtomicBool::new(false);
+static EC_CACHED_SNAPSHOT: AtomicU64 = AtomicU64::new(0);
+static EC_CONSECUTIVE_TIMEOUTS: AtomicU32 = AtomicU32::new(0);
+static EC_BACKOFF_UNTIL_TICK: AtomicU64 = AtomicU64::new(0);
+
+struct AtomicFlagGuard<'a> {
+    flag: &'a AtomicBool,
+}
+
+impl<'a> AtomicFlagGuard<'a> {
+    fn try_acquire(flag: &'a AtomicBool) -> Option<Self> {
+        flag.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .ok()
+            .map(|_| Self { flag })
+    }
+
+    fn acquire_spinning(flag: &'a AtomicBool) -> Self {
+        while flag
+            .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
+            core::hint::spin_loop();
+        }
+        Self { flag }
+    }
+}
+
+impl Drop for AtomicFlagGuard<'_> {
+    fn drop(&mut self) {
+        self.flag.store(false, Ordering::Release);
+    }
+}
+
+fn pack_ec_snapshot(snap: Option<EcLiveSnapshot>) -> u64 {
+    match snap {
+        Some(s) => {
+            1u64 | (u64::from(s.ac_online) << 1)
+                | (u64::from(s.charging) << 2)
+                | (u64::from(s.discharging) << 3)
+                | (u64::from(s.from_ec) << 4)
+                | (u64::from(s.battery_pct) << 8)
+                | (u64::from(s.backlight_pct) << 16)
+        }
+        None => 0,
+    }
+}
+
+const fn unpack_ec_snapshot(packed: u64) -> Option<EcLiveSnapshot> {
+    if (packed & 1) == 0 {
+        return None;
+    }
+    Some(EcLiveSnapshot {
+        ac_online: ((packed >> 1) & 1) != 0,
+        charging: ((packed >> 2) & 1) != 0,
+        discharging: ((packed >> 3) & 1) != 0,
+        from_ec: ((packed >> 4) & 1) != 0,
+        battery_pct: ((packed >> 8) & 0xFF) as u8,
+        backlight_pct: ((packed >> 16) & 0xFF) as u8,
+    })
+}
 
 const fn pack_opt_u8(val: Option<u8>, shift: u32) -> u64 {
     match val {
@@ -219,6 +284,7 @@ pub(crate) fn set_power_mode(mode: u8) -> Option<(u8, bool)> {
         POWER_MODE_PERFORMANCE => 0x20,
         _ => return None,
     };
+    let _hwp_guard = AtomicFlagGuard::acquire_spinning(&HWP_LOCK);
     POWER_MODE.store(mode, Ordering::Release);
     let hwp = HWP_SUPPORTED.load(Ordering::Acquire) && detect_hwp();
     if hwp {
@@ -399,6 +465,52 @@ unsafe fn write_msr(msr: u32, value: u64) {
     }
 }
 
+fn poll_ec_snapshot_with_backoff(telemetry: &AcpiPlatformTelemetry) -> Option<EcLiveSnapshot> {
+    let now = interrupts::ticks();
+    if now < EC_BACKOFF_UNTIL_TICK.load(Ordering::Acquire) {
+        return unpack_ec_snapshot(EC_CACHED_SNAPSHOT.load(Ordering::Acquire));
+    }
+    // Non-blocking EC lock: never masks `IF=0` across slow ISA port `0x66`/`0x62` polling,
+    // and never stalls a second caller if another CPU is already polling the EC.
+    let Some(_ec_guard) = AtomicFlagGuard::try_acquire(&EC_LOCK) else {
+        return unpack_ec_snapshot(EC_CACHED_SNAPSHOT.load(Ordering::Acquire));
+    };
+    if interrupts::ticks() < EC_BACKOFF_UNTIL_TICK.load(Ordering::Acquire) {
+        return unpack_ec_snapshot(EC_CACHED_SNAPSHOT.load(Ordering::Acquire));
+    }
+    let mut ec_io = Ring0EcIo;
+    let (snap, timed_out) = read_ec_live_snapshot_checked(
+        &mut ec_io,
+        telemetry.ec_cmd_port,
+        telemetry.ec_data_port,
+        telemetry.ec_map,
+        telemetry.default_ac_online(),
+    );
+    if let Some(live) = snap
+        && !timed_out
+    {
+        EC_CONSECUTIVE_TIMEOUTS.store(0, Ordering::Release);
+        EC_BACKOFF_UNTIL_TICK.store(0, Ordering::Release);
+        EC_CACHED_SNAPSHOT.store(pack_ec_snapshot(Some(live)), Ordering::Release);
+        Some(live)
+    } else if timed_out {
+        let streak = EC_CONSECUTIVE_TIMEOUTS
+            .load(Ordering::Acquire)
+            .saturating_add(1);
+        EC_CONSECUTIVE_TIMEOUTS.store(streak, Ordering::Release);
+        let until = interrupts::ticks().saturating_add(ec_backoff_ticks(streak));
+        EC_BACKOFF_UNTIL_TICK.store(until, Ordering::Release);
+        if streak >= EC_CACHE_DROP_TIMEOUTS {
+            EC_CACHED_SNAPSHOT.store(0, Ordering::Release);
+            None
+        } else {
+            unpack_ec_snapshot(EC_CACHED_SNAPSHOT.load(Ordering::Acquire))
+        }
+    } else {
+        None
+    }
+}
+
 /// Returns the 8-word `runtime::POWER_INFO` control snapshot for `supervisor`.
 pub(crate) fn power_info_words() -> [u64; 8] {
     let telemetry = load_telemetry();
@@ -408,14 +520,7 @@ pub(crate) fn power_info_words() -> [u64; 8] {
             || telemetry.ec_map.ac_off.is_some()
             || telemetry.ec_map.backlight_off.is_some())
     {
-        let mut ec_io = Ring0EcIo;
-        read_ec_live_snapshot(
-            &mut ec_io,
-            telemetry.ec_cmd_port,
-            telemetry.ec_data_port,
-            telemetry.ec_map,
-            telemetry.default_ac_online(),
-        )
+        poll_ec_snapshot_with_backoff(&telemetry)
     } else {
         None
     };

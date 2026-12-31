@@ -18,7 +18,7 @@ impl Mask {
         }
     }
 
-    pub(super) fn was_enabled(&self) -> bool {
+    pub(crate) fn was_enabled(&self) -> bool {
         self.enabled
     }
 
