@@ -814,7 +814,7 @@ fn ansi_demo_and_ring3_pty_edit_lifecycle_render_and_restore_cleanly() {
 
 #[test]
 fn shell_mode_omits_bulky_header_banner_and_syncs_dark_and_light_canvas() {
-    use rustic_sdk::ui_kit::{AccentKind, ShellThemeSnapshot};
+    use rustic_sdk::ui_kit::{AccentKind, ShellThemeSnapshot, ThemePack};
 
     let mut dark_state = TermState::new(String::from(DEFAULT_TITLE), 640, 400);
     let (dark_nodes, dark_cmds) = dark_state.encode_scene();
@@ -823,10 +823,10 @@ fn shell_mode_omits_bulky_header_banner_and_syncs_dark_and_light_canvas() {
         dark_nodes[1].get("name").and_then(Value::as_str),
         Some("banner")
     );
-    // Canvas is Obsidian Slate Terminal (#0C1018) with zero duplicate HEADER_BANNER text drawn.
+    // Canvas matches Desktop v6 `ThemePack::Obsidian.terminal_palette().bg` with zero legacy banner text.
     assert_eq!(
         dark_cmds[0].get("color").and_then(Value::as_u64),
-        Some(0xFF0C_1018)
+        Some(u64::from(ThemePack::Obsidian.terminal_palette().bg))
     );
     assert!(
         !dark_cmds.iter().any(|c| {
@@ -836,10 +836,10 @@ fn shell_mode_omits_bulky_header_banner_and_syncs_dark_and_light_canvas() {
         }),
         "normal shell mode should not draw bulky internal HEADER_BANNER"
     );
-    // First output line starts cleanly at y=8 (SHELL_TOP_Y).
-    assert_eq!(dark_nodes[2].get("y").and_then(Value::as_u64), Some(8));
+    // First output line starts cleanly below the 30dp tab strip + 12dp inner padding (y=42).
+    assert_eq!(dark_nodes[2].get("y").and_then(Value::as_u64), Some(42));
 
-    // Light mode switches canvas to Alabaster Mist (#F8FAFC) with live accent prompt.
+    // Light mode switches canvas to `ThemePack::Alabaster.terminal_palette().bg` with live accent prompt.
     dark_state.set_shell_theme(ShellThemeSnapshot {
         dark: false,
         accent: AccentKind::Copper,
@@ -848,7 +848,7 @@ fn shell_mode_omits_bulky_header_banner_and_syncs_dark_and_light_canvas() {
     let (_, light_cmds) = dark_state.encode_scene();
     assert_eq!(
         light_cmds[0].get("color").and_then(Value::as_u64),
-        Some(0xFFF8_FAFC)
+        Some(u64::from(ThemePack::Alabaster.terminal_palette().bg))
     );
     let copper_light_accent =
         u64::from(rustic_sdk::ui_kit::ThemePalette::for_theme(false, AccentKind::Copper).accent);
@@ -863,12 +863,12 @@ fn mouse_drag_selection_and_right_click_copy_paste_context_menu_work() {
     use selection::{CTX_MENU_COPY, CTX_MENU_PASTE, CTX_MENU_SELECT_ALL};
 
     let mut bus = MockTermBus::new();
-    // Row 0 is "Ready. Type 'help', 'ansi' (256/RGB), or 'edit <path>' (PTY)." at y = 8..24.
-    // Drag across cols 0..5 ("Ready") -> Right-click -> Click "Copiar" -> Right-click -> Click "Pegar".
+    // Row 0 is "Ready. Type 'help', 'ansi' (256/RGB), or 'edit <path>' (PTY)." at y = 42..61, x = 12..
+    // Drag across cols 0..5 ("Ready") -> Right-click -> Click "Copy" -> Right-click -> Click "Paste".
     bus.node_events
-        .push_back((0, "click", String::from("8,12")));
+        .push_back((0, "click", String::from("12,48")));
     bus.node_events
-        .push_back((0, "drag", String::from("48,12")));
+        .push_back((0, "drag", String::from("52,48")));
     bus.node_events
         .push_back((0, "context_menu", String::from("60,18")));
     bus.node_events
@@ -1116,9 +1116,9 @@ fn resize_reflows_long_lines_clamps_context_menu_and_preserves_selection_copy_pa
     bus.node_events
         .push_back((0, "resize", String::from("360x260")));
     bus.node_events
-        .push_back((0, "click", String::from("8,12")));
+        .push_back((0, "click", String::from("12,48")));
     bus.node_events
-        .push_back((0, "drag", String::from("48,12")));
+        .push_back((0, "drag", String::from("52,48")));
     bus.node_events
         .push_back((0, "context_menu", String::from("355,255")));
     bus.node_events

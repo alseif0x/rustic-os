@@ -307,19 +307,3 @@ pub(super) fn sanitize_display_line(raw: &str) -> String {
     }
     out
 }
-
-pub(super) fn truncate_chars(text: &str, max_chars: usize) -> String {
-    if max_chars == 0 {
-        return String::new();
-    }
-    let count = text.chars().count();
-    if count <= max_chars {
-        return String::from(text);
-    }
-    if max_chars <= 3 {
-        return text.chars().take(max_chars).collect();
-    }
-    let mut out: String = text.chars().take(max_chars - 3).collect();
-    out.push_str("...");
-    out
-}

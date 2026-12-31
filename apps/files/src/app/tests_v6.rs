@@ -1,0 +1,670 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Host unit and flow tests for RusticOS Files Desktop v6 visual & CRUD capabilities.
+
+use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
+use alloc::format;
+use alloc::string::String;
+use alloc::vec;
+use alloc::vec::Vec;
+
+use rustic_sdk::rbus::{CallRequest, CallResponse, RBusError, Value};
+use rustic_sdk::ui_kit::{AccentKind, ShellThemeSnapshot, ThemePack};
+
+use super::crud::{
+    NODE_CRUMB_BASE, NODE_MODAL_CANCEL, NODE_MODAL_CONFIRM, NODE_NEW_FOLDER, NODE_SEARCH_TOGGLE,
+    NODE_SORT_CYCLE, NODE_USB_EJECT,
+};
+use super::*;
+
+struct V6Event {
+    node_id: u64,
+    action: &'static str,
+    arg: String,
+}
+
+struct V6MockBus {
+    dirs: BTreeSet<String>,
+    files: BTreeMap<String, Vec<u8>>,
+    events: VecDeque<V6Event>,
+    scenes: Vec<(Vec<Value>, Vec<Value>)>,
+    clipboard: String,
+    ejected_usb: usize,
+    rename_supported: bool,
+    tick: u64,
+}
+
+impl V6MockBus {
+    fn new() -> Self {
+        let mut dirs = BTreeSet::new();
+        for d in [
+            "/",
+            "/home",
+            "/home/joe",
+            "/home/joe/Documents",
+            "/home/joe/Projects",
+            "/mnt",
+            "/mnt/usb",
+            "/work",
+        ] {
+            dirs.insert(String::from(d));
+        }
+        let mut files = BTreeMap::new();
+        files.insert(
+            String::from("/home/joe/Projects/main.rs"),
+            b"fn main() {}\n".to_vec(),
+        );
+        files.insert(
+            String::from("/home/joe/Projects/README.md"),
+            vec![b'x'; 4_812],
+        );
+        files.insert(
+            String::from("/home/joe/Projects/alpha.txt"),
+            b"hello alpha\n".to_vec(),
+        );
+        files.insert(String::from("/mnt/usb/backup.txt"), b"usb-data".to_vec());
+        Self {
+            dirs,
+            files,
+            events: VecDeque::new(),
+            scenes: Vec::new(),
+            clipboard: String::new(),
+            ejected_usb: 0,
+            rename_supported: true,
+            tick: 100,
+        }
+    }
+
+    fn push(&mut self, node_id: u64, action: &'static str, arg: &str) {
+        self.events.push_back(V6Event {
+            node_id,
+            action,
+            arg: String::from(arg),
+        });
+    }
+
+    fn dir_entries(&self, path: &str) -> Result<Vec<Value>, RBusError> {
+        let norm = normalize_dir_path(path);
+        if !self.dirs.contains(&norm) {
+            return Err(RBusError::NotFound);
+        }
+        let prefix = if norm == "/" {
+            String::from("/")
+        } else {
+            format!("{norm}/")
+        };
+        let mut out = Vec::new();
+        for dir in &self.dirs {
+            if dir == &norm {
+                continue;
+            }
+            if let Some(rest) = dir.strip_prefix(&prefix)
+                && !rest.is_empty()
+                && !rest.contains('/')
+            {
+                out.push(Value::Map(vec![
+                    (String::from("name"), Value::Str(String::from(rest))),
+                    (String::from("kind"), Value::Str(String::from("dir"))),
+                    (String::from("size"), Value::U64(0)),
+                ]));
+            }
+        }
+        for (fpath, data) in &self.files {
+            if let Some(rest) = fpath.strip_prefix(&prefix)
+                && !rest.is_empty()
+                && !rest.contains('/')
+            {
+                out.push(Value::Map(vec![
+                    (String::from("name"), Value::Str(String::from(rest))),
+                    (String::from("kind"), Value::Str(String::from("file"))),
+                    (String::from("size"), Value::U64(data.len() as u64)),
+                ]));
+            }
+        }
+        Ok(out)
+    }
+}
+
+impl FilesBus for V6MockBus {
+    fn call(&mut self, req: &CallRequest) -> Result<CallResponse, RBusError> {
+        match (req.service.as_str(), req.action.as_str()) {
+            ("ui", "open") => Ok(CallResponse {
+                status: Ok(()),
+                new_version: None,
+                payload: Value::Map(vec![(String::from("window_id"), Value::U64(21))]),
+                audit_seq: 1,
+            }),
+            ("ui", "set_scene") => {
+                let nodes = match req.arg("nodes") {
+                    Some(Value::List(v)) => v.clone(),
+                    _ => Vec::new(),
+                };
+                let cmds = match req.arg("cmds") {
+                    Some(Value::List(v)) => v.clone(),
+                    _ => Vec::new(),
+                };
+                self.scenes.push((nodes, cmds));
+                Ok(CallResponse {
+                    status: Ok(()),
+                    new_version: None,
+                    payload: Value::Map(vec![(String::from("ok"), Value::Bool(true))]),
+                    audit_seq: 2,
+                })
+            }
+            ("ui", "poll_event") => {
+                if let Some(ev) = self.events.pop_front() {
+                    Ok(CallResponse {
+                        status: Ok(()),
+                        new_version: None,
+                        payload: Value::Map(vec![
+                            (String::from("has_event"), Value::Bool(true)),
+                            (String::from("node_id"), Value::U64(ev.node_id)),
+                            (String::from("action"), Value::Str(String::from(ev.action))),
+                            (String::from("arg"), Value::Str(ev.arg)),
+                        ]),
+                        audit_seq: 3,
+                    })
+                } else {
+                    Ok(CallResponse {
+                        status: Ok(()),
+                        new_version: None,
+                        payload: Value::Map(vec![(String::from("has_event"), Value::Bool(false))]),
+                        audit_seq: 3,
+                    })
+                }
+            }
+            ("ui", "close") => Ok(CallResponse {
+                status: Ok(()),
+                new_version: None,
+                payload: Value::Map(vec![(String::from("closed"), Value::Bool(true))]),
+                audit_seq: 4,
+            }),
+            ("ui", "clipboard_set") => {
+                self.clipboard =
+                    String::from(req.arg("text").and_then(Value::as_str).unwrap_or(""));
+                Ok(CallResponse {
+                    status: Ok(()),
+                    new_version: None,
+                    payload: Value::Map(vec![(String::from("ok"), Value::Bool(true))]),
+                    audit_seq: 4,
+                })
+            }
+            ("ui", "clipboard_get") => Ok(CallResponse {
+                status: Ok(()),
+                new_version: None,
+                payload: Value::Map(vec![(
+                    String::from("text"),
+                    Value::Str(self.clipboard.clone()),
+                )]),
+                audit_seq: 4,
+            }),
+            ("session", "status") => Ok(CallResponse {
+                status: Ok(()),
+                new_version: None,
+                payload: Value::Map(vec![(
+                    String::from("home"),
+                    Value::Str(String::from("/home/joe")),
+                )]),
+                audit_seq: 5,
+            }),
+            ("vfs", "list") => {
+                let path = req.arg("path").and_then(Value::as_str).unwrap_or("/");
+                match self.dir_entries(path) {
+                    Ok(entries) => Ok(CallResponse {
+                        status: Ok(()),
+                        new_version: None,
+                        payload: Value::Map(vec![
+                            (String::from("path"), Value::Str(String::from(path))),
+                            (String::from("entries"), Value::List(entries)),
+                        ]),
+                        audit_seq: 5,
+                    }),
+                    Err(e) => Ok(CallResponse {
+                        status: Err(e),
+                        new_version: None,
+                        payload: Value::Null,
+                        audit_seq: 5,
+                    }),
+                }
+            }
+            ("vfs", "read") => {
+                let path = req.arg("path").and_then(Value::as_str).unwrap_or("");
+                if let Some(bytes) = self.files.get(path).cloned() {
+                    let s = String::from_utf8_lossy(&bytes).into_owned();
+                    Ok(CallResponse {
+                        status: Ok(()),
+                        new_version: Some(1),
+                        payload: Value::Map(vec![
+                            (String::from("content"), Value::Str(s)),
+                            (String::from("size"), Value::U64(bytes.len() as u64)),
+                        ]),
+                        audit_seq: 6,
+                    })
+                } else {
+                    Ok(CallResponse {
+                        status: Err(RBusError::NotFound),
+                        new_version: None,
+                        payload: Value::Null,
+                        audit_seq: 6,
+                    })
+                }
+            }
+            ("vfs", "write") => {
+                let path = String::from(req.arg("path").and_then(Value::as_str).unwrap_or(""));
+                let bytes = match req.arg("content") {
+                    Some(Value::Str(s)) => s.as_bytes().to_vec(),
+                    Some(Value::Bytes(b)) => b.clone(),
+                    _ => Vec::new(),
+                };
+                self.files.insert(path, bytes);
+                Ok(CallResponse {
+                    status: Ok(()),
+                    new_version: Some(1),
+                    payload: Value::Map(vec![(String::from("ok"), Value::Bool(true))]),
+                    audit_seq: 6,
+                })
+            }
+            ("vfs", "mkdir") => {
+                let path =
+                    normalize_dir_path(req.arg("path").and_then(Value::as_str).unwrap_or(""));
+                self.dirs.insert(path);
+                Ok(CallResponse {
+                    status: Ok(()),
+                    new_version: Some(1),
+                    payload: Value::Map(vec![(String::from("ok"), Value::Bool(true))]),
+                    audit_seq: 6,
+                })
+            }
+            ("vfs", "unlink") => {
+                let path = req.arg("path").and_then(Value::as_str).unwrap_or("");
+                if self.files.remove(path).is_some() {
+                    Ok(CallResponse {
+                        status: Ok(()),
+                        new_version: None,
+                        payload: Value::Map(vec![(String::from("deleted"), Value::Bool(true))]),
+                        audit_seq: 6,
+                    })
+                } else {
+                    Ok(CallResponse {
+                        status: Err(RBusError::NotFound),
+                        new_version: None,
+                        payload: Value::Null,
+                        audit_seq: 6,
+                    })
+                }
+            }
+            ("vfs", "rmdir") => {
+                let path =
+                    normalize_dir_path(req.arg("path").and_then(Value::as_str).unwrap_or(""));
+                if self.dirs.remove(&path) {
+                    Ok(CallResponse {
+                        status: Ok(()),
+                        new_version: None,
+                        payload: Value::Map(vec![(String::from("deleted"), Value::Bool(true))]),
+                        audit_seq: 6,
+                    })
+                } else {
+                    Ok(CallResponse {
+                        status: Err(RBusError::NotFound),
+                        new_version: None,
+                        payload: Value::Null,
+                        audit_seq: 6,
+                    })
+                }
+            }
+            ("vfs", "rename") => {
+                if !self.rename_supported {
+                    return Ok(CallResponse {
+                        status: Err(RBusError::Unsupported),
+                        new_version: None,
+                        payload: Value::Null,
+                        audit_seq: 6,
+                    });
+                }
+                let src = req.arg("path").and_then(Value::as_str).unwrap_or("");
+                let dst = req.arg("dest").and_then(Value::as_str).unwrap_or("");
+                if let Some(data) = self.files.remove(src) {
+                    self.files.insert(String::from(dst), data);
+                    Ok(CallResponse {
+                        status: Ok(()),
+                        new_version: Some(1),
+                        payload: Value::Map(vec![(String::from("ok"), Value::Bool(true))]),
+                        audit_seq: 6,
+                    })
+                } else if self.dirs.remove(src) {
+                    self.dirs.insert(String::from(dst));
+                    Ok(CallResponse {
+                        status: Ok(()),
+                        new_version: Some(1),
+                        payload: Value::Map(vec![(String::from("ok"), Value::Bool(true))]),
+                        audit_seq: 6,
+                    })
+                } else {
+                    Ok(CallResponse {
+                        status: Err(RBusError::NotFound),
+                        new_version: None,
+                        payload: Value::Null,
+                        audit_seq: 6,
+                    })
+                }
+            }
+            ("snap", "list") => Ok(CallResponse {
+                status: Ok(()),
+                new_version: None,
+                payload: Value::Map(vec![(String::from("snapshots"), Value::List(Vec::new()))]),
+                audit_seq: 7,
+            }),
+            ("sys", "eject_usb") => {
+                self.ejected_usb += 1;
+                self.dirs.remove("/mnt/usb");
+                Ok(CallResponse {
+                    status: Ok(()),
+                    new_version: None,
+                    payload: Value::Map(vec![(String::from("ejected"), Value::Bool(true))]),
+                    audit_seq: 8,
+                })
+            }
+            _ => Err(RBusError::NotFound),
+        }
+    }
+
+    fn clock_ticks(&self) -> u64 {
+        self.tick
+    }
+
+    fn sleep_briefly(&mut self) {
+        self.tick += 1;
+    }
+}
+
+#[test]
+fn format_file_size_breadcrumbs_and_associated_apps_work() {
+    assert_eq!(format_file_size(0), "0 B");
+    assert_eq!(format_file_size(512), "512 B");
+    assert_eq!(format_file_size(4_812), "4.7 KiB");
+    assert_eq!(format_file_size(1_572_864), "1.5 MiB");
+
+    assert_eq!(
+        breadcrumb_segments("/home/joe/Projects"),
+        vec![
+            (String::from("/"), String::from("/")),
+            (String::from("home"), String::from("/home")),
+            (String::from("joe"), String::from("/home/joe")),
+            (String::from("Projects"), String::from("/home/joe/Projects")),
+        ]
+    );
+    assert_eq!(
+        breadcrumb_segments("/"),
+        vec![(String::from("/"), String::from("/"))]
+    );
+
+    assert_eq!(associated_app_for_path("/work/lib.rs"), Some("editor-gui"));
+    assert_eq!(
+        associated_app_for_path("/work/README.md"),
+        Some("editor-gui")
+    );
+    assert_eq!(
+        associated_app_for_path("/work/Cargo.toml"),
+        Some("editor-gui")
+    );
+    assert_eq!(
+        associated_app_for_path("/work/config.json"),
+        Some("editor-gui")
+    );
+    assert_eq!(associated_app_for_path("/work/app.cfg"), Some("editor-gui"));
+    assert_eq!(associated_app_for_path("/work/pic.png"), Some("viewer"));
+    assert_eq!(associated_app_for_path("/work/img.bmp"), Some("viewer"));
+    assert_eq!(associated_app_for_path("/work/frame.ppm"), Some("viewer"));
+    assert_eq!(associated_app_for_path("/work/demo.rpkg"), Some("store"));
+    assert_eq!(associated_app_for_path("/bin/files.elf"), Some("launch"));
+    assert_eq!(associated_app_for_path("/work/blob.unknown"), None);
+}
+
+#[test]
+fn breadcrumbs_live_search_and_sorting_work_cleanly() {
+    let mut bus = V6MockBus::new();
+    let mut state = FilesState::new(
+        String::from(DEFAULT_TITLE),
+        String::from("/home/joe/Projects"),
+        820,
+        540,
+    );
+    state.refresh_dir(&mut bus);
+    // Default sort: Name Asc (README.md, alpha.txt, main.rs).
+    let names: Vec<&str> = state.entries().iter().map(|e| e.name.as_str()).collect();
+    assert_eq!(names, vec!["README.md", "alpha.txt", "main.rs"]);
+
+    // Cycle sort: Name Desc -> Size Desc (4812, 13, 12) -> Size Asc -> Type Asc (md, rs, txt).
+    state.handle_click(NODE_SORT_CYCLE, &mut bus);
+    assert_eq!(state.sort_mode(), (SortField::Name, SortOrder::Desc));
+    assert_eq!(state.entries()[0].name, "main.rs");
+
+    state.handle_click(NODE_SORT_CYCLE, &mut bus);
+    assert_eq!(state.sort_mode(), (SortField::Size, SortOrder::Desc));
+    assert_eq!(state.entries()[0].name, "README.md");
+
+    state.handle_click(NODE_SORT_CYCLE, &mut bus);
+    assert_eq!(state.sort_mode(), (SortField::Size, SortOrder::Asc));
+    assert_eq!(state.entries()[0].name, "alpha.txt");
+
+    state.handle_click(NODE_SORT_CYCLE, &mut bus);
+    assert_eq!(state.sort_mode(), (SortField::Type, SortOrder::Asc));
+    let by_ext: Vec<&str> = state.entries().iter().map(|e| e.name.as_str()).collect();
+    assert_eq!(by_ext, vec!["README.md", "main.rs", "alpha.txt"]);
+
+    // Live Search (`Ctrl+F` -> type "main" -> filters to 1 item -> Escape clears).
+    assert!(state.handle_v6_event(0, "shortcut", "ctrl+f", &mut bus));
+    assert!(state.search_active());
+    assert!(state.handle_v6_event(0, "text", "MAIN", &mut bus));
+    let vis = state.filtered_entry_indices();
+    assert_eq!(vis.len(), 1);
+    assert_eq!(state.entries()[vis[0]].name, "main.rs");
+    assert!(state.handle_v6_event(0, "key", "Escape", &mut bus));
+    assert!(!state.search_active());
+    assert_eq!(state.filtered_entry_indices().len(), 3);
+
+    // Clicking breadcrumb segment 2 ("joe" -> `/home/joe`) navigates directly!
+    assert!(state.handle_click(NODE_CRUMB_BASE + 2, &mut bus));
+    assert_eq!(state.cwd(), "/home/joe");
+    assert!(
+        state
+            .entries()
+            .iter()
+            .any(|e| e.name == "Projects" && e.is_dir)
+    );
+}
+
+#[test]
+fn crud_new_folder_new_file_rename_copy_cut_paste_and_delete_modal_work() {
+    let mut bus = V6MockBus::new();
+    let mut state = FilesState::new(
+        String::from(DEFAULT_TITLE),
+        String::from("/home/joe/Projects"),
+        820,
+        540,
+    );
+    state.refresh_dir(&mut bus);
+
+    // 1. New Folder (`Ctrl+Shift+N` -> type "notes" -> Enter -> `vfs.mkdir`).
+    assert!(state.handle_v6_event(0, "shortcut", "ctrl+shift+n", &mut bus));
+    assert!(matches!(
+        state.active_modal(),
+        Some(ActiveModal::NewFolder(_))
+    ));
+    assert!(state.handle_v6_event(0, "text", "notes", &mut bus));
+    assert!(state.handle_v6_event(0, "key", "Enter", &mut bus));
+    assert!(bus.dirs.contains("/home/joe/Projects/notes"));
+    assert!(state.active_modal().is_none());
+
+    // 2. New File (`Ctrl+N` -> type "draft.md" -> confirm click -> `vfs.write`).
+    assert!(state.handle_v6_event(0, "shortcut", "ctrl+n", &mut bus));
+    assert!(state.handle_v6_event(0, "text", "draft.md", &mut bus));
+    assert!(state.handle_click(NODE_MODAL_CONFIRM, &mut bus));
+    assert!(bus.files.contains_key("/home/joe/Projects/draft.md"));
+
+    // 3. Inline Rename (`F2` -> replace with "final.md" -> Enter -> `vfs.rename`).
+    let draft_idx = state
+        .entries()
+        .iter()
+        .position(|e| e.name == "draft.md")
+        .expect("draft.md listed");
+    state.handle_click(NODE_ENTRY_BASE + draft_idx as u64, &mut bus);
+    assert!(state.handle_v6_event(0, "key", "F2", &mut bus));
+    assert!(matches!(
+        state.active_modal(),
+        Some(ActiveModal::Rename { .. })
+    ));
+    assert!(state.handle_v6_event(0, "text", "final.md", &mut bus));
+    assert!(state.handle_v6_event(0, "key", "Enter", &mut bus));
+    assert!(!bus.files.contains_key("/home/joe/Projects/draft.md"));
+    assert!(bus.files.contains_key("/home/joe/Projects/final.md"));
+
+    // 4. Rename fallback when `vfs.rename` returns `Unsupported` (copy + unlink).
+    bus.rename_supported = false;
+    let final_idx = state
+        .entries()
+        .iter()
+        .position(|e| e.name == "final.md")
+        .expect("final.md listed");
+    state.handle_click(NODE_ENTRY_BASE + final_idx as u64, &mut bus);
+    assert!(state.handle_v6_event(0, "key", "F2", &mut bus));
+    assert!(state.handle_v6_event(0, "text", "renamed.md", &mut bus));
+    assert!(state.handle_v6_event(0, "key", "Enter", &mut bus));
+    assert!(bus.files.contains_key("/home/joe/Projects/renamed.md"));
+    bus.rename_supported = true;
+
+    // 5. Copy (`Ctrl+C`) + navigate into `/work` + Paste (`Ctrl+V`).
+    let alpha_idx = state
+        .entries()
+        .iter()
+        .position(|e| e.name == "alpha.txt")
+        .unwrap();
+    state.handle_click(NODE_ENTRY_BASE + alpha_idx as u64, &mut bus);
+    assert!(state.handle_copy(&mut bus));
+    assert!(
+        state
+            .file_clipboard()
+            .is_some_and(|c| !c.is_cut && c.name == "alpha.txt")
+    );
+    state.handle_click(NODE_PLACE_WORK, &mut bus);
+    assert_eq!(state.cwd(), "/work");
+    assert!(state.handle_v6_event(0, "shortcut", "ctrl+v", &mut bus));
+    assert_eq!(
+        bus.files.get("/work/alpha.txt").map(Vec::as_slice),
+        Some(b"hello alpha\n".as_slice())
+    );
+
+    // 6. Cut (`Ctrl+X`) `/work/alpha.txt` -> move to `/home/joe/Documents` via Paste (`Ctrl+V`).
+    let work_alpha = state
+        .entries()
+        .iter()
+        .position(|e| e.name == "alpha.txt")
+        .unwrap();
+    state.handle_click(NODE_ENTRY_BASE + work_alpha as u64, &mut bus);
+    assert!(state.handle_v6_event(0, "shortcut", "ctrl+x", &mut bus));
+    assert!(state.file_clipboard().is_some_and(|c| c.is_cut));
+    state.navigate_to_dir("/home/joe/Documents", &mut bus);
+    assert!(state.handle_v6_event(0, "shortcut", "ctrl+v", &mut bus));
+    assert!(!bus.files.contains_key("/work/alpha.txt"));
+    assert!(bus.files.contains_key("/home/joe/Documents/alpha.txt"));
+    assert!(state.file_clipboard().is_none());
+
+    // 7. Delete key opens confirmation ModalDialog: Cancel keeps file, Confirm deletes it!
+    let doc_alpha = state
+        .entries()
+        .iter()
+        .position(|e| e.name == "alpha.txt")
+        .unwrap();
+    state.handle_click(NODE_ENTRY_BASE + doc_alpha as u64, &mut bus);
+    assert!(state.handle_v6_event(0, "key", "Delete", &mut bus));
+    assert!(matches!(
+        state.active_modal(),
+        Some(ActiveModal::ConfirmDelete { .. })
+    ));
+    let (modal_nodes, _) = state.encode_scene();
+    assert!(
+        modal_nodes
+            .iter()
+            .any(|n| n.get("id").and_then(Value::as_u64) == Some(NODE_MODAL_CONFIRM))
+    );
+    // Cancel leaves file intact.
+    assert!(state.handle_click(NODE_MODAL_CANCEL, &mut bus));
+    assert!(bus.files.contains_key("/home/joe/Documents/alpha.txt"));
+    // Delete again + Confirm removes file.
+    assert!(state.handle_v6_event(0, "key", "Delete", &mut bus));
+    assert!(state.handle_click(NODE_MODAL_CONFIRM, &mut bus));
+    assert!(!bus.files.contains_key("/home/joe/Documents/alpha.txt"));
+}
+
+#[test]
+fn scroll_clip_overlay_scrollbar_usb_eject_and_all_v6_themes_render_cleanly() {
+    let mut bus = V6MockBus::new();
+    let mut state = FilesState::new(
+        String::from(DEFAULT_TITLE),
+        String::from("/mnt/usb"),
+        800,
+        420,
+    );
+    state.refresh_dir(&mut bus);
+    assert!(state.usb_mounted());
+
+    // USB Safe Eject button appears in sidebar and invokes `sys.eject_usb`.
+    let (usb_nodes, _) = state.encode_scene();
+    assert!(
+        usb_nodes
+            .iter()
+            .any(|n| n.get("id").and_then(Value::as_u64) == Some(NODE_USB_EJECT))
+    );
+    assert!(state.handle_click(NODE_USB_EJECT, &mut bus));
+    assert_eq!(bus.ejected_usb, 1);
+    assert!(!state.usb_mounted());
+    assert_eq!(state.cwd(), "/");
+
+    // Seed 24 files to test ScrollState + push_clip/pop_clip + 4dp scrollbar.
+    let many: Vec<DirRow> = (0..24)
+        .map(|i| DirRow {
+            name: format!("item_{i:02}.rs"),
+            is_dir: false,
+            size: (i as u64 + 1) * 1024,
+        })
+        .collect();
+    state.seed_preview_fixture(many, None, Vec::new());
+    assert!(state.handle_scroll_action("scroll", "-2"));
+    assert!(state.list_scroll.offset_y > 0);
+
+    // Every v6 ThemePack renders cleanly with push_clip/pop_clip, text_v6, and <160 cmds.
+    for pack in ThemePack::ALL {
+        state.set_shell_theme(ShellThemeSnapshot {
+            dark: pack.is_dark(),
+            theme_pack: pack,
+            accent: AccentKind::Azure,
+            ..ShellThemeSnapshot::default()
+        });
+        let (nodes, cmds) = state.encode_scene();
+        assert!(!nodes.is_empty());
+        assert!(
+            cmds.len() < 160,
+            "pack {pack:?} exceeded cmd budget: {}",
+            cmds.len()
+        );
+        assert!(
+            cmds.iter()
+                .any(|c| c.get("kind").and_then(Value::as_str) == Some("push_clip"))
+        );
+        assert!(
+            cmds.iter()
+                .any(|c| c.get("kind").and_then(Value::as_str) == Some("pop_clip"))
+        );
+        assert!(
+            cmds.iter()
+                .any(|c| c.get("kind").and_then(Value::as_str) == Some("text_v6"))
+        );
+    }
+
+    // Event loop smoke test for toolbar New Folder + Search toggle.
+    bus.push(NODE_NEW_FOLDER, "click", "");
+    bus.push(NODE_MODAL_CANCEL, "click", "");
+    bus.push(NODE_SEARCH_TOGGLE, "click", "");
+    bus.push(0, "close", "");
+    let rep = execute(&FilesConfig::default(), &mut bus).unwrap();
+    assert_eq!(rep.events_handled, 4);
+}

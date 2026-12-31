@@ -298,7 +298,7 @@ impl FilesState {
         self.status = format!("Rolled back to {snap_name}");
     }
 
-    fn open_file_in_app(&mut self, full_path: &str, bus: &mut impl FilesBus) {
+    pub(super) fn open_file_in_app(&mut self, full_path: &str, bus: &mut impl FilesBus) {
         let req = CallRequest {
             service: String::from("sys"),
             action: String::from("open_file"),
@@ -310,7 +310,11 @@ impl FilesState {
         };
         match bus.call(&req) {
             Ok(resp) if resp.status.is_ok() => {
-                self.status = format!("Opening {full_path}");
+                if let Some(app) = super::associated_app_for_path(full_path) {
+                    self.status = format!("Opening {full_path} ({app})");
+                } else {
+                    self.status = format!("Opening {full_path}");
+                }
             }
             Ok(resp) => {
                 let detail =
@@ -345,6 +349,8 @@ impl FilesState {
             .filter(|h| h.starts_with('/'))
             .unwrap_or_else(|| String::from("/work"));
         self.cwd = home;
+        self.selected_idx = None;
+        self.reset_list_scroll();
         self.preview_path = None;
         self.preview_lines.clear();
         self.refresh_dir(bus);
@@ -601,21 +607,46 @@ impl FilesState {
 
     /// Adjusts directory listing scroll offset from a mouse-wheel `"scroll"` event.
     pub fn handle_scroll(&mut self, delta: i32) -> bool {
-        let max_off = self
-            .entries
-            .len()
-            .saturating_sub(self.max_visible_entries());
-        let prev = self.dir_scroll;
-        if delta > 0 {
-            self.dir_scroll = self.dir_scroll.saturating_sub(2);
+        self.sync_list_scroll_metrics();
+        let step = (super::crud::V6_ROW_H * 2) as i64;
+        let dy = if delta > 0 {
+            -step
         } else if delta < 0 {
-            self.dir_scroll = self.dir_scroll.saturating_add(2).min(max_off);
-        }
-        self.dir_scroll != prev
+            step
+        } else {
+            return false;
+        };
+        let moved = self.list_scroll.scroll_by(dy);
+        self.dir_scroll = (self.list_scroll.offset_y / super::crud::V6_ROW_H) as usize;
+        moved
     }
 
-    /// Copies the currently selected file path (or working directory) to the desktop clipboard.
+    /// Handles compositor scroll actions (`"scroll"`, `"scroll_up"`, `"scroll_down"`, `"page_up"`, `"page_down"`).
+    pub fn handle_scroll_action(&mut self, action: &str, arg: &str) -> bool {
+        self.sync_list_scroll_metrics();
+        let moved = self
+            .list_scroll
+            .handle_scroll_action(action, arg, super::crud::V6_ROW_H);
+        self.dir_scroll = (self.list_scroll.offset_y / super::crud::V6_ROW_H) as usize;
+        moved
+    }
+
+    /// Copies the currently selected file into the internal file clipboard (for `Ctrl+V`) and
+    /// copies its path (or working directory) to the desktop clipboard.
     pub fn handle_copy(&mut self, bus: &mut impl FilesBus) -> bool {
+        if let Some(idx) = self.selected_entry_idx()
+            && let Some(entry) = self.entries.get(idx).cloned()
+        {
+            let full_path = join_path(&self.cwd, &entry.name);
+            self.file_clipboard = Some(super::FileClipboard {
+                path: full_path.clone(),
+                name: entry.name,
+                is_dir: entry.is_dir,
+                is_cut: false,
+            });
+            self.copy_path_to_clipboard(&full_path, bus);
+            return true;
+        }
         let target = self
             .preview_path
             .clone()
@@ -663,8 +694,24 @@ impl FilesState {
         dismissed_menu
     }
 
+    /// Handles a `"click"` semantic action on `node_id` with optional pointer arg.
+    pub fn handle_click_with_arg(
+        &mut self,
+        node_id: u64,
+        arg: &str,
+        bus: &mut impl FilesBus,
+    ) -> bool {
+        if let Some(handled) = self.handle_v6_click(node_id, arg, bus) {
+            return handled;
+        }
+        self.handle_click(node_id, bus)
+    }
+
     /// Handles a `"click"` semantic action on `node_id`. Returns `true` when state/scene changed.
     pub fn handle_click(&mut self, node_id: u64, bus: &mut impl FilesBus) -> bool {
+        if let Some(handled) = self.handle_v6_click(node_id, "", bus) {
+            return handled;
+        }
         if matches!(
             node_id,
             NODE_CTX_OPEN
@@ -713,6 +760,8 @@ impl FilesState {
             NODE_UP => {
                 let next = parent_path(&self.cwd);
                 self.cwd = next;
+                self.selected_idx = None;
+                self.reset_list_scroll();
                 self.preview_path = None;
                 self.preview_lines.clear();
                 self.refresh_dir(bus);
@@ -735,7 +784,8 @@ impl FilesState {
             }
             NODE_PLACE_WORK => {
                 self.cwd = String::from("/work");
-                self.dir_scroll = 0;
+                self.selected_idx = None;
+                self.reset_list_scroll();
                 self.preview_path = None;
                 self.preview_lines.clear();
                 self.refresh_dir(bus);
@@ -743,19 +793,23 @@ impl FilesState {
                 true
             }
             NODE_PLACE_SNAPS => {
+                self.snaps_expanded = !self.snaps_expanded;
                 self.refresh_snapshots(bus);
                 self.status = format!("CoW Snapshots ({} available)", self.snapshots.len());
                 true
             }
             NODE_USB => {
                 self.cwd = String::from("/mnt/usb");
-                self.dir_scroll = 0;
+                self.selected_idx = None;
+                self.reset_list_scroll();
                 self.preview_path = None;
                 self.preview_lines.clear();
                 self.refresh_dir(bus);
                 if self.entries.is_empty() && self.status.starts_with("List error:") {
+                    self.usb_mounted = false;
                     self.status = String::from("No USB drive mounted at /mnt/usb");
                 } else {
+                    self.usb_mounted = true;
                     self.status = String::from("Opened /mnt/usb (FAT32 USB Drive)");
                 }
                 true
@@ -773,9 +827,12 @@ impl FilesState {
                 let Some(entry) = self.entries.get(idx).cloned() else {
                     return false;
                 };
+                self.selected_idx = Some(idx);
                 let full_path = join_path(&self.cwd, &entry.name);
                 if entry.is_dir && !is_macos_app_bundle(&entry.name) {
                     self.cwd = full_path;
+                    self.selected_idx = None;
+                    self.reset_list_scroll();
                     self.preview_path = None;
                     self.preview_lines.clear();
                     self.refresh_dir(bus);

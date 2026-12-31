@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Mouse text selection and right-click Copy/Paste context menu for `/bin/desktop-term.elf`.
+//! Mouse text selection (click, drag, double-click word, triple-click line) and calm
+//! Desktop v6 Copy/Paste context menu for `/bin/desktop-term.elf`.
 
 #![forbid(unsafe_code)]
 
@@ -10,13 +11,13 @@ use alloc::vec::Vec;
 
 use rustic_sdk::{
     rbus::Value,
-    ui_kit::{FAMILY_SANS, ThemePalette, WEIGHT_MEDIUM, center_text_y},
+    ui_kit::{
+        ContextMenu, ContextMenuItem, SceneBuilder, TerminalPalette, ThemePalette, UiRect, icon,
+    },
 };
 
-use super::{
-    CHAR_WIDTH, LINE_HEIGHT, PROMPT_PREFIX, PTY_TOP_Y, SHELL_TOP_Y, TermBus, TermState,
-    pty_write_master, ui_request,
-};
+use super::scene::{CANVAS_PAD_X, CANVAS_TOP_Y, PTY_CANVAS_TOP_Y, VISUAL_ROW_H};
+use super::{CHAR_WIDTH, PROMPT_PREFIX, TermBus, TermState, pty_write_master, ui_request};
 
 /// Semantic node IDs for the terminal right-click context menu buttons.
 pub const CTX_MENU_COPY: u64 = 900;
@@ -24,15 +25,8 @@ pub const CTX_MENU_PASTE: u64 = 901;
 pub const CTX_MENU_SELECT_ALL: u64 = 902;
 pub const CTX_MENU_CLEAR: u64 = 903;
 
-const CTX_MENU_W: u64 = 172;
-const CTX_MENU_ITEM_H: u64 = 28;
-const CTX_MENU_PAD: u64 = 6;
-const CTX_MENU_ITEMS: [(&str, u64); 4] = [
-    ("Copiar (Ctrl+C)", CTX_MENU_COPY),
-    ("Pegar (Ctrl+V)", CTX_MENU_PASTE),
-    ("Seleccionar todo", CTX_MENU_SELECT_ALL),
-    ("Limpiar consola", CTX_MENU_CLEAR),
-];
+const CTX_MENU_W: u64 = 188;
+const CTX_MENU_H: u64 = 132;
 
 /// Active character-grid text selection in visible terminal rows/columns.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -86,7 +80,7 @@ impl TermContextMenu {
         let cw = u64::from(client_w);
         let ch = u64::from(client_h);
         let w = CTX_MENU_W.min(cw.saturating_sub(8).max(48));
-        let h = CTX_MENU_PAD * 2 + (CTX_MENU_ITEMS.len() as u64) * CTX_MENU_ITEM_H;
+        let h = CTX_MENU_H.min(ch.saturating_sub(8).max(48));
         let max_x = cw.saturating_sub(w + 4);
         let max_y = ch.saturating_sub(h + 4);
         let x = (cx.max(4) as u64).min(max_x);
@@ -110,17 +104,21 @@ fn visible_grid_rows(state: &TermState) -> Vec<String> {
         let rows = state.vt.rows();
         (0..rows).map(|r| state.vt.row_text(r)).collect()
     } else {
-        let mut rows: Vec<String> = state.visible_lines().to_vec();
-        rows.push(format!("{PROMPT_PREFIX}{}", state.input_buf));
+        let mut rows: Vec<String> = super::scene::visible_shell_slice(state).to_vec();
+        let prompt = match &state.reverse_search {
+            Some(rs) => rs.format_prompt(),
+            None => format!("{PROMPT_PREFIX}{}", state.input_buf),
+        };
+        rows.push(prompt);
         rows
     }
 }
 
-fn top_y_for(state: &TermState) -> u32 {
+fn top_y_for(state: &TermState) -> u64 {
     if state.has_active_pty() {
-        PTY_TOP_Y
+        PTY_CANVAS_TOP_Y
     } else {
-        SHELL_TOP_Y
+        CANVAS_TOP_Y
     }
 }
 
@@ -128,12 +126,17 @@ pub(super) fn pixel_to_cell(state: &TermState, cx: i32, cy: i32) -> (usize, usiz
     let rows = visible_grid_rows(state);
     let max_row = rows.len().saturating_sub(1);
     let top = top_y_for(state) as i32;
-    let rel_y = cy.saturating_sub(top).max(0) as u32;
-    let row = ((rel_y / LINE_HEIGHT) as usize).min(max_row);
-    let rel_x = cx.saturating_sub(8).max(0) as u32;
-    let col = ((rel_x + CHAR_WIDTH / 2) / CHAR_WIDTH) as usize;
+    let rel_y = cy.saturating_sub(top).max(0) as u64;
+    let row = ((rel_y / VISUAL_ROW_H) as usize).min(max_row);
+    let rel_x = cx.saturating_sub(CANVAS_PAD_X as i32).max(0) as u64;
+    let cw = u64::from(CHAR_WIDTH);
+    let col = ((rel_x + cw / 2) / cw) as usize;
     let row_len = rows.get(row).map_or(0, |s| s.chars().count());
     (row, col.min(row_len))
+}
+
+fn is_word_char(ch: char) -> bool {
+    ch.is_alphanumeric() || matches!(ch, '_' | '-' | '.' | '/' | '~' | ':')
 }
 
 /// Extracts the currently selected text from visible shell output/prompt or active VT100 PTY.
@@ -199,7 +202,8 @@ fn copy_to_clipboard(state: &TermState, bus: &mut impl TermBus) {
     }
 }
 
-fn paste_from_clipboard(state: &mut TermState, bus: &mut impl TermBus) -> bool {
+/// Fetches text from `ui.clipboard_get` and pastes it into the active prompt or PTY.
+pub(super) fn paste_from_clipboard(state: &mut TermState, bus: &mut impl TermBus) -> bool {
     let Ok(resp) = bus.call(&ui_request("clipboard_get", Vec::new())) else {
         return false;
     };
@@ -277,6 +281,60 @@ pub(super) fn handle_click(
     had_overlay || had_sel
 }
 
+/// Handles double-click on the terminal canvas by selecting the full word/token under `(cx, cy)`.
+pub(super) fn handle_double_click(state: &mut TermState, arg: &str) -> bool {
+    let Some((cx, cy, _)) = parse_xy_arg(arg) else {
+        return false;
+    };
+    state.context_menu = None;
+    let rows = visible_grid_rows(state);
+    let (row, raw_col) = pixel_to_cell(state, cx, cy);
+    let Some(line) = rows.get(row) else {
+        return false;
+    };
+    let chars: Vec<char> = line.chars().collect();
+    if chars.is_empty() {
+        return false;
+    }
+    let idx = raw_col.min(chars.len().saturating_sub(1));
+    let target_word = is_word_char(chars[idx]);
+    let mut start = idx;
+    while start > 0 && is_word_char(chars[start - 1]) == target_word {
+        start -= 1;
+    }
+    let mut end = idx + 1;
+    while end < chars.len() && is_word_char(chars[end]) == target_word {
+        end += 1;
+    }
+    state.selection = Some(TermSelection {
+        anchor: (row, start),
+        focus: (row, end),
+    });
+    true
+}
+
+/// Handles triple-click on the terminal canvas by selecting the entire clicked row.
+pub(super) fn handle_triple_click(state: &mut TermState, arg: &str) -> bool {
+    let Some((cx, cy, _)) = parse_xy_arg(arg) else {
+        return false;
+    };
+    state.context_menu = None;
+    let rows = visible_grid_rows(state);
+    let (row, _) = pixel_to_cell(state, cx, cy);
+    let Some(line) = rows.get(row) else {
+        return false;
+    };
+    let len = line.chars().count();
+    if len == 0 {
+        return false;
+    }
+    state.selection = Some(TermSelection {
+        anchor: (row, 0),
+        focus: (row, len),
+    });
+    true
+}
+
 /// Handles mouse drag events extending the active terminal text selection.
 pub(super) fn handle_drag(state: &mut TermState, arg: &str) -> bool {
     let Some((cx, cy, _)) = parse_xy_arg(arg) else {
@@ -298,14 +356,19 @@ pub(super) fn handle_drag(state: &mut TermState, arg: &str) -> bool {
 
 /// Handles right-click inside the terminal window, opening the Copy/Paste context menu.
 pub(super) fn handle_context_menu(state: &mut TermState, arg: &str) -> bool {
-    let (cx, cy) = parse_xy_arg(arg).map_or((24, 24), |(x, y, _)| (x, y));
+    let (cx, cy) = parse_xy_arg(arg).map_or((24, 48), |(x, y, _)| (x, y));
     state.context_menu = Some(TermContextMenu::at(cx, cy, state.client_w, state.client_h));
     true
 }
 
-/// Handles `Ctrl+C` (`clipboard_copy`): copies active mouse selection if non-empty,
-/// forwards `0x03` (`SIGINT`) to an active PTY child, or falls back to `state.copy_text()`.
-pub(super) fn handle_clipboard_copy<B: TermBus>(state: &mut TermState, bus: &mut B) -> bool {
+/// Handles `Ctrl+C` / `Ctrl+Shift+C` (`clipboard_copy`): copies active mouse selection if
+/// non-empty, forwards `0x03` (`SIGINT`) to an active PTY child on plain `Ctrl+C`, or falls
+/// back to `state.copy_text()`.
+pub(super) fn handle_clipboard_copy<B: TermBus>(
+    state: &mut TermState,
+    bus: &mut B,
+    force_copy: bool,
+) -> bool {
     let selected = extract_selected_text(state);
     if !selected.is_empty() {
         let _ = bus.call(&ui_request(
@@ -315,7 +378,7 @@ pub(super) fn handle_clipboard_copy<B: TermBus>(state: &mut TermState, bus: &mut
         state.selection = None;
         return true;
     }
-    if let Some(pty) = state.active_pty.clone() {
+    if !force_copy && let Some(pty) = state.active_pty.clone() {
         let _ = pty_write_master(bus, pty.pty_id, &[0x03]);
         return false;
     }
@@ -329,129 +392,80 @@ pub(super) fn handle_clipboard_copy<B: TermBus>(state: &mut TermState, bus: &mut
     false
 }
 
-/// Appends selection highlight rectangles behind text for one visible row.
+/// Appends selection highlight rectangles behind text for one visible row using the active
+/// `TerminalPalette::selection_bg`.
 pub(super) fn emit_row_selection_bg(
     selection: Option<TermSelection>,
     row: usize,
     row_cols: usize,
     y: u64,
-    pal: &ThemePalette,
-    cmds: &mut Vec<Value>,
+    tp: &TerminalPalette,
+    sb: &mut SceneBuilder,
 ) {
     let Some((c0, c1)) = selection.and_then(|s| s.row_col_range(row, row_cols)) else {
         return;
     };
-    let x = 8 + (c0 as u64) * u64::from(CHAR_WIDTH);
+    let x = CANVAS_PAD_X + (c0 as u64) * u64::from(CHAR_WIDTH);
     let w = ((c1 - c0) as u64) * u64::from(CHAR_WIDTH);
-    let highlight = if pal.dark {
-        0xFF28_4A7A
-    } else {
-        pal.accent_soft
-    };
-    cmds.push(Value::Map(vec![
-        (String::from("kind"), Value::Str(String::from("fill_rect"))),
-        (String::from("x"), Value::U64(x)),
-        (String::from("y"), Value::U64(y)),
-        (String::from("w"), Value::U64(w)),
-        (String::from("h"), Value::U64(u64::from(LINE_HEIGHT))),
-        (String::from("color"), Value::U64(u64::from(highlight))),
-    ]));
+    sb.rounded_rect(x, y, w, VISUAL_ROW_H, 2, tp.selection_bg);
 }
 
-/// Appends the floating right-click Copy/Paste context menu and its clickable semantic buttons.
+/// Appends the calm v6 floating right-click Copy/Paste context menu (`bg_elevated`,
+/// `SHADOW_FLOATING`, icons + shortcuts, zero neon chrome).
 pub(super) fn emit_context_menu_overlay(
     menu: TermContextMenu,
     pal: &ThemePalette,
+    viewport: UiRect,
     nodes: &mut Vec<Value>,
     child_ids: &mut Vec<Value>,
     cmds: &mut Vec<Value>,
 ) {
-    let bg = if pal.dark {
-        pal.bg_elevated
-    } else {
-        pal.bg_surface
-    };
-    cmds.push(Value::Map(vec![
-        (
-            String::from("kind"),
-            Value::Str(String::from("rounded_rect")),
-        ),
-        (String::from("x"), Value::U64(menu.x)),
-        (String::from("y"), Value::U64(menu.y)),
-        (String::from("w"), Value::U64(menu.w)),
-        (String::from("h"), Value::U64(menu.h)),
-        (String::from("radius"), Value::U64(10)),
-        (String::from("color"), Value::U64(u64::from(bg))),
-    ]));
-    cmds.push(Value::Map(vec![
-        (
-            String::from("kind"),
-            Value::Str(String::from("rounded_border")),
-        ),
-        (String::from("x"), Value::U64(menu.x)),
-        (String::from("y"), Value::U64(menu.y)),
-        (String::from("w"), Value::U64(menu.w)),
-        (String::from("h"), Value::U64(menu.h)),
-        (String::from("radius"), Value::U64(10)),
-        (String::from("thickness"), Value::U64(1)),
-        (
-            String::from("color"),
-            Value::U64(u64::from(pal.border_strong)),
-        ),
-    ]));
-
-    for (idx, &(label, nid)) in CTX_MENU_ITEMS.iter().enumerate() {
-        let iy = menu.y + CTX_MENU_PAD + (idx as u64) * CTX_MENU_ITEM_H;
-        if idx > 0 {
-            cmds.push(Value::Map(vec![
-                (String::from("kind"), Value::Str(String::from("fill_rect"))),
-                (String::from("x"), Value::U64(menu.x + 8)),
-                (String::from("y"), Value::U64(iy)),
-                (String::from("w"), Value::U64(menu.w.saturating_sub(16))),
-                (String::from("h"), Value::U64(1)),
-                (
-                    String::from("color"),
-                    Value::U64(u64::from(pal.border_subtle)),
-                ),
-            ]));
+    let mut sb = SceneBuilder::new();
+    let items = [
+        ContextMenuItem::Action {
+            id: CTX_MENU_COPY,
+            name: "Copy",
+            icon_id: Some(icon::COPY),
+            label: "Copy",
+            shortcut: Some("Ctrl+Shift+C"),
+            destructive: false,
+            disabled: false,
+        },
+        ContextMenuItem::Action {
+            id: CTX_MENU_PASTE,
+            name: "Paste",
+            icon_id: Some(icon::CLIPBOARD),
+            label: "Paste",
+            shortcut: Some("Ctrl+Shift+V"),
+            destructive: false,
+            disabled: false,
+        },
+        ContextMenuItem::Action {
+            id: CTX_MENU_SELECT_ALL,
+            name: "Select All",
+            icon_id: Some(icon::EDIT),
+            label: "Select All",
+            shortcut: None,
+            destructive: false,
+            disabled: false,
+        },
+        ContextMenuItem::Separator,
+        ContextMenuItem::Action {
+            id: CTX_MENU_CLEAR,
+            name: "Clear Console",
+            icon_id: Some(icon::TRASH),
+            label: "Clear Console",
+            shortcut: Some("Ctrl+L"),
+            destructive: false,
+            disabled: false,
+        },
+    ];
+    ContextMenu::new(&items).render(&mut sb, menu.x, menu.y, viewport, pal);
+    for n in sb.nodes {
+        if let Some(id) = n.get("id").and_then(Value::as_u64) {
+            child_ids.push(Value::U64(id));
         }
-        cmds.push(Value::Map(vec![
-            (String::from("kind"), Value::Str(String::from("text_px"))),
-            (String::from("x"), Value::U64(menu.x + 12)),
-            (
-                String::from("y"),
-                Value::U64(center_text_y(iy, CTX_MENU_ITEM_H, 12)),
-            ),
-            (String::from("px_size"), Value::U64(12)),
-            (String::from("weight"), Value::U64(WEIGHT_MEDIUM)),
-            (String::from("family"), Value::U64(FAMILY_SANS)),
-            (
-                String::from("color"),
-                Value::U64(u64::from(pal.text_primary)),
-            ),
-            (String::from("text"), Value::Str(String::from(label))),
-        ]));
-        child_ids.push(Value::U64(nid));
-        nodes.push(Value::Map(vec![
-            (String::from("id"), Value::U64(nid)),
-            (String::from("role"), Value::Str(String::from("button"))),
-            (String::from("name"), Value::Str(String::from(label))),
-            (String::from("text"), Value::Str(String::from(label))),
-            (String::from("value"), Value::Str(String::new())),
-            (String::from("href"), Value::Str(String::new())),
-            (String::from("focused"), Value::Bool(false)),
-            (String::from("x"), Value::U64(menu.x + 4)),
-            (String::from("y"), Value::U64(iy)),
-            (String::from("w"), Value::U64(menu.w.saturating_sub(8))),
-            (String::from("h"), Value::U64(CTX_MENU_ITEM_H)),
-            (
-                String::from("actions"),
-                Value::List(vec![
-                    Value::Str(String::from("focus")),
-                    Value::Str(String::from("click")),
-                ]),
-            ),
-            (String::from("children"), Value::List(Vec::new())),
-        ]));
+        nodes.push(n);
     }
+    cmds.extend(sb.cmds);
 }

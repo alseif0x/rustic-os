@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Aurora Forge v5 semantic tree and coalesced ANSI/VT100 256-color/TrueColor display-list
-//! encoder for `/bin/desktop-term.elf`.
+//! Desktop v6 Ghostty/Omarchy-grade semantic tree, `30dp` top tab strip, `ThemePack`
+//! `TerminalPalette` ANSI-16 color mapping, clipped scrollable canvas, and coalesced
+//! VT100/256-color/TrueColor display-list encoder for `/bin/desktop-term.elf`.
+
+#![forbid(unsafe_code)]
 
 use alloc::format;
 use alloc::string::String;
@@ -9,58 +12,97 @@ use alloc::vec::Vec;
 
 use rustic_sdk::{
     rbus::Value,
-    ui_kit::{FAMILY_SANS, ThemePalette, WEIGHT_BOLD, center_text_y, icon},
+    ui_kit::{
+        FAMILY_MONO, FAMILY_SANS, RADIUS_SM, SceneBuilder, ScrollState, TEXT_ALIGN_LEFT,
+        TYPE_CAPTION, TYPE_MONO, TYPE_SMALL, TerminalPalette, ThemePalette, UiRect, WEIGHT_MEDIUM,
+        WEIGHT_REGULAR, WEIGHT_SEMIBOLD, center_text_y, icon, text_width,
+    },
 };
 
-use crate::vt100::{Cell, DEFAULT_BG, DEFAULT_FG, Vt100Screen};
+use crate::vt100::{ANSI_16, Cell, DEFAULT_BG, DEFAULT_FG, Vt100Screen};
 
-use super::{
-    CHAR_WIDTH, LINE_HEIGHT, PROMPT_NODE_ID, PROMPT_PREFIX, PTY_STRIP_HEIGHT, PTY_TOP_Y,
-    SHELL_TOP_Y, TermState, selection,
-};
+use super::tabs::{NODE_TAB_BASE, NODE_TAB_CLOSE_BASE, NODE_TAB_NEW};
+use super::{CHAR_WIDTH, PROMPT_NODE_ID, PROMPT_PREFIX, PTY_STRIP_HEIGHT, TermState, selection};
+
+/// Minimal clean `30dp` top tab strip height.
+pub(super) const TAB_STRIP_H: u64 = 30;
+/// Clean `12dp` inner canvas padding (left/right & top/bottom).
+pub(super) const CANVAS_PAD_X: u64 = 12;
+pub(super) const CANVAS_PAD_Y: u64 = 12;
+/// Top Y coordinate of row 0 in shell mode (`30 + 12 = 42dp`).
+pub(super) const CANVAS_TOP_Y: u64 = TAB_STRIP_H + CANVAS_PAD_Y;
+/// Top Y coordinate of row 0 in attached PTY mode (`30 + 26 + 6 = 62dp`).
+pub(super) const PTY_CANVAS_TOP_Y: u64 = TAB_STRIP_H + (PTY_STRIP_HEIGHT as u64) + 10;
+/// Crisp `19dp` visual row pitch paired with `13dp` `JetBrainsMonoNL`.
+pub(super) const VISUAL_ROW_H: u64 = 19;
 
 /// Upper bound on total draw commands emitted in a single `ui.set_scene` packet so colorful
 /// 256-color/TrueColor frames stay comfortably inside `RBusClient`'s 32 KiB wire budget.
 const MAX_SCENE_CMDS: usize = 260;
 
-struct TermColors {
-    canvas_bg: u32,
-    output_fg: u32,
-    input_fg: u32,
-    prompt_fg: u32,
-    cursor_fg: u32,
-    track_bg: u32,
-    thumb_bg: u32,
+struct TermVisuals {
     pal: ThemePalette,
+    tp: TerminalPalette,
+    prompt_fg: u32,
 }
 
-impl TermColors {
+impl TermVisuals {
     fn from_state(state: &TermState) -> Self {
         let pal = state.shell_theme.palette();
-        if pal.dark {
-            Self {
-                canvas_bg: super::BG_COLOR,
-                output_fg: super::OUTPUT_TEXT_COLOR,
-                input_fg: super::INPUT_TEXT_COLOR,
-                prompt_fg: pal.accent,
-                cursor_fg: pal.accent,
-                track_bg: pal.bg_surface,
-                thumb_bg: pal.border_strong,
-                pal,
-            }
-        } else {
-            Self {
-                canvas_bg: 0xFFF8_FAFC, // Alabaster Mist canvas
-                output_fg: 0xFF0F_172A, // Slate-900
-                input_fg: 0xFF0F_172A,
-                prompt_fg: pal.accent,
-                cursor_fg: pal.accent,
-                track_bg: pal.bg_elevated,
-                thumb_bg: pal.border_strong,
-                pal,
-            }
+        let tp = state.terminal_palette();
+        Self {
+            prompt_fg: pal.accent,
+            pal,
+            tp,
         }
     }
+
+    fn map_fg(&self, raw: u32) -> u32 {
+        if raw == DEFAULT_FG {
+            return self.tp.fg;
+        }
+        if raw == DEFAULT_BG {
+            return self.tp.bg;
+        }
+        for (i, &c) in ANSI_16.iter().enumerate() {
+            if raw == c {
+                return self.tp.ansi[i];
+            }
+        }
+        raw
+    }
+
+    fn map_bg(&self, raw: u32) -> Option<u32> {
+        if raw == DEFAULT_BG {
+            return None;
+        }
+        if raw == DEFAULT_FG {
+            return Some(self.tp.fg);
+        }
+        for (i, &c) in ANSI_16.iter().enumerate() {
+            if raw == c {
+                return Some(self.tp.ansi[i]);
+            }
+        }
+        Some(raw)
+    }
+}
+
+/// Returns the visible shell lines currently displayed in the terminal canvas viewport.
+pub(super) fn visible_shell_slice(state: &TermState) -> &[String] {
+    let visible = state.visible_lines();
+    let vis_cap = visual_shell_output_rows(state.client_h);
+    if visible.len() > vis_cap && state.scroll_offset == 0 {
+        &visible[visible.len() - vis_cap..]
+    } else {
+        visible
+    }
+}
+
+fn visual_shell_output_rows(client_h: u32) -> usize {
+    let inner_h = u64::from(client_h).saturating_sub(TAB_STRIP_H + CANVAS_PAD_Y * 2);
+    let total_rows = (inner_h / VISUAL_ROW_H).max(2) as usize;
+    total_rows.saturating_sub(1).max(1)
 }
 
 fn semantic_document_node(
@@ -99,7 +141,7 @@ fn semantic_node(
     text: &str,
     focused: bool,
     bounds: (u64, u64, u64, u64),
-    children: Vec<Value>,
+    actions: &[&str],
 ) -> Value {
     Value::Map(vec![
         (String::from("id"), Value::U64(id)),
@@ -113,109 +155,203 @@ fn semantic_node(
         (String::from("y"), Value::U64(bounds.1)),
         (String::from("w"), Value::U64(bounds.2)),
         (String::from("h"), Value::U64(bounds.3)),
-        (String::from("actions"), Value::List(Vec::new())),
-        (String::from("children"), Value::List(children)),
-    ])
-}
-
-fn cmd_fill_rect(x: u64, y: u64, w: u64, h: u64, color: u32) -> Value {
-    Value::Map(vec![
-        (String::from("kind"), Value::Str(String::from("fill_rect"))),
-        (String::from("x"), Value::U64(x)),
-        (String::from("y"), Value::U64(y)),
-        (String::from("w"), Value::U64(w)),
-        (String::from("h"), Value::U64(h)),
-        (String::from("color"), Value::U64(u64::from(color))),
-    ])
-}
-
-fn cmd_rounded_rect(x: u64, y: u64, w: u64, h: u64, radius: u16, color: u32) -> Value {
-    Value::Map(vec![
         (
-            String::from("kind"),
-            Value::Str(String::from("rounded_rect")),
+            String::from("actions"),
+            Value::List(
+                actions
+                    .iter()
+                    .map(|a| Value::Str(String::from(*a)))
+                    .collect(),
+            ),
         ),
-        (String::from("x"), Value::U64(x)),
-        (String::from("y"), Value::U64(y)),
-        (String::from("w"), Value::U64(w)),
-        (String::from("h"), Value::U64(h)),
-        (String::from("radius"), Value::U64(u64::from(radius))),
-        (String::from("color"), Value::U64(u64::from(color))),
+        (String::from("children"), Value::List(Vec::new())),
     ])
 }
 
-fn cmd_rounded_border(
-    x: u64,
-    y: u64,
-    w: u64,
-    h: u64,
-    radius: u16,
-    thickness: u8,
-    color: u32,
-) -> Value {
-    Value::Map(vec![
-        (
-            String::from("kind"),
-            Value::Str(String::from("rounded_border")),
-        ),
-        (String::from("x"), Value::U64(x)),
-        (String::from("y"), Value::U64(y)),
-        (String::from("w"), Value::U64(w)),
-        (String::from("h"), Value::U64(h)),
-        (String::from("radius"), Value::U64(u64::from(radius))),
-        (String::from("thickness"), Value::U64(u64::from(thickness))),
-        (String::from("color"), Value::U64(u64::from(color))),
-    ])
+fn draw_mono(sb: &mut SceneBuilder, x: u64, y: u64, weight: u64, color: u32, text: &str) {
+    if !text.is_empty() {
+        sb.text_px(
+            x,
+            center_text_y(y, VISUAL_ROW_H, TYPE_MONO),
+            TYPE_MONO,
+            weight,
+            FAMILY_MONO,
+            color,
+            text,
+        );
+    }
 }
 
-fn cmd_icon(x: u64, y: u64, size: u16, icon_id: u16, color: u32) -> Value {
-    Value::Map(vec![
-        (String::from("kind"), Value::Str(String::from("icon"))),
-        (String::from("x"), Value::U64(x)),
-        (String::from("y"), Value::U64(y)),
-        (String::from("size"), Value::U64(u64::from(size))),
-        (String::from("icon_id"), Value::U64(u64::from(icon_id))),
-        (String::from("color"), Value::U64(u64::from(color))),
-    ])
+/// Renders the minimal clean `30dp` top tab strip with active tab pill, close `×`, and `+` button.
+/// Returns semantic tab nodes to be appended without disturbing `nodes[0..=2]` or trailing prompt.
+fn render_tab_strip(
+    state: &TermState,
+    sb: &mut SceneBuilder,
+    vis: &TermVisuals,
+    cw: u64,
+) -> Vec<Value> {
+    let mut tab_nodes = Vec::new();
+    sb.fill_rect(0, 0, cw, TAB_STRIP_H, vis.pal.bg_sidebar);
+    sb.fill_rect(0, TAB_STRIP_H - 1, cw, 1, vis.pal.border_subtle);
+
+    let metas = state.tab_metas();
+    let count = metas.len().max(1) as u64;
+    let new_btn_w = 24u64;
+    let avail_w = cw.saturating_sub(new_btn_w + 18);
+    let tab_w = (avail_w / count).clamp(64, 168);
+    let mut cx = 6u64;
+
+    for meta in &metas {
+        if cx + 48 > cw.saturating_sub(new_btn_w + 8) {
+            break;
+        }
+        let w = tab_w.min(cw.saturating_sub(cx + new_btn_w + 10));
+        let tab_y = 4u64;
+        let tab_h = TAB_STRIP_H - 5;
+
+        if meta.active {
+            sb.rounded_rect(cx, tab_y, w, tab_h + 1, RADIUS_SM, vis.tp.bg);
+            sb.fill_rect(
+                cx + 8,
+                TAB_STRIP_H.saturating_sub(2),
+                w.saturating_sub(16),
+                2,
+                vis.pal.accent,
+            );
+        } else {
+            sb.fill_rect(
+                cx + w.saturating_sub(1),
+                tab_y + 4,
+                1,
+                tab_h.saturating_sub(8),
+                vis.pal.border_subtle,
+            );
+        }
+
+        let icon_fg = if meta.active {
+            vis.pal.accent
+        } else {
+            vis.pal.text_muted
+        };
+        let label_fg = if meta.active {
+            vis.pal.text_primary
+        } else {
+            vis.pal.text_secondary
+        };
+        let weight = if meta.active {
+            WEIGHT_SEMIBOLD
+        } else {
+            WEIGHT_REGULAR
+        };
+
+        sb.icon(
+            cx + 8,
+            tab_y + tab_h.saturating_sub(12) / 2,
+            12,
+            icon::TERMINAL,
+            icon_fg,
+        );
+
+        let show_close = w >= 72;
+        let close_reserve = if show_close { 20u64 } else { 6u64 };
+        let label_x = cx + 25;
+        let label_w = w.saturating_sub(25 + close_reserve);
+        if label_w >= 8 {
+            sb.text_v6(
+                label_x,
+                center_text_y(tab_y, tab_h, TYPE_SMALL),
+                label_w.min(u64::from(u16::MAX)) as u16,
+                TYPE_SMALL,
+                weight,
+                FAMILY_SANS,
+                TEXT_ALIGN_LEFT,
+                true,
+                label_fg,
+                &meta.label,
+            );
+        }
+
+        let tab_name = format!("tab_{}", meta.index);
+        let hit_w = if show_close {
+            w.saturating_sub(20).max(24)
+        } else {
+            w
+        };
+        tab_nodes.push(semantic_node(
+            NODE_TAB_BASE + meta.index as u64,
+            "button",
+            &tab_name,
+            &meta.label,
+            false,
+            (cx, tab_y, hit_w, tab_h),
+            &["click"],
+        ));
+
+        if show_close {
+            let close_x = cx + w.saturating_sub(18);
+            let close_y = tab_y + tab_h.saturating_sub(16) / 2;
+            sb.icon(
+                close_x + 3,
+                close_y + 3,
+                10,
+                icon::CLOSE,
+                vis.pal.text_muted,
+            );
+            let close_name = format!("tab_close_{}", meta.index);
+            tab_nodes.push(semantic_node(
+                NODE_TAB_CLOSE_BASE + meta.index as u64,
+                "button",
+                &close_name,
+                "Close Tab",
+                false,
+                (close_x, close_y, 16, 16),
+                &["click"],
+            ));
+        }
+
+        cx = cx.saturating_add(w + 4);
+    }
+
+    // Compact `+` new tab button.
+    let plus_x = cx.min(cw.saturating_sub(new_btn_w + 6));
+    let plus_y = 4u64;
+    let plus_h = 22u64;
+    sb.rounded_rect(
+        plus_x,
+        plus_y,
+        new_btn_w,
+        plus_h,
+        RADIUS_SM,
+        vis.pal.bg_elevated,
+    );
+    sb.icon(
+        plus_x + new_btn_w.saturating_sub(12) / 2,
+        plus_y + plus_h.saturating_sub(12) / 2,
+        12,
+        icon::PLUS,
+        vis.pal.text_secondary,
+    );
+    tab_nodes.push(semantic_node(
+        NODE_TAB_NEW,
+        "button",
+        "tab_new",
+        "New Tab",
+        false,
+        (plus_x, plus_y, new_btn_w, plus_h),
+        &["click"],
+    ));
+
+    tab_nodes
 }
 
-fn cmd_text_px(
-    x: u64,
-    y: u64,
-    px_size: u16,
-    weight: u64,
-    family: u64,
-    color: u32,
-    text: &str,
-) -> Value {
-    Value::Map(vec![
-        (String::from("kind"), Value::Str(String::from("text_px"))),
-        (String::from("x"), Value::U64(x)),
-        (String::from("y"), Value::U64(y)),
-        (String::from("px_size"), Value::U64(u64::from(px_size))),
-        (String::from("weight"), Value::U64(weight)),
-        (String::from("family"), Value::U64(family)),
-        (String::from("color"), Value::U64(u64::from(color))),
-        (String::from("text"), Value::Str(String::from(text))),
-    ])
-}
-
-fn cmd_text(x: u64, y: u64, color: u32, text: &str) -> Value {
-    Value::Map(vec![
-        (String::from("kind"), Value::Str(String::from("text_mono"))),
-        (String::from("x"), Value::U64(x)),
-        (String::from("y"), Value::U64(y)),
-        (String::from("color"), Value::U64(u64::from(color))),
-        (String::from("text"), Value::Str(String::from(text))),
-    ])
-}
-
-/// Emits coalesced colored spans (`fill_rect` for non-default backgrounds, `text_mono` for runs of
-/// consecutive cells sharing `(fg, bg, underline)`, plus underline bars) for one terminal row.
-fn emit_row_spans(cells: &[Cell], y: u64, tc: &TermColors, cmds: &mut Vec<Value>) {
+/// Emits coalesced colored spans (`fill_rect` for non-default backgrounds, `text_px` mono for
+/// consecutive runs sharing `(fg, bg, bold, underline)`, plus underline bars) mapped through the
+/// active `ThemePack::terminal_palette()`.
+fn emit_row_spans(cells: &[Cell], y: u64, vis: &TermVisuals, sb: &mut SceneBuilder) {
     let mut col = 0usize;
-    while col < cells.len() && cmds.len() + 3 < MAX_SCENE_CMDS {
+    while col < cells.len() && sb.cmd_count() + 3 < MAX_SCENE_CMDS {
         let (fg, bg) = cells[col].resolved_colors();
+        let bold = cells[col].bold;
         let underline = cells[col].underline;
 
         if cells[col].ch == ' ' && bg == DEFAULT_BG && !underline {
@@ -227,7 +363,11 @@ fn emit_row_spans(cells: &[Cell], y: u64, tc: &TermColors, cmds: &mut Vec<Value>
         let mut run = String::new();
         while col < cells.len() {
             let (cfg, cbg) = cells[col].resolved_colors();
-            if cfg != fg || cbg != bg || cells[col].underline != underline {
+            if cfg != fg
+                || cbg != bg
+                || cells[col].bold != bold
+                || cells[col].underline != underline
+            {
                 break;
             }
             if cells[col].ch == ' ' && bg == DEFAULT_BG && !underline {
@@ -246,52 +386,60 @@ fn emit_row_spans(cells: &[Cell], y: u64, tc: &TermColors, cmds: &mut Vec<Value>
         if span_cols == 0 {
             continue;
         }
-        let x = 8 + (start as u64) * u64::from(CHAR_WIDTH);
+        let x = CANVAS_PAD_X + (start as u64) * u64::from(CHAR_WIDTH);
         let w = span_cols * u64::from(CHAR_WIDTH);
-        let resolved_fg = if fg == DEFAULT_FG { tc.output_fg } else { fg };
-        if bg != DEFAULT_BG {
-            cmds.push(cmd_fill_rect(x, y, w, u64::from(LINE_HEIGHT), bg));
+        let resolved_fg = vis.map_fg(fg);
+        if let Some(resolved_bg) = vis.map_bg(bg) {
+            sb.fill_rect(x, y, w, VISUAL_ROW_H, resolved_bg);
         }
         if !run.trim().is_empty() {
-            cmds.push(cmd_text(x, y, resolved_fg, &run));
+            let wt = if bold { WEIGHT_MEDIUM } else { WEIGHT_REGULAR };
+            draw_mono(sb, x, y, wt, resolved_fg, &run);
         }
         if underline {
-            cmds.push(cmd_fill_rect(
-                x,
-                y + u64::from(LINE_HEIGHT) - 2,
-                w,
-                1,
-                resolved_fg,
-            ));
+            sb.fill_rect(x, y + VISUAL_ROW_H - 2, w, 1, resolved_fg);
         }
     }
 }
 
 /// Renders one ANSI-styled shell line by feeding it into a 1-row [`Vt100Screen`].
-fn emit_styled_line(styled: &str, max_cols: usize, y: u64, tc: &TermColors, cmds: &mut Vec<Value>) {
+fn emit_styled_line(
+    styled: &str,
+    max_cols: usize,
+    y: u64,
+    vis: &TermVisuals,
+    sb: &mut SceneBuilder,
+) {
     if !styled.contains('\x1b') {
         if let Some(rest) = styled.strip_prefix(PROMPT_PREFIX) {
-            if cmds.len() + 2 <= MAX_SCENE_CMDS {
+            if sb.cmd_count() + 2 <= MAX_SCENE_CMDS {
                 let prefix_len = PROMPT_PREFIX.chars().count();
                 let prefix_fit: String = PROMPT_PREFIX.chars().take(max_cols).collect();
-                cmds.push(cmd_text(8, y, tc.prompt_fg, &prefix_fit));
+                draw_mono(
+                    sb,
+                    CANVAS_PAD_X,
+                    y,
+                    WEIGHT_MEDIUM,
+                    vis.prompt_fg,
+                    &prefix_fit,
+                );
                 let rest_cap = max_cols.saturating_sub(prefix_len);
                 if !rest.is_empty() && rest_cap > 0 {
                     let rest_fit: String = rest.chars().take(rest_cap).collect();
-                    let rx = 8 + (prefix_len as u64) * u64::from(CHAR_WIDTH);
-                    cmds.push(cmd_text(rx, y, tc.input_fg, &rest_fit));
+                    let rx = CANVAS_PAD_X + (prefix_len as u64) * u64::from(CHAR_WIDTH);
+                    draw_mono(sb, rx, y, WEIGHT_REGULAR, vis.tp.fg, &rest_fit);
                 }
             }
-        } else if !styled.is_empty() && cmds.len() < MAX_SCENE_CMDS {
+        } else if !styled.is_empty() && sb.cmd_count() < MAX_SCENE_CMDS {
             let fit: String = styled.chars().take(max_cols).collect();
-            cmds.push(cmd_text(8, y, tc.output_fg, &fit));
+            draw_mono(sb, CANVAS_PAD_X, y, WEIGHT_REGULAR, vis.tp.fg, &fit);
         }
         return;
     }
     let mut row_vt = Vt100Screen::new(max_cols.max(16), 4);
     row_vt.feed_str(styled);
     if let Some(cells) = row_vt.active_grid().first() {
-        emit_row_spans(cells, y, tc, cmds);
+        emit_row_spans(cells, y, vis, sb);
     }
 }
 
@@ -303,23 +451,24 @@ pub fn encode_scene(state: &TermState) -> (Vec<Value>, Vec<Value>) {
 }
 
 fn encode_pty_vt_scene(state: &TermState) -> (Vec<Value>, Vec<Value>) {
-    let tc = TermColors::from_state(state);
-    let inner_w = u64::from(state.client_w.saturating_sub(16).max(CHAR_WIDTH));
+    let vis = TermVisuals::from_state(state);
+    let cw = u64::from(state.client_w);
+    let ch = u64::from(state.client_h);
+    let inner_w = cw
+        .saturating_sub(CANVAS_PAD_X * 2)
+        .max(u64::from(CHAR_WIDTH));
     let rows = state.vt.rows();
     let cols = state.vt.cols();
 
-    let mut child_ids = Vec::with_capacity(rows + 1);
-    child_ids.push(Value::U64(1));
-    for r in 0..rows {
-        child_ids.push(Value::U64(2 + r as u64));
-    }
+    let mut sb = SceneBuilder::new();
+    // Canvas background MUST be cmds[0] matching `ThemePack::terminal_palette().bg`.
+    sb.fill_rect(0, 0, cw, ch, vis.tp.bg);
 
-    let mut nodes = Vec::with_capacity(rows + 6);
-    nodes.push(Value::Null); // placeholder for root document node 0 once menu children are known
+    let tab_nodes = render_tab_strip(state, &mut sb, &vis, cw);
 
     let pty_label = match &state.active_pty {
         Some(p) => format!(
-            "PTY #{} | {} | {}x{}{}",
+            "PTY #{} · {} · {}x{}{}",
             p.pty_id,
             p.program,
             cols,
@@ -332,262 +481,347 @@ fn encode_pty_vt_scene(state: &TermState) -> (Vec<Value>, Vec<Value>) {
         ),
         None => state.title.clone(),
     };
+
+    // Calm tonal PTY status strip (zero neon borders!).
+    let strip_y = TAB_STRIP_H + 4;
+    let strip_w = cw.saturating_sub(CANVAS_PAD_X * 2).max(40);
+    let strip_h = u64::from(PTY_STRIP_HEIGHT);
+    sb.rounded_rect(
+        CANVAS_PAD_X,
+        strip_y,
+        strip_w,
+        strip_h,
+        RADIUS_SM,
+        vis.pal.bg_surface,
+    );
+    sb.rounded_border(
+        CANVAS_PAD_X,
+        strip_y,
+        strip_w,
+        strip_h,
+        RADIUS_SM,
+        1,
+        vis.pal.border_subtle,
+    );
+    sb.icon(
+        CANVAS_PAD_X + 8,
+        strip_y + strip_h.saturating_sub(12) / 2,
+        12,
+        icon::TERMINAL,
+        vis.pal.accent,
+    );
+    sb.text_v6(
+        CANVAS_PAD_X + 26,
+        center_text_y(strip_y, strip_h, TYPE_CAPTION),
+        strip_w.saturating_sub(34).min(u64::from(u16::MAX)) as u16,
+        TYPE_CAPTION,
+        WEIGHT_MEDIUM,
+        FAMILY_SANS,
+        TEXT_ALIGN_LEFT,
+        true,
+        vis.pal.text_secondary,
+        &pty_label,
+    );
+
+    let mut nodes = Vec::with_capacity(rows + tab_nodes.len() + 6);
+    let mut child_ids = Vec::with_capacity(rows + tab_nodes.len() + 4);
+    nodes.push(Value::Null); // placeholder for root document node 0
+    child_ids.push(Value::U64(1));
     nodes.push(semantic_node(
         1,
         "heading",
         "banner",
         &pty_label,
         false,
-        (
-            6,
-            4,
-            u64::from(state.client_w.saturating_sub(12)),
-            u64::from(PTY_STRIP_HEIGHT),
-        ),
-        Vec::new(),
+        (CANVAS_PAD_X, strip_y, strip_w, strip_h),
+        &[],
     ));
 
-    let mut cmds = Vec::with_capacity(64);
-    cmds.push(cmd_fill_rect(
-        0,
-        0,
-        u64::from(state.client_w),
-        u64::from(state.client_h),
-        tc.canvas_bg,
-    ));
-
-    // Sleek slim 22px rounded accent PTY status strip.
-    let strip_w = u64::from(state.client_w.saturating_sub(12).max(40));
-    let strip_h = u64::from(PTY_STRIP_HEIGHT);
-    cmds.push(cmd_rounded_rect(
-        6,
-        4,
-        strip_w,
-        strip_h,
-        7,
-        tc.pal.accent_soft,
-    ));
-    cmds.push(cmd_rounded_border(
-        6,
-        4,
-        strip_w,
-        strip_h,
-        7,
-        1,
-        tc.pal.accent,
-    ));
-    cmds.push(cmd_icon(14, 9, 12, icon::TERMINAL, tc.pal.accent));
-    cmds.push(cmd_text_px(
-        32,
-        center_text_y(4, strip_h, 11),
-        11,
-        WEIGHT_BOLD,
-        FAMILY_SANS,
-        tc.pal.text_primary,
-        &pty_label,
-    ));
+    let vp = UiRect::new(0, PTY_CANVAS_TOP_Y, cw, ch.saturating_sub(PTY_CANVAS_TOP_Y));
+    sb.push_clip(vp.x, vp.y, vp.w, vp.h, 0);
 
     let grid = state.vt.active_grid();
     for (r, cells) in grid.iter().enumerate() {
-        let y = u64::from(PTY_TOP_Y) + (r as u64) * u64::from(LINE_HEIGHT);
+        let y = PTY_CANVAS_TOP_Y + (r as u64) * VISUAL_ROW_H;
         let text = state.vt.row_text(r);
         let name = format!("line_{r}");
         let line_w = ((text.chars().count() as u64) * u64::from(CHAR_WIDTH))
             .clamp(u64::from(CHAR_WIDTH), inner_w);
+        child_ids.push(Value::U64(2 + r as u64));
         nodes.push(semantic_node(
             2 + r as u64,
             "paragraph",
             &name,
             &text,
             false,
-            (8, y, line_w, u64::from(LINE_HEIGHT)),
-            Vec::new(),
+            (CANVAS_PAD_X, y, line_w, VISUAL_ROW_H),
+            &[],
         ));
         selection::emit_row_selection_bg(
             state.selection,
             r,
             text.chars().count(),
             y,
-            &tc.pal,
-            &mut cmds,
+            &vis.tp,
+            &mut sb,
         );
-        emit_row_spans(cells, y, &tc, &mut cmds);
+        emit_row_spans(cells, y, &vis, &mut sb);
     }
 
-    if state.vt.cursor_visible() && cmds.len() + 2 <= MAX_SCENE_CMDS {
+    if state.vt.cursor_visible() && sb.cmd_count() + 2 <= MAX_SCENE_CMDS {
         let (cr, cc) = state.vt.cursor();
-        let cx = 8 + (cc as u64) * u64::from(CHAR_WIDTH);
-        let cy = u64::from(PTY_TOP_Y) + (cr as u64) * u64::from(LINE_HEIGHT);
-        cmds.push(cmd_fill_rect(
+        let cx = CANVAS_PAD_X + (cc as u64) * u64::from(CHAR_WIDTH);
+        let cy = PTY_CANVAS_TOP_Y + (cr as u64) * VISUAL_ROW_H;
+        sb.rounded_rect(
             cx,
             cy,
             u64::from(CHAR_WIDTH),
-            u64::from(LINE_HEIGHT),
-            tc.cursor_fg,
-        ));
+            VISUAL_ROW_H,
+            2,
+            vis.tp.cursor,
+        );
         let under = state.vt.cell(cr, cc).ch;
         if under != ' ' {
             let mut s = String::new();
             s.push(under);
-            cmds.push(cmd_text(cx, cy, tc.canvas_bg, &s));
+            draw_mono(&mut sb, cx, cy, WEIGHT_REGULAR, vis.tp.bg, &s);
         }
     }
 
-    if let Some(menu) = state.context_menu {
-        selection::emit_context_menu_overlay(menu, &tc.pal, &mut nodes, &mut child_ids, &mut cmds);
-    }
-    nodes[0] = semantic_document_node(
-        &state.title,
-        (0, 0, u64::from(state.client_w), u64::from(state.client_h)),
-        child_ids,
-    );
+    sb.pop_clip();
 
+    for tn in tab_nodes {
+        if let Some(id) = tn.get("id").and_then(Value::as_u64) {
+            child_ids.push(Value::U64(id));
+        }
+        nodes.push(tn);
+    }
+
+    let mut cmds = sb.cmds;
+    if let Some(menu) = state.context_menu {
+        selection::emit_context_menu_overlay(
+            menu,
+            &vis.pal,
+            UiRect::from_size(cw, ch),
+            &mut nodes,
+            &mut child_ids,
+            &mut cmds,
+        );
+    }
+    nodes[0] = semantic_document_node(&state.title, (0, 0, cw, ch), child_ids);
     (nodes, cmds)
 }
 
 fn encode_shell_scene(state: &TermState) -> (Vec<Value>, Vec<Value>) {
-    let tc = TermColors::from_state(state);
-    let visible = state.visible_lines();
-    let visible_ansi = state.visible_ansi_lines();
-    let inner_w = u64::from(state.client_w.saturating_sub(20).max(CHAR_WIDTH));
+    let vis = TermVisuals::from_state(state);
+    let cw = u64::from(state.client_w);
+    let ch = u64::from(state.client_h);
+    let inner_w = cw
+        .saturating_sub(CANVAS_PAD_X * 2)
+        .max(u64::from(CHAR_WIDTH));
     let max_cols = state.max_cols();
 
-    let mut child_ids = Vec::with_capacity(visible.len() + 2);
-    child_ids.push(Value::U64(1));
-    for idx in 0..visible.len() {
-        child_ids.push(Value::U64(2 + idx as u64));
-    }
-    child_ids.push(Value::U64(PROMPT_NODE_ID));
+    let visible = state.visible_lines();
+    let visible_ansi = state.visible_ansi_lines();
+    let visual_cap = visual_shell_output_rows(state.client_h);
+    let draw_skip = if visible.len() > visual_cap && state.scroll_offset == 0 {
+        visible.len() - visual_cap
+    } else {
+        0
+    };
 
-    let mut nodes = Vec::with_capacity(visible.len() + 7);
-    nodes.push(Value::Null); // placeholder for root document node 0 once menu children are known
-    // Preserve semantic node id=1 name="banner" for accessibility/test contracts while keeping
-    // the visual canvas completely clean (zero bulky internal titlebar/divider chrome).
+    let mut sb = SceneBuilder::new();
+    // Canvas background MUST be cmds[0] matching `ThemePack::terminal_palette().bg`.
+    sb.fill_rect(0, 0, cw, ch, vis.tp.bg);
+
+    let tab_nodes = render_tab_strip(state, &mut sb, &vis, cw);
+
+    let mut nodes = Vec::with_capacity(visible.len() + tab_nodes.len() + 8);
+    let mut child_ids = Vec::with_capacity(visible.len() + tab_nodes.len() + 6);
+    nodes.push(Value::Null); // placeholder for root document node 0
+    // Preserve `nodes[1]` id=1 name="banner" for accessibility/test contracts.
+    child_ids.push(Value::U64(1));
     nodes.push(semantic_node(
         1,
         "heading",
         "banner",
         &state.title,
         false,
-        (8, 0, inner_w, u64::from(SHELL_TOP_Y)),
-        Vec::new(),
+        (0, 0, cw, TAB_STRIP_H),
+        &[],
     ));
 
-    let mut cmds = Vec::with_capacity(visible.len() + 8);
-    cmds.push(cmd_fill_rect(
-        0,
-        0,
-        u64::from(state.client_w),
-        u64::from(state.client_h),
-        tc.canvas_bg,
-    ));
+    let vp = UiRect::new(0, TAB_STRIP_H, cw, ch.saturating_sub(TAB_STRIP_H));
+    sb.push_clip(vp.x, vp.y, vp.w, vp.h, 0);
 
     for (idx, line) in visible.iter().enumerate() {
-        let y = u64::from(SHELL_TOP_Y) + (idx as u64) * u64::from(LINE_HEIGHT);
+        let vis_row = idx.saturating_sub(draw_skip);
+        let y = CANVAS_TOP_Y + (vis_row as u64) * VISUAL_ROW_H;
         let line_w = ((line.chars().count() as u64) * u64::from(CHAR_WIDTH))
             .clamp(u64::from(CHAR_WIDTH), inner_w);
         let name = format!("line_{idx}");
+        child_ids.push(Value::U64(2 + idx as u64));
         nodes.push(semantic_node(
             2 + idx as u64,
             "paragraph",
             &name,
             line,
             false,
-            (8, y, line_w, u64::from(LINE_HEIGHT)),
-            Vec::new(),
+            (CANVAS_PAD_X, y, line_w, VISUAL_ROW_H),
+            &[],
         ));
-        selection::emit_row_selection_bg(
-            state.selection,
-            idx,
-            line.chars().count(),
-            y,
-            &tc.pal,
-            &mut cmds,
-        );
-        let styled = visible_ansi.get(idx).map(String::as_str).unwrap_or(line);
-        emit_styled_line(styled, max_cols, y, &tc, &mut cmds);
+
+        if idx >= draw_skip && y < ch {
+            selection::emit_row_selection_bg(
+                state.selection,
+                vis_row,
+                line.chars().count(),
+                y,
+                &vis.tp,
+                &mut sb,
+            );
+            let styled = visible_ansi.get(idx).map(String::as_str).unwrap_or(line);
+            emit_styled_line(styled, max_cols, y, &vis, &mut sb);
+        }
     }
 
-    let prompt_y = u64::from(SHELL_TOP_Y) + (visible.len() as u64) * u64::from(LINE_HEIGHT);
-    let prompt_text = format!("{PROMPT_PREFIX}{}", state.input_buf);
-    let prompt_w = ((prompt_text.chars().count() as u64) * u64::from(CHAR_WIDTH))
+    let drawn_rows = visible.len().saturating_sub(draw_skip);
+    let prompt_y = CANVAS_TOP_Y + (drawn_rows as u64) * VISUAL_ROW_H;
+
+    let prompt_text = if let Some(rs) = &state.reverse_search {
+        let p = rs.format_prompt();
+        selection::emit_row_selection_bg(
+            state.selection,
+            drawn_rows,
+            p.chars().count(),
+            prompt_y,
+            &vis.tp,
+            &mut sb,
+        );
+        let lead = "(reverse-i-search)'";
+        let mid = "': ";
+        let hit = rs.matched.as_deref().unwrap_or("");
+        let mut x = CANVAS_PAD_X;
+        draw_mono(&mut sb, x, prompt_y, WEIGHT_MEDIUM, vis.prompt_fg, lead);
+        x += (lead.chars().count() as u64) * u64::from(CHAR_WIDTH);
+        draw_mono(&mut sb, x, prompt_y, WEIGHT_MEDIUM, vis.tp.fg, &rs.query);
+        x += (rs.query.chars().count() as u64) * u64::from(CHAR_WIDTH);
+        // Crisp 2dp vertical beam cursor at end of search query.
+        if x + 2 <= cw {
+            sb.rounded_rect(x, prompt_y + 1, 2, VISUAL_ROW_H - 2, 1, vis.tp.cursor);
+        }
+        draw_mono(&mut sb, x + 2, prompt_y, WEIGHT_MEDIUM, vis.prompt_fg, mid);
+        x += 2 + (mid.chars().count() as u64) * u64::from(CHAR_WIDTH);
+        let rem_cols = ((cw.saturating_sub(x + CANVAS_PAD_X)) / u64::from(CHAR_WIDTH)) as usize;
+        if !hit.is_empty() && rem_cols > 0 {
+            let hit_fit: String = hit.chars().take(rem_cols).collect();
+            draw_mono(&mut sb, x, prompt_y, WEIGHT_REGULAR, vis.tp.fg, &hit_fit);
+        }
+        p
+    } else {
+        let p = format!("{PROMPT_PREFIX}{}", state.input_buf);
+        selection::emit_row_selection_bg(
+            state.selection,
+            drawn_rows,
+            p.chars().count(),
+            prompt_y,
+            &vis.tp,
+            &mut sb,
+        );
+        let prefix_cols = PROMPT_PREFIX.chars().count();
+        let prefix_fit: String = PROMPT_PREFIX.chars().take(max_cols).collect();
+        draw_mono(
+            &mut sb,
+            CANVAS_PAD_X,
+            prompt_y,
+            WEIGHT_MEDIUM,
+            vis.prompt_fg,
+            &prefix_fit,
+        );
+        let input_x = CANVAS_PAD_X + (prefix_cols as u64) * u64::from(CHAR_WIDTH);
+        let avail_input_cols = max_cols.saturating_sub(prefix_cols + 1).max(1);
+        let input_chars: Vec<char> = state.input_buf.chars().collect();
+        let cursor_col = state.cursor_pos.min(input_chars.len());
+        let scroll_x = cursor_col.saturating_sub(avail_input_cols);
+        let end_x = (scroll_x + avail_input_cols).min(input_chars.len());
+        if scroll_x < end_x {
+            let visible_input: String = input_chars[scroll_x..end_x].iter().collect();
+            draw_mono(
+                &mut sb,
+                input_x,
+                prompt_y,
+                WEIGHT_REGULAR,
+                vis.tp.fg,
+                &visible_input,
+            );
+        }
+        // Crisp 2dp vertical beam cursor (zero legacy `"_"` character!).
+        let cursor_vis_col = cursor_col.saturating_sub(scroll_x).min(avail_input_cols) as u64;
+        let cursor_x = input_x + cursor_vis_col * u64::from(CHAR_WIDTH);
+        if cursor_x + 2 <= cw {
+            sb.rounded_rect(
+                cursor_x,
+                prompt_y + 1,
+                2,
+                VISUAL_ROW_H - 2,
+                1,
+                vis.tp.cursor,
+            );
+        }
+        p
+    };
+
+    sb.pop_clip();
+
+    // Calm 4dp floating overlay scrollbar via `ScrollState`.
+    let total_lines = state.output_lines.len() + 1;
+    let content_h = (total_lines as u64)
+        .saturating_mul(VISUAL_ROW_H)
+        .saturating_add(CANVAS_PAD_Y * 2);
+    let mut scroll = ScrollState::new(vp.w, vp.h);
+    scroll.set_metrics(vp.w, content_h, vp.w, vp.h);
+    if scroll.can_scroll_y() {
+        let cap = state.max_visible_lines();
+        let max_row_off = state.output_lines.len().saturating_sub(cap).max(1) as u64;
+        let clamped_off = (state.scroll_offset as u64).min(max_row_off);
+        let from_top = max_row_off.saturating_sub(clamped_off);
+        scroll.offset_y = scroll.max_offset_y().saturating_mul(from_top) / max_row_off;
+        scroll.draw_scrollbar(&mut sb, vp, &vis.pal);
+    }
+
+    // Append tab strip nodes BEFORE trailing `PROMPT_NODE_ID` so `nodes.last()` stays `PROMPT_NODE_ID`!
+    for tn in tab_nodes {
+        if let Some(id) = tn.get("id").and_then(Value::as_u64) {
+            child_ids.push(Value::U64(id));
+        }
+        nodes.push(tn);
+    }
+
+    let prompt_w = (text_width(&prompt_text, TYPE_MONO, WEIGHT_REGULAR))
+        .max((prompt_text.chars().count() as u64) * u64::from(CHAR_WIDTH))
         .clamp(u64::from(CHAR_WIDTH), inner_w);
+    child_ids.push(Value::U64(PROMPT_NODE_ID));
     nodes.push(semantic_node(
         PROMPT_NODE_ID,
         "paragraph",
         "prompt",
         &prompt_text,
         true,
-        (8, prompt_y, prompt_w, u64::from(LINE_HEIGHT)),
-        Vec::new(),
+        (CANVAS_PAD_X, prompt_y, prompt_w, VISUAL_ROW_H),
+        &[],
     ));
 
-    selection::emit_row_selection_bg(
-        state.selection,
-        visible.len(),
-        prompt_text.chars().count(),
-        prompt_y,
-        &tc.pal,
-        &mut cmds,
-    );
-    let prefix_cols = PROMPT_PREFIX.chars().count();
-    let prefix_fit: String = PROMPT_PREFIX.chars().take(max_cols).collect();
-    cmds.push(cmd_text(8, prompt_y, tc.prompt_fg, &prefix_fit));
-    let input_x = 8 + (prefix_cols as u64) * u64::from(CHAR_WIDTH);
-    let avail_input_cols = max_cols.saturating_sub(prefix_cols + 1).max(1);
-    let input_chars: Vec<char> = state.input_buf.chars().collect();
-    let cursor_col = state.cursor_pos.min(input_chars.len());
-    let scroll_x = cursor_col.saturating_sub(avail_input_cols);
-    let end_x = (scroll_x + avail_input_cols).min(input_chars.len());
-    if scroll_x < end_x {
-        let visible_input: String = input_chars[scroll_x..end_x].iter().collect();
-        cmds.push(cmd_text(input_x, prompt_y, tc.input_fg, &visible_input));
-    }
-    let cursor_vis_col = cursor_col.saturating_sub(scroll_x).min(avail_input_cols) as u64;
-    let cursor_x = input_x + cursor_vis_col * u64::from(CHAR_WIDTH);
-    if cursor_x + u64::from(CHAR_WIDTH) <= u64::from(state.client_w) {
-        cmds.push(cmd_text(cursor_x, prompt_y, tc.cursor_fg, "_"));
-    }
-
-    // Sleek rounded right-edge scrollbar whenever scrollback exceeds visible rows.
-    let cap = state.max_visible_lines();
-    if state.output_lines.len() > cap && state.client_w > 24 && state.client_h > SHELL_TOP_Y + 24 {
-        let track_x = u64::from(state.client_w.saturating_sub(9));
-        let track_y = u64::from(SHELL_TOP_Y);
-        let track_h = u64::from(state.client_h.saturating_sub(SHELL_TOP_Y * 2));
-        cmds.push(cmd_rounded_rect(
-            track_x,
-            track_y,
-            6,
-            track_h,
-            3,
-            tc.track_bg,
-        ));
-        let max_off = state.output_lines.len().saturating_sub(cap).max(1) as u64;
-        let off = (state.scroll_offset.min(max_off as usize)) as u64;
-        let thumb_h = ((track_h * (cap as u64)) / (state.output_lines.len() as u64))
-            .max(18)
-            .min(track_h);
-        let pos_from_top = max_off.saturating_sub(off);
-        let thumb_y = track_y + ((track_h.saturating_sub(thumb_h)) * pos_from_top) / max_off;
-        cmds.push(cmd_rounded_rect(
-            track_x + 1,
-            thumb_y,
-            4,
-            thumb_h,
-            2,
-            tc.thumb_bg,
-        ));
-    }
-
+    let mut cmds = sb.cmds;
     if let Some(menu) = state.context_menu {
-        selection::emit_context_menu_overlay(menu, &tc.pal, &mut nodes, &mut child_ids, &mut cmds);
+        selection::emit_context_menu_overlay(
+            menu,
+            &vis.pal,
+            UiRect::from_size(cw, ch),
+            &mut nodes,
+            &mut child_ids,
+            &mut cmds,
+        );
     }
-    nodes[0] = semantic_document_node(
-        &state.title,
-        (0, 0, u64::from(state.client_w), u64::from(state.client_h)),
-        child_ids,
-    );
-
+    nodes[0] = semantic_document_node(&state.title, (0, 0, cw, ch), child_ids);
     (nodes, cmds)
 }

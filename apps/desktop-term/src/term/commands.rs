@@ -11,15 +11,15 @@ use alloc::vec::Vec;
 
 use rustic_sdk::rbus::Value;
 
-use super::{MAX_INPUT_CHARS, TermBus, TermState, fs_cmds, net_cmds, sys_cmds};
+use super::{MAX_INPUT_CHARS, TermBus, TermState, fs_cmds, net_cmds, posix_cmds, sys_cmds};
 
 pub(super) const BUILTIN_COMMAND_NAMES: &[&str] = &[
-    "ansi", "apps", "cat", "cd", "clear", "cp", "curl", "cursor", "date", "dhcp", "dig", "dmesg",
-    "drivers", "echo", "edit", "env", "exit", "find", "free", "grep", "head", "help", "history",
-    "host", "hostname", "id", "ifconfig", "ip", "ls", "lspci", "mkdir", "mv", "net", "nslookup",
-    "ntp", "open", "ping", "ping6", "pkg", "power", "ps", "pwd", "rm", "rmdir", "sshd", "stat",
-    "tail", "top", "touch", "ui", "uname", "uptime", "wc", "wget", "which", "whoami", "wifi",
-    "windows", "write",
+    "ansi", "apps", "audio", "bt", "cat", "cd", "clear", "cp", "curl", "cursor", "date", "df",
+    "dhcp", "dig", "dmesg", "drivers", "echo", "edit", "eject", "env", "exit", "find", "free",
+    "grep", "head", "help", "history", "host", "hostname", "https", "id", "ifconfig", "ip", "ls",
+    "lspci", "mkdir", "mv", "net", "nslookup", "ntp", "open", "ota", "ping", "ping6", "pkg",
+    "power", "ps", "pwd", "rm", "rmdir", "sort", "sshd", "stat", "tail", "top", "touch", "ui",
+    "uname", "uniq", "uptime", "wc", "wget", "which", "whoami", "wifi", "windows", "write",
 ];
 
 /// Splits a shell line on unquoted `sep` characters.
@@ -100,17 +100,50 @@ enum RedirMode {
 }
 
 fn extract_redirection(tokens: &mut Vec<String>) -> Option<RedirMode> {
-    let idx = tokens.iter().position(|t| t == ">" || t == ">>")?;
-    if idx + 1 >= tokens.len() {
-        return None;
+    if let Some(idx) = tokens.iter().position(|t| t == ">" || t == ">>") {
+        if idx + 1 >= tokens.len() {
+            return None;
+        }
+        let op = tokens.remove(idx);
+        let target = tokens.remove(idx);
+        return if op == ">>" {
+            Some(RedirMode::Append(target))
+        } else {
+            Some(RedirMode::Overwrite(target))
+        };
     }
-    let op = tokens.remove(idx);
-    let target = tokens.remove(idx);
-    if op == ">>" {
-        Some(RedirMode::Append(target))
-    } else {
-        Some(RedirMode::Overwrite(target))
+    // Also support attached forms like `>>out.txt`, `>out.txt`, or `foo>out.txt`.
+    for idx in 0..tokens.len() {
+        if let Some(rest) = tokens[idx].strip_prefix(">>")
+            && !rest.is_empty()
+        {
+            let target = String::from(rest);
+            tokens.remove(idx);
+            return Some(RedirMode::Append(target));
+        }
+        if let Some(rest) = tokens[idx].strip_prefix('>')
+            && !rest.is_empty()
+        {
+            let target = String::from(rest);
+            tokens.remove(idx);
+            return Some(RedirMode::Overwrite(target));
+        }
+        if let Some((before, after)) = tokens[idx].split_once(">>")
+            && !after.is_empty()
+        {
+            let target = String::from(after);
+            tokens[idx] = String::from(before);
+            return Some(RedirMode::Append(target));
+        }
+        if let Some((before, after)) = tokens[idx].split_once('>')
+            && !after.is_empty()
+        {
+            let target = String::from(after);
+            tokens[idx] = String::from(before);
+            return Some(RedirMode::Overwrite(target));
+        }
     }
+    None
 }
 
 /// Executes a full input line supporting `;` chaining, `|` filters, and `>` / `>>` redirection.
@@ -206,31 +239,10 @@ fn run_pipeline(state: &mut TermState, stmt: &str, bus: &mut impl TermBus) -> bo
 fn apply_pipe_filter(tokens: &[String], lines: Vec<String>) -> Vec<String> {
     let cmd = tokens.first().map(String::as_str).unwrap_or("");
     let args = if tokens.len() > 1 { &tokens[1..] } else { &[] };
+    if let Some(filtered) = posix_cmds::apply_extra_pipe_filter(cmd, args, lines.clone()) {
+        return filtered;
+    }
     match cmd {
-        "grep" => {
-            let mut ci = false;
-            let mut pat: Option<&str> = None;
-            for a in args {
-                if a == "-i" {
-                    ci = true;
-                } else if pat.is_none() && !a.starts_with('-') {
-                    pat = Some(a.as_str());
-                }
-            }
-            let Some(pat) = pat else {
-                return lines;
-            };
-            lines
-                .into_iter()
-                .filter(|l| {
-                    if ci {
-                        fs_cmds::contains_ascii_ci(l, pat)
-                    } else {
-                        l.contains(pat)
-                    }
-                })
-                .collect()
-        }
         "head" => {
             let n = parse_count_flag(args, 10);
             lines.into_iter().take(n).collect()
@@ -248,7 +260,7 @@ fn apply_pipe_filter(tokens: &[String], lines: Vec<String>) -> Vec<String> {
         }
         "cat" => lines,
         _ => vec![format!(
-            "pipe: unsupported filter '{cmd}' (use grep/head/tail/wc)"
+            "pipe: unsupported filter '{cmd}' (use grep/head/tail/wc/sort/uniq)"
         )],
     }
 }
@@ -315,8 +327,32 @@ fn dispatch_single(state: &mut TermState, tokens: &[String], bus: &mut impl Term
             net_cmds::exec_curl(state, args, bus);
             false
         }
+        "https" => {
+            posix_cmds::exec_https(state, args, bus);
+            false
+        }
         "wifi" => {
             net_cmds::exec_wifi(state, args, bus);
+            false
+        }
+        "bt" => {
+            posix_cmds::exec_bt(state, args, bus);
+            false
+        }
+        "audio" => {
+            posix_cmds::exec_audio(state, args, bus);
+            false
+        }
+        "ota" => {
+            posix_cmds::exec_ota(state, args, bus);
+            false
+        }
+        "df" => {
+            posix_cmds::exec_df(state, args, bus);
+            false
+        }
+        "eject" => {
+            posix_cmds::exec_eject(state, bus);
             false
         }
         "dhcp" => {
@@ -524,7 +560,12 @@ pub(super) fn tab_complete(state: &mut TermState, bus: &mut impl TermBus) -> boo
             return true;
         }
         if matches.len() > 1 {
-            state.push_line(&matches.join("  "));
+            let lcp = posix_cmds::longest_common_prefix(&matches);
+            if lcp.len() > trimmed.len() {
+                state.set_input_buf(String::from(lcp));
+            } else {
+                state.push_line(&matches.join("  "));
+            }
             return true;
         }
         return false;
@@ -575,6 +616,15 @@ pub(super) fn tab_complete(state: &mut TermState, bus: &mut impl TermBus) -> boo
             return true;
         }
     } else if matches.len() > 1 {
+        let name_refs: Vec<&str> = matches.iter().map(|(n, _)| n.as_str()).collect();
+        let lcp = posix_cmds::longest_common_prefix(&name_refs);
+        if lcp.len() > base_frag.len() {
+            let next = format!("{head}{dir_prefix}{lcp}");
+            if next.chars().count() <= MAX_INPUT_CHARS {
+                state.set_input_buf(next);
+                return true;
+            }
+        }
         let list: Vec<String> = matches
             .iter()
             .map(|(n, d)| if *d { format!("{n}/") } else { n.clone() })

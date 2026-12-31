@@ -8,7 +8,9 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use rustic_sdk::rbus::{CallRequest, CallResponse, RBusError, Value};
-use rustic_sdk::ui_kit::{ShellThemeSnapshot, parse_shell_config, query_shell_config_request};
+use rustic_sdk::ui_kit::{
+    ScrollState, ShellThemeSnapshot, TextFieldState, parse_shell_config, query_shell_config_request,
+};
 use rustic_ui::{Rect, WindowChrome};
 
 /// Default window title for the file manager.
@@ -78,14 +80,11 @@ pub const BADGE_BIN_COLOR: u32 = 0xFF94_A3B8;
 pub const PREVIEW_MIN_CLIENT_W: u32 = 680;
 
 const MIN_WIN_DIM: u64 = 48;
-const TOOLBAR_HEIGHT: u32 = 44;
-const SIDEBAR_WIDTH_WIDE: u32 = 164;
+pub(super) const TOOLBAR_HEIGHT: u32 = 44;
+const SIDEBAR_WIDTH_WIDE: u32 = 184;
 const SIDEBAR_WIDTH_COMPACT: u32 = 128;
-const LINE_HEIGHT: u32 = 16;
-const CHAR_WIDTH: u32 = 7;
-const ROW_HEIGHT: u32 = 24;
-const ROW_STRIDE: u32 = 26;
-const MAX_VISIBLE_ENTRIES: usize = 20;
+pub(super) const LINE_HEIGHT: u32 = 16;
+const ROW_STRIDE: u32 = 36;
 const THEME_POLL_INTERVAL: u32 = 120;
 
 /// Parsed optional `key=value` configuration for `/bin/files.elf`.
@@ -164,13 +163,21 @@ impl FilesConfig {
 }
 
 mod actions;
+mod crud;
 mod paths;
 mod scene;
+mod scene_v6;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
 mod tests_compat;
+#[cfg(test)]
+mod tests_v6;
 
+pub use crud::{
+    ActiveModal, FileClipboard, SortField, SortOrder, associated_app_for_path, breadcrumb_segments,
+    format_file_size, sort_entries,
+};
 use paths::tokenize_kv_args;
 pub use paths::{join_path, media_file_label, normalize_dir_path, parent_path, parse_size_arg};
 use scene::push_files_scene;
@@ -244,38 +251,67 @@ const CTX_MENU_H: u64 = 128;
 /// In-memory file manager and CoW snapshot state.
 #[derive(Clone, Debug)]
 pub struct FilesState {
-    title: String,
-    client_w: u32,
-    client_h: u32,
-    cwd: String,
-    entries: Vec<DirRow>,
-    dir_scroll: usize,
-    preview_path: Option<String>,
-    preview_lines: Vec<String>,
-    snapshots: Vec<SnapRow>,
-    status: String,
-    context_menu: Option<FilesContextMenu>,
-    theme: ShellThemeSnapshot,
+    pub(super) title: String,
+    pub(super) client_w: u32,
+    pub(super) client_h: u32,
+    pub(super) cwd: String,
+    pub(super) entries: Vec<DirRow>,
+    pub(super) dir_scroll: usize,
+    pub(super) list_scroll: ScrollState,
+    pub(super) selected_idx: Option<usize>,
+    pub(super) preview_path: Option<String>,
+    pub(super) preview_lines: Vec<String>,
+    pub(super) snapshots: Vec<SnapRow>,
+    pub(super) status: String,
+    pub(super) context_menu: Option<FilesContextMenu>,
+    pub(super) theme: ShellThemeSnapshot,
+    pub(super) sort_field: SortField,
+    pub(super) sort_order: SortOrder,
+    pub(super) search_active: bool,
+    pub(super) search_field: TextFieldState,
+    pub(super) file_clipboard: Option<FileClipboard>,
+    pub(super) active_modal: Option<ActiveModal>,
+    pub(super) snaps_expanded: bool,
+    pub(super) usb_mounted: bool,
 }
 
 impl FilesState {
     /// Creates a new file manager state rooted at `path` for a `client_w x client_h` client area.
     pub fn new(title: String, path: String, client_w: u32, client_h: u32) -> Self {
         let cwd = normalize_dir_path(&path);
-        Self {
+        let cw = client_w.max(160);
+        let ch = client_h.max(140);
+        let mut state = Self {
             title,
-            client_w: client_w.max(160),
-            client_h: client_h.max(140),
+            client_w: cw,
+            client_h: ch,
             cwd,
             entries: Vec::new(),
             dir_scroll: 0,
+            list_scroll: ScrollState::new(u64::from(cw), u64::from(ch)),
+            selected_idx: None,
             preview_path: None,
             preview_lines: Vec::new(),
             snapshots: Vec::new(),
             status: String::from("RusticFS CoW Snapshots Ready"),
             context_menu: None,
             theme: ShellThemeSnapshot::default(),
-        }
+            sort_field: SortField::Name,
+            sort_order: SortOrder::Asc,
+            search_active: false,
+            search_field: TextFieldState::new("Filter files..."),
+            file_clipboard: None,
+            active_modal: None,
+            snaps_expanded: false,
+            usb_mounted: false,
+        };
+        state.sync_list_scroll_metrics();
+        state
+    }
+
+    /// Marks whether a removable USB drive is mounted at `/mnt/usb` (used by tests and UI).
+    pub fn set_usb_mounted(&mut self, mounted: bool) {
+        self.usb_mounted = mounted;
     }
 
     /// Returns the active Aurora Forge shell theme snapshot.
@@ -298,6 +334,7 @@ impl FilesState {
         self.entries = entries;
         self.preview_path = preview_path;
         self.preview_lines = preview_lines;
+        self.sync_list_scroll_metrics();
     }
 
     /// Queries `ui.shell_config` (with `session.status` theme fallback) for live Dark/Light/Accent sync.
@@ -376,11 +413,7 @@ impl FilesState {
         self.client_w = client_w.max(160);
         self.client_h = client_h.max(140);
         self.context_menu = None;
-        let max_off = self
-            .entries
-            .len()
-            .saturating_sub(self.max_visible_entries());
-        self.dir_scroll = self.dir_scroll.min(max_off);
+        self.sync_list_scroll_metrics();
     }
 
     /// Loads both the current directory listing and snapshot list over `bus`.
@@ -436,13 +469,12 @@ impl FilesState {
                 size,
             });
         }
-        parsed.sort_by(|a, b| b.is_dir.cmp(&a.is_dir).then_with(|| a.name.cmp(&b.name)));
+        sort_entries(&mut parsed, self.sort_field, self.sort_order);
         self.entries = parsed;
-        let max_off = self
-            .entries
-            .len()
-            .saturating_sub(self.max_visible_entries());
-        self.dir_scroll = self.dir_scroll.min(max_off);
+        if self.cwd.starts_with("/mnt/usb") {
+            self.usb_mounted = true;
+        }
+        self.sync_list_scroll_metrics();
     }
 
     /// Refreshes CoW snapshots on `"/"` via `RBus` `snap.list`.
@@ -488,6 +520,7 @@ impl FilesState {
             });
         }
         self.snapshots = parsed;
+        self.sync_list_scroll_metrics();
     }
 
     pub(super) fn visible_snapshots(&self) -> &[SnapRow] {
@@ -510,39 +543,32 @@ impl FilesState {
         self.client_w >= PREVIEW_MIN_CLIENT_W
     }
 
-    pub(super) fn split_metrics(&self) -> (u32, u32, u32, u32) {
-        let sidebar_w = self.sidebar_width();
-        let bottom_h = if self.client_h >= 280 {
-            98
+    pub(super) fn bottom_chrome_h(&self) -> u64 {
+        if self.snaps_expanded || !self.snapshots.is_empty() {
+            60
         } else {
-            (self.client_h / 3).max(68)
-        };
-        let split_y = self.client_h.saturating_sub(bottom_h + 10).max(112);
-        let main_x = sidebar_w.saturating_add(10);
-        let main_w = self
-            .client_w
-            .saturating_sub(sidebar_w.saturating_add(20))
-            .max(120);
-        if !self.shows_preview_pane() {
-            return (split_y, main_w, main_x.saturating_add(main_w), 0);
+            28
         }
-        let avail_w = main_w.saturating_sub(10);
-        let left_w = ((avail_w * 52) / 100)
-            .max(110)
-            .min(avail_w.saturating_sub(90).max(110));
-        let right_x = main_x.saturating_add(left_w).saturating_add(10);
-        let right_w = self
-            .client_w
-            .saturating_sub(right_x.saturating_add(10))
-            .max(60);
-        (split_y, left_w, right_x, right_w)
     }
 
-    pub(super) fn max_visible_entries(&self) -> usize {
-        let (split_y, _, _, _) = self.split_metrics();
-        let rows_h = split_y.saturating_sub(TOOLBAR_HEIGHT + 44);
-        let fits = (rows_h / ROW_STRIDE) as usize;
-        fits.clamp(1, MAX_VISIBLE_ENTRIES)
+    pub(super) fn file_list_viewport_w(&self) -> u64 {
+        let cw = u64::from(self.client_w);
+        let sw = u64::from(self.sidebar_width());
+        let main_w = cw.saturating_sub(sw).max(120);
+        if self.shows_preview_pane() {
+            ((main_w * 54) / 100)
+                .max(200)
+                .min(main_w.saturating_sub(180).max(200))
+        } else {
+            main_w
+        }
+    }
+
+    pub(super) fn file_list_viewport_h(&self) -> u64 {
+        let ch = u64::from(self.client_h);
+        let header_and_cols = u64::from(TOOLBAR_HEIGHT) + 26;
+        ch.saturating_sub(header_and_cols + self.bottom_chrome_h())
+            .max(crud::V6_ROW_H)
     }
 }
 
@@ -737,12 +763,15 @@ pub fn execute(config: &FilesConfig, bus: &mut impl FilesBus) -> Result<FilesRep
                     }
                 }
                 "click" => {
-                    if state.handle_click(node_id, bus) {
+                    if state.handle_click_with_arg(node_id, arg, bus) {
                         redraw = true;
                     }
                 }
                 "double_click" => {
-                    if state.handle_double_click(node_id, bus) {
+                    let handled_input = (state.active_modal.is_some()
+                        || (state.search_active && node_id == crud::NODE_SEARCH_INPUT))
+                        && state.handle_v6_event(node_id, "double_click", arg, bus);
+                    if handled_input || state.handle_double_click(node_id, bus) {
                         redraw = true;
                     }
                 }
@@ -762,23 +791,27 @@ pub fn execute(config: &FilesConfig, bus: &mut impl FilesBus) -> Result<FilesRep
                     }
                 }
                 "clipboard_copy" => {
-                    if state.handle_copy(bus) {
+                    let handled_input = (state.active_modal.is_some()
+                        || (state.search_active && state.search_field.focused))
+                        && state.handle_v6_event(node_id, "clipboard_copy", arg, bus);
+                    if handled_input || state.handle_copy(bus) {
                         redraw = true;
                     }
                 }
-                "scroll" => {
-                    if arg
-                        .trim()
-                        .parse::<i32>()
-                        .ok()
-                        .is_some_and(|delta| state.handle_scroll(delta))
-                    {
+                "scroll" | "scroll_up" | "scroll_down" | "page_up" | "page_down" => {
+                    if state.handle_scroll_action(action, arg) {
                         redraw = true;
                     }
                 }
-                "shortcut" if arg == "ctrl+w" => {
+                "shortcut" if arg.eq_ignore_ascii_case("ctrl+w") => {
                     should_close = true;
                     break;
+                }
+                "shortcut" | "key" | "key_down" | "text" | "set_value" | "submit"
+                | "triple_click" | "drag" | "clipboard_cut" | "clipboard_paste"
+                    if state.handle_v6_event(node_id, action, arg, bus) =>
+                {
+                    redraw = true;
                 }
                 _ => {}
             }

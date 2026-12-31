@@ -5,13 +5,20 @@
 mod commands;
 mod fs_cmds;
 mod net_cmds;
+mod posix_cmds;
 pub mod scene;
 pub mod selection;
 mod sys_cmds;
+pub mod tabs;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_v6;
 
+pub use posix_cmds::{encode_key_for_pty, encode_shortcut_for_pty, strip_ansi};
+use posix_cmds::{parse_size_arg, tokenize_kv_args};
 use selection::{TermContextMenu, TermSelection};
+use tabs::{ReverseSearchState, TabCloseOutcome, TabSlot};
 
 use alloc::format;
 use alloc::string::String;
@@ -20,7 +27,10 @@ use alloc::vec::Vec;
 
 use rustic_sdk::{
     rbus::{CallRequest, CallResponse, RBusError, Value},
-    ui_kit::{ShellThemeSnapshot, parse_shell_config, query_shell_config_request},
+    ui_kit::{
+        ShellThemeSnapshot, TerminalPalette, ThemePack, parse_shell_config,
+        query_shell_config_request,
+    },
 };
 use rustic_ui::{Rect, WindowChrome};
 
@@ -65,9 +75,7 @@ pub const MAX_INPUT_CHARS: usize = 256;
 pub const PROMPT_NODE_ID: u64 = 100;
 
 const MIN_WIN_DIM: u64 = 48;
-pub(super) const SHELL_TOP_Y: u32 = 8;
 pub(super) const PTY_STRIP_HEIGHT: u32 = 22;
-pub(super) const PTY_TOP_Y: u32 = 30;
 pub(super) const MAX_LS_ENTRIES: usize = 64;
 pub(super) const MAX_CAT_LINES: usize = 96;
 
@@ -135,40 +143,6 @@ impl TermConfig {
     }
 }
 
-fn tokenize_kv_args(raw: &str) -> Result<Vec<String>, &'static str> {
-    let mut tokens = Vec::new();
-    let mut current = String::new();
-    let mut in_quotes = false;
-    let mut started = false;
-    for ch in raw.chars() {
-        if in_quotes {
-            if ch == '"' {
-                in_quotes = false;
-            } else {
-                current.push(ch);
-            }
-        } else if ch == '"' {
-            in_quotes = true;
-            started = true;
-        } else if ch.is_ascii_whitespace() {
-            if started {
-                tokens.push(core::mem::take(&mut current));
-                started = false;
-            }
-        } else {
-            current.push(ch);
-            started = true;
-        }
-    }
-    if in_quotes {
-        return Err("unterminated_quote");
-    }
-    if started {
-        tokens.push(current);
-    }
-    Ok(tokens)
-}
-
 /// Abstract `RBus` transport and clock interface consumed by [`execute`].
 pub trait TermBus {
     fn call(&mut self, req: &CallRequest) -> Result<CallResponse, RBusError>;
@@ -231,7 +205,7 @@ pub(super) struct LogicalLine {
     pub is_ansi: bool,
 }
 
-/// In-memory graphical terminal state (scrollback, VT100/256-color screen, live Ring-3 PTY).
+/// In-memory graphical terminal state (multi-tab scrollback, VT100/256-color screen, live Ring-3 PTY).
 #[derive(Clone, Debug)]
 pub struct TermState {
     pub(super) title: String,
@@ -247,13 +221,16 @@ pub struct TermState {
     pub(super) user_home: String,
     pub(super) user_name: String,
     pub(super) cmd_history: Vec<String>,
-    history_idx: Option<usize>,
+    pub(super) history_idx: Option<usize>,
     pub(super) commands_run: usize,
     pub(super) vt: Vt100Screen,
     pub(super) active_pty: Option<ActivePty>,
     pub(super) shell_theme: ShellThemeSnapshot,
     pub(super) selection: Option<TermSelection>,
     pub(super) context_menu: Option<TermContextMenu>,
+    tabs: Vec<TabSlot>,
+    active_tab: usize,
+    reverse_search: Option<ReverseSearchState>,
 }
 
 impl TermState {
@@ -283,9 +260,29 @@ impl TermState {
             shell_theme: ShellThemeSnapshot::default(),
             selection: None,
             context_menu: None,
+            tabs: vec![TabSlot::Active],
+            active_tab: 0,
+            reverse_search: None,
         };
         state.push_line(&welcome);
         state
+    }
+
+    /// Resolves the effective [`ThemePack`] matching `ShellThemeSnapshot::palette()`.
+    pub fn effective_theme_pack(&self) -> ThemePack {
+        if !self.shell_theme.dark {
+            ThemePack::Alabaster
+        } else {
+            match self.shell_theme.theme_pack {
+                ThemePack::Alabaster => ThemePack::Obsidian,
+                other => other,
+            }
+        }
+    }
+
+    /// Returns the curated Desktop v6 [`TerminalPalette`] for the active theme pack.
+    pub fn terminal_palette(&self) -> TerminalPalette {
+        self.effective_theme_pack().terminal_palette()
     }
 
     pub(super) fn sync_session_from_bus(&mut self, bus: &mut impl TermBus) {
@@ -472,6 +469,7 @@ impl TermState {
         let cols = compute_grid_cols(self.client_w);
         let rows = compute_grid_rows(self.client_h);
         self.vt.resize(cols, rows);
+        self.resize_background_tabs(cols, rows);
         self.context_menu = None;
         self.selection = None;
         if self.max_cols() != old_cols {
@@ -501,8 +499,8 @@ impl TermState {
     }
 
     pub(super) fn max_cols(&self) -> usize {
-        // Reserve 8px left margin + 12px right margin (room for sleek 6px scrollbar).
-        ((self.client_w.saturating_sub(20)) / CHAR_WIDTH).max(16) as usize
+        // Reserve 12dp left + 12dp right inner canvas padding.
+        ((self.client_w.saturating_sub(24)) / CHAR_WIDTH).max(16) as usize
     }
 
     fn push_logical_line(&mut self, text: String, is_ansi: bool) {
@@ -513,7 +511,7 @@ impl TermState {
         }
     }
 
-    fn reflow_output_lines(&mut self) {
+    pub(super) fn reflow_output_lines(&mut self) {
         let max_cols = self.max_cols();
         let mut new_plain = Vec::with_capacity(self.logical_lines.len());
         let mut new_ansi = Vec::with_capacity(self.logical_lines.len());
@@ -598,6 +596,9 @@ impl TermState {
             }
             return KeyOutcome::Unchanged;
         }
+        if self.reverse_search.is_some() {
+            return self.handle_reverse_search_key(arg, bus);
+        }
         match arg {
             "Backspace" => {
                 if self.backspace_at_cursor() {
@@ -673,7 +674,10 @@ impl TermState {
                     }
                     self.commands_run = self.commands_run.saturating_add(1);
                     if commands::run_line(self, trimmed, bus) {
-                        return KeyOutcome::Exit;
+                        return match self.close_tab(self.active_tab, bus) {
+                            TabCloseOutcome::Switched => KeyOutcome::Redraw,
+                            TabCloseOutcome::CloseWindow => KeyOutcome::Exit,
+                        };
                     }
                 }
                 KeyOutcome::Redraw
@@ -870,7 +874,7 @@ impl TermState {
 }
 
 pub(super) fn compute_grid_cols(client_w: u32) -> usize {
-    ((client_w.saturating_sub(16)) / CHAR_WIDTH).clamp(16, 200) as usize
+    ((client_w.saturating_sub(24)) / CHAR_WIDTH).clamp(16, 200) as usize
 }
 
 fn push_wrapped_plain(
@@ -904,81 +908,9 @@ fn push_wrapped_plain(
 }
 
 pub(super) fn compute_grid_rows(client_h: u32) -> usize {
-    ((client_h.saturating_sub(PTY_TOP_Y + 4)) / LINE_HEIGHT).clamp(4, 60) as usize
-}
-
-/// Strips ANSI CSI/OSC escape sequences to yield plain UTF-8 text for semantic nodes.
-pub fn strip_ansi(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    let mut chars = input.chars().peekable();
-    while let Some(ch) = chars.next() {
-        if ch == '\x1b' {
-            if chars.peek() == Some(&'[') {
-                chars.next();
-                for c in chars.by_ref() {
-                    if ('@'..='~').contains(&c) {
-                        break;
-                    }
-                }
-            }
-            continue;
-        }
-        out.push(ch);
-    }
-    out
-}
-
-/// Encodes a compositor `"key"` string into raw VT100/ANSI input bytes for a Ring-3 PTY slave.
-pub fn encode_key_for_pty(arg: &str) -> Option<Vec<u8>> {
-    match arg {
-        "Enter" => Some(vec![b'\r']),
-        "Backspace" => Some(vec![0x7F]),
-        "Tab" => Some(vec![b'\t']),
-        "Escape" => Some(vec![0x1B]),
-        "Up" => Some(b"\x1b[A".to_vec()),
-        "Down" => Some(b"\x1b[B".to_vec()),
-        "Right" => Some(b"\x1b[C".to_vec()),
-        "Left" => Some(b"\x1b[D".to_vec()),
-        "Home" => Some(b"\x1b[H".to_vec()),
-        "End" => Some(b"\x1b[F".to_vec()),
-        "Delete" => Some(b"\x1b[3~".to_vec()),
-        other => {
-            let mut chars = other.chars();
-            if let (Some(ch), None) = (chars.next(), chars.next())
-                && !ch.is_control()
-            {
-                let mut buf = [0u8; 4];
-                return Some(ch.encode_utf8(&mut buf).as_bytes().to_vec());
-            }
-            None
-        }
-    }
-}
-
-/// Encodes a compositor `"shortcut"` string (`"ctrl+s"`, `"ctrl+q"`, ...) into its ASCII control byte.
-pub fn encode_shortcut_for_pty(arg: &str) -> Option<u8> {
-    match arg {
-        "ctrl+s" => Some(0x13),
-        "ctrl+q" => Some(0x11),
-        "ctrl+d" => Some(0x04),
-        "ctrl+l" => Some(0x0C),
-        "ctrl+z" => Some(0x1A),
-        "ctrl+r" => Some(0x12),
-        "ctrl+f" => Some(0x06),
-        "ctrl+n" => Some(0x0E),
-        "ctrl+t" => Some(0x14),
-        _ => None,
-    }
-}
-
-fn parse_size_arg(arg: &str) -> Option<(u32, u32)> {
-    let (w_str, h_str) = arg.trim().split_once('x')?;
-    let w = w_str.parse::<u32>().ok()?;
-    let h = h_str.parse::<u32>().ok()?;
-    if w < 32 || h < 32 {
-        return None;
-    }
-    Some((w, h))
+    let overhead = (scene::PTY_CANVAS_TOP_Y + 8) as u32;
+    let row_h = scene::VISUAL_ROW_H as u32;
+    ((client_h.saturating_sub(overhead)) / row_h).clamp(4, 60) as usize
 }
 
 fn ui_request(action: &str, args: Vec<(String, Value)>) -> CallRequest {
@@ -1109,6 +1041,7 @@ fn close_term_window(window_id: u64, state: &TermState, bus: &mut impl TermBus) 
             ],
         ));
     }
+    state.close_background_ptys(bus);
     let _ = bus.call(&ui_request(
         "close",
         vec![(String::from("window_id"), Value::U64(window_id))],
@@ -1263,7 +1196,26 @@ pub fn execute(config: &TermConfig, bus: &mut impl TermBus) -> Result<TermReport
                     }
                 }
                 "click" => {
-                    if selection::handle_click(&mut state, node_id, arg, bus) {
+                    if let Some(out) = state.handle_tab_click(node_id, bus) {
+                        match out {
+                            KeyOutcome::Redraw => needs_redraw = true,
+                            KeyOutcome::Exit => {
+                                should_close = true;
+                                break;
+                            }
+                            KeyOutcome::Unchanged => {}
+                        }
+                    } else if selection::handle_click(&mut state, node_id, arg, bus) {
+                        needs_redraw = true;
+                    }
+                }
+                "double_click" => {
+                    if selection::handle_double_click(&mut state, arg) {
+                        needs_redraw = true;
+                    }
+                }
+                "triple_click" => {
+                    if selection::handle_triple_click(&mut state, arg) {
                         needs_redraw = true;
                     }
                 }
@@ -1320,7 +1272,7 @@ pub fn execute(config: &TermConfig, bus: &mut impl TermBus) -> Result<TermReport
                     }
                 }
                 "clipboard_copy" => {
-                    if selection::handle_clipboard_copy(&mut state, bus) {
+                    if selection::handle_clipboard_copy(&mut state, bus, false) {
                         needs_redraw = true;
                     }
                 }
@@ -1335,18 +1287,91 @@ pub fn execute(config: &TermConfig, bus: &mut impl TermBus) -> Result<TermReport
                         needs_redraw = true;
                     }
                 }
-                "shortcut" if arg == "ctrl+w" && !state.has_active_pty() => {
-                    should_close = true;
-                    break;
-                }
                 "shortcut" => {
-                    if let Some(pty) = state.active_pty.clone() {
-                        if let Some(ctrl_byte) = encode_shortcut_for_pty(arg) {
-                            let _ = pty_write_master(bus, pty.pty_id, &[ctrl_byte]);
+                    let sc = arg.trim().to_ascii_lowercase();
+                    match sc.as_str() {
+                        "ctrl+shift+t" => {
+                            if state.new_tab() {
+                                needs_redraw = true;
+                            }
                         }
-                    } else if arg == "ctrl+l" {
-                        state.clear_scrollback();
-                        needs_redraw = true;
+                        "ctrl+shift+w" => match state.close_tab(state.active_tab, bus) {
+                            TabCloseOutcome::Switched => needs_redraw = true,
+                            TabCloseOutcome::CloseWindow => {
+                                should_close = true;
+                                break;
+                            }
+                        },
+                        "ctrl+w" if !state.has_active_pty() => {
+                            match state.close_tab(state.active_tab, bus) {
+                                TabCloseOutcome::Switched => needs_redraw = true,
+                                TabCloseOutcome::CloseWindow => {
+                                    should_close = true;
+                                    break;
+                                }
+                            }
+                        }
+                        "ctrl+tab" => {
+                            if state.cycle_tab(true) {
+                                needs_redraw = true;
+                            }
+                        }
+                        "ctrl+shift+tab" => {
+                            if state.cycle_tab(false) {
+                                needs_redraw = true;
+                            }
+                        }
+                        "ctrl+shift+c" => {
+                            if selection::handle_clipboard_copy(&mut state, bus, true) {
+                                needs_redraw = true;
+                            }
+                        }
+                        "ctrl+shift+v" => {
+                            if selection::paste_from_clipboard(&mut state, bus) {
+                                needs_redraw = true;
+                            }
+                        }
+                        "ctrl+r" if !state.has_active_pty() => {
+                            if state.trigger_reverse_search() {
+                                needs_redraw = true;
+                            }
+                        }
+                        "ctrl+g" if state.is_reverse_searching() => {
+                            if state.cancel_reverse_search() {
+                                needs_redraw = true;
+                            }
+                        }
+                        "ctrl+l" if !state.has_active_pty() => {
+                            state.clear_scrollback();
+                            needs_redraw = true;
+                        }
+                        "ctrl+u" if !state.has_active_pty() => {
+                            if !state.input_buf.is_empty() {
+                                state.input_buf.clear();
+                                state.cursor_pos = 0;
+                                needs_redraw = true;
+                            }
+                        }
+                        "ctrl+a" if !state.has_active_pty() => {
+                            if state.cursor_pos != 0 {
+                                state.cursor_pos = 0;
+                                needs_redraw = true;
+                            }
+                        }
+                        "ctrl+e" if !state.has_active_pty() => {
+                            let end = state.input_buf.chars().count();
+                            if state.cursor_pos != end {
+                                state.cursor_pos = end;
+                                needs_redraw = true;
+                            }
+                        }
+                        _ => {
+                            if let Some(pty) = state.active_pty.clone()
+                                && let Some(ctrl_byte) = encode_shortcut_for_pty(&sc)
+                            {
+                                let _ = pty_write_master(bus, pty.pty_id, &[ctrl_byte]);
+                            }
+                        }
                     }
                 }
                 "key" if !state.has_active_pty() && matches!(arg, "PageUp" | "PageDown") => {

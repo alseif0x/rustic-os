@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Aurora Forge v5 semantic scene builder and 2D draw-command encoder for RusticOS Files.
+//! Scene entrypoint, preview/status/overlay panels, compatibility badge metrics,
+//! and `ui.set_scene` transport for RusticOS Files v6.
+
+#![forbid(unsafe_code)]
 
 use alloc::format;
 use alloc::string::String;
@@ -8,18 +11,24 @@ use alloc::vec::Vec;
 
 use rustic_sdk::rbus::{RBusError, Value};
 use rustic_sdk::ui_kit::{
-    BadgeTone, ButtonStyle, FAMILY_MONO, FAMILY_SANS, SHADOW_FLOATING, SceneBuilder, ThemePalette,
-    WEIGHT_BOLD, WEIGHT_MEDIUM, WEIGHT_REGULAR, center_text_y, icon,
+    BUTTON_H, BadgeTone, ButtonStyle, ContextMenu, ContextMenuItem, FAMILY_MONO, FAMILY_SANS,
+    INPUT_FIELD_H, ModalDialog, RADIUS_XL, SHADOW_FLOATING, SPACE_MD, SPACE_SM, SceneBuilder,
+    TEXT_ALIGN_LEFT, TEXT_ALIGN_RIGHT, TYPE_CAPTION, TYPE_SMALL, TYPE_TITLE2, ThemePalette, UiRect,
+    WEIGHT_MEDIUM, WEIGHT_REGULAR, WEIGHT_SEMIBOLD, center_text_y, icon, text_width,
 };
 
-use super::paths::{
-    compat_file_badge, compat_launch_hint, file_badge_color, file_icon_id, is_macos_app_bundle,
-    is_tar_gz_path, truncate_chars,
+use super::crud::{
+    ActiveModal, NODE_CTX_COPY, NODE_CTX_CUT, NODE_CTX_PASTE, NODE_CTX_RENAME, NODE_MODAL_CANCEL,
+    NODE_MODAL_CONFIRM, NODE_MODAL_INPUT, format_file_size,
 };
+use super::paths::{compat_file_badge, compat_launch_hint, is_tar_gz_path};
 use super::*;
 
+pub(super) const COL_HEADER_H: u64 = 26;
 const NODE_COMPAT_BADGE: u64 = 250;
 const NODE_COMPAT_HINT: u64 = 251;
+const STATUS_BAR_H: u64 = 28;
+const SNAP_STRIP_H: u64 = 32;
 
 pub(super) fn compat_badge_tone(badge: &str) -> BadgeTone {
     match badge {
@@ -41,938 +50,13 @@ pub(super) fn compat_badge_width(badge: &str) -> u64 {
 }
 
 impl FilesState {
-    /// Encodes the Aurora Forge v5 file manager semantic tree and draw commands for `ui.set_scene`.
+    /// Encodes the Desktop v6 calm tonal file manager semantic tree and draw commands.
     pub fn encode_scene(&self) -> (Vec<Value>, Vec<Value>) {
-        let pal = self.theme.palette();
-        let cw = u64::from(self.client_w);
-        let ch = u64::from(self.client_h);
-        let sidebar_w = u64::from(self.sidebar_width());
-        let (split_y, left_w, right_x, right_w) = self.split_metrics();
-
-        let main_x = sidebar_w + 10;
-        let main_w = cw.saturating_sub(sidebar_w + 20).max(120);
-        let tb_h = u64::from(TOOLBAR_HEIGHT);
-        let pane_y = tb_h + 10;
-        let pane_h = u64::from(split_y).saturating_sub(pane_y).max(48);
-        let bottom_y = u64::from(split_y) + 10;
-        let bottom_h = ch.saturating_sub(bottom_y + 10).max(52);
-
-        let max_vis = self.max_visible_entries();
-        let dir_scroll = self
-            .dir_scroll
-            .min(self.entries.len().saturating_sub(max_vis));
-        let visible_entries = self.entries.len().saturating_sub(dir_scroll).min(max_vis);
-        let visible_preview = self.preview_lines.len().min(MAX_PREVIEW_LINES);
-        let snaps = self.visible_snapshots();
-
-        let mut sb = SceneBuilder::new();
-        sb.window_bg(&pal, cw, ch);
-
-        // Translucent-feel Places sidebar (164px wide on desktop/split panes).
-        self.render_sidebar(&mut sb, &pal, sidebar_w, ch, snaps.len());
-
-        // Top rounded toolbar with Up, Refresh, + Snap copper pill, and breadcrumb path bar.
-        self.render_toolbar(&mut sb, &pal, sidebar_w, cw, tb_h);
-
-        // Center-left rounded file list card with vector file icons and subtle alternating rows.
-        let show_inline_open = right_w == 0 && self.preview_path.is_some();
-        self.render_file_list(
-            &mut sb,
-            &pal,
-            main_x,
-            pane_y,
-            u64::from(left_w),
-            pane_h,
-            dir_scroll,
-            visible_entries,
-            max_vis,
-            show_inline_open,
-        );
-
-        // Right elevated preview card (collapsed below `PREVIEW_MIN_CLIENT_W` so compact windows
-        // give 100% width to the File List with zero clipped preview text).
-        if right_w > 0 {
-            self.render_preview_pane(
-                &mut sb,
-                &pal,
-                u64::from(right_x),
-                pane_y,
-                u64::from(right_w),
-                pane_h,
-                visible_preview,
-            );
-        } else {
-            self.emit_collapsed_preview_nodes(&mut sb, visible_preview);
-        }
-
-        // Bottom RusticFS CoW snapshot status strip.
-        self.render_cow_strip(&mut sb, &pal, main_x, bottom_y, main_w, bottom_h, snaps);
-
-        // Optional floating right-click context menu.
-        if let Some(menu) = self.context_menu {
-            self.render_context_menu(&mut sb, &pal, menu);
-        }
-
-        sb.finish(&self.title, cw, ch)
-    }
-
-    fn render_sidebar(
-        &self,
-        sb: &mut SceneBuilder,
-        pal: &ThemePalette,
-        sidebar_w: u64,
-        ch: u64,
-        snap_count: usize,
-    ) {
-        if sidebar_w == 0 {
-            // Preserve Places semantic buttons in ultra-narrow windows.
-            sb.push_node(
-                NODE_HOME,
-                "button",
-                "home",
-                "Home",
-                "",
-                false,
-                (0, 0, 1, 1),
-                &["focus", "click"],
-            );
-            sb.push_node(
-                NODE_USB,
-                "button",
-                "usb",
-                "USB",
-                "",
-                false,
-                (0, 0, 1, 1),
-                &["focus", "click"],
-            );
-            return;
-        }
-        sb.sidebar(pal, sidebar_w, ch);
-        let item_w = sidebar_w.saturating_sub(20);
-        sb.text_px(
-            14,
-            15,
-            11,
-            WEIGHT_BOLD,
-            FAMILY_SANS,
-            pal.text_muted,
-            "PLACES",
-        );
-
-        let home_active = self.cwd == "/" || self.cwd.starts_with("/home");
-        let work_active = self.cwd == "/work" || self.cwd.starts_with("/work/");
-        let usb_active = self.cwd.starts_with("/mnt/usb");
-
-        sb.sidebar_item(
-            NODE_HOME,
-            "home",
-            icon::FOLDER,
-            "Home",
-            home_active,
-            10,
-            38,
-            item_w,
-            32,
-            pal,
-        );
-        sb.sidebar_item(
-            NODE_PLACE_WORK,
-            "place_work",
-            icon::FOLDER,
-            "/work",
-            work_active,
-            10,
-            76,
-            item_w,
-            32,
-            pal,
-        );
-        sb.sidebar_item(
-            NODE_USB,
-            "usb",
-            icon::USB,
-            "USB",
-            usb_active,
-            10,
-            114,
-            item_w,
-            32,
-            pal,
-        );
-
-        sb.divider(pal, 14, 158, sidebar_w.saturating_sub(28));
-        sb.text_px(
-            14,
-            170,
-            11,
-            WEIGHT_BOLD,
-            FAMILY_SANS,
-            pal.text_muted,
-            "RUSTICFS",
-        );
-        let snap_label = if sidebar_w >= 150 {
-            "CoW Snapshots"
-        } else {
-            "Snapshots"
-        };
-        sb.sidebar_item(
-            NODE_PLACE_SNAPS,
-            "place_snapshots",
-            icon::SNAPSHOT,
-            snap_label,
-            false,
-            10,
-            192,
-            item_w,
-            32,
-            pal,
-        );
-        if ch >= 264 {
-            let count_lbl = format!("{snap_count} snaps");
-            sb.badge(
-                &count_lbl,
-                if snap_count > 0 {
-                    BadgeTone::Success
-                } else {
-                    BadgeTone::Neutral
-                },
-                14,
-                232,
-                74,
-                20,
-                pal,
-            );
-        }
-    }
-
-    fn render_toolbar(
-        &self,
-        sb: &mut SceneBuilder,
-        pal: &ThemePalette,
-        sidebar_w: u64,
-        cw: u64,
-        tb_h: u64,
-    ) {
-        let area_w = cw.saturating_sub(sidebar_w);
-        sb.fill_rect(sidebar_w, 0, area_w, tb_h, pal.bg_surface);
-        sb.divider(pal, sidebar_w, tb_h.saturating_sub(1), area_w);
-
-        let mut cx = sidebar_w + 10;
-        let btn_y = 8u64;
-        let btn_h = 28u64;
-
-        sb.button(
-            NODE_UP,
-            "up",
-            "Up",
-            ButtonStyle::Secondary,
-            cx,
-            btn_y,
-            46,
-            btn_h,
-            pal,
-        );
-        cx += 52;
-        sb.button(
-            NODE_REFRESH,
-            "refresh",
-            "Refresh",
-            ButtonStyle::Secondary,
-            cx,
-            btn_y,
-            66,
-            btn_h,
-            pal,
-        );
-        cx += 72;
-        sb.button(
-            NODE_SNAP_CREATE,
-            "snap_create",
-            "+ Snap",
-            ButtonStyle::Primary,
-            cx,
-            btn_y,
-            72,
-            btn_h,
-            pal,
-        );
-        cx += 80;
-
-        let path_w = cw.saturating_sub(cx + 10).max(48);
-        let path_text = format!("Path: {}", self.cwd);
-        sb.rounded_rect(cx, btn_y, path_w, btn_h, 8, pal.bg_input);
-        sb.rounded_border(cx, btn_y, path_w, btn_h, 8, 1, pal.border_subtle);
-        sb.icon(cx + 8, btn_y + 7, 14, icon::FOLDER, pal.accent);
-        let crumb_chars = (path_w.saturating_sub(32) / u64::from(CHAR_WIDTH)).max(4) as usize;
-        let crumb_draw = truncate_chars(&self.cwd, crumb_chars);
-        sb.text_px(
-            cx + 26,
-            center_text_y(btn_y, btn_h, 12),
-            12,
-            WEIGHT_MEDIUM,
-            FAMILY_MONO,
-            pal.text_primary,
-            &crumb_draw,
-        );
-        sb.push_node(
-            NODE_PATH,
-            "heading",
-            "path",
-            &path_text,
-            "",
-            false,
-            (cx, btn_y, path_w, btn_h),
-            &[],
-        );
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn render_file_list(
-        &self,
-        sb: &mut SceneBuilder,
-        pal: &ThemePalette,
-        x: u64,
-        y: u64,
-        w: u64,
-        h: u64,
-        dir_scroll: usize,
-        visible_entries: usize,
-        max_vis: usize,
-        show_inline_open: bool,
-    ) {
-        sb.card(pal, x, y, w, h, 10);
-        let hdr_reserve = if show_inline_open { 114u64 } else { 72u64 };
-        let hdr_text = truncate_chars(
-            "Contents",
-            (w.saturating_sub(hdr_reserve) / u64::from(CHAR_WIDTH)).max(6) as usize,
-        );
-        sb.text_px(
-            x + 12,
-            y + 9,
-            12,
-            WEIGHT_BOLD,
-            FAMILY_SANS,
-            pal.text_secondary,
-            &hdr_text,
-        );
-        if show_inline_open {
-            if w >= 240 {
-                let count_lbl = format!("{}", self.entries.len());
-                sb.badge(
-                    &count_lbl,
-                    BadgeTone::Neutral,
-                    x + w.saturating_sub(102),
-                    y + 6,
-                    32,
-                    18,
-                    pal,
-                );
-            }
-            sb.button(
-                NODE_OPEN_FILE,
-                "open_file",
-                "Open",
-                ButtonStyle::Primary,
-                x + w.saturating_sub(62),
-                y + 5,
-                54,
-                20,
-                pal,
-            );
-        } else if w >= 180 {
-            let count_lbl = format!("{}", self.entries.len());
-            sb.badge(
-                &count_lbl,
-                BadgeTone::Neutral,
-                x + w.saturating_sub(42),
-                y + 6,
-                32,
-                18,
-                pal,
-            );
-        }
-        sb.divider(pal, x + 1, y + 30, w.saturating_sub(2));
-
-        let has_scrollbar = self.entries.len() > max_vis;
-        let row_w = if has_scrollbar {
-            w.saturating_sub(24).max(40)
-        } else {
-            w.saturating_sub(14).max(40)
-        };
-        let row_x = x + 7;
-        let row_max_chars = (row_w.saturating_sub(34) / u64::from(CHAR_WIDTH)).max(6) as usize;
-
-        if self.entries.is_empty() {
-            let empty_dir = truncate_chars("(empty directory)", row_max_chars);
-            sb.text_px(
-                x + 14,
-                y + 42,
-                12,
-                WEIGHT_REGULAR,
-                FAMILY_SANS,
-                pal.text_muted,
-                &empty_dir,
-            );
-        } else {
-            for (slot, entry) in self
-                .entries
-                .iter()
-                .skip(dir_scroll)
-                .take(visible_entries)
-                .enumerate()
-            {
-                let idx = dir_scroll + slot;
-                let row_y = y + 35 + (slot as u64) * u64::from(ROW_STRIDE);
-                let row_h = u64::from(ROW_HEIGHT);
-                if row_y + row_h > y + h.saturating_sub(4) {
-                    break;
-                }
-                let is_plain_dir = entry.is_dir && !is_macos_app_bundle(&entry.name);
-                let compat = if is_plain_dir {
-                    None
-                } else {
-                    compat_file_badge(&entry.name)
-                };
-                let label = if is_plain_dir {
-                    format!("[DIR] {}", entry.name)
-                } else if entry.is_dir {
-                    if let Some((badge, _)) = compat {
-                        format!("{badge} {}", entry.name)
-                    } else {
-                        format!("[DIR] {}", entry.name)
-                    }
-                } else if let Some((badge, _)) = compat {
-                    format!("{badge} {} ({} B)", entry.name, entry.size)
-                } else {
-                    format!("{} ({} B)", entry.name, entry.size)
-                };
-                let full_path = join_path(&self.cwd, &entry.name);
-                let selected = self.preview_path.as_deref() == Some(full_path.as_str());
-
-                if selected {
-                    sb.rounded_rect(row_x, row_y, row_w, row_h, 6, pal.accent_soft);
-                    sb.rounded_border(row_x, row_y, row_w, row_h, 6, 1, pal.accent);
-                } else if slot % 2 == 1 {
-                    sb.rounded_rect(row_x, row_y, row_w, row_h, 6, pal.bg_row_alt);
-                }
-
-                let icon_color = icon_tint(entry, pal);
-                sb.icon(row_x + 8, row_y + 5, 14, file_icon_id(entry), icon_color);
-                let fg = if selected {
-                    pal.text_primary
-                } else if is_plain_dir {
-                    pal.accent
-                } else {
-                    pal.text_primary
-                };
-                let pill_badge = compat.and_then(|(badge, _)| {
-                    let bw = compat_badge_width(badge);
-                    (row_w >= bw + 88).then_some((badge, bw))
-                });
-                let text_max_chars = if let Some((_, bw)) = pill_badge {
-                    (row_w.saturating_sub(34 + bw + 6) / u64::from(CHAR_WIDTH)).max(6) as usize
-                } else {
-                    row_max_chars
-                };
-                let display_name = if is_plain_dir {
-                    format!("{}/", entry.name)
-                } else if entry.is_dir {
-                    if pill_badge.is_some() {
-                        entry.name.clone()
-                    } else if let Some((badge, _)) = compat {
-                        format!("{badge} {}", entry.name)
-                    } else {
-                        format!("{}/", entry.name)
-                    }
-                } else if pill_badge.is_some() {
-                    format!("{} ({} B)", entry.name, entry.size)
-                } else if let Some((badge, _)) = compat {
-                    format!("{badge} {} ({} B)", entry.name, entry.size)
-                } else {
-                    format!("{} ({} B)", entry.name, entry.size)
-                };
-                let drawn = truncate_chars(&display_name, text_max_chars);
-                let weight = if entry.is_dir || selected {
-                    WEIGHT_MEDIUM
-                } else {
-                    WEIGHT_REGULAR
-                };
-                sb.text_px(
-                    row_x + 28,
-                    center_text_y(row_y, row_h, 12),
-                    12,
-                    weight,
-                    FAMILY_SANS,
-                    fg,
-                    &drawn,
-                );
-                if let Some((badge, bw)) = pill_badge {
-                    sb.badge(
-                        badge,
-                        compat_badge_tone(badge),
-                        row_x + row_w.saturating_sub(bw + 4),
-                        row_y + 3,
-                        bw,
-                        18,
-                        pal,
-                    );
-                }
-
-                let actions: &[&str] = if entry.is_dir {
-                    &["focus", "click"]
-                } else {
-                    &["focus", "click", "drag_file"]
-                };
-                sb.push_node(
-                    NODE_ENTRY_BASE + idx as u64,
-                    "button",
-                    &entry.name,
-                    &label,
-                    "",
-                    false,
-                    (row_x, row_y, row_w, row_h),
-                    actions,
-                );
-                if !entry.is_dir {
-                    set_last_node_href(sb, full_path);
-                }
-            }
-        }
-
-        if has_scrollbar && h > 44 {
-            let track_x = x + w.saturating_sub(11);
-            let track_y = y + 36;
-            let track_h = h.saturating_sub(42);
-            sb.rounded_rect(track_x, track_y, 6, track_h, 3, pal.bg_elevated);
-            let max_scroll = self.entries.len().saturating_sub(max_vis).max(1) as u64;
-            let thumb_h = ((track_h * (max_vis as u64)) / (self.entries.len() as u64))
-                .max(18)
-                .min(track_h);
-            let thumb_y =
-                track_y + ((track_h.saturating_sub(thumb_h)) * (dir_scroll as u64)) / max_scroll;
-            sb.rounded_rect(track_x, thumb_y, 6, thumb_h, 3, pal.accent);
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn render_preview_pane(
-        &self,
-        sb: &mut SceneBuilder,
-        pal: &ThemePalette,
-        x: u64,
-        y: u64,
-        w: u64,
-        h: u64,
-        visible_preview: usize,
-    ) {
-        sb.card(pal, x, y, w, h, 10);
-        sb.divider(pal, x + 1, y + 30, w.saturating_sub(2));
-
-        let compat = self.preview_path.as_deref().and_then(compat_file_badge);
-        let compat_hint = self.preview_path.as_deref().and_then(compat_launch_hint);
-        let preview_heading = match (&self.preview_path, compat) {
-            (Some(path), Some((badge, _))) => format!("Preview: {badge} {path}"),
-            (Some(path), None) => format!("Preview: {path}"),
-            (None, _) => String::from("Preview: (select a file)"),
-        };
-        let header_pill = compat.and_then(|(badge, _)| {
-            let bw = compat_badge_width(badge);
-            (w >= 210).then_some((badge, bw))
-        });
-        let inner_w = w.saturating_sub(20).max(40);
-        let reserved_right = if self.preview_path.is_some() {
-            62 + header_pill.map_or(0, |(_, bw)| bw + 6)
-        } else {
-            0
-        };
-        let heading_w = inner_w.saturating_sub(reserved_right).max(40);
-        let preview_max_chars = (inner_w / u64::from(CHAR_WIDTH)).max(6) as usize;
-        let heading_max_chars = (heading_w / u64::from(CHAR_WIDTH)).max(6) as usize;
-
-        let heading_draw = truncate_chars(&preview_heading, heading_max_chars);
-        sb.text_px(
-            x + 10,
-            y + 9,
-            12,
-            WEIGHT_BOLD,
-            FAMILY_SANS,
-            if self.preview_path.is_some() {
-                pal.accent
-            } else {
-                pal.text_secondary
-            },
-            &heading_draw,
-        );
-        sb.push_node(
-            NODE_PREVIEW_TITLE,
-            "heading",
-            "preview_title",
-            &preview_heading,
-            "",
-            false,
-            (x + 10, y + 6, heading_w, u64::from(LINE_HEIGHT)),
-            &[],
-        );
-
-        if self.preview_path.is_some() {
-            let open_x = x + w.saturating_sub(62);
-            if let Some((badge, bw)) = header_pill {
-                sb.badge(
-                    badge,
-                    compat_badge_tone(badge),
-                    open_x.saturating_sub(bw + 6),
-                    y + 6,
-                    bw,
-                    18,
-                    pal,
-                );
-            }
-            sb.button(
-                NODE_OPEN_FILE,
-                "open_file",
-                "Open",
-                ButtonStyle::Primary,
-                open_x,
-                y + 4,
-                54,
-                22,
-                pal,
-            );
-        }
-
-        let bottom_limit = y + h.saturating_sub(6);
-        let mut body_y = y + 38;
-        if let Some((badge, kind_label)) = compat {
-            let badge_line = format!("{badge} {kind_label}");
-            let badge_draw = truncate_chars(&badge_line, preview_max_chars);
-            sb.push_node(
-                NODE_COMPAT_BADGE,
-                "label",
-                "compat_badge",
-                &badge_line,
-                "",
-                false,
-                (x + 10, body_y, inner_w, u64::from(LINE_HEIGHT)),
-                &[],
-            );
-            if body_y + u64::from(LINE_HEIGHT) <= bottom_limit {
-                sb.text_px(
-                    x + 10,
-                    body_y,
-                    12,
-                    WEIGHT_MEDIUM,
-                    FAMILY_SANS,
-                    pal.accent,
-                    &badge_draw,
-                );
-            }
-            body_y += u64::from(LINE_HEIGHT);
-            if let Some(hint) = compat_hint {
-                let hint_draw = truncate_chars(hint, preview_max_chars);
-                sb.push_node(
-                    NODE_COMPAT_HINT,
-                    "label",
-                    "compat_hint",
-                    hint,
-                    "",
-                    false,
-                    (x + 10, body_y, inner_w, u64::from(LINE_HEIGHT)),
-                    &[],
-                );
-                if body_y + u64::from(LINE_HEIGHT) <= bottom_limit {
-                    sb.text_px(
-                        x + 10,
-                        body_y,
-                        12,
-                        WEIGHT_REGULAR,
-                        FAMILY_SANS,
-                        pal.text_secondary,
-                        &hint_draw,
-                    );
-                }
-                body_y += u64::from(LINE_HEIGHT);
-            }
-        }
-
-        if self.preview_lines.is_empty() && compat.is_none() {
-            let hint = truncate_chars("Click a file to preview.", preview_max_chars);
-            sb.text_px(
-                x + 12,
-                y + 42,
-                12,
-                WEIGHT_REGULAR,
-                FAMILY_SANS,
-                pal.text_muted,
-                &hint,
-            );
-        } else {
-            for (idx, line) in self.preview_lines.iter().take(visible_preview).enumerate() {
-                let line_y = body_y + (idx as u64) * u64::from(LINE_HEIGHT);
-                let name = format!("preview_{idx}");
-                sb.push_node(
-                    NODE_PREVIEW_BASE + idx as u64,
-                    "paragraph",
-                    &name,
-                    line,
-                    "",
-                    false,
-                    (x + 10, line_y, inner_w, u64::from(LINE_HEIGHT)),
-                    &[],
-                );
-                if line_y + u64::from(LINE_HEIGHT) <= bottom_limit && !line.is_empty() {
-                    let drawn = truncate_chars(line, preview_max_chars);
-                    sb.text_px(
-                        x + 10,
-                        line_y,
-                        12,
-                        WEIGHT_REGULAR,
-                        FAMILY_MONO,
-                        pal.text_primary,
-                        &drawn,
-                    );
-                }
-            }
-        }
-    }
-
-    /// Preserves non-visual semantic preview metadata nodes when the right Preview pane is
-    /// collapsed on compact windows (`client_w < PREVIEW_MIN_CLIENT_W`) without emitting any
-    /// clipped preview draw commands.
-    fn emit_collapsed_preview_nodes(&self, sb: &mut SceneBuilder, visible_preview: usize) {
-        let Some(path) = self.preview_path.as_deref() else {
-            return;
-        };
-        let compat = compat_file_badge(path);
-        let compat_hint = compat_launch_hint(path);
-        let preview_heading = match compat {
-            Some((badge, _)) => format!("Preview: {badge} {path}"),
-            None => format!("Preview: {path}"),
-        };
-        sb.push_node(
-            NODE_PREVIEW_TITLE,
-            "heading",
-            "preview_title",
-            &preview_heading,
-            "",
-            false,
-            (0, 0, 1, 1),
-            &[],
-        );
-        if let Some((badge, kind_label)) = compat {
-            let badge_line = format!("{badge} {kind_label}");
-            sb.push_node(
-                NODE_COMPAT_BADGE,
-                "label",
-                "compat_badge",
-                &badge_line,
-                "",
-                false,
-                (0, 0, 1, 1),
-                &[],
-            );
-            if let Some(hint) = compat_hint {
-                sb.push_node(
-                    NODE_COMPAT_HINT,
-                    "label",
-                    "compat_hint",
-                    hint,
-                    "",
-                    false,
-                    (0, 0, 1, 1),
-                    &[],
-                );
-            }
-        }
-        for (idx, line) in self.preview_lines.iter().take(visible_preview).enumerate() {
-            let name = format!("preview_{idx}");
-            sb.push_node(
-                NODE_PREVIEW_BASE + idx as u64,
-                "paragraph",
-                &name,
-                line,
-                "",
-                false,
-                (0, 0, 1, 1),
-                &[],
-            );
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn render_cow_strip(
-        &self,
-        sb: &mut SceneBuilder,
-        pal: &ThemePalette,
-        x: u64,
-        y: u64,
-        w: u64,
-        h: u64,
-        snaps: &[SnapRow],
-    ) {
-        sb.card(pal, x, y, w, h, 10);
-        let status_y = y + 8;
-        let status_w = w.saturating_sub(36).max(60);
-        sb.icon(x + 10, status_y + 1, 14, icon::SNAPSHOT, pal.accent);
-        let status_draw = truncate_chars(
-            &self.status,
-            (status_w / u64::from(CHAR_WIDTH)).max(8) as usize,
-        );
-        let status_color = if self.status.contains("error") || self.status.contains("Cannot") {
-            pal.danger
-        } else {
-            pal.success
-        };
-        sb.text_px(
-            x + 30,
-            status_y + 1,
-            12,
-            WEIGHT_MEDIUM,
-            FAMILY_SANS,
-            status_color,
-            &status_draw,
-        );
-        sb.push_node(
-            NODE_STATUS,
-            "label",
-            "status",
-            &self.status,
-            "",
-            false,
-            (x + 10, status_y, status_w, u64::from(LINE_HEIGHT)),
-            &[],
-        );
-
-        if snaps.is_empty() {
-            let hint = truncate_chars(
-                "No CoW snapshots yet. Click '+ Snap' to create one.",
-                (w.saturating_sub(24) / u64::from(CHAR_WIDTH)).max(8) as usize,
-            );
-            sb.text_px(
-                x + 12,
-                status_y + 26,
-                12,
-                WEIGHT_REGULAR,
-                FAMILY_SANS,
-                pal.text_muted,
-                &hint,
-            );
-        } else {
-            let cols = if w >= 520 { 4 } else { 2 };
-            let gap = 8u64;
-            let btn_w = (w.saturating_sub(20 + gap * (cols - 1)) / cols).max(76);
-            for (idx, snap) in snaps.iter().enumerate() {
-                let col = (idx as u64) % cols;
-                let row = (idx as u64) / cols;
-                let bx = x + 10 + col * (btn_w + gap);
-                let by = status_y + 24 + row * 28;
-                if by + 24 > y + h {
-                    break;
-                }
-                let name = format!("rollback:{}", snap.name);
-                let label = format!("Rollback: {}", snap.name);
-                let drawn = truncate_chars(
-                    &label,
-                    (btn_w.saturating_sub(14) / u64::from(CHAR_WIDTH)).max(6) as usize,
-                );
-                sb.button(
-                    NODE_SNAP_BASE + idx as u64,
-                    &name,
-                    &drawn,
-                    ButtonStyle::Secondary,
-                    bx,
-                    by,
-                    btn_w,
-                    24,
-                    pal,
-                );
-                // Preserve full semantic button label for tests/accessibility.
-                set_last_node_text(sb, label);
-            }
-        }
-    }
-
-    fn render_context_menu(
-        &self,
-        sb: &mut SceneBuilder,
-        pal: &ThemePalette,
-        menu: FilesContextMenu,
-    ) {
-        let is_archive = self
-            .entries
-            .get(menu.entry_idx)
-            .is_some_and(|e| !e.is_dir && is_tar_gz_path(&e.name));
-        let (arch_name, arch_label) = if is_archive {
-            ("ctx_extract", "Extract here")
-        } else {
-            ("ctx_compress", "Compress (.tar.gz)")
-        };
-        sb.shadow(menu.x, menu.y, CTX_MENU_W, CTX_MENU_H, 10, SHADOW_FLOATING);
-        sb.rounded_rect(menu.x, menu.y, CTX_MENU_W, CTX_MENU_H, 10, pal.bg_elevated);
-        sb.rounded_border(
-            menu.x,
-            menu.y,
-            CTX_MENU_W,
-            CTX_MENU_H,
-            10,
-            1,
-            pal.border_strong,
-        );
-        let items: [(u64, &str, &str, ButtonStyle); 5] = [
-            (NODE_CTX_OPEN, "ctx_open", "Open", ButtonStyle::Primary),
-            (
-                NODE_CTX_COPY_PATH,
-                "ctx_copy_path",
-                "Copy Path",
-                ButtonStyle::Secondary,
-            ),
-            (
-                NODE_CTX_DUPLICATE,
-                "ctx_duplicate",
-                "Duplicate",
-                ButtonStyle::Secondary,
-            ),
-            (
-                NODE_CTX_ARCHIVE,
-                arch_name,
-                arch_label,
-                ButtonStyle::Warning,
-            ),
-            (NODE_CTX_DELETE, "ctx_delete", "Delete", ButtonStyle::Danger),
-        ];
-        for (slot, (id, name, label, style)) in items.into_iter().enumerate() {
-            let by = menu.y + 4 + (slot as u64) * 24;
-            sb.button(
-                id,
-                name,
-                label,
-                style,
-                menu.x + 4,
-                by,
-                CTX_MENU_W - 8,
-                22,
-                pal,
-            );
-        }
+        scene_v6::encode_v6_scene(self)
     }
 }
 
-fn icon_tint(entry: &DirRow, pal: &ThemePalette) -> u32 {
-    if entry.is_dir && !is_macos_app_bundle(&entry.name) {
-        pal.accent
-    } else if pal.dark {
-        file_badge_color(entry)
-    } else {
-        match file_icon_id(entry) {
-            icon::CODE => pal.info,
-            icon::PACKAGE => pal.warning,
-            icon::VIEWER => pal.accent,
-            _ => pal.text_secondary,
-        }
-    }
-}
-
-fn set_last_node_href(sb: &mut SceneBuilder, href: String) {
+pub(super) fn set_last_node_href(sb: &mut SceneBuilder, href: String) {
     if let Some(Value::Map(fields)) = sb.nodes.last_mut() {
         for (k, v) in fields.iter_mut() {
             if k == "href" {
@@ -983,7 +67,7 @@ fn set_last_node_href(sb: &mut SceneBuilder, href: String) {
     }
 }
 
-fn set_last_node_text(sb: &mut SceneBuilder, text: String) {
+pub(super) fn set_last_node_text(sb: &mut SceneBuilder, text: String) {
     if let Some(Value::Map(fields)) = sb.nodes.last_mut() {
         for (k, v) in fields.iter_mut() {
             if k == "text" {
@@ -992,6 +76,636 @@ fn set_last_node_text(sb: &mut SceneBuilder, text: String) {
             }
         }
     }
+}
+
+pub(super) fn render_v6_preview_pane(
+    state: &FilesState,
+    sb: &mut SceneBuilder,
+    pal: &ThemePalette,
+    rect: UiRect,
+) {
+    // 1px subtle vertical separator between File List and Preview Pane.
+    sb.fill_rect(rect.x, rect.y, 1, rect.h, pal.border_subtle);
+    let inner = UiRect::new(rect.x + 1, rect.y, rect.w.saturating_sub(1), rect.h);
+    sb.fill_rect(inner.x, inner.y, inner.w, inner.h, pal.bg_surface);
+    sb.divider(pal, inner.x, inner.y + COL_HEADER_H - 1, inner.w);
+
+    let compat = state.preview_path.as_deref().and_then(compat_file_badge);
+    let compat_hint = state.preview_path.as_deref().and_then(compat_launch_hint);
+    let preview_heading = match (&state.preview_path, compat) {
+        (Some(path), Some((badge, _))) => format!("Preview: {badge} {path}"),
+        (Some(path), None) => format!("Preview: {path}"),
+        (None, _) => String::from("Preview: (select a file)"),
+    };
+
+    let open_reserve = if state.preview_path.is_some() {
+        68u64
+    } else {
+        0
+    };
+    let heading_w = inner.w.saturating_sub(20 + open_reserve).max(32);
+
+    sb.text_v6(
+        inner.x + 12,
+        center_text_y(inner.y, COL_HEADER_H, TYPE_SMALL),
+        heading_w.min(u64::from(u16::MAX)) as u16,
+        TYPE_SMALL,
+        WEIGHT_SEMIBOLD,
+        FAMILY_SANS,
+        TEXT_ALIGN_LEFT,
+        true,
+        if state.preview_path.is_some() {
+            pal.text_primary
+        } else {
+            pal.text_muted
+        },
+        &preview_heading,
+    );
+    sb.push_node(
+        NODE_PREVIEW_TITLE,
+        "heading",
+        "preview_title",
+        &preview_heading,
+        "",
+        false,
+        (inner.x + 12, inner.y + 4, heading_w, u64::from(LINE_HEIGHT)),
+        &[],
+    );
+
+    if state.preview_path.is_some() {
+        let open_x = inner.right().saturating_sub(62);
+        sb.button(
+            NODE_OPEN_FILE,
+            "open_file",
+            "Open",
+            ButtonStyle::Primary,
+            open_x,
+            inner.y + 3,
+            54,
+            20,
+            pal,
+        );
+    }
+
+    let body = UiRect::new(
+        inner.x + 12,
+        inner.y + COL_HEADER_H + 8,
+        inner.w.saturating_sub(24),
+        inner.h.saturating_sub(COL_HEADER_H + 14),
+    );
+    if body.is_empty() {
+        return;
+    }
+
+    sb.push_clip(body.x, body.y, body.w, body.h, 0);
+    let mut cy = body.y;
+    let max_w16 = body.w.min(u64::from(u16::MAX)) as u16;
+
+    if let Some((badge, kind_label)) = compat {
+        let badge_line = format!("{badge} {kind_label}");
+        sb.push_node(
+            NODE_COMPAT_BADGE,
+            "label",
+            "compat_badge",
+            &badge_line,
+            "",
+            false,
+            (
+                body.x,
+                cy,
+                body.w,
+                u64::from(LINE_HEIGHT).min(body.bottom().saturating_sub(cy)),
+            ),
+            &[],
+        );
+        if cy + u64::from(LINE_HEIGHT) <= body.bottom() {
+            sb.text_v6(
+                body.x,
+                cy,
+                max_w16,
+                TYPE_SMALL,
+                WEIGHT_MEDIUM,
+                FAMILY_SANS,
+                TEXT_ALIGN_LEFT,
+                true,
+                pal.accent,
+                &badge_line,
+            );
+        }
+        cy += u64::from(LINE_HEIGHT) + 2;
+        if let Some(hint) = compat_hint {
+            sb.push_node(
+                NODE_COMPAT_HINT,
+                "label",
+                "compat_hint",
+                hint,
+                "",
+                false,
+                (
+                    body.x,
+                    cy,
+                    body.w,
+                    u64::from(LINE_HEIGHT).min(body.bottom().saturating_sub(cy)),
+                ),
+                &[],
+            );
+            if cy + u64::from(LINE_HEIGHT) <= body.bottom() {
+                sb.text_v6(
+                    body.x,
+                    cy,
+                    max_w16,
+                    TYPE_SMALL,
+                    WEIGHT_REGULAR,
+                    FAMILY_SANS,
+                    TEXT_ALIGN_LEFT,
+                    true,
+                    pal.text_secondary,
+                    hint,
+                );
+            }
+            cy += u64::from(LINE_HEIGHT) + 4;
+        }
+    }
+
+    if state.preview_lines.is_empty() && compat.is_none() {
+        sb.text_v6(
+            body.x,
+            cy + 4,
+            max_w16,
+            TYPE_SMALL,
+            WEIGHT_REGULAR,
+            FAMILY_SANS,
+            TEXT_ALIGN_LEFT,
+            true,
+            pal.text_muted,
+            "Select a file to inspect",
+        );
+    } else {
+        let visible_preview = state.preview_lines.len().min(MAX_PREVIEW_LINES);
+        for (idx, line) in state.preview_lines.iter().take(visible_preview).enumerate() {
+            let line_y = cy + (idx as u64) * u64::from(LINE_HEIGHT);
+            let name = format!("preview_{idx}");
+            let nh = u64::from(LINE_HEIGHT)
+                .min(body.bottom().saturating_sub(line_y))
+                .max(1);
+            let ny = line_y.min(body.bottom().saturating_sub(1));
+            sb.push_node(
+                NODE_PREVIEW_BASE + idx as u64,
+                "paragraph",
+                &name,
+                line,
+                "",
+                false,
+                (body.x, ny, body.w, nh),
+                &[],
+            );
+            if line_y + u64::from(LINE_HEIGHT) <= body.bottom() && !line.is_empty() {
+                sb.text_v6(
+                    body.x,
+                    line_y,
+                    max_w16,
+                    TYPE_SMALL,
+                    WEIGHT_REGULAR,
+                    FAMILY_MONO,
+                    TEXT_ALIGN_LEFT,
+                    true,
+                    pal.text_primary,
+                    line,
+                );
+            }
+        }
+    }
+
+    sb.pop_clip();
+}
+
+pub(super) fn emit_collapsed_preview_nodes(state: &FilesState, sb: &mut SceneBuilder) {
+    let Some(path) = state.preview_path.as_deref() else {
+        return;
+    };
+    let compat = compat_file_badge(path);
+    let compat_hint = compat_launch_hint(path);
+    let preview_heading = match compat {
+        Some((badge, _)) => format!("Preview: {badge} {path}"),
+        None => format!("Preview: {path}"),
+    };
+    sb.push_node(
+        NODE_PREVIEW_TITLE,
+        "heading",
+        "preview_title",
+        &preview_heading,
+        "",
+        false,
+        (0, 0, 1, 1),
+        &[],
+    );
+    if let Some((badge, kind_label)) = compat {
+        let badge_line = format!("{badge} {kind_label}");
+        sb.push_node(
+            NODE_COMPAT_BADGE,
+            "label",
+            "compat_badge",
+            &badge_line,
+            "",
+            false,
+            (0, 0, 1, 1),
+            &[],
+        );
+        if let Some(hint) = compat_hint {
+            sb.push_node(
+                NODE_COMPAT_HINT,
+                "label",
+                "compat_hint",
+                hint,
+                "",
+                false,
+                (0, 0, 1, 1),
+                &[],
+            );
+        }
+    }
+    let visible_preview = state.preview_lines.len().min(MAX_PREVIEW_LINES);
+    for (idx, line) in state.preview_lines.iter().take(visible_preview).enumerate() {
+        let name = format!("preview_{idx}");
+        sb.push_node(
+            NODE_PREVIEW_BASE + idx as u64,
+            "paragraph",
+            &name,
+            line,
+            "",
+            false,
+            (0, 0, 1, 1),
+            &[],
+        );
+    }
+}
+
+pub(super) fn render_v6_bottom_bar(
+    state: &FilesState,
+    sb: &mut SceneBuilder,
+    pal: &ThemePalette,
+    rect: UiRect,
+) {
+    let snaps = state.visible_snapshots();
+    let show_snap_strip = rect.h >= STATUS_BAR_H + SNAP_STRIP_H;
+    let status_rect = if show_snap_strip {
+        let (strip_r, status_r) = rect.split_top(SNAP_STRIP_H);
+        render_cow_snap_strip(sb, pal, strip_r, snaps);
+        status_r
+    } else {
+        rect
+    };
+
+    // Unobtrusive 28dp bottom status bar (`NODE_STATUS` + item summary + `+ Snap` pill).
+    sb.fill_rect(
+        status_rect.x,
+        status_rect.y,
+        status_rect.w,
+        status_rect.h,
+        pal.bg_sidebar,
+    );
+    sb.divider(pal, status_rect.x, status_rect.y, status_rect.w);
+
+    let snap_btn_w = 64u64;
+    let snap_btn_x = status_rect.right().saturating_sub(snap_btn_w + 8);
+    sb.button(
+        NODE_SNAP_CREATE,
+        "snap_create",
+        "+ Snap",
+        ButtonStyle::ActivePill,
+        snap_btn_x,
+        status_rect.y + 4,
+        snap_btn_w,
+        20,
+        pal,
+    );
+
+    let total_bytes: u64 = state.entries.iter().map(|e| e.size).sum();
+    let count = state.filtered_entry_indices().len();
+    let summary = format!("{count} items · {}", format_file_size(total_bytes));
+    let summary_w = if status_rect.w >= 340 {
+        let sw = text_width(&summary, TYPE_CAPTION, WEIGHT_REGULAR)
+            .saturating_add(12)
+            .min(140);
+        let sx = snap_btn_x.saturating_sub(sw + 6);
+        sb.text_v6(
+            sx,
+            center_text_y(status_rect.y, status_rect.h, TYPE_CAPTION),
+            sw.min(u64::from(u16::MAX)) as u16,
+            TYPE_CAPTION,
+            WEIGHT_REGULAR,
+            FAMILY_SANS,
+            TEXT_ALIGN_RIGHT,
+            true,
+            pal.text_muted,
+            &summary,
+        );
+        sw + 12
+    } else {
+        0
+    };
+
+    let status_x = status_rect.x + 12;
+    let status_w = snap_btn_x.saturating_sub(status_x + summary_w + 8).max(40);
+    let status_color = if state.status.contains("error") || state.status.contains("Cannot") {
+        pal.danger
+    } else {
+        pal.text_secondary
+    };
+    sb.text_v6(
+        status_x,
+        center_text_y(status_rect.y, status_rect.h, TYPE_CAPTION),
+        status_w.min(u64::from(u16::MAX)) as u16,
+        TYPE_CAPTION,
+        WEIGHT_MEDIUM,
+        FAMILY_SANS,
+        TEXT_ALIGN_LEFT,
+        true,
+        status_color,
+        &state.status,
+    );
+    sb.push_node(
+        NODE_STATUS,
+        "label",
+        "status",
+        &state.status,
+        "",
+        false,
+        (status_x, status_rect.y + 4, status_w, 20),
+        &[],
+    );
+}
+
+fn render_cow_snap_strip(
+    sb: &mut SceneBuilder,
+    pal: &ThemePalette,
+    rect: UiRect,
+    snaps: &[SnapRow],
+) {
+    sb.fill_rect(rect.x, rect.y, rect.w, rect.h, pal.bg_surface);
+    sb.divider(pal, rect.x, rect.y, rect.w);
+    sb.icon(rect.x + 10, rect.y + 9, 14, icon::SNAPSHOT, pal.accent);
+
+    if snaps.is_empty() {
+        sb.text_v6(
+            rect.x + 30,
+            center_text_y(rect.y, rect.h, TYPE_CAPTION),
+            rect.w.saturating_sub(40).min(u64::from(u16::MAX)) as u16,
+            TYPE_CAPTION,
+            WEIGHT_REGULAR,
+            FAMILY_SANS,
+            TEXT_ALIGN_LEFT,
+            true,
+            pal.text_muted,
+            "No CoW snapshots yet — click + Snap to create one",
+        );
+        return;
+    }
+
+    let start_x = rect.x + 30;
+    let avail_w = rect.right().saturating_sub(start_x + 8);
+    let count = snaps.len() as u64;
+    let gap = 6u64;
+    let pill_w = avail_w
+        .saturating_sub(gap * count.saturating_sub(1))
+        .checked_div(count)
+        .unwrap_or(80)
+        .clamp(64, 152);
+    for (idx, snap) in snaps.iter().enumerate() {
+        let bx = start_x + (idx as u64) * (pill_w + gap);
+        if bx + pill_w > rect.right().saturating_sub(2) {
+            break;
+        }
+        let name = format!("rollback:{}", snap.name);
+        let full_label = format!("Rollback: {}", snap.name);
+        sb.button(
+            NODE_SNAP_BASE + idx as u64,
+            &name,
+            &snap.name,
+            ButtonStyle::Secondary,
+            bx,
+            rect.y + 5,
+            pill_w,
+            22,
+            pal,
+        );
+        set_last_node_text(sb, full_label);
+    }
+}
+
+pub(super) fn render_v6_context_menu(
+    state: &FilesState,
+    sb: &mut SceneBuilder,
+    pal: &ThemePalette,
+    menu: FilesContextMenu,
+    viewport: UiRect,
+) {
+    let is_archive = state
+        .entries
+        .get(menu.entry_idx)
+        .is_some_and(|e| !e.is_dir && is_tar_gz_path(&e.name));
+    let (arch_name, arch_label) = if is_archive {
+        ("ctx_extract", "Extract here")
+    } else {
+        ("ctx_compress", "Compress (.tar.gz)")
+    };
+    let has_clip = state.file_clipboard.is_some();
+
+    let items = [
+        ContextMenuItem::Action {
+            id: NODE_CTX_OPEN,
+            name: "ctx_open",
+            icon_id: Some(icon::FOLDER),
+            label: "Open",
+            shortcut: Some("Enter"),
+            destructive: false,
+            disabled: false,
+        },
+        ContextMenuItem::Action {
+            id: NODE_CTX_RENAME,
+            name: "ctx_rename",
+            icon_id: Some(icon::EDIT),
+            label: "Rename",
+            shortcut: Some("F2"),
+            destructive: false,
+            disabled: false,
+        },
+        ContextMenuItem::Separator,
+        ContextMenuItem::Action {
+            id: NODE_CTX_COPY,
+            name: "ctx_copy",
+            icon_id: Some(icon::COPY),
+            label: "Copy",
+            shortcut: Some("Ctrl+C"),
+            destructive: false,
+            disabled: false,
+        },
+        ContextMenuItem::Action {
+            id: NODE_CTX_CUT,
+            name: "ctx_cut",
+            icon_id: Some(icon::CLIPBOARD),
+            label: "Cut",
+            shortcut: Some("Ctrl+X"),
+            destructive: false,
+            disabled: false,
+        },
+        ContextMenuItem::Action {
+            id: NODE_CTX_PASTE,
+            name: "ctx_paste",
+            icon_id: Some(icon::CLIPBOARD),
+            label: "Paste",
+            shortcut: Some("Ctrl+V"),
+            destructive: false,
+            disabled: !has_clip,
+        },
+        ContextMenuItem::Action {
+            id: NODE_CTX_COPY_PATH,
+            name: "ctx_copy_path",
+            icon_id: Some(icon::CLIPBOARD),
+            label: "Copy Path",
+            shortcut: None,
+            destructive: false,
+            disabled: false,
+        },
+        ContextMenuItem::Action {
+            id: NODE_CTX_DUPLICATE,
+            name: "ctx_duplicate",
+            icon_id: Some(icon::COPY),
+            label: "Duplicate",
+            shortcut: None,
+            destructive: false,
+            disabled: false,
+        },
+        ContextMenuItem::Action {
+            id: NODE_CTX_ARCHIVE,
+            name: arch_name,
+            icon_id: Some(icon::PACKAGE),
+            label: arch_label,
+            shortcut: None,
+            destructive: false,
+            disabled: false,
+        },
+        ContextMenuItem::Separator,
+        ContextMenuItem::Action {
+            id: NODE_CTX_DELETE,
+            name: "ctx_delete",
+            icon_id: Some(icon::TRASH),
+            label: "Delete",
+            shortcut: Some("Del"),
+            destructive: true,
+            disabled: false,
+        },
+    ];
+    ContextMenu::new(&items).render(sb, menu.x, menu.y, viewport, pal);
+}
+
+pub(super) fn render_v6_modal(
+    modal: &ActiveModal,
+    sb: &mut SceneBuilder,
+    pal: &ThemePalette,
+    viewport: UiRect,
+) {
+    match modal {
+        ActiveModal::ConfirmDelete { name, is_dir, .. } => {
+            let kind = if *is_dir { "folder" } else { "file" };
+            let title = format!("Delete {kind}?");
+            let body = format!(
+                "Permanently delete \"{name}\"?\nUse RusticFS CoW Snapshots to restore earlier states."
+            );
+            ModalDialog {
+                destructive: true,
+                confirm_label: "Delete",
+                ..ModalDialog::new(&title, &body, NODE_MODAL_CANCEL, NODE_MODAL_CONFIRM)
+            }
+            .render(sb, viewport, pal);
+        }
+        ActiveModal::NewFolder(field) => {
+            render_input_modal("New Folder", "Create", field, sb, pal, viewport);
+        }
+        ActiveModal::NewFile(field) => {
+            render_input_modal("New File", "Create", field, sb, pal, viewport);
+        }
+        ActiveModal::Rename { field, .. } => {
+            render_input_modal("Rename", "Rename", field, sb, pal, viewport);
+        }
+    }
+}
+
+fn render_input_modal(
+    title: &str,
+    confirm_label: &str,
+    field: &rustic_sdk::ui_kit::TextFieldState,
+    sb: &mut SceneBuilder,
+    pal: &ThemePalette,
+    viewport: UiRect,
+) {
+    sb.fill_rect(viewport.x, viewport.y, viewport.w, viewport.h, 0x7800_0000);
+    let card_w = 380u64.min(viewport.w.saturating_sub(32).max(240));
+    let card_h = 164u64.min(viewport.h.saturating_sub(32).max(132));
+    let card = UiRect::new(
+        viewport.x + viewport.w.saturating_sub(card_w) / 2,
+        viewport.y + viewport.h.saturating_sub(card_h) / 2,
+        card_w,
+        card_h,
+    );
+
+    sb.shadow(card.x, card.y, card.w, card.h, RADIUS_XL, SHADOW_FLOATING);
+    sb.rounded_rect(card.x, card.y, card.w, card.h, RADIUS_XL, pal.bg_elevated);
+    sb.rounded_border(
+        card.x,
+        card.y,
+        card.w,
+        card.h,
+        RADIUS_XL,
+        1,
+        pal.border_strong,
+    );
+
+    let pad = 20u64;
+    let inner_w = card.w.saturating_sub(pad * 2);
+    sb.text_v6(
+        card.x + pad,
+        card.y + 18,
+        inner_w.min(u64::from(u16::MAX)) as u16,
+        TYPE_TITLE2,
+        WEIGHT_SEMIBOLD,
+        FAMILY_SANS,
+        TEXT_ALIGN_LEFT,
+        true,
+        pal.text_primary,
+        title,
+    );
+
+    let mut cloned = field.clone();
+    let input_rect = UiRect::new(card.x + pad, card.y + 52, inner_w, INPUT_FIELD_H);
+    cloned.render(sb, NODE_MODAL_INPUT, "modal_input", input_rect, pal, false);
+
+    let btn_y = card.bottom().saturating_sub(BUTTON_H + SPACE_MD + 4);
+    let btn_w = 96u64.min(inner_w.saturating_sub(SPACE_SM) / 2);
+    let confirm_x = card.right().saturating_sub(pad + btn_w);
+    let cancel_x = confirm_x.saturating_sub(btn_w + SPACE_SM);
+    sb.button(
+        NODE_MODAL_CANCEL,
+        "dialog_cancel",
+        "Cancel",
+        ButtonStyle::Secondary,
+        cancel_x,
+        btn_y,
+        btn_w,
+        BUTTON_H,
+        pal,
+    );
+    sb.button(
+        NODE_MODAL_CONFIRM,
+        "dialog_confirm",
+        confirm_label,
+        ButtonStyle::Primary,
+        confirm_x,
+        btn_y,
+        btn_w,
+        BUTTON_H,
+        pal,
+    );
 }
 
 pub(super) fn push_files_scene(

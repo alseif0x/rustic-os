@@ -34,25 +34,26 @@ pub(super) fn exec_help(state: &mut TermState, args: &[String]) {
             state.push_line("  ping6 <ipv6>             ICMPv6 echo request");
             state.push_line("  ip / ifconfig / net      Show IPv4/IPv6, MAC, gateway, DNS & stats");
             state.push_line("  nslookup / dig <host>    Resolve DNS A & AAAA records");
-            state.push_line("  curl [-o file] <url>     HTTPS GET over TLS 1.3");
+            state.push_line("  curl / https <url>       HTTPS GET over TLS 1.3");
             state.push_line("  wifi [status|scan|connect <ssid> [pass]|disconnect]");
+            state.push_line("  bt [status|scan|pair <addr> [name]|disconnect]");
             state.push_line("  dhcp / ntp               Renew DHCP lease or query NTP time");
         }
         "fs" | "files" => {
             state.push_ansi_line(String::from("\x1b[1;36mFile & text commands:\x1b[0m"));
-            state.push_line("  pwd, cd [dir], ls [-la] [path], stat <path>, find [path] [pat]");
+            state.push_line(
+                "  pwd, cd [dir], ls [-la] [path], stat <path>, df [path], find [path] [pat]",
+            );
             state.push_line("  cat <path>, head [-n N] <path>, tail [-n N] <path>");
-            state.push_line("  grep [-i] <pat> <path>, wc <path>");
+            state.push_line("  grep [-i|-v|-n|-c] <pat> <path>, sort [-r|-u], uniq, wc <path>");
             state.push_line("  mkdir, touch, write <path> <text>, cp, mv, rm, rmdir, edit");
-            state.push_line("  Pipes & redir: cmd | grep/head/tail/wc, cmd > file, cmd1 ; cmd2");
+            state.push_line("  Pipes & redir: cmd | grep/head/tail/sort/uniq/wc, cmd >|>> file, ;");
         }
         "sys" | "system" => {
             state.push_ansi_line(String::from("\x1b[1;36mSystem & diagnostics:\x1b[0m"));
             state.push_line("  uname [-a], whoami, id, hostname, uptime, date, env, history");
-            state.push_line("  ps / top, free, dmesg [N], lspci, drivers, power");
-            state.push_line(
-                "  pkg [list|slots], apps [status|list], sshd [status|start|stop|keys|add-key|rm-key], open <app|file>",
-            );
+            state.push_line("  ps / top, free, df, dmesg [N], lspci, drivers, power, audio, eject");
+            state.push_line("  pkg [list|slots], ota [status|check], apps, sshd, open <app|file>");
             state.push_line("  ui, windows, cursor, ansi, which <cmd>, clear, exit");
         }
         _ => {
@@ -60,11 +61,13 @@ pub(super) fn exec_help(state: &mut TermState, args: &[String]) {
                 "\x1b[1;36mCommands:\x1b[0m help, echo, ls, cat, pwd, cd, ping, ip, curl, wifi, ps, free, clear, exit",
             ));
             state.push_line(
-                "  Network : ping, ping6, ip, ifconfig, nslookup, dig, curl, wifi, dhcp, ntp",
+                "  Network : ping, ping6, ip, nslookup, curl, https, wifi, bt, dhcp, ntp",
             );
-            state.push_line("  Files   : pwd, cd, ls, cat, head, tail, grep, wc, stat, find, mkdir, touch, rm, cp, mv, edit");
-            state.push_line("  System  : uname, whoami, hostname, uptime, date, ps, free, dmesg, lspci, drivers, power, pkg, apps, sshd");
-            state.push_line("  Shell   : history, env, which, open, ui, windows, cursor, ansi, Tab-complete, | > >> ;");
+            state.push_line("  Files   : pwd, cd, ls, cat, head, tail, grep, sort, uniq, wc, stat, df, find, mkdir, touch, rm, cp, mv, edit");
+            state.push_line("  System  : uname, whoami, hostname, uptime, date, ps, free, dmesg, lspci, drivers, audio, power, ota, pkg, eject, sshd");
+            state.push_line(
+                "  Shell   : history, Ctrl+R search, Ctrl+Shift+T/W tabs, Tab-complete, | > >> ;",
+            );
             state.push_line(
                 "  Tip     : type 'help net', 'help fs', or 'help sys' for detailed usage",
             );
