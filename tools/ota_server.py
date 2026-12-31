@@ -29,6 +29,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 from typing import Iterable, Sequence
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -738,10 +739,14 @@ class OtaHttpsServer:
         bind_host: str = "127.0.0.1",
         port: int = 0,
         url_prefix: str = "/repo",
+        verbose: bool = False,
+        pace_ms: float = 0.0,
     ) -> None:
         self.repo_dir = Path(repo_dir).resolve()
         self.bind_host = bind_host
         self.url_prefix = "/" + url_prefix.strip("/")
+        self.verbose = verbose
+        self.pace_ms = max(0.0, float(pace_ms))
         self.requests: list[tuple[str, str, int]] = []
         self._lock = threading.Lock()
         self._stop = threading.Event()
@@ -808,9 +813,17 @@ class OtaHttpsServer:
     def _handle_conn(self, conn: socket.socket) -> None:
         try:
             conn.settimeout(120.0)
+            if self.pace_ms > 0.0:
+                try:
+                    conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                except OSError:
+                    pass
+            t0 = time.monotonic()
             try:
                 tls = self._ctx.wrap_socket(conn, server_side=True)
-            except Exception:
+            except Exception as exc:
+                if self.verbose:
+                    print(f"[ota_server] TLS handshake failed: {exc}", flush=True)
                 conn.close()
                 return
             with tls:
@@ -830,6 +843,11 @@ class OtaHttpsServer:
                         self.requests.append((method, target, 404))
                     return
                 data = fpath.read_bytes()
+                if self.verbose:
+                    print(
+                        f"[ota_server] {method} {target} ({len(data)} B, TLS {time.monotonic() - t0:.2f}s)",
+                        flush=True,
+                    )
                 head = (
                     f"HTTP/1.1 200 OK\r\n"
                     f"Content-Type: {_content_type_for(fpath)}\r\n"
@@ -837,12 +855,43 @@ class OtaHttpsServer:
                     f"Connection: close\r\n\r\n"
                 ).encode("ascii")
                 tls.sendall(head)
+                t_send = time.monotonic()
                 if method == "GET":
-                    tls.sendall(data)
+                    if self.pace_ms > 0.0 or self.verbose:
+                        chunk_sz = 1280 if self.pace_ms > 0.0 else 16_384
+                        pace_sec = self.pace_ms / 1000.0
+                        mv = memoryview(data)
+                        sent = 0
+                        last_log = t_send
+                        while sent < len(data):
+                            end = min(sent + chunk_sz, len(data))
+                            tls.sendall(mv[sent:end])
+                            sent = end
+                            if pace_sec > 0.0 and sent < len(data):
+                                time.sleep(pace_sec)
+                            now = time.monotonic()
+                            if self.verbose and now - last_log >= 2.0:
+                                rate = sent / 1024.0 / max(now - t_send, 0.001)
+                                print(
+                                    f"[ota_server]   {target}: {sent / 1048576.0:.2f}/"
+                                    f"{len(data) / 1048576.0:.2f} MiB ({rate:.1f} KiB/s)",
+                                    flush=True,
+                                )
+                                last_log = now
+                    else:
+                        tls.sendall(data)
+                if self.verbose:
+                    dt = max(time.monotonic() - t_send, 0.001)
+                    print(
+                        f"[ota_server] DONE {target} {len(data)} B in {dt:.2f}s "
+                        f"({len(data) / 1024.0 / dt:.1f} KiB/s)",
+                        flush=True,
+                    )
                 with self._lock:
                     self.requests.append((method, target, 200))
-        except Exception:
-            pass
+        except Exception as exc:
+            if self.verbose:
+                print(f"[ota_server] connection error: {type(exc).__name__}: {exc}", flush=True)
 
     def _accept_loop(self) -> None:
         while not self._stop.is_set():

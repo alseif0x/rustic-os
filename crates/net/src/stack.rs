@@ -609,15 +609,15 @@ impl NetStack {
         let mut send_window_update: Option<(PeerAddr, TcpHeader)> = None;
         let out = if let Some(conn) = self.tcp_conns.get_mut(&id) {
             let drained: Vec<u8> = conn.rx_buf.drain(..).collect();
+            if !drained.is_empty() {
+                conn.drain_contiguous_ooo();
+            }
             let new_wnd = conn.rx_window();
             if !drained.is_empty()
-                && conn.last_adv_wnd < (TCP_MSS as u16)
-                && new_wnd >= (TCP_MSS as u16)
-                && matches!(
+                && crate::tcp_server::should_emit_window_update(
                     conn.state,
-                    InternalTcpState::Established
-                        | InternalTcpState::FinWait1
-                        | InternalTcpState::FinWait2
+                    conn.last_adv_wnd,
+                    new_wnd,
                 )
             {
                 conn.last_adv_wnd = new_wnd;

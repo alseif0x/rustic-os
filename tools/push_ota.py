@@ -260,6 +260,17 @@ def build_parser() -> argparse.ArgumentParser:
         help="Optional explicit executable override(s) instead of auto-discovered target/native/*.elf",
     )
     ap.add_argument(
+        "--kernel-only",
+        action="store_true",
+        help="Include only /boot/kernel.elf (+ /etc/rustic-version) in sys-update.rpkg",
+    )
+    ap.add_argument(
+        "--pace-ms",
+        type=float,
+        default=0.0,
+        help="Optional inter-chunk pacing in ms (1280 B chunks + TCP_NODELAY) for legacy GRO agents",
+    )
+    ap.add_argument(
         "--include-drivers",
         action="store_true",
         help="Also build and push driver-domain.rpkg",
@@ -315,6 +326,8 @@ def push_ota(
 
     if bins_override is not None:
         bin_specs: Sequence[tuple[str, Path | str]] | None = bins_override
+    elif getattr(args, "kernel_only", False):
+        bin_specs = ()
     elif args.bins is not None:
         bin_specs = [ota_server._parse_kv_spec(item, "--bin") for item in args.bins]
     else:
@@ -385,6 +398,8 @@ def push_ota(
             bind_host=args.bind,
             port=args.ota_port,
             url_prefix="/repo",
+            verbose=True,
+            pace_ms=getattr(args, "pace_ms", 0.0),
         ) as srv:
             print(f"[push_ota] TLS 1.3 OTA server listening on {args.bind}:{srv.port}", flush=True)
             for cmd in plan["pre_reboot"]:

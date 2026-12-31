@@ -633,12 +633,17 @@ impl<N: NicTransport, R: RngTransport, C: ClockSource> NetService<N, R, C> {
 
             let outcome = self.step_stream_once(entry, max_bytes, stop_on_headers)?;
             match outcome {
-                StepOutcome::StopSlice => return Ok(()),
+                StepOutcome::StopSlice => {
+                    self.flush_tx()?;
+                    return Ok(());
+                }
                 StepOutcome::Progressed => {
                     if stop_on_headers && entry.is_headers_ready() {
+                        self.flush_tx()?;
                         return Ok(());
                     }
                     if self.clock.now_ticks() >= slice_deadline {
+                        self.flush_tx()?;
                         return Ok(());
                     }
                     continue;
@@ -648,6 +653,7 @@ impl<N: NicTransport, R: RngTransport, C: ClockSource> NetService<N, R, C> {
 
             let before_wait = self.clock.now_ticks();
             if before_wait >= slice_deadline {
+                self.flush_tx()?;
                 return Ok(());
             }
             let remaining = slice_deadline.saturating_sub(before_wait);
@@ -662,13 +668,18 @@ impl<N: NicTransport, R: RngTransport, C: ClockSource> NetService<N, R, C> {
                 match self.step_stream_once(entry, max_bytes, stop_on_headers)? {
                     StepOutcome::Progressed => {
                         if stop_on_headers && entry.is_headers_ready() {
+                            self.flush_tx()?;
                             return Ok(());
                         }
                     }
-                    StepOutcome::Waiting | StepOutcome::StopSlice => return Ok(()),
+                    StepOutcome::Waiting | StepOutcome::StopSlice => {
+                        self.flush_tx()?;
+                        return Ok(());
+                    }
                 }
             }
         }
+        self.flush_tx()?;
         Ok(())
     }
 

@@ -10,6 +10,20 @@ use crate::error::NetError;
 use crate::frame::{TCP_FLAG_ACK, TcpHeader};
 use crate::stack::{InternalTcpState, MAX_TCP_TX_BUFFER, NetStack, PeerAddr, TCP_MSS, TcpConnId};
 
+pub(crate) fn should_emit_window_update(
+    state: InternalTcpState,
+    last_adv_wnd: u16,
+    new_wnd: u16,
+) -> bool {
+    let reopened = (last_adv_wnd < (TCP_MSS as u16) && new_wnd >= (TCP_MSS as u16))
+        || new_wnd.saturating_sub(last_adv_wnd) >= (crate::stack::TCP_RX_WINDOW / 2);
+    reopened
+        && matches!(
+            state,
+            InternalTcpState::Established | InternalTcpState::FinWait1 | InternalTcpState::FinWait2
+        )
+}
+
 impl NetStack {
     /// Starts listening for incoming TCP `SYN` connections on `local_port` using `isn`
     /// as the initial sequence number seed.
@@ -116,9 +130,11 @@ impl NetStack {
                 conn.drain_contiguous_ooo();
             }
             let new_wnd = conn.rx_window();
+            let window_reopened = (conn.last_adv_wnd < (TCP_MSS as u16)
+                && new_wnd >= (TCP_MSS as u16))
+                || new_wnd.saturating_sub(conn.last_adv_wnd) >= (crate::stack::TCP_RX_WINDOW / 2);
             if !drained.is_empty()
-                && conn.last_adv_wnd < (TCP_MSS as u16)
-                && new_wnd >= (TCP_MSS as u16)
+                && window_reopened
                 && matches!(
                     conn.state,
                     InternalTcpState::Established

@@ -97,7 +97,7 @@ mod guest {
     };
 
     /// Maximum ticks to wait for one synchronous `RBus` RPC round-trip.
-    const RPC_TIMEOUT_TICKS: u64 = 6000;
+    const RPC_TIMEOUT_TICKS: u64 = 12_000;
 
     /// Synchronous Ring-3 client for `rbus-broker`.
     ///
@@ -430,10 +430,18 @@ mod guest {
             loop {
                 match endpoint.receive() {
                     Ok(reply_msg) => {
+                        if reply_msg.correlation() < req_id {
+                            // Discard stale late reply from an earlier timed-out RPC so
+                            // long-lived services (`sshd`, `settings`, `store`) never desync.
+                            continue;
+                        }
                         if reply_msg.correlation() != req_id {
                             return Err(RBusError::Io);
                         }
                         let reply = RBusReply::decode(reply_msg.payload())?;
+                        if reply.request_id < req_id {
+                            continue;
+                        }
                         if reply.request_id != req_id {
                             reply.status?;
                             return Err(RBusError::Io);

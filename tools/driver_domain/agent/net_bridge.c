@@ -12,8 +12,10 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <linux/ethtool.h>
 #include <linux/if_ether.h>
 #include <linux/if_packet.h>
+#include <linux/sockios.h>
 #include <net/if.h>
 #include <signal.h>
 #include <stdio.h>
@@ -704,6 +706,56 @@ void net_bridge_discover(net_bridge_t *net, const sys_paths_t *paths) {
     }
 }
 
+static int set_ethtool_value(int fd, const char *ifname, uint32_t cmd, uint32_t data) {
+    struct ethtool_value ev;
+    memset(&ev, 0, sizeof(ev));
+    ev.cmd = cmd;
+    ev.data = data;
+    struct ifreq ifr;
+    memset(&ifr, 0, sizeof(ifr));
+    net_copy_str(ifr.ifr_name, sizeof(ifr.ifr_name), ifname);
+    ifr.ifr_data = (char *)&ev;
+    return ioctl(fd, SIOCETHTOOL, &ifr);
+}
+
+static void disable_interface_offloads(int fd, const char *ifname) {
+    if (!ifname || ifname[0] == '\0') {
+        return;
+    }
+    /*
+     * Critical for raw AF_PACKET L2 bridging into RusticOS's 1514-byte Ethernet NIC:
+     * Linux NAPI GRO (enabled by default on iwlwifi/mac80211) coalesces back-to-back
+     * TCP segments into >1514B super-frames that would otherwise be dropped as oversize.
+     */
+    int rc_gro = set_ethtool_value(fd, ifname, ETHTOOL_SGRO, 0u);
+    int rc_gso = set_ethtool_value(fd, ifname, ETHTOOL_SGSO, 0u);
+    int rc_tso = set_ethtool_value(fd, ifname, ETHTOOL_STSO, 0u);
+    int rc_lro = -1;
+#ifdef ETHTOOL_GFLAGS
+#ifdef ETHTOOL_SFLAGS
+#ifdef ETH_FLAG_LRO
+    struct ethtool_value flags_ev;
+    memset(&flags_ev, 0, sizeof(flags_ev));
+    flags_ev.cmd = ETHTOOL_GFLAGS;
+    struct ifreq ifr;
+    memset(&ifr, 0, sizeof(ifr));
+    net_copy_str(ifr.ifr_name, sizeof(ifr.ifr_name), ifname);
+    ifr.ifr_data = (char *)&flags_ev;
+    if (ioctl(fd, SIOCETHTOOL, &ifr) == 0) {
+        flags_ev.cmd = ETHTOOL_SFLAGS;
+        flags_ev.data &= ~(uint32_t)ETH_FLAG_LRO;
+        rc_lro = ioctl(fd, SIOCETHTOOL, &ifr);
+    }
+#endif
+#endif
+#endif
+    char lmsg[160];
+    (void)snprintf(lmsg, sizeof(lmsg),
+                   "RUSTIC-DD:OFFLOAD if=%.32s gro=%d gso=%d tso=%d lro=%d\n",
+                   ifname, rc_gro, rc_gso, rc_tso, rc_lro);
+    net_klog(lmsg);
+}
+
 static int bring_interface_up(const char *ifname, bool is_wireless) {
     int fd = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
     if (fd < 0) {
@@ -717,6 +769,7 @@ static int bring_interface_up(const char *ifname, bool is_wireless) {
             (unsigned short)ifr.ifr_flags, is_wireless);
         (void)ioctl(fd, SIOCSIFFLAGS, &ifr);
     }
+    disable_interface_offloads(fd, ifname);
     int ifindex = (int)if_nametoindex(ifname);
     close(fd);
     return ifindex;
@@ -749,6 +802,8 @@ static int open_raw_packet_socket(const char *ifname, bool is_wireless, int *ifi
     if (fd < 0) {
         return -1;
     }
+    int rcvbuf = 512 * 1024;
+    (void)setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &rcvbuf, sizeof(rcvbuf));
     struct sockaddr_ll sll;
     memset(&sll, 0, sizeof(sll));
     sll.sll_family = AF_PACKET;
@@ -1097,6 +1152,15 @@ void net_bridge_handle_nic_rx(net_bridge_t *net) {
         }
         if ((size_t)n > ETH_STANDARD_MAX_FRAME_LEN) {
             net->l2_rx_dropped_oversize++;
+            if (net->l2_rx_dropped_oversize == 1u ||
+                (net->l2_rx_dropped_oversize % 64u) == 0u) {
+                char lmsg[128];
+                (void)snprintf(lmsg, sizeof(lmsg),
+                               "RUSTIC-DD:OVERSIZE-DROP if=%.32s len=%zu count=%llu\n",
+                               net->nic_if, (size_t)n,
+                               (unsigned long long)net->l2_rx_dropped_oversize);
+                net_klog(lmsg);
+            }
             continue;
         }
         if (!net_bridge_should_accept_nic_rx(from.sll_pkttype, (size_t)n)) {
