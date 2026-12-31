@@ -134,6 +134,8 @@ def run_ssh_command(
             "-o",
             "ConnectTimeout=10",
             "-o",
+            "ServerAliveInterval=0",
+            "-o",
             "BatchMode=no",
             "-o",
             "LogLevel=ERROR",
