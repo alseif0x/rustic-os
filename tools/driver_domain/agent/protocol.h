@@ -232,10 +232,12 @@ size_t sys_format_health_resp(uint64_t uptime_ms,
  * Bluetooth HCI bridge (`bt_bridge.c`)
  * ========================================================================= */
 #define BT_MAX_CACHED_DEVS 32u
+#define BT_SCAN_MAX_PENDING_SEQS 8u
 
 typedef struct bt_device_entry {
     char addr[18];
     char name[64];
+    char dev_class[32];
     int rssi;
 } bt_device_entry_t;
 
@@ -245,20 +247,40 @@ typedef struct bt_bridge {
     char hci_name[32];
     char addr[18];
     int hci_fd;
+    int mgmt_fd;
+    bool mgmt_powered;
+    bool scan_active;
+    bool scan_result_ready;
+    uint64_t scan_started_ms;
+    uint32_t scan_pending_seqs[BT_SCAN_MAX_PENDING_SEQS];
+    size_t scan_pending_count;
     size_t cached_count;
     bt_device_entry_t cached[BT_MAX_CACHED_DEVS];
 } bt_bridge_t;
 
 void unblock_bt_rfkill(const sys_paths_t *paths);
 void bt_bridge_init(bt_bridge_t *bt, const sys_paths_t *paths, bool open_socket);
-/* Re-scans `<sys_root>/class/bluetooth/hci*` and opens the raw HCI socket if newly available.
- * Returns true on the transition into ready state (e.g. async `btusb` + firmware load). */
+/* Re-scans `<sys_root>/class/bluetooth/hci*` and opens the raw HCI / MGMT sockets if newly
+ * available. Returns true on the transition into ready state (e.g. async `btusb` + firmware). */
 bool bt_bridge_refresh(bt_bridge_t *bt, const sys_paths_t *paths, bool open_socket);
 bool bt_bridge_format_bdaddr_event(const bt_bridge_t *bt, uint8_t out[13]);
 void bt_bridge_close(bt_bridge_t *bt);
 size_t bt_bridge_scan(bt_bridge_t *bt, char *out, size_t cap);
+void bt_bridge_scan_start_dd(bt_bridge_t *bt, uint32_t dd_seq, uint64_t now_ms);
+void bt_bridge_tick(bt_bridge_t *bt, uint64_t now_ms);
+bool bt_bridge_needs_fast_tick(const bt_bridge_t *bt);
+bool bt_bridge_take_scan_result(bt_bridge_t *bt,
+                                char *out,
+                                size_t cap,
+                                size_t *len_out,
+                                uint32_t *seqs_out,
+                                size_t max_seqs,
+                                size_t *seq_cnt_out);
 int bt_bridge_hci_tx(bt_bridge_t *bt, const uint8_t *data, size_t len);
 ssize_t bt_bridge_poll_hci_rx(bt_bridge_t *bt, uint8_t *out, size_t cap);
+void bt_bridge_poll_mgmt_rx(bt_bridge_t *bt, uint64_t now_ms);
+void bt_bridge_parse_mgmt_event(bt_bridge_t *bt, const uint8_t *pkt, size_t len, uint64_t now_ms);
+void bt_bridge_parse_hci_event(bt_bridge_t *bt, const uint8_t *pkt, size_t len);
 
 /* =========================================================================
  * Network L2 + Wi-Fi control bridge (`net_bridge.h` / `net_bridge.c`)
@@ -350,7 +372,8 @@ enum dd_audio_status {
 enum dd_audio_cap_cmd {
     DD_AUDIO_CAP_CMD_STOP  = 0u,
     DD_AUDIO_CAP_CMD_START = 1u,
-    DD_AUDIO_CAP_CMD_READ  = 2u
+    DD_AUDIO_CAP_CMD_READ  = 2u,
+    DD_AUDIO_CAP_CMD_INFO  = 3u
 };
 
 #define DD_AUDIO_CAP_FLAG_HW_PRESENT (1u << 0u)
@@ -368,8 +391,11 @@ typedef struct audio_bridge {
     bool is_alsa_capture;
     bool alsa_play_prepared;
     bool alsa_cap_prepared;
+    bool alsa_cap_s32;
     uint32_t alsa_rate;
     uint8_t alsa_channels;
+    uint32_t alsa_cap_rate;
+    uint8_t alsa_cap_channels;
     int playback_fd;
     int capture_fd;
     uint8_t volume_pct;
@@ -386,6 +412,8 @@ void audio_bridge_init_with_file(audio_bridge_t *aud,
                                  const sys_paths_t *paths,
                                  const char *out_file);
 void audio_bridge_init(audio_bridge_t *aud, const sys_paths_t *paths);
+bool audio_bridge_refresh(audio_bridge_t *aud);
+size_t audio_bridge_format_ready_log(const audio_bridge_t *aud, char *out, size_t cap);
 void audio_bridge_close(audio_bridge_t *aud);
 
 size_t audio_bridge_list(audio_bridge_t *aud, char *out, size_t cap, int *count_out);

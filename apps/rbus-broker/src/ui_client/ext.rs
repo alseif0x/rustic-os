@@ -43,6 +43,7 @@ pub const SHELL_CTRL_SET_TILING: u64 = 2;
 pub const SHELL_CTRL_SET_PERF_HUD: u64 = 3;
 pub const SHELL_CTRL_SET_DND: u64 = 4;
 pub const SHELL_CTRL_SET_REDUCED_MOTION: u64 = 5;
+pub const SHELL_CTRL_SET_BRIGHTNESS: u64 = 6;
 
 /// Flag bits packed into word 1 of `UI_OP_SHELL_CONTROL` replies.
 pub const SHELL_STATE_FLAG_TILING: u64 = 1 << 16;
@@ -614,6 +615,7 @@ impl UiShellState {
                 self.reduced_motion = arg1 == 1;
                 Ok(self)
             }
+            SHELL_CTRL_SET_BRIGHTNESS if (15..=100).contains(&arg1) && arg2 == 0 => Ok(self),
             _ => Err(UiCallError::new(
                 RBusError::Invalid,
                 "invalid_shell_control",

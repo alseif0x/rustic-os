@@ -10,7 +10,8 @@ use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, AtomicU32, AtomicU64, 
 use rustic_kernel::acpi::{
     AcpiPlatformTelemetry, AcpiPowerInfo, EC_CACHE_DROP_TIMEOUTS, EcBatteryMap, EcLiveSnapshot,
     EcPortIo, NOMINAL_ACPI_TEMP_DECI_C, PM1_CNT_SLP_EN, POWER_MODE_BALANCED,
-    POWER_MODE_PERFORMANCE, POWER_MODE_POWERSAVE, ec_backoff_ticks, read_ec_live_snapshot_checked,
+    POWER_MODE_PERFORMANCE, POWER_MODE_POWERSAVE, ec_backoff_ticks, ec_write_byte,
+    read_ec_live_snapshot_checked,
 };
 
 use super::{halt, interrupts, io};
@@ -40,6 +41,7 @@ static S3_SLP_TYPA: AtomicU8 = AtomicU8::new(0);
 static AML_OBJECTS: AtomicU16 = AtomicU16::new(0);
 static HWP_SUPPORTED: AtomicBool = AtomicBool::new(false);
 static POWER_MODE: AtomicU8 = AtomicU8::new(POWER_MODE_BALANCED);
+static BACKLIGHT_PCT: AtomicU8 = AtomicU8::new(100);
 static RESET_IO_PORT: AtomicU16 = AtomicU16::new(0);
 static RESET_VALUE: AtomicU8 = AtomicU8::new(0);
 
@@ -335,10 +337,39 @@ pub(crate) fn hwp_supported() -> bool {
     HWP_SUPPORTED.load(Ordering::Acquire)
 }
 
+/// Updates display panel brightness (`15..=100%`). Persists the level in [`BACKLIGHT_PCT`]
+/// and writes to ACPI Embedded Controller RAM whenever DSDT/SSDT exposed a valid backlight field.
+#[allow(dead_code)] // Wired via `runtime::POWER_CONTROL` sub-op 3.
+pub(crate) fn set_backlight_pct(pct: u8) -> Option<(u8, bool, bool)> {
+    if !(15..=100).contains(&pct) {
+        return None;
+    }
+    BACKLIGHT_PCT.store(pct, Ordering::Release);
+    let telemetry = load_telemetry();
+    let has_acpi = telemetry.ec_map.has_acpi_backlight || telemetry.ec_map.backlight_off.is_some();
+    let mut ec_written = false;
+    if let Some(off) = telemetry.ec_map.backlight_off
+        && telemetry.ec_cmd_port != 0
+        && telemetry.ec_data_port != 0
+        && let Some(_ec_guard) = AtomicFlagGuard::try_acquire(&EC_LOCK)
+    {
+        let mut ec_io = Ring0EcIo;
+        ec_written = ec_write_byte(
+            &mut ec_io,
+            telemetry.ec_cmd_port,
+            telemetry.ec_data_port,
+            off,
+            pct,
+        );
+    }
+    Some((pct, ec_written, has_acpi))
+}
+
 /// Handles `runtime::POWER_CONTROL` sub-operations:
-/// - `0`: query `[mode, hwp, has_s3, pm1a, s3_slp_typa, aml_objs, 0, 0]`
+/// - `0`: query `[mode, hwp, has_s3, pm1a, s3_slp_typa, aml_objs, backlight_pct, 0]`
 /// - `1`: set power mode (`arg` in `0..=2`), returning `[applied_mode, hwp_applied, hwp, 0, 0, 0, 0, 0]`
 /// - `2`: honest S3 readiness dry-run `[ready, pm1a, s3_slp_typa, s3_cmd, aml_objs, 0, 0, 0]`
+/// - `3`: set panel backlight percentage (`arg` in `15..=100`), returning `[applied_pct, ec_written, has_acpi_backlight, 0, 0, 0, 0, 0]`
 #[allow(dead_code)] // Wired via `runtime::POWER_CONTROL` in `control.rs`.
 pub(crate) fn power_control_words(subop: u64, arg: u64) -> Option<[u64; 8]> {
     match subop {
@@ -347,6 +378,7 @@ pub(crate) fn power_control_words(subop: u64, arg: u64) -> Option<[u64; 8]> {
             let hwp = hwp_supported();
             let (has_s3, pm1a, slp_typa, _) = s3_status();
             let aml_objs = u64::from(aml_object_count());
+            let bl = u64::from(BACKLIGHT_PCT.load(Ordering::Acquire));
             Some([
                 mode,
                 u64::from(hwp),
@@ -354,7 +386,7 @@ pub(crate) fn power_control_words(subop: u64, arg: u64) -> Option<[u64; 8]> {
                 u64::from(pm1a),
                 u64::from(slp_typa),
                 aml_objs,
-                0,
+                bl,
                 0,
             ])
         }
@@ -383,6 +415,20 @@ pub(crate) fn power_control_words(subop: u64, arg: u64) -> Option<[u64; 8]> {
                 u64::from(slp_typa),
                 u64::from(s3_cmd),
                 aml_objs,
+                0,
+                0,
+                0,
+            ])
+        }
+        3 => {
+            let pct = u8::try_from(arg).ok()?;
+            let (applied, ec_written, has_acpi) = set_backlight_pct(pct)?;
+            Some([
+                u64::from(applied),
+                u64::from(ec_written),
+                u64::from(has_acpi),
+                0,
+                0,
                 0,
                 0,
                 0,
@@ -524,11 +570,15 @@ pub(crate) fn power_info_words() -> [u64; 8] {
     } else {
         None
     };
-    if let Some((deci_c, tj_max)) = read_cpu_dts_temp() {
+    let mut words = if let Some((deci_c, tj_max)) = read_cpu_dts_temp() {
         telemetry.pack_abi_words_with_ec(deci_c, true, tj_max, ec_live)
     } else {
         telemetry.pack_abi_words_with_ec(NOMINAL_ACPI_TEMP_DECI_C, false, 100, ec_live)
+    };
+    if telemetry.ec_map.backlight_off.is_none() || ec_live.is_none() {
+        words[7] = u64::from(BACKLIGHT_PCT.load(Ordering::Acquire));
     }
+    words
 }
 
 /// Returns `(pm1a_cnt_port, has_s5, has_acpi_reset)` for boot/runtime diagnostics.

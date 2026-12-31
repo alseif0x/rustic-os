@@ -13,7 +13,8 @@ use alloc::vec::Vec;
 use rustic_sdk::rbus::{CallRequest, CallResponse, RBusError, Value, normalize_workspace_path};
 
 use crate::daemon::SshBus;
-use crate::exec_net::{cmd_audio, cmd_bt, cmd_https, cmd_net, cmd_ping, cmd_ps, cmd_wifi};
+use crate::exec_hw::{cmd_audio, cmd_bt, cmd_power};
+use crate::exec_net::{cmd_https, cmd_net, cmd_ping, cmd_ps, cmd_wifi};
 use crate::exec_ota::{cmd_ota, cmd_poweroff, cmd_reboot};
 
 /// Per-channel execution context for remote SSH sessions.
@@ -488,7 +489,7 @@ fn dispatch_command(
         "dmesg" => cmd_dmesg(args, bus),
         "lspci" => cmd_lspci(args, bus),
         "ps" => cmd_ps(args, bus),
-        "power" => cmd_power(bus),
+        "power" => cmd_power(args, bus),
         "tpm" => cmd_tpm(bus),
         "net" => cmd_net(args, bus),
         "wifi" => cmd_wifi(args, bus),
@@ -547,11 +548,12 @@ fn cmd_help() -> ExecOutput {
          \x20 ps                   Live CPU, RAM, and process telemetry\n\
          \x20 dmesg [N]            Kernel diagnostic log tail\n\
          \x20 lspci                PCIe bus device inventory\n\
-         \x20 power | tpm          ACPI power and TPM 2.0 telemetry\n\
+         \x20 power [mode|brightness|sleep] ACPI power, HWP mode, and OLED brightness\n\
+         \x20 tpm                  Hardware TPM 2.0 telemetry\n\
          \x20 net [info|rules|ntp] IPv4/IPv6 config, egress rules, and NTP sync\n\
          \x20 wifi [status|scan|log [N]] Wi-Fi Driver Domain status, APs, and guest log\n\
-         \x20 bt [status|scan]     Bluetooth HCI status and device scan\n\
-         \x20 audio [info|vol|mute|beep] Audio output status, volume, mute, and tone\n\
+         \x20 bt [status|scan|pair|disconnect] Bluetooth HCI status, scan, and pairing\n\
+         \x20 audio [info|vol|mute|beep|capture] Audio playback, volume, tone, and mic capture\n\
          \x20 ui [info|windows]    Compositor display info and open windows\n\
          \x20 ping <host|ip> [N]   ICMP Echo probe (default 4, max 8)\n\
          \x20 https <url>          TLS 1.3 HTTPS GET status and preview\n\
@@ -636,26 +638,6 @@ fn cmd_lspci(args: &[String], bus: &mut impl SshBus) -> ExecOutput {
             }
         }
         Err(err) => err_out(format!("lspci: {err}\n"), 1),
-    }
-}
-
-fn cmd_power(bus: &mut impl SshBus) -> ExecOutput {
-    match rbus_call(bus, "sys", "power_info", "service:sys", Vec::new()) {
-        Ok(p) => {
-            let deci = u_or(&p, "temp_deci_c");
-            ok_out(format!(
-                "power mode={} ac={} battery={} pct={}% temp={}.{}C profile={} nic={}\n",
-                s_or(&p, "power_mode", "balanced"),
-                b_flag(&p, "ac_online"),
-                b_flag(&p, "battery_present"),
-                u_or(&p, "battery_pct"),
-                deci / 10,
-                deci % 10,
-                s_or(&p, "pm_profile", "Unspecified"),
-                s_or(&p, "nic_driver", "none"),
-            ))
-        }
-        Err(err) => err_out(format!("power: {err}\n"), 1),
     }
 }
 

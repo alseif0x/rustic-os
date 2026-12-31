@@ -72,6 +72,8 @@ pub trait BlitSink {
     fn present_rect(&mut self, _rect: Rect, _surface: &Surface) -> Option<bool> {
         None
     }
+    /// Adjusts hardware/OLED output luminance scaling (`15..=100%`, default `100%`).
+    fn set_brightness_pct(&mut self, _pct: u8) {}
     fn shutdown(&mut self) {}
 }
 
@@ -143,6 +145,7 @@ pub struct CompositorService<S: BlitSink> {
     row_bytes: Vec<u8>,
     scene_v5: scene_v5::SceneV5State,
     shell_cfg_packed: u64,
+    brightness_pct: u8,
 }
 
 impl<S: BlitSink> CompositorService<S> {
@@ -172,6 +175,7 @@ impl<S: BlitSink> CompositorService<S> {
             row_bytes: Vec::new(),
             scene_v5: scene_v5::SceneV5State::new(),
             shell_cfg_packed: ShellConfig::default().pack_u64(),
+            brightness_pct: 100,
         };
         service.render_and_blit();
         service
@@ -340,6 +344,11 @@ impl<S: BlitSink> CompositorService<S> {
     /// Returns the window creation flags recorded for `window_id` (or `0` when absent).
     pub fn window_flags(&self, window_id: WindowId) -> u8 {
         self.window_flags.get(&window_id).copied().unwrap_or(0)
+    }
+
+    /// Active display luminance scaling percentage (`15..=100`, default `100`).
+    pub const fn brightness_pct(&self) -> u8 {
+        self.brightness_pct
     }
 
     /// Number of dirty-rect blit passes pushed to the hardware GOP or VirtIO-GPU framebuffer.

@@ -64,6 +64,7 @@ pub const DD_AUDIO_STATUS_UNSUPPORTED: u8 = 3;
 pub const DD_AUDIO_CAP_CMD_STOP: u8 = 0;
 pub const DD_AUDIO_CAP_CMD_START: u8 = 1;
 pub const DD_AUDIO_CAP_CMD_READ: u8 = 2;
+pub const DD_AUDIO_CAP_CMD_INFO: u8 = 3;
 pub const DD_AUDIO_CAP_FLAG_HW_PRESENT: u8 = 1 << 0;
 pub const DD_AUDIO_CAP_FLAG_CAPTURING: u8 = 1 << 1;
 pub const DD_AUDIO_CAP_FLAG_LOOPBACK: u8 = 1 << 2;
@@ -849,7 +850,7 @@ fn decode_msg(opcode: u16, p: &[u8]) -> Result<DdCtrlMsg, DdCtrlError> {
             })
         }
         OP_AUDIO_CAPTURE_REQ => {
-            if p.len() != 4 || p[0] > DD_AUDIO_CAP_CMD_READ || p[1] > 1 {
+            if p.len() != 4 || p[0] > DD_AUDIO_CAP_CMD_INFO || p[1] > 1 {
                 return Err(DdCtrlError::InvalidPayload);
             }
             let max_bytes = u16::from_le_bytes([p[2], p[3]]);

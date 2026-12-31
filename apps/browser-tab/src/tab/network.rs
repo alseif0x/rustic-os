@@ -20,7 +20,7 @@ use super::*;
 /// Hard memory bound on a single streamed HTTPS GET page (2 MiB).
 const MAX_STREAM_PAGE_BYTES: usize = 2 * 1024 * 1024;
 /// Maximum `net.https_stream_poll` iterations per streamed page fetch.
-const MAX_STREAM_POLLS: usize = 200;
+const MAX_STREAM_POLLS: usize = 512;
 /// Maximum consecutive empty `net.https_stream_poll` responses before timing out.
 const MAX_STREAM_EMPTY_POLLS: usize = 120;
 

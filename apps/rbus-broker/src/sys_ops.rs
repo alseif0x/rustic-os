@@ -364,6 +364,7 @@ impl<F: BrokerFs> BrokerEngine<F> {
         let kill_pid = self.sys.pending_kill_pid.take().unwrap_or(0);
         let restart_driver = self.sys.pending_restart_driver.take();
         let power_mode = self.power.take_pending_power_mode();
+        let backlight_pct = self.power.take_pending_backlight_pct().unwrap_or(0);
         let pty_spawn = self.pty.take_pending_spawn();
         let (pty_id, pty_elf, pty_args, pty_cols, pty_rows) = match pty_spawn {
             Some(sp) => (
@@ -404,6 +405,7 @@ impl<F: BrokerFs> BrokerEngine<F> {
                 String::from("power_mode"),
                 Value::Str(power_mode.unwrap_or_default()),
             ),
+            (String::from("backlight_pct"), Value::U64(backlight_pct)),
             (String::from("pty_spawn_id"), Value::U64(pty_id)),
             (String::from("pty_spawn_elf"), Value::Str(pty_elf)),
             (String::from("pty_spawn_args"), Value::Str(pty_args)),

@@ -1306,6 +1306,124 @@ static void test_bt_bridge_async_refresh_rfkill_and_bdaddr(void) {
     assert(system(rm_cmd) == 0);
 }
 
+static void test_bt_mgmt_and_ext_adv_discovery_and_audio_refresh(void) {
+    /* 1. MGMT_EV_DEVICE_FOUND (Audio headset) + Extended LE Adv Report (HID mouse) + async scan */
+    bt_bridge_t bt;
+    memset(&bt, 0, sizeof(bt));
+    bt.has_bt = true;
+    bt.dev_id = 0u;
+    bt.hci_fd = -1;
+    bt.mgmt_fd = -1;
+
+    /* Unnamed LE device first (should sort after named devices). */
+    uint8_t mgmt_unnamed[6 + 14] = {
+        0x12u, 0x00u, /* MGMT_EV_DEVICE_FOUND */
+        0x00u, 0x00u, /* index 0 */
+        14u,   0x00u, /* param_len = 14 */
+        0x11u, 0x22u, 0x33u, 0x44u, 0x55u, 0x66u, /* bdaddr LE -> 66:55:44:33:22:11 */
+        0x01u,        /* LE Public */
+        (uint8_t)-72, /* rssi */
+        0, 0, 0, 0,   /* flags */
+        0, 0          /* eir_len = 0 */
+    };
+    bt_bridge_parse_mgmt_event(&bt, mgmt_unnamed, sizeof(mgmt_unnamed), 100u);
+
+    /* Named Audio headset via MGMT_EV_DEVICE_FOUND (EIR: Complete Name "Sony XM5" + 16-bit UUID 0x110B) */
+    const uint8_t eir[] = {
+        9u, 0x09u, 'S','o','n','y',' ','X','M','5',
+        3u, 0x03u, 0x0Bu, 0x11u /* Audio Sink 0x110B */
+    };
+    uint8_t mgmt_audio[6 + 14 + sizeof(eir)];
+    memset(mgmt_audio, 0, sizeof(mgmt_audio));
+    mgmt_audio[0] = 0x12u; mgmt_audio[1] = 0x00u;
+    mgmt_audio[2] = 0x00u; mgmt_audio[3] = 0x00u;
+    uint16_t plen = (uint16_t)(14u + sizeof(eir));
+    mgmt_audio[4] = (uint8_t)(plen & 0xFFu);
+    mgmt_audio[5] = (uint8_t)(plen >> 8u);
+    mgmt_audio[6] = 0xAAu; mgmt_audio[7] = 0xBBu; mgmt_audio[8] = 0xCCu;
+    mgmt_audio[9] = 0xDDu; mgmt_audio[10] = 0xEEu; mgmt_audio[11] = 0xFFu;
+    mgmt_audio[12] = 0x00u; /* BR/EDR */
+    mgmt_audio[13] = (uint8_t)-48;
+    mgmt_audio[18] = (uint8_t)sizeof(eir);
+    memcpy(mgmt_audio + 20u, eir, sizeof(eir));
+    bt_bridge_parse_mgmt_event(&bt, mgmt_audio, sizeof(mgmt_audio), 110u);
+
+    /* LE Extended Advertising Report (subevent 0x0D) for a BLE HID mouse */
+    const uint8_t ext_ad[] = {
+        9u, 0x09u, 'M','X',' ','M','a','s','t','e',
+        3u, 0x03u, 0x12u, 0x18u /* HID over GATT 0x1812 */
+    };
+    uint8_t ext_pkt[5 + 24 + sizeof(ext_ad)];
+    memset(ext_pkt, 0, sizeof(ext_pkt));
+    ext_pkt[0] = 0x04u;
+    ext_pkt[1] = 0x3Eu;
+    ext_pkt[2] = (uint8_t)(2u + 24u + sizeof(ext_ad));
+    ext_pkt[3] = 0x0Du; /* LE Extended Advertising Report */
+    ext_pkt[4] = 0x01u; /* num_reports = 1 */
+    ext_pkt[5 + 2] = 0x01u; /* random addr */
+    ext_pkt[5 + 3] = 0x01u; ext_pkt[5 + 4] = 0x02u; ext_pkt[5 + 5] = 0x03u;
+    ext_pkt[5 + 6] = 0x04u; ext_pkt[5 + 7] = 0x05u; ext_pkt[5 + 8] = 0x06u;
+    ext_pkt[5 + 13] = (uint8_t)-55;
+    ext_pkt[5 + 23] = (uint8_t)sizeof(ext_ad);
+    memcpy(ext_pkt + 5 + 24, ext_ad, sizeof(ext_ad));
+    bt_bridge_parse_hci_event(&bt, ext_pkt, sizeof(ext_pkt));
+
+    /* Trigger DD scan (instant completion in test mode with fds < 0) and verify 4-column output */
+    bt_bridge_scan_start_dd(&bt, 77u, 200u);
+    char out[1024];
+    size_t out_len = 0u;
+    uint32_t seqs[4];
+    size_t seq_cnt = 0u;
+    assert(bt_bridge_take_scan_result(&bt, out, sizeof(out), &out_len, seqs, 4u, &seq_cnt));
+    assert(seq_cnt == 1u && seqs[0] == 77u);
+    assert(out_len > 0u);
+    assert(strstr(out, "FF:EE:DD:CC:BB:AA\tSony XM5\t-48\tAudio\n") != NULL);
+    assert(strstr(out, "06:05:04:03:02:01\tMX Maste\t-55\tHID\n") != NULL);
+    assert(strstr(out, "66:55:44:33:22:11\tBLE-Device\t-72\tLE-Peripheral\n") != NULL);
+    /* Named devices must appear before generic BLE-Device */
+    assert(strstr(out, "Sony XM5") < strstr(out, "BLE-Device"));
+
+    /* 2. Audio late refresh + HDMI preference + DD_AUDIO_CAP_CMD_INFO */
+    char tmpl[] = "/tmp/rustic-dd-aud-XXXXXX";
+    char *root = mkdtemp(tmpl);
+    assert(root != NULL);
+    char p[PATH_MAX];
+    (void)snprintf(p, sizeof(p), "%s/dev/snd", root); mkdir_p(p);
+    (void)snprintf(p, sizeof(p), "%s/proc/asound", root); mkdir_p(p);
+    (void)snprintf(p, sizeof(p), "%s/sys/class/sound", root); mkdir_p(p);
+    (void)snprintf(p, sizeof(p), "%s/proc/asound/pcm", root);
+    write_file_str(p, "00-00: HDA HDMI 0 : HDMI : playback 1\n00-01: SOF Speakers : Speakers : playback 1\n00-06: SOF DMIC : DMIC : capture 1\n");
+
+    char sys_d[PATH_MAX], proc_d[PATH_MAX], dev_d[PATH_MAX];
+    (void)snprintf(sys_d, sizeof(sys_d), "%s/sys", root);
+    (void)snprintf(proc_d, sizeof(proc_d), "%s/proc", root);
+    (void)snprintf(dev_d, sizeof(dev_d), "%s/dev", root);
+    sys_paths_t paths = { sys_d, proc_d, dev_d, NULL };
+
+    audio_bridge_t aud;
+    audio_bridge_init_with_file(&aud, &paths, NULL);
+    assert(aud.playback_fd < 0 && !aud.hw_capture_present);
+
+    /* Simulate async SOF driver creating PCM nodes after PID-1 startup */
+    (void)snprintf(p, sizeof(p), "%s/dev/snd/pcmC0D0p", root); write_file_str(p, "");
+    (void)snprintf(p, sizeof(p), "%s/dev/snd/pcmC0D1p", root); write_file_str(p, "");
+    (void)snprintf(p, sizeof(p), "%s/dev/snd/pcmC0D6c", root); write_file_str(p, "");
+
+    uint8_t info_req[4] = { (uint8_t)DD_AUDIO_CAP_CMD_INFO, 0u, 0u, 0u };
+    uint8_t resp[32];
+    size_t rlen = audio_bridge_handle_capture(&aud, info_req, sizeof(info_req), resp, sizeof(resp));
+    assert(rlen == DD_AUDIO_CAP_RESP_HDR);
+    assert(resp[0] == DD_AUDIO_STATUS_OK);
+    assert((resp[1] & DD_AUDIO_CAP_FLAG_HW_PRESENT) != 0u);
+    assert(strstr(aud.playback_dev, "pcmC0D1p") != NULL); /* skipped HDMI pcmC0D0p! */
+    assert(strstr(aud.capture_dev, "pcmC0D6c") != NULL);
+
+    audio_bridge_close(&aud);
+    char rm_cmd[PATH_MAX + 16];
+    (void)snprintf(rm_cmd, sizeof(rm_cmd), "rm -rf '%s'", root);
+    assert(system(rm_cmd) == 0);
+}
+
 static int verify_dd_ctrl_stdin(void) {
     dd_stream_t s;
     dd_stream_init(&s);
@@ -1351,6 +1469,7 @@ int main(int argc, char **argv) {
     RUN_EXTRA_TEST(test_async_scan_fsm_coalesce_dump_and_retry);
     RUN_EXTRA_TEST(test_async_connect_fsm_dual_wpa_reap_and_pipe_parsing);
     RUN_EXTRA_TEST(test_bt_bridge_async_refresh_rfkill_and_bdaddr);
+    RUN_EXTRA_TEST(test_bt_mgmt_and_ext_adv_discovery_and_audio_refresh);
 
     printf("ALL %d C AGENT UNIT TESTS PASSED (+%d Phase-1 async/hardening tests)\n",
            g_tests_run, g_extra_tests_run);

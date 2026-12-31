@@ -24,7 +24,6 @@ const MAX_PING_COUNT: usize = 8;
 const MAX_HTTPS_PREVIEW_BYTES: usize = 512;
 const MAX_HTTPS_STREAM_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_HTTPS_STREAM_POLLS: usize = 256;
-const MAX_BT_SCAN_POLLS: usize = 120;
 
 /// Parsed target tuple for `https <url>`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -153,17 +152,6 @@ fn format_signed_or_str(v: &Value, key: &str, fallback: &str) -> String {
         Some(Value::U64(n)) => format!("{n}"),
         _ => String::from(fallback),
     }
-}
-
-fn format_bt_rssi(dev: &Value) -> String {
-    for key in ["rssi_dbm", "rssi"] {
-        match dev.get(key) {
-            Some(Value::Str(s)) if !s.trim().is_empty() => return String::from(s.trim()),
-            Some(Value::U64(n)) => return format!("{n}"),
-            _ => {}
-        }
-    }
-    String::from("0")
 }
 
 pub(crate) fn cmd_net(args: &[String], bus: &mut impl SshBus) -> ExecOutput {
@@ -325,226 +313,6 @@ pub(crate) fn cmd_wifi(args: &[String], bus: &mut impl SshBus) -> ExecOutput {
             }
         }
         _ => err_out(String::from("usage: wifi [status|scan|log [N]]\n"), 2),
-    }
-}
-
-fn format_bt_scan_devices(p: &Value) -> ExecOutput {
-    let items = match p.get("devices") {
-        Some(Value::List(list)) => list.as_slice(),
-        _ => &[],
-    };
-    let count = p
-        .get("count")
-        .and_then(Value::as_u64)
-        .unwrap_or(items.len() as u64);
-    let mut out = format!("bt scan count={count}\n");
-    if items.is_empty() {
-        out.push_str("  (no Bluetooth devices found)\n");
-    } else {
-        for d in items {
-            let rssi = format_bt_rssi(d);
-            out.push_str(&format!(
-                "  {} name={} rssi={rssi}dBm paired={}\n",
-                s_or(d, "addr", "00:00:00:00:00:00"),
-                s_or(d, "name", "unknown"),
-                b_flag(d, "paired"),
-            ));
-        }
-    }
-    ok_out(out)
-}
-
-fn run_bt_scan_fallback(bus: &mut impl SshBus) -> ExecOutput {
-    let args = vec![kv("cached", Value::Bool(false))];
-    match rbus_call(bus, "net", "bt_scan", "service:net", args) {
-        Ok(p) => format_bt_scan_devices(&p),
-        Err(err) => err_out(format!("bt scan: {err}\n"), 1),
-    }
-}
-
-fn cmd_bt_scan(bus: &mut impl SshBus) -> ExecOutput {
-    let mut payload = match rbus_call_typed(bus, "net", "bt_scan_start", "service:net", Vec::new())
-    {
-        Ok(p) => p,
-        Err((RBusError::NotFound | RBusError::Unsupported, _)) => {
-            return run_bt_scan_fallback(bus);
-        }
-        Err((_, msg)) => return err_out(format!("bt scan: {msg}\n"), 1),
-    };
-
-    let mut done = payload
-        .get("done")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    let running = payload
-        .get("running")
-        .and_then(Value::as_bool)
-        .unwrap_or(!done);
-    if !done && running {
-        for _ in 0..MAX_BT_SCAN_POLLS {
-            bus.sleep_tick();
-            match rbus_call_typed(bus, "net", "bt_scan_poll", "service:net", Vec::new()) {
-                Ok(p) => {
-                    let poll_done = p.get("done").and_then(Value::as_bool).unwrap_or(false);
-                    let poll_running = p
-                        .get("running")
-                        .and_then(Value::as_bool)
-                        .unwrap_or(!poll_done);
-                    payload = p;
-                    if poll_done || !poll_running {
-                        done = true;
-                        break;
-                    }
-                }
-                Err((RBusError::NotFound | RBusError::Unsupported, _)) => {
-                    return run_bt_scan_fallback(bus);
-                }
-                Err((_, msg)) => return err_out(format!("bt scan: {msg}\n"), 1),
-            }
-        }
-    } else {
-        done = true;
-    }
-
-    let err_detail = s_or(&payload, "error", "");
-    if !err_detail.is_empty() {
-        return err_out(format!("bt scan: {err_detail}\n"), 1);
-    }
-    if !done {
-        return err_out(String::from("bt scan: timed out\n"), 1);
-    }
-    format_bt_scan_devices(&payload)
-}
-
-pub(crate) fn cmd_bt(args: &[String], bus: &mut impl SshBus) -> ExecOutput {
-    let sub = args.first().map(String::as_str).unwrap_or("status");
-    match sub {
-        "status" if args.len() <= 1 => {
-            // Bluetooth HCI is served by `net.bt_status` on `service:net` in `rbus-broker`.
-            match rbus_call(bus, "net", "bt_status", "service:net", Vec::new()) {
-                Ok(p) => ok_out(format!(
-                    "bt={} backend={} addr={} audio={} paired={} name={} devices={}\n",
-                    b_flag(&p, "enabled"),
-                    s_or(&p, "backend", "hci-standby"),
-                    s_or(&p, "controller_addr", "00:00:00:00:00:00"),
-                    s_or(&p, "audio_profile", "standby"),
-                    s_or(&p, "paired_addr", "none"),
-                    s_or(&p, "paired_name", "none"),
-                    u_or(&p, "devices_count"),
-                )),
-                Err(err) => err_out(format!("bt: {err}\n"), 1),
-            }
-        }
-        "scan" if args.len() == 1 => cmd_bt_scan(bus),
-        _ => err_out(String::from("usage: bt [status|scan]\n"), 2),
-    }
-}
-
-pub(crate) fn cmd_audio(args: &[String], bus: &mut impl SshBus) -> ExecOutput {
-    let sub = args.first().map(String::as_str).unwrap_or("info");
-    match sub {
-        "info" if args.len() <= 1 => {
-            match rbus_call(bus, "audio", "info", "service:audio", Vec::new()) {
-                Ok(p) => {
-                    let mut out = format!(
-                        "audio streams={} out={} vol={}% muted={} rate={}Hz ch={} tones={} frames={}\n",
-                        u_or(&p, "streams"),
-                        u_or(&p, "output_stream"),
-                        u_or(&p, "volume"),
-                        b_flag(&p, "muted"),
-                        u_or(&p, "sample_rate"),
-                        u_or(&p, "channels"),
-                        u_or(&p, "tones"),
-                        u_or(&p, "frames"),
-                    );
-                    if let Ok(cap) =
-                        rbus_call(bus, "audio", "capture_info", "service:audio", Vec::new())
-                    {
-                        out.push_str(&format!(
-                            "capture active={} rate={}Hz ch={} frames={}\n",
-                            b_flag(&cap, "capturing"),
-                            u_or(&cap, "sample_rate"),
-                            u_or(&cap, "channels"),
-                            u_or(&cap, "captured_frames"),
-                        ));
-                    }
-                    ok_out(out)
-                }
-                Err(err) => err_out(format!("audio: {err}\n"), 1),
-            }
-        }
-        "vol" | "volume" if args.len() <= 2 => {
-            let req_args = match args.get(1) {
-                None => Vec::new(),
-                Some(raw) => match raw.trim().parse::<u64>() {
-                    Ok(v) if v <= 100 => vec![kv("level", Value::U64(v))],
-                    _ => return err_out(String::from("usage: audio vol [0..100]\n"), 2),
-                },
-            };
-            match rbus_call(bus, "audio", "volume", "service:audio", req_args) {
-                Ok(p) => ok_out(format!("audio vol={}%\n", u_or(&p, "volume"))),
-                Err(err) => err_out(format!("audio vol: {err}\n"), 1),
-            }
-        }
-        "mute" if args.len() <= 2 => {
-            let req_args = match args.get(1).map(|s| s.trim()) {
-                None => Vec::new(),
-                Some("on" | "1" | "true") => vec![kv("muted", Value::Bool(true))],
-                Some("off" | "0" | "false") => vec![kv("muted", Value::Bool(false))],
-                Some(_) => return err_out(String::from("usage: audio mute [on|off]\n"), 2),
-            };
-            match rbus_call(bus, "audio", "mute", "service:audio", req_args) {
-                Ok(p) => ok_out(format!(
-                    "audio muted={} vol={}%\n",
-                    b_flag(&p, "muted"),
-                    u_or(&p, "volume"),
-                )),
-                Err(err) => err_out(format!("audio mute: {err}\n"), 1),
-            }
-        }
-        "beep" | "tone" if args.len() <= 3 => {
-            let mut req_args = Vec::new();
-            if let Some(raw_hz) = args.get(1) {
-                match raw_hz.trim().parse::<u64>() {
-                    Ok(hz) if (60..=8000).contains(&hz) => {
-                        req_args.push(kv("freq_hz", Value::U64(hz)))
-                    }
-                    _ => {
-                        return err_out(
-                            String::from("usage: audio beep [60..8000] [10..2000]\n"),
-                            2,
-                        );
-                    }
-                }
-            }
-            if let Some(raw_ms) = args.get(2) {
-                match raw_ms.trim().parse::<u64>() {
-                    Ok(ms) if (10..=2000).contains(&ms) => {
-                        req_args.push(kv("duration_ms", Value::U64(ms)))
-                    }
-                    _ => {
-                        return err_out(
-                            String::from("usage: audio beep [60..8000] [10..2000]\n"),
-                            2,
-                        );
-                    }
-                }
-            }
-            match rbus_call(bus, "audio", "tone", "service:audio", req_args) {
-                Ok(p) => ok_out(format!(
-                    "audio tone freq={}Hz duration={}ms frames={} tones={}\n",
-                    u_or(&p, "freq_hz"),
-                    u_or(&p, "duration_ms"),
-                    u_or(&p, "frames"),
-                    u_or(&p, "tones"),
-                )),
-                Err(err) => err_out(format!("audio beep: {err}\n"), 1),
-            }
-        }
-        _ => err_out(
-            String::from("usage: audio [info|vol [0..100]|mute [on|off]|beep [hz] [ms]]\n"),
-            2,
-        ),
     }
 }
 
@@ -1289,7 +1057,7 @@ mod tests {
         for needle in [
             "wifi [status|scan|log",
             "net [info|rules|ntp]",
-            "bt [status|scan]",
+            "bt [status|scan|pair|disconnect]",
             "ui [info|windows]",
             "ping ",
             "https ",
@@ -1470,7 +1238,11 @@ mod tests {
                 .stdout
                 .contains("audio streams=1 out=0 vol=75% muted=0 rate=48000Hz ch=2")
         );
-        assert!(a_info.stdout.contains("capture active=0 rate=48000Hz ch=2"));
+        assert!(
+            a_info
+                .stdout
+                .contains("capture hw=0 active=0 loopback=0 rate=48000Hz ch=2")
+        );
         let a_vol = execute_command_line("audio vol 60", &mut ctx, &mut bus);
         assert_eq!(a_vol.stdout, "audio vol=60%\n");
         let a_mute = execute_command_line("audio mute on", &mut ctx, &mut bus);

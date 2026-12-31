@@ -47,6 +47,7 @@ pub const SHELL_CTRL_SET_TILING: u64 = 2;
 pub const SHELL_CTRL_SET_PERF_HUD: u64 = 3;
 pub const SHELL_CTRL_SET_DND: u64 = 4;
 pub const SHELL_CTRL_SET_REDUCED_MOTION: u64 = 5;
+pub const SHELL_CTRL_SET_BRIGHTNESS: u64 = 6;
 
 /// Flag bits packed into word 1 of `UI_OP_SHELL_CONTROL` replies.
 pub const SHELL_STATE_FLAG_TILING: u64 = 1 << 16;
@@ -102,6 +103,7 @@ pub const fn validate_shell_control_words(sub_op: u64, arg1: u64, arg2: u64) -> 
         {
             Some(3)
         }
+        SHELL_CTRL_SET_BRIGHTNESS if arg1 >= 15 && arg1 <= 100 && arg2 == 0 => Some(3),
         _ => None,
     }
 }

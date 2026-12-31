@@ -9,9 +9,10 @@ use alloc::{boxed::Box, vec};
 
 use crate::{
     dd_ctrl::{
-        DD_AUDIO_CAP_CMD_READ, DD_AUDIO_CAP_CMD_START, DD_AUDIO_CAP_CMD_STOP,
-        DD_AUDIO_CAP_FLAG_CAPTURING, DD_AUDIO_CAP_FLAG_HW_PRESENT, DD_AUDIO_CAP_FLAG_LOOPBACK,
-        DD_AUDIO_MAX_PCM_BYTES, DD_AUDIO_STATUS_INVALID, DD_AUDIO_STATUS_OK, DdCtrlMsg,
+        DD_AUDIO_CAP_CMD_INFO, DD_AUDIO_CAP_CMD_READ, DD_AUDIO_CAP_CMD_START,
+        DD_AUDIO_CAP_CMD_STOP, DD_AUDIO_CAP_FLAG_CAPTURING, DD_AUDIO_CAP_FLAG_HW_PRESENT,
+        DD_AUDIO_CAP_FLAG_LOOPBACK, DD_AUDIO_MAX_PCM_BYTES, DD_AUDIO_STATUS_INVALID,
+        DD_AUDIO_STATUS_OK, DdCtrlMsg,
     },
     guest_mem::GuestMem,
     runtime::{DriverDomainRuntime, PciIrqForwarder, RunSliceResult},
@@ -620,7 +621,62 @@ impl SndIpcCore {
                 if words[1..].iter().any(|&w| w != 0) {
                     return reply(status_reply(SND_STATUS_INVALID), false, false);
                 }
-                reply(self.capture_info_reply(), false, false)
+                let mut injected = false;
+                let mut vm_stopped = false;
+                if !self.hw_capture_present && rt.dd_agent_ready {
+                    injected = true;
+                    let seq = rt.send_dd_ctrl(&DdCtrlMsg::AudioCaptureReq {
+                        cmd: DD_AUDIO_CAP_CMD_INFO,
+                        loopback: false,
+                        max_bytes: 0,
+                    });
+                    rt.pump_dataplane(mem);
+                    rt.halted = false;
+                    for _ in 0..self.info_pump_rounds {
+                        if let Some(resp) = rt.pop_audio_resp(seq) {
+                            if let DdCtrlMsg::AudioCaptureResp {
+                                status: DD_AUDIO_STATUS_OK,
+                                flags,
+                                ..
+                            } = resp
+                            {
+                                self.sync_capture_flags(flags);
+                            }
+                            break;
+                        }
+                        match rt.run_slice_budget(
+                            runner,
+                            mem,
+                            forwarder,
+                            self.slice_steps,
+                            self.slice_ext_intr,
+                        ) {
+                            RunSliceResult::Stopped => {
+                                vm_stopped = true;
+                                break;
+                            }
+                            RunSliceResult::Halted { next_deadline_ns } => {
+                                rt.pump_dataplane(mem);
+                                if let Some(resp) = rt.pop_audio_resp(seq) {
+                                    if let DdCtrlMsg::AudioCaptureResp {
+                                        status: DD_AUDIO_STATUS_OK,
+                                        flags,
+                                        ..
+                                    } = resp
+                                    {
+                                        self.sync_capture_flags(flags);
+                                    }
+                                    break;
+                                }
+                                if !on_halted_wait(rt, forwarder, next_deadline_ns) {
+                                    break;
+                                }
+                            }
+                            RunSliceResult::BudgetExhausted => rt.pump_dataplane(mem),
+                        }
+                    }
+                }
+                reply(self.capture_info_reply(), injected, vm_stopped)
             }
             SND_OP_CAPTURE_START => {
                 if words[1] > 1 || words[2..].iter().any(|&w| w != 0) {
@@ -1185,6 +1241,11 @@ mod tests {
                                     pcm_s16le: chunk,
                                 }
                             }
+                            DD_AUDIO_CAP_CMD_INFO => DdCtrlMsg::AudioCaptureResp {
+                                status: DD_AUDIO_STATUS_OK,
+                                flags: *cap_flags | DD_AUDIO_CAP_FLAG_HW_PRESENT,
+                                pcm_s16le: Vec::new(),
+                            },
                             _ => {
                                 *cap_flags = 0;
                                 lb_buf.clear();
@@ -1370,5 +1431,25 @@ mod tests {
             exit,
             SndDispatchOutcome::DetachAndReply(status_reply(SND_STATUS_OK))
         );
+
+        // Fresh CaptureInfo queries DD_AUDIO_CAP_CMD_INFO and surfaces hw_capture_present.
+        let mut core2 = SndIpcCore::with_budgets(16, 4, 8, 8);
+        let cap_info = run_req(
+            &mut core2,
+            [SND_OP_CAPTURE_INFO, 0, 0, 0, 0, 0, 0, 0],
+            &mut rt,
+            &mut ram,
+            None,
+            &mut agent_loopback_buf,
+            &mut agent_cap_flags,
+        );
+        assert!(matches!(
+            cap_info,
+            SndDispatchOutcome::Reply {
+                words: [SND_STATUS_OK, w1, 48_000, 2, 0, 0, 0, 0],
+                injected_guest_work: true,
+                vm_stopped: false,
+            } if (w1 & CAPTURE_FLAG_HW_PRESENT) != 0
+        ));
     }
 }

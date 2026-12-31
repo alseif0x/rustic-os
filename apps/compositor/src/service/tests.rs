@@ -1453,4 +1453,23 @@ fn compositor_service_m92_telemetry_shell_control_and_animations() {
         UI_STATUS_INVALID
     );
     assert_eq!(svc.desktop().shell_telemetry(), t2);
+
+    // OLED display luminance scaling (SHELL_CTRL_SET_BRIGHTNESS, 15..=100%).
+    use crate::wire::SHELL_CTRL_SET_BRIGHTNESS;
+    assert_eq!(svc.brightness_pct(), 100);
+    let rep_dim = svc.dispatch(
+        Request::Ext(ExtRequest::ShellControl(SHELL_CTRL_SET_BRIGHTNESS, 55, 0)),
+        None,
+    );
+    assert_eq!(rep_dim.status, UI_STATUS_OK);
+    assert_eq!(svc.brightness_pct(), 55);
+    assert_eq!(
+        svc.dispatch(
+            Request::Ext(ExtRequest::ShellControl(SHELL_CTRL_SET_BRIGHTNESS, 10, 0)),
+            None,
+        )
+        .status,
+        UI_STATUS_INVALID
+    );
+    assert_eq!(svc.brightness_pct(), 55);
 }

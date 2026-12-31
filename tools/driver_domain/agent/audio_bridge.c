@@ -200,14 +200,17 @@ static void alsa_hw_params_any(struct snd_pcm_hw_params *p) {
     p->rmask = ~0u;
 }
 
-static bool alsa_configure_pcm(int fd, uint32_t rate, uint8_t channels) {
+static bool alsa_configure_pcm_fmt(int fd,
+                                   uint32_t rate,
+                                   uint8_t channels,
+                                   unsigned int fmt_bit) {
     if (fd < 0) {
         return false;
     }
     struct snd_pcm_hw_params hw;
     alsa_hw_params_any(&hw);
     alsa_mask_set(&hw, SNDRV_PCM_HW_PARAM_ACCESS, (unsigned int)SNDRV_PCM_ACCESS_RW_INTERLEAVED);
-    alsa_mask_set(&hw, SNDRV_PCM_HW_PARAM_FORMAT, (unsigned int)SNDRV_PCM_FORMAT_S16_LE);
+    alsa_mask_set(&hw, SNDRV_PCM_HW_PARAM_FORMAT, fmt_bit);
     alsa_mask_set(&hw, SNDRV_PCM_HW_PARAM_SUBFORMAT, (unsigned int)SNDRV_PCM_SUBFORMAT_STD);
     alsa_interval_set_exact(&hw, SNDRV_PCM_HW_PARAM_CHANNELS, (unsigned int)channels);
     alsa_interval_set_exact(&hw, SNDRV_PCM_HW_PARAM_RATE, (unsigned int)rate);
@@ -218,7 +221,7 @@ static bool alsa_configure_pcm(int fd, uint32_t rate, uint8_t channels) {
         /* Retry without rigid period constraints in case hardware prefers its own period size. */
         alsa_hw_params_any(&hw);
         alsa_mask_set(&hw, SNDRV_PCM_HW_PARAM_ACCESS, (unsigned int)SNDRV_PCM_ACCESS_RW_INTERLEAVED);
-        alsa_mask_set(&hw, SNDRV_PCM_HW_PARAM_FORMAT, (unsigned int)SNDRV_PCM_FORMAT_S16_LE);
+        alsa_mask_set(&hw, SNDRV_PCM_HW_PARAM_FORMAT, fmt_bit);
         alsa_mask_set(&hw, SNDRV_PCM_HW_PARAM_SUBFORMAT, (unsigned int)SNDRV_PCM_SUBFORMAT_STD);
         alsa_interval_set_exact(&hw, SNDRV_PCM_HW_PARAM_CHANNELS, (unsigned int)channels);
         alsa_interval_set_exact(&hw, SNDRV_PCM_HW_PARAM_RATE, (unsigned int)rate);
@@ -238,6 +241,39 @@ static bool alsa_configure_pcm(int fd, uint32_t rate, uint8_t channels) {
     (void)ioctl(fd, SNDRV_PCM_IOCTL_SW_PARAMS, &sw);
 
     return ioctl(fd, SNDRV_PCM_IOCTL_PREPARE) == 0;
+}
+
+static bool alsa_configure_pcm(int fd, uint32_t rate, uint8_t channels) {
+    return alsa_configure_pcm_fmt(fd, rate, channels, (unsigned int)SNDRV_PCM_FORMAT_S16_LE);
+}
+
+static bool alsa_configure_capture(audio_bridge_t *aud) {
+    if (!aud || aud->capture_fd < 0) {
+        return false;
+    }
+    static const struct {
+        uint32_t rate;
+        uint8_t ch;
+        unsigned int fmt;
+        bool s32;
+    } profiles[] = {
+        { 48000u, 2u, (unsigned int)SNDRV_PCM_FORMAT_S16_LE, false },
+        { 48000u, 2u, (unsigned int)SNDRV_PCM_FORMAT_S32_LE, true  },
+        { 48000u, 4u, (unsigned int)SNDRV_PCM_FORMAT_S32_LE, true  },
+        { 48000u, 4u, (unsigned int)SNDRV_PCM_FORMAT_S16_LE, false },
+        { 48000u, 1u, (unsigned int)SNDRV_PCM_FORMAT_S16_LE, false },
+        { 16000u, 2u, (unsigned int)SNDRV_PCM_FORMAT_S16_LE, false },
+    };
+    for (size_t i = 0u; i < sizeof(profiles) / sizeof(profiles[0]); i++) {
+        if (alsa_configure_pcm_fmt(aud->capture_fd, profiles[i].rate, profiles[i].ch, profiles[i].fmt)) {
+            aud->alsa_cap_prepared = true;
+            aud->alsa_cap_rate = profiles[i].rate;
+            aud->alsa_cap_channels = profiles[i].ch;
+            aud->alsa_cap_s32 = profiles[i].s32;
+            return true;
+        }
+    }
+    return false;
 }
 
 static bool alsa_write_frames(audio_bridge_t *aud,
@@ -279,28 +315,53 @@ static void alsa_poll_capture_to_ring(audio_bridge_t *aud, size_t max_bytes) {
         return;
     }
     if (!aud->alsa_cap_prepared) {
-        if (!alsa_configure_pcm(aud->capture_fd, 48000u, 2u)) {
+        if (!alsa_configure_capture(aud)) {
             return;
         }
-        aud->alsa_cap_prepared = true;
     }
-    uint8_t tmp[DD_AUDIO_MAX_PCM_BYTES];
-    size_t want_bytes = max_bytes < sizeof(tmp) ? max_bytes : sizeof(tmp);
-    size_t want_frames = want_bytes / 4u;
+    size_t ch = aud->alsa_cap_channels > 0u ? (size_t)aud->alsa_cap_channels : 2u;
+    size_t sample_bytes = aud->alsa_cap_s32 ? 4u : 2u;
+    size_t in_frame_bytes = ch * sample_bytes;
+    uint8_t raw_tmp[DD_AUDIO_MAX_PCM_BYTES];
+    uint8_t out_tmp[DD_AUDIO_MAX_PCM_BYTES];
+    size_t want_out_frames = (max_bytes < sizeof(out_tmp) ? max_bytes : sizeof(out_tmp)) / 4u;
+    size_t max_in_frames = sizeof(raw_tmp) / in_frame_bytes;
+    size_t want_frames = want_out_frames < max_in_frames ? want_out_frames : max_in_frames;
     if (want_frames == 0u) {
         return;
     }
     struct snd_xferi xfer;
     memset(&xfer, 0, sizeof(xfer));
-    xfer.buf = tmp;
+    xfer.buf = raw_tmp;
     xfer.frames = (snd_pcm_uframes_t)want_frames;
     if (ioctl(aud->capture_fd, SNDRV_PCM_IOCTL_READI_FRAMES, &xfer) == 0 && xfer.result > 0) {
-        size_t got_bytes = (size_t)xfer.result * 4u;
-        if (got_bytes > sizeof(tmp)) {
-            got_bytes = sizeof(tmp);
+        size_t got_frames = (size_t)xfer.result;
+        if (got_frames > want_frames) {
+            got_frames = want_frames;
         }
-        aud_ring_push(aud, tmp, got_bytes);
-        aud->frames_captured += (uint64_t)(got_bytes / 4u);
+        if (!aud->alsa_cap_s32 && ch == 2u) {
+            size_t got_bytes = got_frames * 4u;
+            aud_ring_push(aud, raw_tmp, got_bytes);
+            aud->frames_captured += (uint64_t)got_frames;
+        } else {
+            for (size_t f = 0u; f < got_frames; f++) {
+                const uint8_t *fp = raw_tmp + f * in_frame_bytes;
+                int16_t l = 0, r = 0;
+                if (aud->alsa_cap_s32) {
+                    int32_t l32 = (int32_t)aud_read_u32_le(fp);
+                    int32_t r32 = (ch >= 2u) ? (int32_t)aud_read_u32_le(fp + 4u) : l32;
+                    l = (int16_t)(l32 >> 16);
+                    r = (int16_t)(r32 >> 16);
+                } else {
+                    l = (int16_t)aud_read_u16_le(fp);
+                    r = (ch >= 2u) ? (int16_t)aud_read_u16_le(fp + 2u) : l;
+                }
+                aud_write_u16_le(out_tmp + f * 4u, (uint16_t)l);
+                aud_write_u16_le(out_tmp + f * 4u + 2u, (uint16_t)r);
+            }
+            aud_ring_push(aud, out_tmp, got_frames * 4u);
+            aud->frames_captured += (uint64_t)got_frames;
+        }
     } else if (errno == EPIPE || errno == ESTRPIPE) {
         (void)ioctl(aud->capture_fd, SNDRV_PCM_IOCTL_PREPARE);
     }
@@ -342,7 +403,53 @@ static bool card_is_virtio_snd(const sys_paths_t *paths, unsigned int card_num) 
     return strstr(target, "virtio_snd") != NULL || strstr(target, "virtio-snd") != NULL;
 }
 
-static void scan_alsa_devices(audio_bridge_t *aud) {
+static bool pcm_node_looks_hdmi(const sys_paths_t *paths, const char *pcm_name) {
+    if (!paths || !paths->proc_root || !pcm_name || strncmp(pcm_name, "pcmC", 4) != 0) {
+        return false;
+    }
+    const char *dptr = strchr(pcm_name + 4, 'D');
+    if (!dptr) {
+        return false;
+    }
+    unsigned long card = strtoul(pcm_name + 4, NULL, 10);
+    unsigned long dev = strtoul(dptr + 1, NULL, 10);
+    char tag[16];
+    (void)snprintf(tag, sizeof(tag), "%02lu-%02lu:", card, dev);
+
+    char pcm_path[PATH_MAX];
+    int n = snprintf(pcm_path, sizeof(pcm_path), "%s/asound/pcm", paths->proc_root);
+    if (n <= 0 || (size_t)n >= sizeof(pcm_path)) {
+        return false;
+    }
+    int fd = open(pcm_path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) {
+        return false;
+    }
+    char buf[4096];
+    ssize_t r = read(fd, buf, sizeof(buf) - 1u);
+    close(fd);
+    if (r <= 0) {
+        return false;
+    }
+    buf[r] = '\0';
+    const char *hit = strstr(buf, tag);
+    if (!hit) {
+        return false;
+    }
+    const char *nl = strchr(hit, '\n');
+    size_t llen = nl ? (size_t)(nl - hit) : strlen(hit);
+    char line[256];
+    if (llen >= sizeof(line)) {
+        llen = sizeof(line) - 1u;
+    }
+    memcpy(line, hit, llen);
+    line[llen] = '\0';
+    return strstr(line, "HDMI") != NULL || strstr(line, "hdmi") != NULL ||
+           strstr(line, "DisplayPort") != NULL;
+}
+
+static bool scan_alsa_devices(audio_bridge_t *aud) {
+    bool opened_new = false;
     const char *dev_root = aud->paths.dev_root ? aud->paths.dev_root : "/dev";
     char snd_dir[PATH_MAX];
     int n = snprintf(snd_dir, sizeof(snd_dir), "%s/snd", dev_root);
@@ -368,38 +475,57 @@ static void scan_alsa_devices(audio_bridge_t *aud) {
             }
             closedir(d);
 
-            if (n_play > 0u) {
+            if (aud->playback_fd < 0 && n_play > 0u) {
                 char *ptrs[32];
                 for (size_t i = 0u; i < n_play; i++) {
                     ptrs[i] = play_names[i];
                 }
                 qsort(ptrs, n_play, sizeof(ptrs[0]), cmp_pcm_names);
-                int pn = snprintf(aud->playback_dev, sizeof(aud->playback_dev),
-                                  "%.180s/%.60s", snd_dir, ptrs[0]);
-                if (pn > 0 && (size_t)pn < sizeof(aud->playback_dev)) {
-                    int fd = open(aud->playback_dev, O_RDWR | O_NONBLOCK | O_CLOEXEC);
-                    if (fd >= 0) {
-                        aud->playback_fd = fd;
-                        aud->is_alsa_playback = true;
-                        aud->has_audio = true;
+                /* Pass 0: prefer non-HDMI speaker/analog output; Pass 1: fallback to any node. */
+                for (int pass = 0; pass < 2 && aud->playback_fd < 0; pass++) {
+                    for (size_t i = 0u; i < n_play; i++) {
+                        bool is_hdmi = pcm_node_looks_hdmi(&aud->paths, ptrs[i]);
+                        if ((pass == 0 && is_hdmi) || (pass == 1 && !is_hdmi)) {
+                            continue;
+                        }
+                        char cand[256];
+                        int pn = snprintf(cand, sizeof(cand), "%.180s/%.60s", snd_dir, ptrs[i]);
+                        if (pn <= 0 || (size_t)pn >= sizeof(cand)) {
+                            continue;
+                        }
+                        int fd = open(cand, O_RDWR | O_NONBLOCK | O_CLOEXEC);
+                        if (fd >= 0) {
+                            aud_copy_str(aud->playback_dev, sizeof(aud->playback_dev), cand);
+                            aud->playback_fd = fd;
+                            aud->is_alsa_playback = true;
+                            aud->has_audio = true;
+                            opened_new = true;
+                            break;
+                        }
                     }
                 }
             }
-            if (n_cap > 0u) {
+            if (aud->capture_fd < 0 && n_cap > 0u) {
                 char *ptrs[32];
                 for (size_t i = 0u; i < n_cap; i++) {
                     ptrs[i] = cap_names[i];
                 }
                 qsort(ptrs, n_cap, sizeof(ptrs[0]), cmp_pcm_names);
-                int pn = snprintf(aud->capture_dev, sizeof(aud->capture_dev),
-                                  "%.180s/%.60s", snd_dir, ptrs[0]);
-                if (pn > 0 && (size_t)pn < sizeof(aud->capture_dev)) {
-                    int fd = open(aud->capture_dev, O_RDWR | O_NONBLOCK | O_CLOEXEC);
+                for (size_t i = 0u; i < n_cap; i++) {
+                    char cand[256];
+                    int pn = snprintf(cand, sizeof(cand), "%.180s/%.60s", snd_dir, ptrs[i]);
+                    if (pn <= 0 || (size_t)pn >= sizeof(cand)) {
+                        continue;
+                    }
+                    int fd = open(cand, O_RDWR | O_NONBLOCK | O_CLOEXEC);
                     if (fd >= 0) {
+                        aud_copy_str(aud->capture_dev, sizeof(aud->capture_dev), cand);
                         aud->capture_fd = fd;
                         aud->is_alsa_capture = true;
                         aud->hw_capture_present = true;
                         aud->has_audio = true;
+                        opened_new = true;
+                        break;
                     }
                 }
             }
@@ -431,6 +557,32 @@ static void scan_alsa_devices(audio_bridge_t *aud) {
             }
         }
     }
+    return opened_new;
+}
+
+bool audio_bridge_refresh(audio_bridge_t *aud) {
+    if (!aud || aud->out_file[0] != '\0') {
+        return false;
+    }
+    if (aud->playback_fd >= 0 && aud->capture_fd >= 0) {
+        return false;
+    }
+    return scan_alsa_devices(aud);
+}
+
+size_t audio_bridge_format_ready_log(const audio_bridge_t *aud, char *out, size_t cap) {
+    if (!aud || !out || cap == 0u) {
+        return 0u;
+    }
+    int n = snprintf(out, cap, "RUSTIC-DD:AUDIO-READY play=%s cap=%s hw_cap=%d\n",
+                     aud->playback_dev[0] ? aud->playback_dev : "none",
+                     aud->capture_dev[0] ? aud->capture_dev : "none",
+                     aud->hw_capture_present ? 1 : 0);
+    if (n <= 0) {
+        out[0] = '\0';
+        return 0u;
+    }
+    return (size_t)n >= cap ? (cap - 1u) : (size_t)n;
 }
 
 void audio_bridge_init_with_file(audio_bridge_t *aud,
@@ -652,11 +804,15 @@ size_t audio_bridge_handle_capture(audio_bridge_t *aud,
     uint8_t loopback = req[1];
     uint16_t max_bytes = aud_read_u16_le(req + 2u);
 
-    if (cmd > DD_AUDIO_CAP_CMD_READ || loopback > 1u || max_bytes > DD_AUDIO_MAX_PCM_BYTES) {
+    if (cmd > DD_AUDIO_CAP_CMD_INFO || loopback > 1u || max_bytes > DD_AUDIO_MAX_PCM_BYTES) {
         return write_cap_hdr(resp, resp_cap, DD_AUDIO_STATUS_INVALID, aud_capture_flags(aud), 0u);
     }
 
     switch (cmd) {
+        case DD_AUDIO_CAP_CMD_INFO:
+            (void)audio_bridge_refresh(aud);
+            return write_cap_hdr(resp, resp_cap, DD_AUDIO_STATUS_OK, aud_capture_flags(aud), 0u);
+
         case DD_AUDIO_CAP_CMD_STOP:
             aud->capturing = false;
             aud->loopback = false;
@@ -664,6 +820,7 @@ size_t audio_bridge_handle_capture(audio_bridge_t *aud,
             return write_cap_hdr(resp, resp_cap, DD_AUDIO_STATUS_OK, aud_capture_flags(aud), 0u);
 
         case DD_AUDIO_CAP_CMD_START:
+            (void)audio_bridge_refresh(aud);
             if (loopback == 0u && !aud->hw_capture_present) {
                 return write_cap_hdr(resp, resp_cap, DD_AUDIO_STATUS_UNSUPPORTED,
                                      aud_capture_flags(aud), 0u);

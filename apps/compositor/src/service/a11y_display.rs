@@ -24,12 +24,13 @@ pub(super) fn encode_redacted_tree(
 }
 
 use crate::wire::{
-    ExtRequest, PresentZcArgs, Reply, SHELL_CTRL_QUERY, SHELL_CTRL_SET_DND, SHELL_CTRL_SET_OVERLAY,
-    SHELL_CTRL_SET_PERF_HUD, SHELL_CTRL_SET_REDUCED_MOTION, SHELL_CTRL_SET_TILING,
-    UI_STATUS_BOUNDS, UI_STATUS_INVALID, UI_STATUS_NO_VMO, UI_STATUS_NOT_FOUND,
-    UI_STATUS_UNAUTHORIZED, encode_a11y_log, encode_monitors, is_valid_shell_config_packed,
-    is_valid_shell_telemetry_packed, pack_shell_state, reply_a11y_status, reply_focus_cycle,
-    reply_present_zc, reply_set_scale, validate_vmo_range,
+    ExtRequest, PresentZcArgs, Reply, SHELL_CTRL_QUERY, SHELL_CTRL_SET_BRIGHTNESS,
+    SHELL_CTRL_SET_DND, SHELL_CTRL_SET_OVERLAY, SHELL_CTRL_SET_PERF_HUD,
+    SHELL_CTRL_SET_REDUCED_MOTION, SHELL_CTRL_SET_TILING, UI_STATUS_BOUNDS, UI_STATUS_INVALID,
+    UI_STATUS_NO_VMO, UI_STATUS_NOT_FOUND, UI_STATUS_UNAUTHORIZED, encode_a11y_log,
+    encode_monitors, is_valid_shell_config_packed, is_valid_shell_telemetry_packed,
+    pack_shell_state, reply_a11y_status, reply_focus_cycle, reply_present_zc, reply_set_scale,
+    validate_vmo_range,
 };
 
 use super::{BlitSink, CompositorService, MAX_DESKTOP_HEIGHT, MAX_DESKTOP_WIDTH};
@@ -208,6 +209,12 @@ impl<S: BlitSink> CompositorService<S> {
             }
             SHELL_CTRL_SET_REDUCED_MOTION if arg1 <= 1 && arg2 == 0 => {
                 self.desktop.set_reduced_motion(arg1 == 1);
+            }
+            SHELL_CTRL_SET_BRIGHTNESS if (15..=100).contains(&arg1) && arg2 == 0 => {
+                let pct = arg1 as u8;
+                self.brightness_pct = pct;
+                self.sink.set_brightness_pct(pct);
+                self.desktop.mark_full_dirty();
             }
             _ => return Reply::error(UI_STATUS_INVALID),
         }

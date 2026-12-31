@@ -448,6 +448,15 @@ pub(super) fn poll_sys_control(
             publish_power_telemetry(rbus, desktop_session, true);
         }
     }
+    if let Some(pct) = resp
+        .payload
+        .get("backlight_pct")
+        .and_then(Value::as_u64)
+        .filter(|v| (15..=100).contains(v))
+    {
+        let _ = runtime::control([abi::POWER_CONTROL, 3, pct, 0, 0, 0, 0, 0]);
+        publish_power_telemetry(rbus, desktop_session, true);
+    }
     if let Some(sess_ev) = resp.payload.get("session_event").and_then(Value::as_str) {
         if sess_ev == "login_ok" {
             desktop_session.login_gui_pid = None;

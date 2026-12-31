@@ -304,6 +304,7 @@ impl<F: BrokerFs> BrokerEngine<F> {
             ("sys", "set_power_info") => self.exec_sys_set_power_info(caller, req),
             ("sys", "power_mode") => self.exec_sys_power_mode(req),
             ("sys", "power_sleep") => self.exec_sys_power_sleep(req),
+            ("sys", "backlight") => self.exec_sys_backlight(req),
             ("sys", "tpm_info") => self.exec_sys_tpm_info(),
             ("sys", "set_tpm_info") => self.exec_sys_set_tpm_info(caller, req),
             ("sys", "tpm_seal_check") => self.exec_sys_tpm_seal_check(req),
@@ -661,6 +662,11 @@ pub(super) fn should_skip_idle_audit(
                         .and_then(Value::as_str)
                         .unwrap_or("")
                         .is_empty()
+                    && payload
+                        .get("backlight_pct")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0)
+                        == 0
                     && payload
                         .get("session_event")
                         .and_then(Value::as_str)

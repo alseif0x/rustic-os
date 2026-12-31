@@ -205,7 +205,7 @@ pub(crate) fn ssh_daemon_grants() -> Vec<(ResourceScope, ActionMask, Confirmatio
         ),
         (
             ResourceScope::Service(String::from("sys")),
-            ActionMask::READ | ActionMask::ADMIN,
+            ActionMask::READ | ActionMask::WRITE | ActionMask::ADMIN,
             ConfirmationPolicy::None,
         ),
         (
@@ -230,6 +230,11 @@ pub(crate) fn ssh_daemon_grants() -> Vec<(ResourceScope, ActionMask, Confirmatio
         ),
         (
             ResourceScope::Service(String::from("audio")),
+            ActionMask::READ | ActionMask::WRITE,
+            ConfirmationPolicy::None,
+        ),
+        (
+            ResourceScope::Service(String::from("audio_capture")),
             ActionMask::READ | ActionMask::WRITE,
             ConfirmationPolicy::None,
         ),

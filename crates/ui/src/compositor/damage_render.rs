@@ -409,8 +409,10 @@ impl Desktop {
         &self.cursor_save
     }
 
-    pub(super) fn mark_full_dirty(&mut self) {
+    /// Marks the entire desktop surface dirty so the next render pass blits every pixel.
+    pub fn mark_full_dirty(&mut self) {
         self.full_dirty = true;
+        self.cursor_only_dirty = false;
         self.damage.mark_dirty(self.surface.bounds());
     }
 

@@ -200,6 +200,23 @@ static void flush_net_async_outputs(agent_state_t *st) {
         send_dd_frame(&st->tx, st->hvc_fd, DD_OP_NET_STATUS_RESP, 0u,
                       (const uint8_t *)status_buf, (uint32_t)n);
     }
+
+    static char bt_scan_out[DD_CTRL_MAX_PAYLOAD + 1u];
+    size_t bt_len = 0u;
+    uint32_t bt_seqs[BT_SCAN_MAX_PENDING_SEQS];
+    size_t bt_seq_cnt = 0u;
+    if (bt_bridge_take_scan_result(&st->bt, bt_scan_out, sizeof(bt_scan_out), &bt_len,
+                                   bt_seqs, BT_SCAN_MAX_PENDING_SEQS, &bt_seq_cnt)) {
+        char log_line[128];
+        (void)snprintf(log_line, sizeof(log_line),
+                       "RUSTIC-DD:BT-SCAN done count=%zu mgmt=%d\n",
+                       st->bt.cached_count, st->bt.mgmt_fd >= 0 ? 1 : 0);
+        console_log(log_line);
+        for (size_t i = 0u; i < bt_seq_cnt; i++) {
+            send_dd_frame(&st->tx, st->hvc_fd, DD_OP_BT_SCAN_RESP, bt_seqs[i],
+                          (const uint8_t *)bt_scan_out, (uint32_t)bt_len);
+        }
+    }
 }
 
 static void emit_event_ready(agent_state_t *st) {
@@ -346,15 +363,14 @@ static void handle_dd_frame(agent_state_t *st, const dd_frame_t *f) {
         }
 
         case DD_OP_BT_SCAN_REQ: {
-            if (!st->bt.has_bt || (getpid() == 1 && st->bt.hci_fd < 0)) {
+            if (!st->bt.has_bt || (getpid() == 1 && (st->bt.hci_fd < 0 || st->bt.mgmt_fd < 0))) {
                 if (bt_bridge_refresh(&st->bt, &st->paths, getpid() == 1)) {
                     log_bt_ready(&st->bt);
                     emit_bt_addr_hci_event(st);
                 }
             }
-            size_t n = bt_bridge_scan(&st->bt, out, sizeof(out));
-            send_dd_frame(&st->tx, st->hvc_fd, DD_OP_BT_SCAN_RESP, f->seq,
-                          (const uint8_t *)out, (uint32_t)n);
+            bt_bridge_scan_start_dd(&st->bt, f->seq, now_ms);
+            flush_net_async_outputs(st);
             break;
         }
 
@@ -402,6 +418,12 @@ static void handle_dd_frame(agent_state_t *st, const dd_frame_t *f) {
         }
 
         case DD_OP_AUDIO_LIST_REQ: {
+            if (audio_bridge_refresh(&st->aud)) {
+                char aud_msg[384];
+                if (audio_bridge_format_ready_log(&st->aud, aud_msg, sizeof(aud_msg)) > 0u) {
+                    console_log(aud_msg);
+                }
+            }
             size_t n = audio_bridge_list(&st->aud, out, sizeof(out), &count);
             send_dd_frame(&st->tx, st->hvc_fd, DD_OP_AUDIO_LIST_RESP, f->seq,
                           (const uint8_t *)out, (uint32_t)n);
@@ -526,6 +548,12 @@ int main(int argc, char **argv) {
     }
     blk_bridge_init(&st.blk, &st.paths);
     audio_bridge_init(&st.aud, &st.paths);
+    if (st.aud.playback_fd >= 0 || st.aud.capture_fd >= 0) {
+        char aud_msg[384];
+        if (audio_bridge_format_ready_log(&st.aud, aud_msg, sizeof(aud_msg)) > 0u) {
+            console_log(aud_msg);
+        }
+    }
     input_bridge_init(&st.inp, &st.paths);
 
     {
@@ -557,6 +585,7 @@ int main(int argc, char **argv) {
 
     uint64_t last_tick_ms = net_bridge_monotonic_ms();
     uint64_t last_bt_refresh_ms = last_tick_ms;
+    uint64_t last_aud_refresh_ms = last_tick_ms;
     static dd_frame_t frame;
     while (!g_shutdown) {
         uint64_t now_ms = net_bridge_monotonic_ms();
@@ -576,10 +605,11 @@ int main(int argc, char **argv) {
                 net_bridge_refresh_nic(&st.net, &st.paths, true);
             }
             net_bridge_tick(&st.net, &st.paths, now_ms);
+            bt_bridge_tick(&st.bt, now_ms);
             flush_net_async_outputs(&st);
         }
 
-        if ((!st.bt.has_bt || (is_pid1 && st.bt.hci_fd < 0)) &&
+        if ((!st.bt.has_bt || (is_pid1 && (st.bt.hci_fd < 0 || st.bt.mgmt_fd < 0))) &&
             (now_ms >= last_bt_refresh_ms + 500u || now_ms < last_bt_refresh_ms)) {
             last_bt_refresh_ms = now_ms;
             if (bt_bridge_refresh(&st.bt, &st.paths, is_pid1)) {
@@ -591,6 +621,20 @@ int main(int argc, char **argv) {
             }
         }
 
+        if (is_pid1 && (st.aud.playback_fd < 0 || st.aud.capture_fd < 0) &&
+            (now_ms >= last_aud_refresh_ms + 1000u || now_ms < last_aud_refresh_ms)) {
+            last_aud_refresh_ms = now_ms;
+            if (audio_bridge_refresh(&st.aud)) {
+                char aud_msg[384];
+                if (audio_bridge_format_ready_log(&st.aud, aud_msg, sizeof(aud_msg)) > 0u) {
+                    console_log(aud_msg);
+                }
+                if (st.hvc_fd >= 0) {
+                    emit_event_ready(&st);
+                }
+            }
+        }
+
         if (st.hvc_fd < 0) {
             st.hvc_fd = open_hvc_device(hvc_path);
             if (st.hvc_fd >= 0 && !st.ready_sent) {
@@ -598,9 +642,9 @@ int main(int argc, char **argv) {
             }
         }
 
-        struct pollfd pfds[7u + DD_INPUT_MAX_DEVICES];
+        struct pollfd pfds[8u + DD_INPUT_MAX_DEVICES];
         nfds_t nfds = 0;
-        int idx_hvc = -1, idx_virtio = -1, idx_nic = -1, idx_bt = -1;
+        int idx_hvc = -1, idx_virtio = -1, idx_nic = -1, idx_bt = -1, idx_bt_mgmt = -1;
         int idx_wpa_log = -1, idx_scan_out = -1, idx_scan_err = -1;
         nfds_t idx_inp_start = 0, idx_inp_count = 0;
 
@@ -628,6 +672,13 @@ int main(int argc, char **argv) {
         if (st.bt.hci_fd >= 0) {
             idx_bt = (int)nfds;
             pfds[nfds].fd = st.bt.hci_fd;
+            pfds[nfds].events = POLLIN;
+            pfds[nfds].revents = 0;
+            nfds++;
+        }
+        if (st.bt.mgmt_fd >= 0) {
+            idx_bt_mgmt = (int)nfds;
+            pfds[nfds].fd = st.bt.mgmt_fd;
             pfds[nfds].events = POLLIN;
             pfds[nfds].revents = 0;
             nfds++;
@@ -666,7 +717,8 @@ int main(int argc, char **argv) {
             idx_inp_count = nfds - idx_inp_start;
         }
 
-        int poll_ms = net_bridge_needs_fast_tick(&st.net) ? 50 : 100;
+        int poll_ms = (net_bridge_needs_fast_tick(&st.net) || bt_bridge_needs_fast_tick(&st.bt))
+            ? 50 : 100;
         int rc = poll(pfds, nfds, poll_ms);
         if (rc < 0) {
             if (errno == EINTR) {
@@ -736,6 +788,10 @@ int main(int argc, char **argv) {
                     send_dd_frame(&st.tx, st.hvc_fd, DD_OP_BT_HCI_RX,
                                   st.next_event_seq++, hci_buf, (uint32_t)hn);
                 }
+            }
+            if (idx_bt_mgmt >= 0 && (pfds[idx_bt_mgmt].revents & POLLIN)) {
+                bt_bridge_poll_mgmt_rx(&st.bt, net_bridge_monotonic_ms());
+                flush_net_async_outputs(&st);
             }
             if (idx_inp_count > 0u) {
                 bool any_inp = false;
