@@ -850,9 +850,11 @@ fn shell_mode_omits_bulky_header_banner_and_syncs_dark_and_light_canvas() {
         light_cmds[0].get("color").and_then(Value::as_u64),
         Some(0xFFF8_FAFC)
     );
+    let copper_light_accent =
+        u64::from(rustic_sdk::ui_kit::ThemePalette::for_theme(false, AccentKind::Copper).accent);
     assert!(light_cmds.iter().any(|c| {
         c.get("text").and_then(Value::as_str) == Some(PROMPT_PREFIX)
-            && c.get("color").and_then(Value::as_u64) == Some(0xFFE8_703A)
+            && c.get("color").and_then(Value::as_u64) == Some(copper_light_accent)
     }));
 }
 

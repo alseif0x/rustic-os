@@ -16,10 +16,10 @@ pub use scene::{
 };
 pub use text_metrics::text_width;
 pub use tokens::{
-    AccentKind, ShellThemeSnapshot, ThemePalette, WIN_FLAG_ALWAYS_ON_TOP, WIN_FLAG_CENTERED,
-    WIN_FLAG_FRAMELESS, WIN_FLAG_FULLSCREEN, WIN_FLAG_OVERLAY, app_badge_color, app_badge_tint,
-    icon, open_window_request, parse_shell_config, query_shell_config_request, query_theme_request,
-    set_shell_config_request,
+    AccentKind, ShellThemeSnapshot, ThemePack, ThemePalette, WIN_FLAG_ALWAYS_ON_TOP,
+    WIN_FLAG_CENTERED, WIN_FLAG_FRAMELESS, WIN_FLAG_FULLSCREEN, WIN_FLAG_OVERLAY, app_badge_color,
+    app_badge_tint, icon, open_window_request, parse_shell_config, query_shell_config_request,
+    query_theme_request, set_shell_config_request,
 };
 pub use trusted::{
     InputOrigin, TrustedPromptSpec, UI_OP_TRUSTED_PROMPT_DISMISS, UI_OP_TRUSTED_PROMPT_POLL,

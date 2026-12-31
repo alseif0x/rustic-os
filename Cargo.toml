@@ -78,6 +78,7 @@ members = [
     "apps/redteam-probe",
     "tools/xtask",
     "tools/mkfs",
+    "tools/v6-preview",
 ]
 resolver = "3"
 

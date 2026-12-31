@@ -239,9 +239,11 @@ fn draw_cached_shadow(
     bounds: Rect,
     corner_radius: u32,
     elevation: ShadowElevation,
+    scale_pct: u32,
     clip: Rect,
 ) {
-    cache.select_or_bake(corner_radius, elevation);
+    let ds = ((scale_pct + 50) / 100).clamp(1, 2) as u8;
+    cache.select_or_bake_scaled(corner_radius, elevation, ds);
     cache.draw(surface, bounds, clip);
 }
 
@@ -339,6 +341,7 @@ fn render_frameless(surface: &mut Surface, shadow_cache: &mut ShadowCache, ctx: 
             b,
             r,
             ShadowElevation::Floating,
+            ctx.scale_pct,
             ctx.clip,
         );
     } else if ctx.corner_mode == WindowCornerMode::Floating {
@@ -348,7 +351,7 @@ fn render_frameless(surface: &mut Surface, shadow_cache: &mut ShadowCache, ctx: 
         } else {
             ShadowElevation::Window
         };
-        draw_cached_shadow(surface, shadow_cache, b, r, elev, ctx.clip);
+        draw_cached_shadow(surface, shadow_cache, b, r, elev, ctx.scale_pct, ctx.clip);
     }
     if b.intersect(ctx.clip).is_none() {
         return;
@@ -376,7 +379,7 @@ fn render_decorated(
         } else {
             ShadowElevation::Window
         };
-        draw_cached_shadow(surface, shadow_cache, b, r, elev, ctx.clip);
+        draw_cached_shadow(surface, shadow_cache, b, r, elev, ctx.scale_pct, ctx.clip);
     }
     if b.intersect(ctx.clip).is_none() {
         return;

@@ -564,6 +564,20 @@ name = "rustic-ui"
 version = "5.0.0"
 
 [[package]]
+name = "rustic-v6-preview"
+version = "5.0.0"
+dependencies = [
+ "rustic-compositor",
+ "rustic-desktop-term",
+ "rustic-files",
+ "rustic-launcher",
+ "rustic-login-gui",
+ "rustic-sdk",
+ "rustic-settings",
+ "rustic-ui",
+]
+
+[[package]]
 name = "rustic-vfs"
 version = "5.0.0"
 dependencies = [

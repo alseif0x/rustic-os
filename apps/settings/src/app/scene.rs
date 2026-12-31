@@ -56,8 +56,17 @@ impl SettingsLayout {
 }
 
 pub(super) fn active_palette(state: &SettingsState) -> ThemePalette {
+    let mut snap = state.shell_theme.clone();
     let dark = !state.theme.eq_ignore_ascii_case("light");
-    ThemePalette::for_theme(dark, state.shell_theme.accent)
+    if snap.dark != dark {
+        snap.dark = dark;
+        snap.theme_pack = if dark {
+            rustic_sdk::ui_kit::ThemePack::Obsidian
+        } else {
+            rustic_sdk::ui_kit::ThemePack::Alabaster
+        };
+    }
+    snap.palette()
 }
 
 pub(super) fn choice_style(active: bool) -> ButtonStyle {

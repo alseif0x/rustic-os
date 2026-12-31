@@ -1,0 +1,26 @@
+# SPDX-License-Identifier: Apache-2.0
+[package]
+name = "rustic-v6-preview"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "rustic-v6-preview"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+rustic-compositor = { path = "../../apps/compositor" }
+rustic-desktop-term = { path = "../../apps/desktop-term" }
+rustic-files = { path = "../../apps/files" }
+rustic-launcher = { path = "../../apps/launcher" }
+rustic-login-gui = { path = "../../apps/login-gui" }
+rustic-sdk = { path = "../../crates/sdk" }
+rustic-settings = { path = "../../apps/settings" }
+rustic-ui = { path = "../../crates/ui", features = ["bundled-fonts"] }

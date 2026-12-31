@@ -74,12 +74,16 @@ pub(super) fn draw_glass_surface_clipped(
     palette: &ShellPalette,
     clip: Rect,
 ) {
+    let ds = desktop.display_scale();
     if let Some(elev) = shadow
         && !desktop.a11y.high_contrast
-        && elev.expand_bounds(rect).intersect(clip).is_some()
+        && elev
+            .expand_bounds_scaled(rect, ds)
+            .intersect(clip)
+            .is_some()
     {
-        let r = radii[0].min(64);
-        desktop.shadow_cache.select_or_bake(r, elev);
+        let r = radii[0].min(128);
+        desktop.shadow_cache.select_or_bake_scaled(r, elev, ds);
         desktop.shadow_cache.draw(&mut desktop.surface, rect, clip);
     }
     if rect.intersect(clip).is_none() {
@@ -746,7 +750,7 @@ pub(super) fn render_dock_tooltip_clipped(
         .max(4);
     let rect = Rect::new(rx, ry, pw, ph);
     if ShadowElevation::Card
-        .expand_bounds(rect)
+        .expand_bounds_scaled(rect, desktop.display_scale())
         .intersect(clip)
         .is_none()
     {

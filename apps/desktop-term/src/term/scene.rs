@@ -295,7 +295,7 @@ fn emit_styled_line(styled: &str, max_cols: usize, y: u64, tc: &TermColors, cmds
     }
 }
 
-pub(super) fn encode_scene(state: &TermState) -> (Vec<Value>, Vec<Value>) {
+pub fn encode_scene(state: &TermState) -> (Vec<Value>, Vec<Value>) {
     if state.active_pty.is_some() {
         return encode_pty_vt_scene(state);
     }

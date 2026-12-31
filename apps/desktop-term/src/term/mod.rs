@@ -5,7 +5,7 @@
 mod commands;
 mod fs_cmds;
 mod net_cmds;
-mod scene;
+pub mod scene;
 pub mod selection;
 mod sys_cmds;
 #[cfg(test)]
@@ -365,6 +365,11 @@ impl TermState {
     /// Updates the live Aurora Forge Dark/Light + Accent snapshot.
     pub fn set_shell_theme(&mut self, snap: ShellThemeSnapshot) {
         self.shell_theme = snap;
+    }
+
+    /// Appends one rendered line to scrollback history (used by host visual previews and tests).
+    pub fn push_output_line(&mut self, line: String) {
+        self.output_lines.push(line);
     }
 
     /// Returns the current live input line text.

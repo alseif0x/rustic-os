@@ -283,6 +283,23 @@ impl FilesState {
         &self.theme
     }
 
+    /// Applies an explicit shell theme snapshot (used by host visual previews and tests).
+    pub fn set_shell_theme(&mut self, snap: ShellThemeSnapshot) {
+        self.theme = snap;
+    }
+
+    /// Seeds directory and preview rows directly without a live VFS bus (for host previews/tests).
+    pub fn seed_preview_fixture(
+        &mut self,
+        entries: Vec<DirRow>,
+        preview_path: Option<String>,
+        preview_lines: Vec<String>,
+    ) {
+        self.entries = entries;
+        self.preview_path = preview_path;
+        self.preview_lines = preview_lines;
+    }
+
     /// Queries `ui.shell_config` (with `session.status` theme fallback) for live Dark/Light/Accent sync.
     pub fn sync_theme(&mut self, bus: &mut impl FilesBus) -> bool {
         let mut next = ShellThemeSnapshot::default();
