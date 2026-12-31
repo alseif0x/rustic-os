@@ -1392,7 +1392,12 @@ static void test_bt_mgmt_and_ext_adv_discovery_and_audio_refresh(void) {
     (void)snprintf(p, sizeof(p), "%s/proc/asound", root); mkdir_p(p);
     (void)snprintf(p, sizeof(p), "%s/sys/class/sound", root); mkdir_p(p);
     (void)snprintf(p, sizeof(p), "%s/proc/asound/pcm", root);
-    write_file_str(p, "00-00: HDA HDMI 0 : HDMI : playback 1\n00-01: SOF Speakers : Speakers : playback 1\n00-06: SOF DMIC : DMIC : capture 1\n");
+    write_file_str(
+        p,
+        "00-00: HDA HDMI 0 : HDMI : playback 1\n"
+        "00-01: SOF Speakers : Speakers : playback 1\n"
+        "00-00: HDA Analog : Analog : capture 1\n"
+        "00-06: SOF DMIC : DMIC : capture 1\n");
 
     char sys_d[PATH_MAX], proc_d[PATH_MAX], dev_d[PATH_MAX];
     (void)snprintf(sys_d, sizeof(sys_d), "%s/sys", root);
@@ -1407,6 +1412,7 @@ static void test_bt_mgmt_and_ext_adv_discovery_and_audio_refresh(void) {
     /* Simulate async SOF driver creating PCM nodes after PID-1 startup */
     (void)snprintf(p, sizeof(p), "%s/dev/snd/pcmC0D0p", root); write_file_str(p, "");
     (void)snprintf(p, sizeof(p), "%s/dev/snd/pcmC0D1p", root); write_file_str(p, "");
+    (void)snprintf(p, sizeof(p), "%s/dev/snd/pcmC0D0c", root); write_file_str(p, "");
     (void)snprintf(p, sizeof(p), "%s/dev/snd/pcmC0D6c", root); write_file_str(p, "");
 
     uint8_t info_req[4] = { (uint8_t)DD_AUDIO_CAP_CMD_INFO, 0u, 0u, 0u };
@@ -1416,7 +1422,21 @@ static void test_bt_mgmt_and_ext_adv_discovery_and_audio_refresh(void) {
     assert(resp[0] == DD_AUDIO_STATUS_OK);
     assert((resp[1] & DD_AUDIO_CAP_FLAG_HW_PRESENT) != 0u);
     assert(strstr(aud.playback_dev, "pcmC0D1p") != NULL); /* skipped HDMI pcmC0D0p! */
-    assert(strstr(aud.capture_dev, "pcmC0D6c") != NULL);
+    assert(strstr(aud.capture_dev, "pcmC0D6c") != NULL);  /* preferred SOF DMIC over HDA Analog! */
+
+    char ready_log[512];
+    assert(audio_bridge_format_ready_log(&aud, ready_log, sizeof(ready_log)) > 0u);
+    assert(strstr(ready_log, "RUSTIC-DD:AUDIO-READY") != NULL);
+    assert(strstr(ready_log, "SOF DMIC") != NULL);
+
+    /* Non-loopback START emits a structured diag_line drained once via audio_bridge_take_diag_log */
+    uint8_t start_req[4] = { (uint8_t)DD_AUDIO_CAP_CMD_START, 0u, 0u, 0u };
+    rlen = audio_bridge_handle_capture(&aud, start_req, sizeof(start_req), resp, sizeof(resp));
+    assert(rlen == DD_AUDIO_CAP_RESP_HDR && resp[0] == DD_AUDIO_STATUS_OK);
+    char diag[512];
+    assert(audio_bridge_take_diag_log(&aud, diag, sizeof(diag)) > 0u);
+    assert(strstr(diag, "RUSTIC-DD:AUDIO-CAP-START") != NULL);
+    assert(audio_bridge_take_diag_log(&aud, diag, sizeof(diag)) == 0u);
 
     audio_bridge_close(&aud);
     char rm_cmd[PATH_MAX + 16];

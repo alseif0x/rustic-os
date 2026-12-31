@@ -449,6 +449,10 @@ static void handle_dd_frame(agent_state_t *st, const dd_frame_t *f) {
         case DD_OP_AUDIO_CAPTURE_REQ: {
             size_t n = audio_bridge_handle_capture(&st->aud, f->payload, f->payload_len,
                                                    (uint8_t *)out, DD_CTRL_MAX_PAYLOAD);
+            char diag[512];
+            if (audio_bridge_take_diag_log(&st->aud, diag, sizeof(diag)) > 0u) {
+                console_log(diag);
+            }
             send_dd_frame(&st->tx, st->hvc_fd, DD_OP_AUDIO_CAPTURE_RESP, f->seq,
                           (const uint8_t *)out, (uint32_t)n);
             break;
@@ -642,10 +646,10 @@ int main(int argc, char **argv) {
             }
         }
 
-        struct pollfd pfds[8u + DD_INPUT_MAX_DEVICES];
+        struct pollfd pfds[9u + DD_INPUT_MAX_DEVICES];
         nfds_t nfds = 0;
         int idx_hvc = -1, idx_virtio = -1, idx_nic = -1, idx_bt = -1, idx_bt_mgmt = -1;
-        int idx_wpa_log = -1, idx_scan_out = -1, idx_scan_err = -1;
+        int idx_wpa_log = -1, idx_scan_out = -1, idx_scan_err = -1, idx_aud_cap = -1;
         nfds_t idx_inp_start = 0, idx_inp_count = 0;
 
         if (st.hvc_fd >= 0) {
@@ -704,6 +708,14 @@ int main(int argc, char **argv) {
             pfds[nfds].revents = 0;
             nfds++;
         }
+        if (st.aud.capturing && !st.aud.loopback && st.aud.is_alsa_capture &&
+            st.aud.capture_fd >= 0) {
+            idx_aud_cap = (int)nfds;
+            pfds[nfds].fd = st.aud.capture_fd;
+            pfds[nfds].events = POLLIN;
+            pfds[nfds].revents = 0;
+            nfds++;
+        }
         {
             int inp_fds[DD_INPUT_MAX_DEVICES];
             size_t n_inp = input_bridge_get_poll_fds(&st.inp, inp_fds, DD_INPUT_MAX_DEVICES);
@@ -717,8 +729,10 @@ int main(int argc, char **argv) {
             idx_inp_count = nfds - idx_inp_start;
         }
 
-        int poll_ms = (net_bridge_needs_fast_tick(&st.net) || bt_bridge_needs_fast_tick(&st.bt))
-            ? 50 : 100;
+        int poll_ms = (idx_aud_cap >= 0)
+            ? 20
+            : ((net_bridge_needs_fast_tick(&st.net) || bt_bridge_needs_fast_tick(&st.bt))
+                ? 50 : 100);
         int rc = poll(pfds, nfds, poll_ms);
         if (rc < 0) {
             if (errno == EINTR) {
@@ -793,6 +807,9 @@ int main(int argc, char **argv) {
                 bt_bridge_poll_mgmt_rx(&st.bt, net_bridge_monotonic_ms());
                 flush_net_async_outputs(&st);
             }
+            if (idx_aud_cap >= 0 && (pfds[idx_aud_cap].revents & (POLLIN | POLLERR | POLLHUP))) {
+                audio_bridge_poll_capture(&st.aud);
+            }
             if (idx_inp_count > 0u) {
                 bool any_inp = false;
                 for (nfds_t i = 0u; i < idx_inp_count; i++) {
@@ -815,6 +832,10 @@ int main(int argc, char **argv) {
                     }
                 }
             }
+        }
+        if (st.aud.capturing && !st.aud.loopback && st.aud.is_alsa_capture &&
+            st.aud.capture_fd >= 0) {
+            audio_bridge_poll_capture(&st.aud);
         }
     }
 

@@ -354,7 +354,7 @@ size_t blk_bridge_handle_discard(blk_bridge_t *blk,
  * Linux ALSA / file-sink audio bridge (`audio_bridge.c`, M99)
  * ========================================================================= */
 #define DD_AUDIO_MAX_PCM_BYTES   7680u
-#define DD_AUDIO_RING_BYTES      16384u
+#define DD_AUDIO_RING_BYTES      65536u
 #define DD_AUDIO_PCM_TX_HDR_LEN  8u
 #define DD_AUDIO_PCM_TX_RESP_LEN 8u
 #define DD_AUDIO_SET_VOL_RESP_LEN 2u
@@ -392,10 +392,19 @@ typedef struct audio_bridge {
     bool alsa_play_prepared;
     bool alsa_cap_prepared;
     bool alsa_cap_s32;
+    bool alsa_cap_s24;
+    bool mixer_initialized;
+    unsigned int alsa_play_card;
+    unsigned int alsa_cap_card;
     uint32_t alsa_rate;
     uint8_t alsa_channels;
     uint32_t alsa_cap_rate;
     uint8_t alsa_cap_channels;
+    uint32_t alsa_cap_period_frames;
+    uint32_t alsa_cap_buffer_frames;
+    int last_cap_err;
+    int last_cap_start_rc;
+    int mixer_unmuted_ctls;
     int playback_fd;
     int capture_fd;
     uint8_t volume_pct;
@@ -406,6 +415,7 @@ typedef struct audio_bridge {
     size_t ring_len;
     uint64_t frames_written;
     uint64_t frames_captured;
+    char diag_line[512];
 } audio_bridge_t;
 
 void audio_bridge_init_with_file(audio_bridge_t *aud,
@@ -413,7 +423,9 @@ void audio_bridge_init_with_file(audio_bridge_t *aud,
                                  const char *out_file);
 void audio_bridge_init(audio_bridge_t *aud, const sys_paths_t *paths);
 bool audio_bridge_refresh(audio_bridge_t *aud);
+void audio_bridge_poll_capture(audio_bridge_t *aud);
 size_t audio_bridge_format_ready_log(const audio_bridge_t *aud, char *out, size_t cap);
+size_t audio_bridge_take_diag_log(audio_bridge_t *aud, char *out, size_t cap);
 void audio_bridge_close(audio_bridge_t *aud);
 
 size_t audio_bridge_list(audio_bridge_t *aud, char *out, size_t cap, int *count_out);
