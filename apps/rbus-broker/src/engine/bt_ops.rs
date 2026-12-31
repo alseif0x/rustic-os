@@ -260,6 +260,9 @@ impl<F: BrokerFs> BrokerEngine<F> {
                 self.driver_vm_telemetry_backoff.record_success();
                 self.wifi.vm_running = live.vm_running;
                 self.wifi.dd_agent_ready = live.dd_agent_ready;
+                if live.bt_ready {
+                    self.mark_bt_driver_vm_ready(live.bt_controller_addr.as_deref());
+                }
                 if let Some(log) = live.guest_log
                     && !log.is_empty()
                 {
@@ -645,6 +648,54 @@ mod tests {
         assert_eq!(from_scan.payload.get("enabled"), Some(&Value::Bool(true)));
         assert_eq!(sf(&from_scan.payload, "backend"), Some("driver-vm-hci"));
         assert_eq!(from_scan.payload.get("devices_count"), Some(&Value::U64(1)));
+
+        // 4. Direct `bt_ready` + `bt_controller_addr` in `live_status()` promotes `bt_status`
+        //    even after serial logs have scrolled past `RUSTIC-DD:BT-READY`.
+        use crate::driver_vm_client::{DriverVmBackend, DriverVmCallError, DriverVmLiveStatus};
+        struct MockDirectBtStatusVm;
+        impl DriverVmBackend for MockDirectBtStatusVm {
+            fn wifi_scan(&mut self) -> Result<String, DriverVmCallError> {
+                Ok(String::new())
+            }
+            fn wifi_connect(&mut self, _: &str, _: &str) -> Result<(), DriverVmCallError> {
+                Ok(())
+            }
+            fn wifi_disconnect(&mut self) -> Result<(), DriverVmCallError> {
+                Ok(())
+            }
+            fn bt_scan(&mut self) -> Result<String, DriverVmCallError> {
+                Ok(String::new())
+            }
+            fn bt_pair(&mut self, _: &str) -> Result<(), DriverVmCallError> {
+                Ok(())
+            }
+            fn bt_disconnect(&mut self, _: Option<&str>) -> Result<(), DriverVmCallError> {
+                Ok(())
+            }
+            fn restart_domain(&mut self) -> Result<(u64, bool), DriverVmCallError> {
+                Ok((0, false))
+            }
+            fn live_status(&mut self) -> Result<DriverVmLiveStatus, DriverVmCallError> {
+                Ok(DriverVmLiveStatus {
+                    vm_running: true,
+                    dd_agent_ready: true,
+                    bt_ready: true,
+                    bt_controller_addr: Some(String::from("B0:3C:DC:89:C7:3F")),
+                    guest_log: Some(String::from("RUSTIC-DD:DHCP RX type=ACK\n")),
+                    ..Default::default()
+                })
+            }
+        }
+        let mut e3 = BrokerEngine::new(MockFs::new());
+        e3.attach_driver_vm(alloc::boxed::Box::new(MockDirectBtStatusVm));
+        let direct = call(&mut e3, ADMIN, "bt_status", Vec::new());
+        assert_eq!(direct.status, Ok(()));
+        assert_eq!(direct.payload.get("enabled"), Some(&Value::Bool(true)));
+        assert_eq!(sf(&direct.payload, "backend"), Some("driver-vm-hci"));
+        assert_eq!(
+            sf(&direct.payload, "controller_addr"),
+            Some("B0:3C:DC:89:C7:3F")
+        );
     }
 
     #[test]

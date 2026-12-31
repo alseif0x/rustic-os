@@ -14,6 +14,10 @@ pub const NET_OP_INFO: u64 = 2;
 pub const NET_OP_SEND_FRAME: u64 = 3;
 pub const NET_OP_RECV_FRAME: u64 = 4;
 pub const NET_OP_EXIT: u64 = 5;
+pub const NET_OP_RECV_BATCH: u64 = 6;
+
+/// Maximum Ethernet frames returned in a single [`NET_OP_RECV_BATCH`] reply.
+pub const MAX_RECV_BATCH_FRAMES: usize = 64;
 
 /// Wire status codes returned in `reply[0]`.
 pub const NET_STATUS_OK: u64 = 0;
@@ -52,13 +56,16 @@ pub fn chip_code_for_net_kind(net_kind: &str) -> u64 {
     }
 }
 
-/// Deferred non-blocking `NET_OP_RECV_FRAME` state serviced on subsequent VMM event ticks.
+/// Deferred non-blocking `NET_OP_RECV_FRAME` / `NET_OP_RECV_BATCH` state serviced on
+/// subsequent VMM event ticks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PendingNetRecv {
     pub corr: u64,
     pub vmo_offset: usize,
     pub max_len: usize,
     pub deadline_tick: u64,
+    /// `0` for single-frame [`NET_OP_RECV_FRAME`]; `1..=MAX_RECV_BATCH_FRAMES` for [`NET_OP_RECV_BATCH`].
+    pub batch_max_frames: usize,
 }
 
 /// Outcome of dispatching one decoded `[u64; 8]` `NET_OP_*` request against [`NetIpcCore`].
@@ -104,6 +111,39 @@ fn validate_recv_range(
         return Err(NET_STATUS_BOUNDS);
     }
     Ok((start, count))
+}
+
+fn pack_rx_batch(
+    rt: &mut DriverDomainRuntime,
+    dst: &mut [u8],
+    max_frames: usize,
+) -> (usize, usize) {
+    let mut offset = 0usize;
+    let mut count = 0usize;
+    let limit = max_frames.clamp(1, MAX_RECV_BATCH_FRAMES);
+    while count < limit {
+        let Some(frame_len) = rt.bridge.peek_host_l2_len() else {
+            break;
+        };
+        if frame_len > MAX_ETH_FRAME_BYTES {
+            // Pop and drop oversized (> 1514 B) frames so they never HOL-wedge batched RX.
+            let _ = rt.bridge.pop_host_l2();
+            continue;
+        }
+        let needed = 2usize.saturating_add(frame_len);
+        if offset.saturating_add(needed) > dst.len() {
+            break;
+        }
+        let Some(frame) = rt.bridge.pop_host_l2() else {
+            break;
+        };
+        let flen = frame.len();
+        dst[offset..offset + 2].copy_from_slice(&(flen as u16).to_le_bytes());
+        dst[offset + 2..offset + 2 + flen].copy_from_slice(&frame);
+        offset += 2 + flen;
+        count += 1;
+    }
+    (offset, count)
 }
 
 /// Pure host-testable core for the non-blocking `NET_OP_*` L2 Ethernet IPC+VMO bridge.
@@ -231,6 +271,48 @@ impl NetIpcCore {
                     vmo_offset: start,
                     max_len: count,
                     deadline_tick: now_tick.saturating_add(timeout_ticks),
+                    batch_max_frames: 0,
+                });
+                NetDispatchOutcome::Pending
+            }
+            NET_OP_RECV_BATCH => {
+                let Some(buf) = vmo else {
+                    return NetDispatchOutcome::Reply(status_reply(NET_STATUS_NO_VMO));
+                };
+                let (start, cap) = match validate_recv_range(words[1], words[2], buf.len()) {
+                    Ok(range) => range,
+                    Err(status) => return NetDispatchOutcome::Reply(status_reply(status)),
+                };
+                if cap < 2 + MAX_ETH_FRAME_BYTES {
+                    return NetDispatchOutcome::Reply(status_reply(NET_STATUS_BOUNDS));
+                }
+                let timeout_ticks = words[3];
+                let max_frames = usize::try_from(words[4])
+                    .unwrap_or(MAX_RECV_BATCH_FRAMES)
+                    .clamp(1, MAX_RECV_BATCH_FRAMES);
+                let (bytes_written, frame_count) =
+                    pack_rx_batch(rt, &mut buf[start..start + cap], max_frames);
+                if frame_count > 0 || timeout_ticks == 0 {
+                    return NetDispatchOutcome::Reply([
+                        NET_STATUS_OK,
+                        bytes_written as u64,
+                        frame_count as u64,
+                        0,
+                        0,
+                        0,
+                        0,
+                        0,
+                    ]);
+                }
+                if self.pending_recv.is_some() {
+                    return NetDispatchOutcome::Reply(status_reply(NET_STATUS_INVALID));
+                }
+                self.pending_recv = Some(PendingNetRecv {
+                    corr,
+                    vmo_offset: start,
+                    max_len: cap,
+                    deadline_tick: now_tick.saturating_add(timeout_ticks),
+                    batch_max_frames: max_frames,
                 });
                 NetDispatchOutcome::Pending
             }
@@ -255,6 +337,35 @@ impl NetIpcCore {
             self.pending_recv = None;
             return Some((pending.corr, status_reply(NET_STATUS_NO_VMO)));
         };
+        if pending.batch_max_frames > 0 {
+            let Some(dst) = buf.get_mut(pending.vmo_offset..pending.vmo_offset + pending.max_len)
+            else {
+                self.pending_recv = None;
+                return Some((pending.corr, status_reply(NET_STATUS_BOUNDS)));
+            };
+            let (bytes_written, frame_count) = pack_rx_batch(rt, dst, pending.batch_max_frames);
+            if frame_count > 0 {
+                self.pending_recv = None;
+                return Some((
+                    pending.corr,
+                    [
+                        NET_STATUS_OK,
+                        bytes_written as u64,
+                        frame_count as u64,
+                        0,
+                        0,
+                        0,
+                        0,
+                        0,
+                    ],
+                ));
+            }
+            if now_tick >= pending.deadline_tick {
+                self.pending_recv = None;
+                return Some((pending.corr, [NET_STATUS_OK, 0, 0, 0, 0, 0, 0, 0]));
+            }
+            return None;
+        }
         while let Some(frame_len) = rt.bridge.peek_host_l2_len() {
             if frame_len > MAX_ETH_FRAME_BYTES {
                 // Pop and drop oversized (> 1514 B) frames without wedging deferred RX.
@@ -864,6 +975,64 @@ mod tests {
         assert_eq!(
             core.poll_pending_recv(&mut rt, Some(&mut vmo), 22),
             Some((51, [NET_STATUS_OK, 42, 0, 0, 0, 0, 0, 0]))
+        );
+    }
+
+    #[test]
+    fn recv_batch_packs_multiple_frames_skips_oversize_and_supports_deferred_wakeup() {
+        let mut ram = vec![0u8; 0x2_0000];
+        let mut rt = setup_virtio_net_rt(&mut ram);
+        let mut mem = SliceGuestMem::new(&mut ram);
+        let mut core = NetIpcCore::new(CHIP_CODE_WIFI_DOMAIN);
+        let mut vmo = vec![0u8; 16_384];
+
+        let mut f1 = vec![0x11u8; 64];
+        f1[12..14].copy_from_slice(&0x0800u16.to_be_bytes());
+        let mut f2 = vec![0x22u8; 120];
+        f2[12..14].copy_from_slice(&0x0800u16.to_be_bytes());
+        rt.bridge
+            .push_raw_guest_to_host_l2_for_test(vec![0xFF; 1600]);
+        guest_send_l2_frame(&mut rt, &mut mem, &f1);
+        guest_send_l2_frame(&mut rt, &mut mem, &f2);
+
+        let expected_bytes = (2 + f1.len() + 2 + f2.len()) as u64;
+        assert_eq!(
+            core.dispatch_net_request(
+                60,
+                [NET_OP_RECV_BATCH, 4096, 8192, 0, 16, 0, 0, 0],
+                &mut rt,
+                &mut mem,
+                Some(&mut vmo),
+                10,
+            ),
+            NetDispatchOutcome::Reply([NET_STATUS_OK, expected_bytes, 2, 0, 0, 0, 0, 0])
+        );
+        let len1 = u16::from_le_bytes([vmo[4096], vmo[4097]]) as usize;
+        assert_eq!(len1, 64);
+        assert_eq!(&vmo[4098..4098 + 64], f1.as_slice());
+        let off2 = 4098 + 64;
+        let len2 = u16::from_le_bytes([vmo[off2], vmo[off2 + 1]]) as usize;
+        assert_eq!(len2, 120);
+        assert_eq!(&vmo[off2 + 2..off2 + 2 + 120], f2.as_slice());
+
+        // Deferred batch recv waits when empty and drains both arriving frames in one reply.
+        assert_eq!(
+            core.dispatch_net_request(
+                61,
+                [NET_OP_RECV_BATCH, 4096, 8192, 5, 16, 0, 0, 0],
+                &mut rt,
+                &mut mem,
+                Some(&mut vmo),
+                20,
+            ),
+            NetDispatchOutcome::Pending
+        );
+        assert_eq!(core.poll_pending_recv(&mut rt, Some(&mut vmo), 21), None);
+        guest_send_l2_frame(&mut rt, &mut mem, &f1);
+        guest_send_l2_frame(&mut rt, &mut mem, &f2);
+        assert_eq!(
+            core.poll_pending_recv(&mut rt, Some(&mut vmo), 22),
+            Some((61, [NET_STATUS_OK, expected_bytes, 2, 0, 0, 0, 0, 0]))
         );
     }
 }

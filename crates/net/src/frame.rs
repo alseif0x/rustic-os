@@ -397,13 +397,84 @@ pub fn parse_udp(
 }
 
 /// Encodes a 20-byte-header TCP segment with its IPv4 pseudo-header checksum (RFC 793).
-pub fn encode_tcp(
+/// Standard IPv4 Ethernet TCP MSS (`1500 - 20 IPv4 - 20 TCP`).
+pub const TCP_IPV4_MSS: u16 = 1460;
+/// Standard IPv6 Ethernet TCP MSS (`1500 - 40 IPv6 - 20 TCP`).
+pub const TCP_IPV6_MSS: u16 = 1440;
+/// Local RFC 7323 TCP Window Scale shift count (`65_535 << 2 = 262_140` B).
+pub const TCP_LOCAL_WSCALE: u8 = 2;
+
+/// Negotiated TCP options parsed from a `SYN` / `SYN+ACK` header.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TcpSynOptions {
+    pub mss: Option<u16>,
+    pub wscale: Option<u8>,
+}
+
+/// Encodes 4-byte-aligned TCP `SYN`/`SYN+ACK` options (`MSS` and optional RFC 7323 `WSCALE`).
+pub fn encode_syn_tcp_options(is_ipv6: bool, wscale: Option<u8>) -> Vec<u8> {
+    let mss = if is_ipv6 { TCP_IPV6_MSS } else { TCP_IPV4_MSS };
+    let [hi, lo] = mss.to_be_bytes();
+    if let Some(shift) = wscale {
+        // Kind=2 Len=4 MSS (4 B) + NOP (1 B) + Kind=3 Len=3 WSCALE (3 B) = 8 B aligned.
+        alloc::vec![2, 4, hi, lo, 1, 3, 3, shift.min(14)]
+    } else {
+        alloc::vec![2, 4, hi, lo]
+    }
+}
+
+/// Parses RFC 793 `MSS` and RFC 7323 `Window Scale` options from a raw TCP segment header.
+pub fn parse_tcp_syn_options(bytes: &[u8]) -> TcpSynOptions {
+    let mut out = TcpSynOptions::default();
+    if bytes.len() < TCP_MIN_HEADER_LEN {
+        return out;
+    }
+    let data_offset = usize::from(bytes[12] >> 4) * 4;
+    if data_offset <= TCP_MIN_HEADER_LEN || data_offset > bytes.len() {
+        return out;
+    }
+    let opts = &bytes[TCP_MIN_HEADER_LEN..data_offset];
+    let mut i = 0usize;
+    while i < opts.len() {
+        match opts[i] {
+            0 => break, // End of Option List
+            1 => {
+                // NOP
+                i += 1;
+            }
+            kind => {
+                if i + 1 >= opts.len() {
+                    break;
+                }
+                let len = usize::from(opts[i + 1]);
+                if len < 2 || i + len > opts.len() {
+                    break;
+                }
+                if kind == 2 && len == 4 {
+                    out.mss = Some(u16::from_be_bytes([opts[i + 2], opts[i + 3]]));
+                } else if kind == 3 && len == 3 {
+                    out.wscale = Some(opts[i + 2].min(14));
+                }
+                i += len;
+            }
+        }
+    }
+    out
+}
+
+/// Encodes a TCP segment with optional 4-byte-aligned TCP options and IPv4 pseudo-header checksum.
+pub fn encode_tcp_with_options(
     src_ip: [u8; 4],
     dst_ip: [u8; 4],
     header: &TcpHeader,
+    options: &[u8],
     payload: &[u8],
 ) -> Result<Vec<u8>, NetError> {
-    let total_usize = TCP_MIN_HEADER_LEN
+    if options.len() > 40 || !options.len().is_multiple_of(4) {
+        return Err(NetError::Invalid);
+    }
+    let header_len = TCP_MIN_HEADER_LEN + options.len();
+    let total_usize = header_len
         .checked_add(payload.len())
         .ok_or(NetError::Invalid)?;
     if total_usize > usize::from(u16::MAX) - IPV4_MIN_HEADER_LEN {
@@ -414,15 +485,25 @@ pub fn encode_tcp(
     out.extend_from_slice(&header.dst_port.to_be_bytes());
     out.extend_from_slice(&header.seq.to_be_bytes());
     out.extend_from_slice(&header.ack.to_be_bytes());
-    out.push(5 << 4); // Data offset = 5 words (20 bytes)
+    out.push(((header_len / 4) as u8) << 4);
     out.push(header.flags);
     out.extend_from_slice(&header.window.to_be_bytes());
     out.extend_from_slice(&[0u8, 0u8]);
     out.extend_from_slice(&header.urgent_ptr.to_be_bytes());
+    out.extend_from_slice(options);
     out.extend_from_slice(payload);
     let csum = transport_checksum(src_ip, dst_ip, IP_PROTO_TCP, &out);
     out[16..18].copy_from_slice(&csum.to_be_bytes());
     Ok(out)
+}
+
+pub fn encode_tcp(
+    src_ip: [u8; 4],
+    dst_ip: [u8; 4],
+    header: &TcpHeader,
+    payload: &[u8],
+) -> Result<Vec<u8>, NetError> {
+    encode_tcp_with_options(src_ip, dst_ip, header, &[], payload)
 }
 
 /// Parses and validates a TCP segment (header length, options skip, and pseudo-header checksum).

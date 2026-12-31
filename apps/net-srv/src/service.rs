@@ -1211,32 +1211,49 @@ impl<N: NicTransport, R: RngTransport, C: ClockSource> NetService<N, R, C> {
     pub(crate) fn pump(&mut self, wait_ticks: u64) -> Result<(), u64> {
         self.flush_tx()?;
 
+        let mut batch: Vec<Vec<u8>> = Vec::new();
         let mut received_any = false;
-        for _ in 0..MAX_RX_BURST {
-            let n = self.nic.recv_frame(&mut self.rx_scratch, 0)?;
-            if n == 0 {
+        for _ in 0..2 {
+            batch.clear();
+            let count = self.nic.recv_frames_batch(&mut batch, MAX_RX_BURST, 0)?;
+            if count == 0 {
                 break;
             }
             received_any = true;
             let now = self.clock.now_ticks();
-            self.stack.on_rx_frame(&self.rx_scratch[..n], now);
+            for frame in &batch {
+                self.stack.on_rx_frame_deferred(frame, now);
+            }
+            self.stack.flush_deferred_acks(now);
             self.flush_tx()?;
+            if count < 4 {
+                break;
+            }
         }
 
         if !received_any && wait_ticks > 0 {
-            let n = self.nic.recv_frame(&mut self.rx_scratch, wait_ticks)?;
-            if n > 0 {
+            batch.clear();
+            let count = self
+                .nic
+                .recv_frames_batch(&mut batch, MAX_RX_BURST, wait_ticks)?;
+            if count > 0 {
                 let now = self.clock.now_ticks();
-                self.stack.on_rx_frame(&self.rx_scratch[..n], now);
+                for frame in &batch {
+                    self.stack.on_rx_frame_deferred(frame, now);
+                }
+                self.stack.flush_deferred_acks(now);
                 self.flush_tx()?;
-                for _ in 1..MAX_RX_BURST {
-                    let more = self.nic.recv_frame(&mut self.rx_scratch, 0)?;
-                    if more == 0 {
-                        break;
+                if count >= 4 {
+                    batch.clear();
+                    let more = self.nic.recv_frames_batch(&mut batch, MAX_RX_BURST, 0)?;
+                    if more > 0 {
+                        let now_more = self.clock.now_ticks();
+                        for frame in &batch {
+                            self.stack.on_rx_frame_deferred(frame, now_more);
+                        }
+                        self.stack.flush_deferred_acks(now_more);
+                        self.flush_tx()?;
                     }
-                    let now_more = self.clock.now_ticks();
-                    self.stack.on_rx_frame(&self.rx_scratch[..more], now_more);
-                    self.flush_tx()?;
                 }
             } else {
                 self.flush_tx()?;

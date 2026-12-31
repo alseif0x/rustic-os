@@ -21,8 +21,8 @@ use rustic_net::{
 use crate::drivers::{ClockSource, NicTransport, RngTransport};
 use crate::pool::{PoolKey, PooledConn, PooledProto, teardown_conn};
 use crate::service::{
-    MAX_REDIRECTS, NetService, POLL_STEP_TICKS, TCP_CONNECT_TIMEOUT_TICKS,
-    TLS_HANDSHAKE_TIMEOUT_TICKS, map_crypto_error,
+    MAX_REDIRECTS, NetService, TCP_CONNECT_TIMEOUT_TICKS, TLS_HANDSHAKE_TIMEOUT_TICKS,
+    map_crypto_error,
 };
 use crate::wire::{
     STATUS_EGRESS_DENIED, STATUS_HTTP_ERROR, STATUS_INVALID, STATUS_IO, STATUS_REDIRECT_BLOCKED,
@@ -32,6 +32,8 @@ use crate::wire::{
 const MAX_ACTIVE_STREAMS: usize = 4;
 /// Maximum ticks spent inside `https_stream_start` before returning with pending headers (200 ms).
 pub(crate) const STREAM_START_SLICE_TICKS: u64 = 20;
+/// Blocking RX poll step inside an active HTTPS stream slice (10 ms @ 100 Hz).
+const STREAM_WAIT_STEP_TICKS: u64 = 1;
 /// Maximum ticks spent inside one `https_stream_poll` call (200 ms).
 pub(crate) const STREAM_POLL_SLICE_TICKS: u64 = 20;
 /// Idle pause tolerance while awaiting response headers or streaming body bytes (120 s at 100 Hz).
@@ -662,7 +664,7 @@ impl<N: NicTransport, R: RngTransport, C: ClockSource> NetService<N, R, C> {
                 return Ok(());
             }
             let remaining = slice_deadline.saturating_sub(before_wait);
-            let wait = remaining.min(POLL_STEP_TICKS);
+            let wait = remaining.min(STREAM_WAIT_STEP_TICKS);
             // Transmit any queued TCP ACKs, window updates, and HTTP/2 WINDOW_UPDATE
             // frames before sleeping in `pump(wait)`.
             self.flush_tx()?;
@@ -1314,7 +1316,9 @@ impl<N: NicTransport, R: RngTransport, C: ClockSource> NetService<N, R, C> {
                 }
                 if *done
                     || pending_body.len() >= max_bytes
-                    || (!pending_body.is_empty() && !got_bytes)
+                    || (entry.redirect.method == HttpMethod::Post
+                        && !pending_body.is_empty()
+                        && !got_bytes)
                 {
                     return Ok(StepOutcome::StopSlice);
                 }

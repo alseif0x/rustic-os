@@ -30,6 +30,8 @@ pub const DRV_RPC_OP_WIFI_LINK_STATUS: u64 = 17;
 
 /// Bit in `DRV_RPC_OP_STATUS` `reply[1]` indicating live Wi-Fi link association (`CONTRACT A`).
 pub const DRV_RPC_FLAG_WIFI_LINK_UP: u64 = 1 << 4;
+/// Bit in `DRV_RPC_OP_STATUS` `reply[1]` indicating live Bluetooth HCI controller readiness.
+pub const DRV_RPC_FLAG_BT_READY: u64 = 1 << 5;
 
 /// Bit flags in `DRV_RPC_OP_WIFI_LINK_STATUS` `reply[1]`.
 pub const DRV_LINK_FLAG_CONNECTED: u64 = 1 << 0;
@@ -92,6 +94,7 @@ pub struct DriverVmLiveStatus {
     pub passthrough_bound: bool,
     pub flr_supported: bool,
     pub wifi_link_up: bool,
+    pub bt_ready: bool,
     pub restart_count: u64,
     pub l2_bridged_tx: u64,
     pub l2_bridged_rx: u64,
@@ -100,6 +103,7 @@ pub struct DriverVmLiveStatus {
     pub virtio_mmio_exits: u64,
     pub guest_log: Option<String>,
     pub dd_kernel_ver: Option<String>,
+    pub bt_controller_addr: Option<String>,
 }
 
 /// Async scan job state returned by `DRV_RPC_OP_WIFI_SCAN_*` and `DRV_RPC_OP_BT_SCAN_*`.
@@ -857,13 +861,14 @@ mod guest {
 
         fn live_status(&mut self) -> Result<DriverVmLiveStatus, DriverVmCallError> {
             let reply = self.rpc(
-                [DRV_RPC_OP_STATUS, 0, 2048, 2048, 64, 0, 0, 0],
+                [DRV_RPC_OP_STATUS, 0, 2048, 2048, 64, 2112, 32, 0],
                 STATUS_TIMEOUT_TICKS,
             )?;
             map_rpc_status(reply[0])?;
             let flags = reply[1] & 0xFFFF_FFFF;
             let log_len = (reply[1] >> 32) & 0xFFFF;
             let kver_len = (reply[1] >> 48) & 0xFF;
+            let bt_addr_len = (reply[1] >> 56) & 0xFF;
             let guest_log = if log_len > 0 {
                 self.read_vmo_utf8_at(0, log_len).ok()
             } else {
@@ -874,12 +879,18 @@ mod guest {
             } else {
                 None
             };
+            let bt_controller_addr = if bt_addr_len > 0 {
+                self.read_vmo_utf8_at(2112, bt_addr_len).ok()
+            } else {
+                None
+            };
             Ok(DriverVmLiveStatus {
                 vm_running: (flags & (1 << 0)) != 0,
                 dd_agent_ready: (flags & (1 << 1)) != 0,
                 passthrough_bound: (flags & (1 << 2)) != 0,
                 flr_supported: (flags & (1 << 3)) != 0,
                 wifi_link_up: (flags & DRV_RPC_FLAG_WIFI_LINK_UP) != 0,
+                bt_ready: (flags & DRV_RPC_FLAG_BT_READY) != 0,
                 restart_count: reply[2],
                 l2_bridged_tx: reply[3],
                 l2_bridged_rx: reply[4],
@@ -888,6 +899,7 @@ mod guest {
                 virtio_mmio_exits: reply[7],
                 guest_log,
                 dd_kernel_ver,
+                bt_controller_addr,
             })
         }
     }

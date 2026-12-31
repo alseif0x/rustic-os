@@ -42,6 +42,7 @@ pub const DRV_RPC_FLAG_VM_RUNNING: u64 = 1 << 0;
 pub const DRV_RPC_FLAG_DD_AGENT_READY: u64 = 1 << 1;
 pub const DRV_RPC_FLAG_PASSTHROUGH_BOUND: u64 = 1 << 2;
 pub const DRV_RPC_FLAG_FLR_SUPPORTED: u64 = 1 << 3;
+pub const DRV_RPC_FLAG_BT_READY: u64 = 1 << 5;
 pub use crate::rpc_async::{
     DRV_CONN_STATE_ASSOCIATED, DRV_CONN_STATE_AUTHENTICATING, DRV_CONN_STATE_ERROR,
     DRV_CONN_STATE_IDLE, DRV_JOB_STATE_DONE, DRV_JOB_STATE_ERROR, DRV_JOB_STATE_IDLE,
@@ -216,6 +217,12 @@ pub fn build_status_reply(rt: &DriverDomainRuntime, flags: RpcRuntimeFlags) -> [
     if rt.wifi_link_up {
         bits |= DRV_RPC_FLAG_WIFI_LINK_UP;
     }
+    if rt.report.bt_enabled
+        || (!rt.report.bt_controller_addr.is_empty()
+            && rt.report.bt_controller_addr != "00:00:00:00:00:00")
+    {
+        bits |= DRV_RPC_FLAG_BT_READY;
+    }
     let bstats = rt.bridge.stats();
     [
         DRV_RPC_STATUS_OK,
@@ -237,7 +244,7 @@ fn build_extended_status_reply(
 ) -> [u64; 8] {
     rt.sync_report_snapshot();
     let mut reply = build_status_reply(rt, flags);
-    if words[2] == 0 && words[4] == 0 {
+    if words[2] == 0 && words[4] == 0 && words[6] == 0 {
         return reply;
     }
     reply[6] = rt.report.guest_exits;
@@ -273,6 +280,20 @@ fn build_extended_status_reply(
             }
             buf[kstart..kstart + end].copy_from_slice(&kver.as_bytes()[..end]);
             reply[1] |= (end as u64) << 48;
+        }
+        if words[6] > 0
+            && !rt.report.bt_controller_addr.is_empty()
+            && rt.report.bt_controller_addr != "00:00:00:00:00:00"
+            && let Ok((bstart, bcap)) = validate_out_range(words[5], words[6], buf.len())
+            && bcap > 0
+        {
+            let addr = rt.report.bt_controller_addr.as_str();
+            let mut end = addr.len().min(bcap).min(255);
+            while end > 0 && !addr.is_char_boundary(end) {
+                end -= 1;
+            }
+            buf[bstart..bstart + end].copy_from_slice(&addr.as_bytes()[..end]);
+            reply[1] |= (end as u64) << 56;
         }
     }
     reply
@@ -1027,8 +1048,10 @@ mod tests {
             .serial_out
             .extend_from_slice(b"LINUX-LIVE:READY\n");
         let mut status_vmo = [0u8; 256];
+        rt.report.bt_enabled = true;
+        rt.report.bt_controller_addr = String::from("B0:3C:DC:89:C7:3F");
         match dispatch_rpc_request(
-            [DRV_RPC_OP_STATUS, 0, 128, 128, 64, 0, 0, 0],
+            [DRV_RPC_OP_STATUS, 0, 128, 128, 64, 192, 32, 0],
             &mut rt,
             &mut mem,
             Some(&mut status_vmo),
@@ -1036,10 +1059,13 @@ mod tests {
         ) {
             RpcDispatchOutcome::Reply(words) => {
                 assert_eq!(words[0], DRV_RPC_STATUS_OK);
+                assert_ne!(words[1] & DRV_RPC_FLAG_BT_READY, 0);
                 let log_len = ((words[1] >> 32) & 0xFFFF) as usize;
                 let kver_len = ((words[1] >> 48) & 0xFF) as usize;
+                let bt_len = ((words[1] >> 56) & 0xFF) as usize;
                 assert_eq!(&status_vmo[..log_len], b"LINUX-LIVE:READY\n");
                 assert_eq!(&status_vmo[128..128 + kver_len], b"7.0.0-48-generic");
+                assert_eq!(&status_vmo[192..192 + bt_len], b"B0:3C:DC:89:C7:3F");
                 assert_eq!(words[6], 12_345);
                 assert_eq!(words[7], rt.report.virtio_mmio_exits);
             }

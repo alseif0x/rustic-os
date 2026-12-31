@@ -935,7 +935,7 @@ mod guest {
 
             // Periodically yield 1 tick when guest runs continuously unhalted so single-core
             // systems keep supervisor/compositor/IPC crisp while waking immediately on any IPC.
-            if !rt.halted && busy_slices >= 16 {
+            if !rt.halted && busy_slices >= 64 {
                 busy_slices = 0;
                 wait_tokens.clear();
                 wait_tokens.push(ctrl_ep.token());

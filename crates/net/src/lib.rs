@@ -46,11 +46,12 @@ pub use crate::frame::{
     ARP_LEN, ARP_OP_REPLY, ARP_OP_REQUEST, ArpPacket, BROADCAST_MAC, ETH_HEADER_LEN, ETH_TYPE_ARP,
     ETH_TYPE_IPV4, EthernetHeader, ICMP_ECHO_REPLY, ICMP_ECHO_REQUEST, ICMP_HEADER_LEN,
     IP_PROTO_ICMP, IP_PROTO_TCP, IP_PROTO_UDP, IPV4_MIN_HEADER_LEN, Icmpv4Echo, Ipv4Header,
-    TCP_FLAG_ACK, TCP_FLAG_FIN, TCP_FLAG_PSH, TCP_FLAG_RST, TCP_FLAG_SYN, TCP_MIN_HEADER_LEN,
-    TcpHeader, UDP_HEADER_LEN, UdpHeader, encode_arp_reply, encode_arp_request, encode_ethernet,
-    encode_icmpv4_echo_reply, encode_icmpv4_echo_request, encode_ipv4, encode_tcp, encode_udp,
-    internet_checksum, parse_arp, parse_ethernet, parse_icmpv4_echo, parse_ipv4, parse_tcp,
-    parse_udp, transport_checksum,
+    TCP_FLAG_ACK, TCP_FLAG_FIN, TCP_FLAG_PSH, TCP_FLAG_RST, TCP_FLAG_SYN, TCP_IPV4_MSS,
+    TCP_IPV6_MSS, TCP_LOCAL_WSCALE, TCP_MIN_HEADER_LEN, TcpHeader, TcpSynOptions, UDP_HEADER_LEN,
+    UdpHeader, encode_arp_reply, encode_arp_request, encode_ethernet, encode_icmpv4_echo_reply,
+    encode_icmpv4_echo_request, encode_ipv4, encode_syn_tcp_options, encode_tcp,
+    encode_tcp_with_options, encode_udp, internet_checksum, parse_arp, parse_ethernet,
+    parse_icmpv4_echo, parse_ipv4, parse_tcp, parse_tcp_syn_options, parse_udp, transport_checksum,
 };
 pub use crate::h2::{
     FLAG_ACK, FLAG_END_HEADERS, FLAG_END_STREAM, FLAG_PADDED, FLAG_PRIORITY, FRAME_CONTINUATION,
