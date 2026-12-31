@@ -375,7 +375,7 @@ pub(super) fn launch_autostart_entries(
                 rbus,
                 jobs,
                 pending_rbus,
-                "win_x=24 win_y=28 win_w=590 win_h=350",
+                "win_x=28 win_y=48 win_w=600 win_h=324",
             ),
             "files" => launch_files_app(
                 me,
@@ -383,7 +383,7 @@ pub(super) fn launch_autostart_entries(
                 rbus,
                 jobs,
                 pending_rbus,
-                "win_x=24 win_y=392 win_w=590 win_h=360",
+                "win_x=28 win_y=386 win_w=600 win_h=332",
             ),
             "notes" => launch_notes_window(rbus),
             _ => {}

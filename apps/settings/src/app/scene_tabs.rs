@@ -507,8 +507,8 @@ pub(super) fn build_network_scene(
         &pal,
     );
 
-    // Card 3 (y = 226..328): Paginated Active Egress Firewall Rules with per-rule Delete.
-    sb.card(&pal, x, 226, cw, 102, 10);
+    // Card 3 (y = 226..324): Paginated Active Egress Firewall Rules with per-rule Delete.
+    sb.card(&pal, x, 226, cw, 98, 10);
     let per_page = MAX_VISIBLE_NET_RULES;
     let total_rule_pages = super::wifi_flow::total_pages(state.net_rules.len(), per_page);
     let rule_page = state
@@ -627,8 +627,8 @@ pub(super) fn build_network_scene(
         }
     }
 
-    // Card 4 (y = 334..410): Add Custom Egress Rule in 2 clean rows (zero right-edge overflow).
-    sb.card(&pal, x, 334, cw, 76, 10);
+    // Card 4 (y = 330..406): Add Custom Egress Rule in 2 clean rows (zero right-edge overflow).
+    sb.card(&pal, x, 330, cw, 76, 10);
     let add_hdr = if state.is_admin {
         "Add Egress Rule (host/IP/* + port + protocol):"
     } else {
@@ -636,7 +636,7 @@ pub(super) fn build_network_scene(
     };
     sb.text_px(
         inner_x,
-        339,
+        335,
         12,
         WEIGHT_BOLD,
         FAMILY_SANS,
@@ -668,7 +668,7 @@ pub(super) fn build_network_scene(
         &host_disp,
         state.net_host_input.is_empty(),
         state.focused_input == NODE_NET_HOST_INPUT,
-        (inner_x, 357, host_w, 22),
+        (inner_x, 353, host_w, 22),
     );
     draw_input(
         &mut sb,
@@ -681,7 +681,7 @@ pub(super) fn build_network_scene(
         &port_disp,
         state.net_port_input.is_empty(),
         state.focused_input == NODE_NET_PORT_INPUT,
-        (inner_x + host_w + 8, 357, port_w, 22),
+        (inner_x + host_w + 8, 353, port_w, 22),
     );
     let act_bw = (inner_w.saturating_sub(16)) / 3;
     sb.button(
@@ -690,7 +690,7 @@ pub(super) fn build_network_scene(
         &proto_label,
         ButtonStyle::Secondary,
         inner_x,
-        383,
+        379,
         act_bw,
         22,
         &pal,
@@ -701,7 +701,7 @@ pub(super) fn build_network_scene(
         "+ Allow",
         ButtonStyle::Success,
         inner_x + act_bw + 8,
-        383,
+        379,
         act_bw,
         22,
         &pal,
@@ -712,14 +712,14 @@ pub(super) fn build_network_scene(
         "Clear All",
         ButtonStyle::Danger,
         inner_x + 2 * (act_bw + 8),
-        383,
+        379,
         act_bw,
         22,
         &pal,
     );
 
-    // Card 5 (y = 416..472): SSH Remote Access.
-    sb.card(&pal, x, 416, cw, 56, 10);
+    // Card 5 (y = 412..466): SSH Remote Access.
+    sb.card(&pal, x, 412, cw, 54, 10);
     let ssh_port = if state.ssh_port > 0 {
         state.ssh_port
     } else {
@@ -760,7 +760,7 @@ pub(super) fn build_network_scene(
     };
     sb.text_px(
         inner_x,
-        421,
+        417,
         12,
         WEIGHT_BOLD,
         FAMILY_SANS,
@@ -778,7 +778,7 @@ pub(super) fn build_network_scene(
         &ssh_status_text,
         "",
         false,
-        (inner_x, 421, inner_w, 18),
+        (inner_x, 417, inner_w, 18),
         &[],
     );
     sb.button(
@@ -787,14 +787,14 @@ pub(super) fn build_network_scene(
         ssh_btn_label,
         ssh_btn_style,
         inner_x,
-        444,
+        439,
         124,
         22,
         &pal,
     );
     sb.text_px(
         inner_x + 134,
-        447,
+        442,
         11,
         WEIGHT_REGULAR,
         FAMILY_SANS,

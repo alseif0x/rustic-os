@@ -804,10 +804,10 @@ fn shell_mode_omits_bulky_header_banner_and_syncs_dark_and_light_canvas() {
         dark_nodes[1].get("name").and_then(Value::as_str),
         Some("banner")
     );
-    // Canvas is Obsidian Mist (#14161A) with zero duplicate HEADER_BANNER text drawn.
+    // Canvas is Obsidian Slate Terminal (#0C1018) with zero duplicate HEADER_BANNER text drawn.
     assert_eq!(
         dark_cmds[0].get("color").and_then(Value::as_u64),
-        Some(0xFF14_161A)
+        Some(0xFF0C_1018)
     );
     assert!(
         !dark_cmds.iter().any(|c| {
@@ -1057,5 +1057,117 @@ fn wifi_log_and_scan_display_guest_log_and_rssi_dbm() {
         all_texts
             .iter()
             .any(|t| t.contains("Home-5G") && t.contains("-48 dBm"))
+    );
+}
+
+#[test]
+fn resize_reflows_long_lines_clamps_context_menu_and_preserves_selection_copy_paste() {
+    use selection::{CTX_MENU_CLEAR, CTX_MENU_COPY, CTX_MENU_PASTE, CTX_MENU_SELECT_ALL};
+
+    // 1. Long line wraps when resized narrower and unwraps back cleanly when widened.
+    let mut state = TermState::new(String::from(DEFAULT_TITLE), 720, 420);
+    let long_line = "0123456789".repeat(8); // 80 chars
+    state.push_line(&long_line);
+    assert!(
+        state.visible_lines().iter().any(|l| l == &long_line),
+        "80-char line fits on 1 row at 720px width"
+    );
+    state.resize(360, 260);
+    let max_cols_narrow = state.max_cols();
+    assert!(
+        state
+            .visible_lines()
+            .iter()
+            .all(|l| l.chars().count() <= max_cols_narrow),
+        "all lines must wrap cleanly <= {max_cols_narrow} cols after narrow resize"
+    );
+    state.resize(720, 420);
+    assert!(
+        state.visible_lines().iter().any(|l| l == &long_line),
+        "widening back to 720px must reflow line back onto 1 full row"
+    );
+
+    // 2. Live resize clears stale context menu, clamps new menu strictly in bounds,
+    //    and drag selection + Copiar/Pegar/Seleccionar todo/Limpiar consola work after resize.
+    let mut bus = MockTermBus::new();
+    bus.node_events
+        .push_back((0, "context_menu", String::from("500,320")));
+    bus.node_events
+        .push_back((0, "resize", String::from("360x260")));
+    bus.node_events
+        .push_back((0, "click", String::from("8,12")));
+    bus.node_events
+        .push_back((0, "drag", String::from("48,12")));
+    bus.node_events
+        .push_back((0, "context_menu", String::from("355,255")));
+    bus.node_events
+        .push_back((CTX_MENU_COPY, "click", String::new()));
+    bus.node_events
+        .push_back((0, "context_menu", String::from("355,255")));
+    bus.node_events
+        .push_back((CTX_MENU_PASTE, "click", String::new()));
+    bus.node_events
+        .push_back((0, "context_menu", String::from("20,20")));
+    bus.node_events
+        .push_back((CTX_MENU_SELECT_ALL, "click", String::new()));
+    bus.node_events
+        .push_back((0, "context_menu", String::from("20,20")));
+    bus.node_events
+        .push_back((CTX_MENU_CLEAR, "click", String::new()));
+    bus.node_events.push_back((0, "close", String::new()));
+
+    execute(&TermConfig::default(), &mut bus).unwrap();
+    assert_eq!(bus.clipboard, "Ready");
+
+    // Scene right after resize (index 2): stale context menu must be dismissed.
+    let (resized_nodes, _) = &bus.scenes[2];
+    assert_eq!(resized_nodes[0].get("w").and_then(Value::as_u64), Some(360));
+    assert_eq!(resized_nodes[0].get("h").and_then(Value::as_u64), Some(260));
+    assert!(
+        !resized_nodes
+            .iter()
+            .any(|n| n.get("id").and_then(Value::as_u64) == Some(CTX_MENU_COPY)),
+        "resize must dismiss any previously open context menu"
+    );
+
+    // Every scene showing the right-click context menu after resize keeps all 4 menu buttons in bounds.
+    let mut saw_clamped_menu = false;
+    for (nodes, _) in bus.scenes.iter().skip(3) {
+        let doc_w = nodes[0].get("w").and_then(Value::as_u64).unwrap();
+        let doc_h = nodes[0].get("h").and_then(Value::as_u64).unwrap();
+        for nid in [
+            CTX_MENU_COPY,
+            CTX_MENU_PASTE,
+            CTX_MENU_SELECT_ALL,
+            CTX_MENU_CLEAR,
+        ] {
+            if let Some(btn) = nodes
+                .iter()
+                .find(|n| n.get("id").and_then(Value::as_u64) == Some(nid))
+            {
+                saw_clamped_menu = true;
+                let bx = btn.get("x").and_then(Value::as_u64).unwrap();
+                let by = btn.get("y").and_then(Value::as_u64).unwrap();
+                let bw = btn.get("w").and_then(Value::as_u64).unwrap();
+                let bh = btn.get("h").and_then(Value::as_u64).unwrap();
+                assert!(
+                    bx + bw <= doc_w && by + bh <= doc_h,
+                    "context menu button {nid} ({bx},{by},{bw},{bh}) overflows ({doc_w}x{doc_h})"
+                );
+            }
+        }
+    }
+    assert!(
+        saw_clamped_menu,
+        "expected clamped context menu after resize"
+    );
+
+    // Final scene after Limpiar consola has only banner + prompt (scrollback cleared cleanly).
+    let (final_nodes, _) = bus.scenes.last().unwrap();
+    assert!(
+        !final_nodes
+            .iter()
+            .any(|n| n.get("name").and_then(Value::as_str) == Some("line_0")),
+        "Limpiar consola must clear scrollback lines"
     );
 }

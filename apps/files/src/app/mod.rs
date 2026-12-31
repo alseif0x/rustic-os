@@ -49,22 +49,22 @@ pub const MAX_PREVIEW_LINES: usize = 12;
 /// Maximum CoW snapshot rollback buttons displayed in the bottom pane.
 pub const MAX_VISIBLE_SNAPS: usize = 4;
 
-/// Dark slate surface palette (ARGB8888).
-pub const BG_COLOR: u32 = 0xFF1B_1D21;
-pub const TOOLBAR_BG_COLOR: u32 = 0xFF22_252A;
-pub const PANE_BG_COLOR: u32 = 0xFF17_191C;
-pub const BORDER_COLOR: u32 = 0xFF30_343A;
-pub const BTN_BG_COLOR: u32 = 0xFF2C_3036;
+/// Obsidian Slate surface palette (ARGB8888, lockstep with `ThemePalette::dark()`).
+pub const BG_COLOR: u32 = 0xFF11_151E;
+pub const TOOLBAR_BG_COLOR: u32 = 0xFF17_1C28;
+pub const PANE_BG_COLOR: u32 = 0xFF0D_1017;
+pub const BORDER_COLOR: u32 = 0xFF26_3042;
+pub const BTN_BG_COLOR: u32 = 0xFF20_2736;
 pub const BTN_PRIMARY_BG_COLOR: u32 = 0xFF3B_7AD6;
 pub const BTN_SNAP_BG_COLOR: u32 = 0xFF2B_66BF;
-pub const ROW_BG_COLOR: u32 = 0xFF1F_2226;
+pub const ROW_BG_COLOR: u32 = 0xFF14_1924;
 pub const ROW_SELECTED_BG_COLOR: u32 = 0xFF26_3A55;
-pub const TEXT_PRIMARY_COLOR: u32 = 0xFFE8_EAED;
-pub const TEXT_MUTED_COLOR: u32 = 0xFF8A_919C;
+pub const TEXT_PRIMARY_COLOR: u32 = 0xFFF1_F5F9;
+pub const TEXT_MUTED_COLOR: u32 = 0xFF83_90A6;
 pub const TEXT_DIR_COLOR: u32 = 0xFF60_A5FA;
 pub const TEXT_ACCENT_COLOR: u32 = 0xFF38_BDF8;
 pub const TEXT_STATUS_COLOR: u32 = 0xFF4A_DE80;
-pub const CTX_MENU_BG_COLOR: u32 = 0xFF22_252A;
+pub const CTX_MENU_BG_COLOR: u32 = 0xFF20_2736;
 pub const CTX_DANGER_BG_COLOR: u32 = 0xFF99_1B1B;
 pub const BADGE_DIR_COLOR: u32 = 0xFFF5_9E0B;
 pub const BADGE_IMG_COLOR: u32 = 0xFFA8_55F7;
@@ -72,6 +72,10 @@ pub const BADGE_AUDIO_COLOR: u32 = 0xFF10_B981;
 pub const BADGE_CODE_COLOR: u32 = 0xFF38_BDF8;
 pub const BADGE_PKG_COLOR: u32 = 0xFFFB_923C;
 pub const BADGE_BIN_COLOR: u32 = 0xFF94_A3B8;
+
+/// Minimum client width required to display the right-hand Preview split pane.
+/// Below this threshold the File List expands cleanly to 100% of the main area.
+pub const PREVIEW_MIN_CLIENT_W: u32 = 680;
 
 const MIN_WIN_DIM: u64 = 48;
 const TOOLBAR_HEIGHT: u32 = 44;
@@ -355,6 +359,11 @@ impl FilesState {
         self.client_w = client_w.max(160);
         self.client_h = client_h.max(140);
         self.context_menu = None;
+        let max_off = self
+            .entries
+            .len()
+            .saturating_sub(self.max_visible_entries());
+        self.dir_scroll = self.dir_scroll.min(max_off);
     }
 
     /// Loads both the current directory listing and snapshot list over `bus`.
@@ -472,11 +481,16 @@ impl FilesState {
     pub(super) fn sidebar_width(&self) -> u32 {
         if self.client_w >= 480 {
             SIDEBAR_WIDTH_WIDE
-        } else if self.client_w >= 340 {
+        } else if self.client_w >= 400 {
             SIDEBAR_WIDTH_COMPACT
         } else {
             0
         }
+    }
+
+    /// Returns `true` when the client area is wide enough for the split File List + Preview view.
+    pub fn shows_preview_pane(&self) -> bool {
+        self.client_w >= PREVIEW_MIN_CLIENT_W
     }
 
     pub(super) fn split_metrics(&self) -> (u32, u32, u32, u32) {
@@ -492,6 +506,9 @@ impl FilesState {
             .client_w
             .saturating_sub(sidebar_w.saturating_add(20))
             .max(120);
+        if !self.shows_preview_pane() {
+            return (split_y, main_w, main_x.saturating_add(main_w), 0);
+        }
         let avail_w = main_w.saturating_sub(10);
         let left_w = ((avail_w * 52) / 100)
             .max(110)

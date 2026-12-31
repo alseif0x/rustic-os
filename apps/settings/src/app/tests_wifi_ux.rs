@@ -783,9 +783,46 @@ fn all_tabs_zero_overlap_and_under_160_cmds_across_sizes_and_themes() {
         state.active_tab = tab;
         for theme in ["dark", "light"] {
             state.theme = String::from(theme);
-            for (w, h) in [(600, 548), (720, 580), (800, 588)] {
+            for (w, h) in [
+                (560, 548),
+                (600, 548),
+                (680, 548),
+                (682, 548),
+                (720, 580),
+                (800, 588),
+                (1280, 800),
+            ] {
                 assert_layout_clean(&state, w, h);
             }
+        }
+    }
+
+    // Verify Wi-Fi tab (including live banner + 10 APs + Card 3 Connect row + footer) stays
+    // strictly inside v5 client bounds across the full responsive matrix 560..1280 x 460..800.
+    state.active_tab = SettingsTab::Wifi;
+    state.wifi_ssid_input = String::from("StudioWifi-00");
+    state.wifi_pass_input = String::from("LongPassphrase123!");
+    for theme in ["dark", "light"] {
+        state.theme = String::from(theme);
+        for (w, h) in [
+            (560, 460),
+            (600, 460),
+            (682, 460),
+            (720, 580),
+            (960, 640),
+            (1280, 800),
+        ] {
+            assert_layout_clean(&state, w, h);
+            let (nodes, _) = build_scene(&state, w, h);
+            let win = find_node(&nodes, NODE_WINDOW).expect("window node");
+            assert_eq!(
+                win.get("w").and_then(Value::as_u64),
+                Some(w.saturating_sub(2).max(460))
+            );
+            assert_eq!(
+                win.get("h").and_then(Value::as_u64),
+                Some(h.saturating_sub(36).max(460))
+            );
         }
     }
 }

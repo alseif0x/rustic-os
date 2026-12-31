@@ -36,14 +36,14 @@ pub const DEFAULT_WIN_H: u64 = 440;
 /// `0` means interactive unlimited mode until `exit` or window `[X]` close.
 pub const DEFAULT_MAX_EVENTS: usize = 0;
 
-/// Terminal surface palette (Aurora Forge Dark defaults, ARGB8888).
-pub const BG_COLOR: u32 = 0xFF14_161A;
-pub const HEADER_BG_COLOR: u32 = 0xFF22_252A;
-pub const DIVIDER_COLOR: u32 = 0xFF30_343A;
-pub const HEADER_TEXT_COLOR: u32 = 0xFFB4_BAC3;
-pub const OUTPUT_TEXT_COLOR: u32 = 0xFFD8_DBE0;
+/// Terminal surface palette (Obsidian Slate Terminal defaults, ARGB8888).
+pub const BG_COLOR: u32 = 0xFF0C_1018;
+pub const HEADER_BG_COLOR: u32 = 0xFF17_1C28;
+pub const DIVIDER_COLOR: u32 = 0xFF26_3042;
+pub const HEADER_TEXT_COLOR: u32 = 0xFFB8_C2D1;
+pub const OUTPUT_TEXT_COLOR: u32 = 0xFFE8_EEF8;
 pub const PROMPT_TEXT_COLOR: u32 = 0xFF5A_93E3;
-pub const INPUT_TEXT_COLOR: u32 = 0xFFF8_FAFC;
+pub const INPUT_TEXT_COLOR: u32 = 0xFFF1_F5F9;
 pub const CURSOR_COLOR: u32 = 0xFF5A_93E3;
 
 /// Top header banner displayed inside the terminal surface.
@@ -225,12 +225,19 @@ pub(super) struct ActivePty {
     pub program: String,
 }
 
+#[derive(Clone, Debug)]
+pub(super) struct LogicalLine {
+    pub text: String,
+    pub is_ansi: bool,
+}
+
 /// In-memory graphical terminal state (scrollback, VT100/256-color screen, live Ring-3 PTY).
 #[derive(Clone, Debug)]
 pub struct TermState {
     pub(super) title: String,
     pub(super) client_w: u32,
     pub(super) client_h: u32,
+    pub(super) logical_lines: Vec<LogicalLine>,
     pub(super) output_lines: Vec<String>,
     pub(super) raw_ansi_lines: Vec<String>,
     pub(super) scroll_offset: usize,
@@ -255,12 +262,13 @@ impl TermState {
         let cols = compute_grid_cols(client_w);
         let rows = compute_grid_rows(client_h);
         let welcome = String::from("Ready. Type 'help', 'ping <ip>', 'ip', or 'edit <path>'.");
-        Self {
+        let mut state = Self {
             title,
             client_w,
             client_h,
-            output_lines: vec![welcome.clone()],
-            raw_ansi_lines: vec![welcome],
+            logical_lines: Vec::new(),
+            output_lines: Vec::new(),
+            raw_ansi_lines: Vec::new(),
             scroll_offset: 0,
             input_buf: String::new(),
             cursor_pos: 0,
@@ -275,7 +283,9 @@ impl TermState {
             shell_theme: ShellThemeSnapshot::default(),
             selection: None,
             context_menu: None,
-        }
+        };
+        state.push_line(&welcome);
+        state
     }
 
     pub(super) fn sync_session_from_bus(&mut self, bus: &mut impl TermBus) {
@@ -448,13 +458,31 @@ impl TermState {
         &self.raw_ansi_lines[start..end]
     }
 
-    /// Updates client dimensions after a compositor `"resize"` event and resizes VT100 grid.
+    /// Updates client dimensions after a compositor `"resize"` event, resizes the VT100 grid,
+    /// reflows shell scrollback to the new column width, clamps scroll offset, and clears overlays.
     pub fn resize(&mut self, client_w: u32, client_h: u32) {
+        let old_cols = self.max_cols();
         self.client_w = client_w.max(64);
         self.client_h = client_h.max(64);
         let cols = compute_grid_cols(self.client_w);
         let rows = compute_grid_rows(self.client_h);
         self.vt.resize(cols, rows);
+        self.context_menu = None;
+        self.selection = None;
+        if self.max_cols() != old_cols {
+            self.reflow_output_lines();
+        }
+        let cap = self.max_visible_lines();
+        let max_off = self.output_lines.len().saturating_sub(cap);
+        self.scroll_offset = self.scroll_offset.min(max_off);
+    }
+
+    pub(super) fn clear_scrollback(&mut self) {
+        self.logical_lines.clear();
+        self.output_lines.clear();
+        self.raw_ansi_lines.clear();
+        self.vt.clear_all();
+        self.scroll_offset = 0;
     }
 
     /// Returns the total number of commands executed during this session.
@@ -467,42 +495,75 @@ impl TermState {
         fits.clamp(4, MAX_VISIBLE_LINES)
     }
 
-    fn max_cols(&self) -> usize {
-        ((self.client_w.saturating_sub(16)) / CHAR_WIDTH).max(16) as usize
+    pub(super) fn max_cols(&self) -> usize {
+        // Reserve 8px left margin + 12px right margin (room for sleek 6px scrollbar).
+        ((self.client_w.saturating_sub(20)) / CHAR_WIDTH).max(16) as usize
+    }
+
+    fn push_logical_line(&mut self, text: String, is_ansi: bool) {
+        self.logical_lines.push(LogicalLine { text, is_ansi });
+        if self.logical_lines.len() > MAX_HISTORY_LINES {
+            let excess = self.logical_lines.len() - MAX_HISTORY_LINES;
+            self.logical_lines.drain(0..excess);
+        }
+    }
+
+    fn reflow_output_lines(&mut self) {
+        let max_cols = self.max_cols();
+        let mut new_plain = Vec::with_capacity(self.logical_lines.len());
+        let mut new_ansi = Vec::with_capacity(self.logical_lines.len());
+        for entry in &self.logical_lines {
+            if entry.is_ansi {
+                new_plain.push(strip_ansi(&entry.text));
+                new_ansi.push(entry.text.clone());
+            } else {
+                push_wrapped_plain(&entry.text, max_cols, &mut new_plain, &mut new_ansi);
+            }
+        }
+        if new_plain.len() > MAX_HISTORY_LINES {
+            let excess = new_plain.len() - MAX_HISTORY_LINES;
+            new_plain.drain(0..excess);
+            new_ansi.drain(0..excess);
+        }
+        self.output_lines = new_plain;
+        self.raw_ansi_lines = new_ansi;
     }
 
     /// Appends plain text to scrollback, wrapping long lines cleanly at UTF-8 char boundaries.
     pub fn push_line(&mut self, text: &str) {
         let max_cols = self.max_cols();
         if text.is_empty() {
+            self.push_logical_line(String::new(), false);
             self.push_raw_pair(String::new(), String::new());
             return;
         }
-        let mut chunk = String::new();
-        let mut count = 0usize;
+        let mut logical = String::new();
         let mut pushed_any = false;
         for ch in text.chars() {
             if ch == '\r' {
                 continue;
             }
             if ch == '\n' {
-                let c = core::mem::take(&mut chunk);
-                self.push_raw_pair(c.clone(), c);
-                count = 0;
+                let line = core::mem::take(&mut logical);
+                self.push_logical_line(line.clone(), false);
+                self.append_wrapped_plain(&line, max_cols);
                 pushed_any = true;
                 continue;
             }
-            if count >= max_cols {
-                let c = core::mem::take(&mut chunk);
-                self.push_raw_pair(c.clone(), c);
-                count = 0;
-                pushed_any = true;
-            }
-            chunk.push(ch);
-            count += 1;
+            logical.push(ch);
         }
-        if !chunk.is_empty() || !pushed_any {
-            self.push_raw_pair(chunk.clone(), chunk);
+        if !logical.is_empty() || !pushed_any {
+            self.push_logical_line(logical.clone(), false);
+            self.append_wrapped_plain(&logical, max_cols);
+        }
+    }
+
+    fn append_wrapped_plain(&mut self, line: &str, max_cols: usize) {
+        let mut plain_chunks = Vec::new();
+        let mut ansi_chunks = Vec::new();
+        push_wrapped_plain(line, max_cols, &mut plain_chunks, &mut ansi_chunks);
+        for (plain, styled) in plain_chunks.into_iter().zip(ansi_chunks) {
+            self.push_raw_pair(plain, styled);
         }
     }
 
@@ -510,6 +571,7 @@ impl TermState {
     /// VT100 span rendering and the stripped plain line for accessibility/search.
     pub fn push_ansi_line(&mut self, styled: String) {
         let plain = strip_ansi(&styled);
+        self.push_logical_line(styled.clone(), true);
         self.push_raw_pair(plain, styled);
     }
 
@@ -804,6 +866,36 @@ impl TermState {
 
 pub(super) fn compute_grid_cols(client_w: u32) -> usize {
     ((client_w.saturating_sub(16)) / CHAR_WIDTH).clamp(16, 200) as usize
+}
+
+fn push_wrapped_plain(
+    line: &str,
+    max_cols: usize,
+    plain_out: &mut Vec<String>,
+    ansi_out: &mut Vec<String>,
+) {
+    let cols = max_cols.max(1);
+    if line.is_empty() {
+        plain_out.push(String::new());
+        ansi_out.push(String::new());
+        return;
+    }
+    let mut chunk = String::new();
+    let mut count = 0usize;
+    for ch in line.chars() {
+        if count >= cols {
+            let c = core::mem::take(&mut chunk);
+            plain_out.push(c.clone());
+            ansi_out.push(c);
+            count = 0;
+        }
+        chunk.push(ch);
+        count += 1;
+    }
+    if !chunk.is_empty() {
+        plain_out.push(chunk.clone());
+        ansi_out.push(chunk);
+    }
 }
 
 pub(super) fn compute_grid_rows(client_h: u32) -> usize {
@@ -1224,9 +1316,7 @@ pub fn execute(config: &TermConfig, bus: &mut impl TermBus) -> Result<TermReport
                         let _ = pty_write_master(bus, pty.pty_id, &[ctrl_byte]);
                     }
                 } else if arg == "ctrl+l" {
-                    state.output_lines.clear();
-                    state.raw_ansi_lines.clear();
-                    state.vt.clear_all();
+                    state.clear_scrollback();
                     needs_redraw = true;
                 }
             }

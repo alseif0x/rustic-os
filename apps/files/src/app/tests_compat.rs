@@ -461,3 +461,112 @@ fn ios_ipa_preview_without_vfs_read_renders_badges_and_dispatches_sys_open_file(
         Some("[iOS App Archive (Experimental): 8 bytes]")
     );
 }
+
+#[test]
+fn responsive_split_pane_collapses_preview_below_680_and_expands_on_resize() {
+    let mut bus = CompatMockBus::new();
+    bus.files.insert(
+        String::from("/work/long_report_filename_2026.txt"),
+        b"Quarterly engineering summary\nLine two\n".to_vec(),
+    );
+
+    // 1. Compact autostart window (600x332 -> client_w = 598 < 680): collapses preview pane.
+    let compact_cfg = FilesConfig::parse("win_x=28 win_y=386 win_w=600 win_h=332").unwrap();
+    // Click `/work` (index 0), select file (index 1), open context menu, then resize wide & narrow.
+    bus.push_click(NODE_ENTRY_BASE);
+    bus.push_click(NODE_ENTRY_BASE + 1);
+    bus.push_context_menu(NODE_ENTRY_BASE + 1, "200,120");
+    bus.events.push_back(CompatMockEvent {
+        node_id: 0,
+        action: "resize",
+        arg: String::from("760x520"),
+    });
+    bus.events.push_back(CompatMockEvent {
+        node_id: 0,
+        action: "resize",
+        arg: String::from("679x420"),
+    });
+    bus.push_close();
+
+    execute(&compact_cfg, &mut bus).unwrap();
+
+    // Initial compact scene (no file selected): zero preview draw commands, file list spans full width.
+    let (compact_nodes, compact_cmds) = &bus.scenes[0];
+    let cw0 = compact_nodes[0].get("w").and_then(Value::as_u64).unwrap();
+    let ch0 = compact_nodes[0].get("h").and_then(Value::as_u64).unwrap();
+    assert!(cw0 < u64::from(PREVIEW_MIN_CLIENT_W));
+    assert!(
+        !compact_cmds.iter().any(|c| {
+            c.get("text")
+                .and_then(Value::as_str)
+                .is_some_and(|t| t.starts_with("Pre") || t.starts_with("Clic"))
+        }),
+        "compact Files window (<680) must never render clipped preview text"
+    );
+    // Entry row uses full main area width (well over half the window).
+    let work_row = CompatMockBus::find_node_by_name(compact_nodes, "work").expect("work row");
+    let row_w = work_row.get("w").and_then(Value::as_u64).unwrap();
+    assert!(
+        row_w >= cw0.saturating_sub(210),
+        "compact file list row ({row_w}) should span full main area for client_w={cw0}"
+    );
+    for node in compact_nodes.iter().skip(1) {
+        let nx = node.get("x").and_then(Value::as_u64).unwrap();
+        let ny = node.get("y").and_then(Value::as_u64).unwrap();
+        let nw = node.get("w").and_then(Value::as_u64).unwrap();
+        let nh = node.get("h").and_then(Value::as_u64).unwrap();
+        assert!(
+            nx + nw <= cw0 && ny + nh <= ch0,
+            "compact node overflows ({cw0}x{ch0}): {node:?}"
+        );
+    }
+
+    // Compact scene with selected file exposes inline `[Open]` button inside file list header.
+    let (sel_compact_nodes, sel_compact_cmds) = &bus.scenes[2];
+    let inline_open = CompatMockBus::find_node_by_name(sel_compact_nodes, "open_file")
+        .expect("inline Open button in compact mode");
+    let ox = inline_open.get("x").and_then(Value::as_u64).unwrap();
+    let ow = inline_open.get("w").and_then(Value::as_u64).unwrap();
+    assert!(ox + ow <= cw0);
+    assert!(
+        !sel_compact_cmds.iter().any(|c| {
+            c.get("text")
+                .and_then(Value::as_str)
+                .is_some_and(|t| t.starts_with("Preview:"))
+        }),
+        "compact mode must not draw right-side preview card"
+    );
+
+    // Wide resized scene (760x520 >= 680): context menu cleared on resize, split preview visible!
+    let (wide_nodes, wide_cmds) = &bus.scenes[4];
+    assert_eq!(wide_nodes[0].get("w").and_then(Value::as_u64), Some(760));
+    assert_eq!(wide_nodes[0].get("h").and_then(Value::as_u64), Some(520));
+    assert!(
+        CompatMockBus::find_node_by_name(wide_nodes, "ctx_open").is_none(),
+        "resize must dismiss stale context menu hitboxes"
+    );
+    assert!(
+        wide_cmds.iter().any(|c| {
+            c.get("text")
+                .and_then(Value::as_str)
+                .is_some_and(|t| t.starts_with("Preview:"))
+        }),
+        "wide Files window (>=680) must render split Preview pane"
+    );
+    assert!(wide_cmds.len() < 160);
+
+    // Resized back below 680 (679x420): collapses preview cleanly again.
+    let (narrow_again_nodes, narrow_again_cmds) = &bus.scenes[5];
+    assert_eq!(
+        narrow_again_nodes[0].get("w").and_then(Value::as_u64),
+        Some(679)
+    );
+    assert!(
+        !narrow_again_cmds.iter().any(|c| {
+            c.get("text")
+                .and_then(Value::as_str)
+                .is_some_and(|t| t.starts_with("Preview:"))
+        }),
+        "resizing back to 679px must collapse Preview pane cleanly"
+    );
+}

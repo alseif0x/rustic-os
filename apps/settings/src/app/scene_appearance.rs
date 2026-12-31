@@ -249,8 +249,8 @@ pub(super) fn build_appearance_scene(
         );
     }
 
-    // Card 4: Shell Layout, Top Bar Behavior & Window Controls Placement (y = 294..470).
-    sb.card(&pal, x, 294, cw, 176, 10);
+    // Card 4: Shell Layout, Top Bar Behavior & Window Controls Placement (y = 294..466).
+    sb.card(&pal, x, 294, cw, 172, 10);
     sb.text_px(
         inner_x,
         302,

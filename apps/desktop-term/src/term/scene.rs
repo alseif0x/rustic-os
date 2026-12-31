@@ -272,14 +272,19 @@ fn emit_styled_line(styled: &str, max_cols: usize, y: u64, tc: &TermColors, cmds
     if !styled.contains('\x1b') {
         if let Some(rest) = styled.strip_prefix(PROMPT_PREFIX) {
             if cmds.len() + 2 <= MAX_SCENE_CMDS {
-                cmds.push(cmd_text(8, y, tc.prompt_fg, PROMPT_PREFIX));
-                if !rest.is_empty() {
-                    let rx = 8 + (PROMPT_PREFIX.len() as u64) * u64::from(CHAR_WIDTH);
-                    cmds.push(cmd_text(rx, y, tc.input_fg, rest));
+                let prefix_len = PROMPT_PREFIX.chars().count();
+                let prefix_fit: String = PROMPT_PREFIX.chars().take(max_cols).collect();
+                cmds.push(cmd_text(8, y, tc.prompt_fg, &prefix_fit));
+                let rest_cap = max_cols.saturating_sub(prefix_len);
+                if !rest.is_empty() && rest_cap > 0 {
+                    let rest_fit: String = rest.chars().take(rest_cap).collect();
+                    let rx = 8 + (prefix_len as u64) * u64::from(CHAR_WIDTH);
+                    cmds.push(cmd_text(rx, y, tc.input_fg, &rest_fit));
                 }
             }
         } else if !styled.is_empty() && cmds.len() < MAX_SCENE_CMDS {
-            cmds.push(cmd_text(8, y, tc.output_fg, styled));
+            let fit: String = styled.chars().take(max_cols).collect();
+            cmds.push(cmd_text(8, y, tc.output_fg, &fit));
         }
         return;
     }
@@ -444,8 +449,8 @@ fn encode_shell_scene(state: &TermState) -> (Vec<Value>, Vec<Value>) {
     let tc = TermColors::from_state(state);
     let visible = state.visible_lines();
     let visible_ansi = state.visible_ansi_lines();
-    let inner_w = u64::from(state.client_w.saturating_sub(16).max(CHAR_WIDTH));
-    let max_cols = ((state.client_w.saturating_sub(16)) / CHAR_WIDTH).max(16) as usize;
+    let inner_w = u64::from(state.client_w.saturating_sub(20).max(CHAR_WIDTH));
+    let max_cols = state.max_cols();
 
     let mut child_ids = Vec::with_capacity(visible.len() + 2);
     child_ids.push(Value::U64(1));
@@ -525,14 +530,24 @@ fn encode_shell_scene(state: &TermState) -> (Vec<Value>, Vec<Value>) {
         &tc.pal,
         &mut cmds,
     );
-    cmds.push(cmd_text(8, prompt_y, tc.prompt_fg, PROMPT_PREFIX));
-    let input_x = 8 + (PROMPT_PREFIX.len() as u64) * u64::from(CHAR_WIDTH);
-    if !state.input_buf.is_empty() {
-        cmds.push(cmd_text(input_x, prompt_y, tc.input_fg, &state.input_buf));
+    let prefix_cols = PROMPT_PREFIX.chars().count();
+    let prefix_fit: String = PROMPT_PREFIX.chars().take(max_cols).collect();
+    cmds.push(cmd_text(8, prompt_y, tc.prompt_fg, &prefix_fit));
+    let input_x = 8 + (prefix_cols as u64) * u64::from(CHAR_WIDTH);
+    let avail_input_cols = max_cols.saturating_sub(prefix_cols + 1).max(1);
+    let input_chars: Vec<char> = state.input_buf.chars().collect();
+    let cursor_col = state.cursor_pos.min(input_chars.len());
+    let scroll_x = cursor_col.saturating_sub(avail_input_cols);
+    let end_x = (scroll_x + avail_input_cols).min(input_chars.len());
+    if scroll_x < end_x {
+        let visible_input: String = input_chars[scroll_x..end_x].iter().collect();
+        cmds.push(cmd_text(input_x, prompt_y, tc.input_fg, &visible_input));
     }
-    let cursor_col = state.cursor_pos.min(state.input_buf.chars().count()) as u64;
-    let cursor_x = input_x + cursor_col * u64::from(CHAR_WIDTH);
-    cmds.push(cmd_text(cursor_x, prompt_y, tc.cursor_fg, "_"));
+    let cursor_vis_col = cursor_col.saturating_sub(scroll_x).min(avail_input_cols) as u64;
+    let cursor_x = input_x + cursor_vis_col * u64::from(CHAR_WIDTH);
+    if cursor_x + u64::from(CHAR_WIDTH) <= u64::from(state.client_w) {
+        cmds.push(cmd_text(cursor_x, prompt_y, tc.cursor_fg, "_"));
+    }
 
     // Sleek rounded right-edge scrollbar whenever scrollback exceeds visible rows.
     let cap = state.max_visible_lines();

@@ -10,7 +10,10 @@
 use alloc::{format, string::String, vec::Vec};
 use rustic_sdk::{
     rbus::Value,
-    ui_kit::{ButtonStyle, FAMILY_SANS, WEIGHT_BOLD, WEIGHT_MEDIUM, WEIGHT_REGULAR, center_text_y},
+    ui_kit::{
+        ButtonStyle, FAMILY_SANS, WEIGHT_BOLD, WEIGHT_MEDIUM, WEIGHT_REGULAR, center_text_y,
+        text_width,
+    },
 };
 
 use super::scene::{begin_settings_shell, draw_input_opts, finish_settings_shell, fit_line};
@@ -357,8 +360,8 @@ pub(super) fn build_wifi_scene(state: &SettingsState, w: u64, h: u64) -> (Vec<Va
 
     // Card 3 (y = footer_card_y, h = 82): Clean Connect Footer.
     sb.card(&pal, x, footer_card_y, cw, 82, 10);
-    let show_w = 52u64;
-    let conn_w = 78u64;
+    let show_w = if text_w >= 420 { 56u64 } else { 52u64 };
+    let conn_w = if text_w >= 420 { 84u64 } else { 78u64 };
     let rem_w = text_w.saturating_sub(show_w + conn_w + 18);
     let ssid_w = (rem_w * 46) / 100;
     let pass_w = rem_w.saturating_sub(ssid_w);
@@ -440,8 +443,10 @@ pub(super) fn build_wifi_scene(state: &SettingsState, w: u64, h: u64) -> (Vec<Va
             pal.success
         },
     );
+    let conn_lbl_w = text_width("Connect", 12, WEIGHT_BOLD);
+    let conn_tx = conn_x + conn_w.saturating_sub(conn_lbl_w) / 2;
     sb.text_px(
-        conn_x + 12,
+        conn_tx.max(conn_x + 6),
         center_text_y(row1_y, 24, 12),
         12,
         WEIGHT_BOLD,

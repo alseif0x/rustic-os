@@ -83,10 +83,12 @@ pub struct TermContextMenu {
 
 impl TermContextMenu {
     pub fn at(cx: i32, cy: i32, client_w: u32, client_h: u32) -> Self {
-        let w = CTX_MENU_W.min(u64::from(client_w.saturating_sub(8)).max(120));
+        let cw = u64::from(client_w);
+        let ch = u64::from(client_h);
+        let w = CTX_MENU_W.min(cw.saturating_sub(8).max(48));
         let h = CTX_MENU_PAD * 2 + (CTX_MENU_ITEMS.len() as u64) * CTX_MENU_ITEM_H;
-        let max_x = u64::from(client_w).saturating_sub(w + 4);
-        let max_y = u64::from(client_h).saturating_sub(h + 4);
+        let max_x = cw.saturating_sub(w + 4);
+        let max_y = ch.saturating_sub(h + 4);
         let x = (cx.max(4) as u64).min(max_x);
         let y = (cy.max(4) as u64).min(max_y);
         Self { x, y, w, h }
@@ -247,10 +249,7 @@ pub(super) fn handle_click(
             state.context_menu = None;
             state.selection = None;
             if !state.has_active_pty() {
-                state.output_lines.clear();
-                state.raw_ansi_lines.clear();
-                state.vt.clear_all();
-                state.scroll_offset = 0;
+                state.clear_scrollback();
             }
             return true;
         }

@@ -590,12 +590,45 @@ mod tests {
 
     #[test]
     fn dark_and_light_palettes_contrast_and_accent_sync() {
+        use crate::ui_kit::tokens::{app_badge_color, app_badge_tint};
+
         let dark = ThemePalette::dark();
         let light = ThemePalette::light();
         assert!(dark.dark && !light.dark);
         assert_ne!(dark.bg_window, light.bg_window);
         assert_ne!(dark.text_primary, light.text_primary);
         assert_eq!(dark.accent, 0xFF3B_7AD6);
+        assert_eq!(dark.bg_window, 0xFF11_151E);
+        assert_eq!(dark.bg_surface, 0xFF17_1C28);
+        assert_eq!(dark.bg_elevated, 0xFF20_2736);
+        assert_eq!(dark.bg_sidebar, 0xFF0D_1017);
+        assert_eq!(dark.bg_input, 0xFF0B_0E14);
+        assert_eq!(dark.border_subtle, 0xFF26_3042);
+        assert_eq!(dark.border_strong, 0xFF3B_4861);
+        assert_eq!(dark.text_primary, 0xFFF1_F5F9);
+        assert_eq!(light.bg_window, 0xFFF4_F6FA);
+        assert_eq!(light.bg_surface, 0xFFFF_FFFF);
+        assert_eq!(light.bg_sidebar, 0xFFEA_EEF5);
+        assert_eq!(light.border_subtle, 0xFFD0_D8E6);
+        assert_eq!(light.border_strong, 0xFFA3_B1C6);
+
+        assert_eq!(app_badge_color(icon::TERMINAL, dark.accent), 0xFF10_B981);
+        assert_eq!(app_badge_color(icon::BROWSER, dark.accent), 0xFF38_BDF8);
+        assert_eq!(app_badge_color(icon::FILES, dark.accent), 0xFF3B_82F6);
+        assert_eq!(app_badge_color(icon::EDITOR, dark.accent), 0xFFF5_9E0B);
+        assert_eq!(app_badge_color(icon::STORE, dark.accent), 0xFF63_66F1);
+        assert_eq!(app_badge_color(icon::COPILOT, dark.accent), 0xFFA8_55F7);
+        assert_eq!(
+            app_badge_color(icon::SHIELD_CHECK, dark.accent),
+            0xFF22_C55E
+        );
+        assert_eq!(app_badge_color(icon::SETTINGS, dark.accent), 0xFF94_A3B8);
+        assert_eq!(app_badge_color(icon::SYSMON, dark.accent), 0xFF06_B6D4);
+        assert_eq!(app_badge_color(icon::HWDIAG, dark.accent), 0xFFF9_7316);
+        assert_eq!(app_badge_color(icon::INSPECTOR, dark.accent), 0xFF14_B8A6);
+        assert_eq!(app_badge_color(icon::HEX_LOGO, dark.accent), dark.accent);
+        assert_eq!(app_badge_tint(0xFF10_B981, true), 0x3810_B981);
+        assert_eq!(app_badge_tint(0xFF10_B981, false), 0x2610_B981);
 
         let payload = Value::Map(vec![
             (String::from("theme"), Value::Str(String::from("light"))),

@@ -34,8 +34,8 @@ pub(super) struct SettingsLayout {
 
 impl SettingsLayout {
     pub(super) fn compute(w: u64, h: u64) -> Self {
-        let cw = w.saturating_sub(4).max(460);
-        let ch = h.saturating_sub(28).max(460);
+        let cw = w.saturating_sub(2).max(460);
+        let ch = h.saturating_sub(36).max(460);
         let sidebar_w = if cw >= 680 { 188 } else { 118 };
         let main_x = sidebar_w + 10;
         let main_w = cw.saturating_sub(main_x + 12);
@@ -66,8 +66,11 @@ pub(super) fn choice_style(active: bool) -> ButtonStyle {
 
 pub(super) fn fit_line(text: &str, max_px: u64) -> String {
     let max_chars = (max_px / 8) as usize;
-    if max_chars <= 3 || text.chars().count() <= max_chars {
+    if text.chars().count() <= max_chars {
         return String::from(text);
+    }
+    if max_chars <= 3 {
+        return text.chars().take(max_chars).collect();
     }
     let mut out: String = text.chars().take(max_chars - 3).collect();
     out.push_str("...");

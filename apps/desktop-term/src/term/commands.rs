@@ -152,6 +152,7 @@ fn run_pipeline(state: &mut TermState, stmt: &str, bus: &mut impl TermBus) -> bo
 
     let needs_capture = !filter_stages.is_empty() || redir.is_some();
     let capture_start = state.output_lines.len();
+    let logical_start = state.logical_lines.len();
     let should_exit = dispatch_single(state, &first_tokens, bus);
     if should_exit || !needs_capture {
         return should_exit;
@@ -161,6 +162,9 @@ fn run_pipeline(state: &mut TermState, stmt: &str, bus: &mut impl TermBus) -> bo
     let mut captured: Vec<String> = if capture_start <= state.output_lines.len() {
         let plain: Vec<String> = state.output_lines.drain(capture_start..).collect();
         state.raw_ansi_lines.drain(capture_start..);
+        if logical_start <= state.logical_lines.len() {
+            state.logical_lines.drain(logical_start..);
+        }
         plain
     } else {
         Vec::new()
@@ -286,10 +290,7 @@ fn dispatch_single(state: &mut TermState, tokens: &[String], bus: &mut impl Term
             false
         }
         "clear" => {
-            state.output_lines.clear();
-            state.raw_ansi_lines.clear();
-            state.vt.clear_all();
-            state.scroll_offset = 0;
+            state.clear_scrollback();
             false
         }
         "exit" => true,
