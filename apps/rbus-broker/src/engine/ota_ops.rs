@@ -34,13 +34,13 @@ const ESP_LIMINE_SUB: &str = "/boot/esp/boot/limine/limine.conf";
 const ESP_BOOT_AB_META_PATH: &str = "/boot/esp/boot/ab-boot.meta";
 const OS_VERSION_PATH: &str = "/etc/rustic-version";
 const KERNEL_PKG_PATH: &str = "/boot/kernel.elf";
-const DEFAULT_OTA_INDEX_PATH: &str = "/repo/index.sig";
-const DEFAULT_OTA_PKG_NAME: &str = "sys-update";
-const DEFAULT_OTA_PORT: u16 = 443;
+pub(super) const DEFAULT_OTA_INDEX_PATH: &str = "/repo/index.sig";
+pub(super) const DEFAULT_OTA_PKG_NAME: &str = "sys-update";
+pub(super) const DEFAULT_OTA_PORT: u16 = 443;
 
 /// Maximum `.rpkg` payload streamed over HTTPS (64 MiB, covering full driver-domain + kernel OTA bundles).
 pub(super) const MAX_OTA_DOWNLOAD_BYTES: usize = 64 * 1024 * 1024;
-const MAX_EMPTY_STREAM_POLLS: usize = 2000;
+pub(super) const MAX_EMPTY_STREAM_POLLS: usize = 2000;
 
 /// Result of attempting real ESP A/B kernel slot flashing for a verified package.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -267,7 +267,11 @@ pub(super) fn fetch_https_bytes_streaming(
     Ok(resp.body)
 }
 
-fn optional_port_arg(req: &CallRequest, key: &str, default_port: u16) -> Result<u16, ExecFailure> {
+pub(super) fn optional_port_arg(
+    req: &CallRequest,
+    key: &str,
+    default_port: u16,
+) -> Result<u16, ExecFailure> {
     match req.arg(key) {
         None | Some(Value::Null) => Ok(default_port),
         Some(Value::U64(n)) => u16::try_from(*n)
@@ -288,7 +292,7 @@ fn hex_encode_32(bytes: &[u8; 32]) -> String {
     out
 }
 
-fn validate_package_kernel(verified: &Package) -> Result<Option<&[u8]>, ExecFailure> {
+pub(super) fn validate_package_kernel(verified: &Package) -> Result<Option<&[u8]>, ExecFailure> {
     let Some(file) = verified.files.iter().find(|f| f.path == KERNEL_PKG_PATH) else {
         return Ok(None);
     };

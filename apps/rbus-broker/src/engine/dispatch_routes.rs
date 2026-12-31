@@ -168,6 +168,9 @@ impl<F: BrokerFs> BrokerEngine<F> {
             ("pkg", "slot_rollback") => self.exec_pkg_slot_rollback(),
             ("pkg", "check_update") => self.exec_pkg_check_update(caller, req, tick),
             ("pkg", "sys_upgrade") => self.exec_pkg_sys_upgrade(caller, req, tick),
+            ("pkg", "ota_start") => self.exec_pkg_ota_start(caller, req, tick),
+            ("pkg", "ota_poll") => self.exec_pkg_ota_poll(tick),
+            ("pkg", "ota_cancel") => self.exec_pkg_ota_cancel(),
             ("pkg", "remove") => self.exec_pkg_remove(req),
             ("pkg", "inspect") => self.exec_pkg_inspect(req),
             ("pkg", "upgrade_diff") => self.exec_pkg_upgrade_diff(req),
@@ -678,6 +681,7 @@ pub(super) fn should_skip_idle_audit(
             | ("net", "info")
             | ("net", "wifi_status")
             | ("net", "bt_status")
+            | ("pkg", "ota_poll")
             | ("sys", "install_status")
             | ("sys", "telemetry")
             | ("sys", "set_telemetry")

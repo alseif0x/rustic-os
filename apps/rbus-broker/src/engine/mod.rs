@@ -22,6 +22,7 @@ mod local_ai_ops;
 mod net_autoconfig;
 mod net_ops;
 mod net_policy;
+mod ota_async;
 mod ota_ops;
 mod pkg_ops;
 mod pkg_v2_ops;
@@ -358,6 +359,7 @@ pub struct BrokerEngine<F: BrokerFs> {
     pub(crate) net_stream_owners: BTreeMap<u64, SubjectId>,
     pub(crate) wifi: wifi_ops::WifiDomainState,
     pub(crate) wifi_async: wifi_async::WifiAsyncState,
+    pub(crate) ota_async: ota_async::OtaAsyncState,
     pub(crate) bt: bt_ops::BtDomainState,
     #[cfg(feature = "ai-local")]
     pub(crate) ai_stats: local_ai_ops::LocalAiStats,
@@ -433,6 +435,7 @@ impl<F: BrokerFs> BrokerEngine<F> {
             net_stream_owners: BTreeMap::new(),
             wifi: wifi_ops::WifiDomainState::new(),
             wifi_async: wifi_async::WifiAsyncState::new(),
+            ota_async: ota_async::OtaAsyncState::new(),
             bt: bt_ops::BtDomainState::new(),
             #[cfg(feature = "ai-local")]
             ai_stats: local_ai_ops::LocalAiStats::new(),
