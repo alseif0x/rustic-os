@@ -311,3 +311,82 @@ fn h2_client_multiplexes_interleaved_streams_handles_ping_continuation_padded_gz
     assert!(!client.is_usable());
     assert_eq!(client.take_completed(s9), Some(Err(NetError::TcpClosed)));
 }
+
+#[test]
+fn h2_poll_stream_chunk_buffers_gzip_until_end_stream_and_decompresses() {
+    let mut client = H2Client::new();
+    let _ = client.take_outgoing();
+    let sid = client
+        .open_request(&HttpRequest::get("github.com", "/"))
+        .unwrap();
+    let _ = client.take_outgoing();
+
+    let mut srv_enc = HpackEncoder::new();
+    let payload: Vec<u8> =
+        b"<!doctype html><html><body>RusticOS H2 gzip streaming test!</body></html>".repeat(400);
+    let gz = deflate_gzip(&payload);
+    assert!(gz.len() > 64);
+
+    // Deliver response HEADERS + first half of gzip DATA without END_STREAM.
+    let mut part1 = Vec::new();
+    let hdr = srv_enc.encode(&[
+        (":status", "200"),
+        ("content-type", "text/html; charset=utf-8"),
+        ("content-encoding", "gzip"),
+    ]);
+    encode_frame(&mut part1, FRAME_HEADERS, FLAG_END_HEADERS, sid, &hdr);
+    let mid = gz.len() / 2;
+    encode_frame(&mut part1, FRAME_DATA, 0, sid, &gz[..mid]);
+    client.feed_bytes(&part1).unwrap();
+
+    // Intermediate stream poll must report status 200 without draining raw compressed bytes.
+    let c1 = client.poll_stream_chunk(sid).unwrap();
+    assert_eq!(c1.status, Some(200));
+    assert!(c1.data.is_empty());
+    assert!(!c1.done);
+
+    // Deliver remaining gzip DATA with END_STREAM; finalize_stream must inflate full payload.
+    let mut part2 = Vec::new();
+    encode_frame(&mut part2, FRAME_DATA, FLAG_END_STREAM, sid, &gz[mid..]);
+    client.feed_bytes(&part2).unwrap();
+
+    let c2 = client.poll_stream_chunk(sid).unwrap();
+    assert_eq!(c2.status, Some(200));
+    assert!(c2.done);
+    assert_eq!(c2.data, payload);
+
+    // Uncompressed streams must still drain incremental chunks immediately before END_STREAM.
+    let sid_plain = client
+        .open_request(&HttpRequest::get("example.com", "/stream"))
+        .unwrap();
+    let _ = client.take_outgoing();
+    let mut plain1 = Vec::new();
+    let hdr_plain = srv_enc.encode(&[(":status", "200"), ("content-type", "text/event-stream")]);
+    encode_frame(
+        &mut plain1,
+        FRAME_HEADERS,
+        FLAG_END_HEADERS,
+        sid_plain,
+        &hdr_plain,
+    );
+    encode_frame(&mut plain1, FRAME_DATA, 0, sid_plain, b"data: chunk1\n\n");
+    client.feed_bytes(&plain1).unwrap();
+
+    let p1 = client.poll_stream_chunk(sid_plain).unwrap();
+    assert_eq!(p1.status, Some(200));
+    assert_eq!(p1.data, b"data: chunk1\n\n");
+    assert!(!p1.done);
+
+    let mut plain2 = Vec::new();
+    encode_frame(
+        &mut plain2,
+        FRAME_DATA,
+        FLAG_END_STREAM,
+        sid_plain,
+        b"data: chunk2\n\n",
+    );
+    client.feed_bytes(&plain2).unwrap();
+    let p2 = client.poll_stream_chunk(sid_plain).unwrap();
+    assert_eq!(p2.data, b"data: chunk2\n\n");
+    assert!(p2.done);
+}

@@ -875,6 +875,15 @@ impl<N: NicTransport, R: RngTransport, C: ClockSource> NetService<N, R, C> {
                                 .headers
                                 .push((String::from("Connection"), String::from("close")));
                         }
+                        if !h1_req
+                            .headers
+                            .iter()
+                            .any(|(k, _)| k.eq_ignore_ascii_case("accept-encoding"))
+                        {
+                            h1_req
+                                .headers
+                                .push((String::from("Accept-Encoding"), String::from("identity")));
+                        }
                         let raw_req = encode_http_request(&h1_req);
                         tls.write_app_data(&raw_req).map_err(map_crypto_error)?;
                         tx_pending.extend_from_slice(&tls.take_outgoing());
