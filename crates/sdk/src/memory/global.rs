@@ -114,7 +114,7 @@ fn dealloc_locked(heaps: &mut [Option<Heap>; MAX_HEAPS], ptr: NonNull<u8>, layou
         };
         if heap.contains(address) {
             let _ = heap.deallocate(ptr, layout);
-            let _ = heap.shrink_trailing();
+            let _ = heap.shrink_trailing_with_hysteresis(Allocator::DEFAULT_UNMAP_HYSTERESIS_BYTES);
             if heap.pages() == 0 {
                 *slot = None;
             }

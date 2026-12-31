@@ -40,6 +40,12 @@ const MAX_INPUT_BYTES: usize = 512;
 const POLL_INTERVAL_US: u64 = 5_000;
 /// Bus faults back off up to this pause so a dead device cannot starve IPC.
 const MAX_FAULT_BACKOFF_US: u64 = 1_000_000;
+/// Consecutive `TxAbort` / bus errors before triggering full controller + HID recovery
+/// (e.g. ASUS `ASUE140D` touchpad entering idle sleep).
+const RECOVERY_ERROR_THRESHOLD: u32 = 5;
+/// Initial cooldown between recovery sequences (500 ms), doubling exponentially up to 8 s.
+const RECOVERY_BASE_COOLDOWN_US: u64 = 500_000;
+const RECOVERY_MAX_COOLDOWN_US: u64 = 8_000_000;
 
 /// Reads the 30-byte HID descriptor. `Ok(None)` means the device answered, but not with a
 /// HID descriptor at this register.
@@ -196,21 +202,45 @@ pub struct I2cHidDevice<M: I2cMmio> {
     addr7: u8,
     desc: I2cHidDescriptor,
     translator: HidReportTranslator,
+    precision_mode_writes: Vec<Vec<u8>>,
     native_mode: bool,
     next_poll_us: u64,
     faults: u32,
+    consecutive_errors: u32,
+    recovery_attempts: u32,
+    next_recovery_us: u64,
 }
 
 impl<M: I2cMmio> I2cHidDevice<M> {
     pub fn new(ctrl: DwI2cController<M>, probed: ProbedDevice) -> Self {
+        let precision_mode_writes = if probed.layout.is_precision_touchpad() {
+            probed
+                .layout
+                .precision_mode_reports()
+                .iter()
+                .map(|report| {
+                    encode_set_feature_report(
+                        probed.desc.command_register,
+                        probed.desc.data_register,
+                        report,
+                    )
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
         Self {
             ctrl,
             addr7: probed.addr7,
             desc: probed.desc,
             translator: HidReportTranslator::new(probed.layout),
+            precision_mode_writes,
             native_mode: probed.native_mode,
             next_poll_us: 0,
             faults: 0,
+            consecutive_errors: 0,
+            recovery_attempts: 0,
+            next_recovery_us: 0,
         }
     }
 
@@ -247,13 +277,20 @@ impl<M: I2cMmio> I2cHidDevice<M> {
         for _ in 0..MAX_REPORTS_PER_POLL {
             match self.ctrl.transfer(self.addr7, &[], &mut packet) {
                 Ok(()) => self.faults = 0,
-                // Devices with nothing to report may refuse the read.
-                Err(I2cError::TxAbort(_)) => return,
-                Err(_) => return self.back_off(out),
+                Err(err) => {
+                    self.handle_transfer_error(err, out);
+                    return;
+                }
             }
             let Some(report) = decode_i2c_hid_input_packet(&packet) else {
+                if packet.len() >= 2 && packet[0] == 0 && packet[1] == 0 {
+                    self.consecutive_errors = 0;
+                }
                 return;
             };
+            self.consecutive_errors = 0;
+            self.recovery_attempts = 0;
+            self.next_recovery_us = 0;
             // Some devices repeat their last report instead of signalling "empty".
             if self.native_mode && previous == report {
                 return;
@@ -263,6 +300,64 @@ impl<M: I2cMmio> I2cHidDevice<M> {
             previous.clear();
             previous.extend_from_slice(report);
         }
+    }
+
+    fn handle_transfer_error(&mut self, err: I2cError, out: &mut Vec<HidEvdevEvent>) {
+        self.consecutive_errors = self.consecutive_errors.saturating_add(1);
+        let is_tx_abort = matches!(err, I2cError::TxAbort(_));
+        if self.consecutive_errors >= RECOVERY_ERROR_THRESHOLD
+            && self.ctrl.now_us() >= self.next_recovery_us
+        {
+            self.recover_device(out);
+            if !is_tx_abort {
+                self.back_off(out);
+            }
+            return;
+        }
+        if !is_tx_abort {
+            self.back_off(out);
+        }
+    }
+
+    /// Recovers a sleeping or wedged I2C-HID device (such as ASUS `ASUE140D`) by
+    /// resetting the DesignWare I2C controller, sending `SET_POWER(ON)` + `RESET`,
+    /// and re-enabling Precision Touchpad native mode under exponential cooldown.
+    fn recover_device(&mut self, out: &mut Vec<HidEvdevEvent>) {
+        self.translator.release_all(out);
+        self.consecutive_errors = 0;
+
+        if self.ctrl.reset().is_ok() {
+            let power_on = encode_i2c_hid_command(
+                self.desc.command_register,
+                I2C_HID_OPCODE_SET_POWER,
+                I2C_HID_POWER_ON,
+            );
+            let power_res = write_with_retry(&self.ctrl, self.addr7, &power_on);
+            if !matches!(power_res, Err(I2cError::Timeout | I2cError::Unreachable)) {
+                self.ctrl.delay_us(POWER_ON_DELAY_US);
+                let reset =
+                    encode_i2c_hid_command(self.desc.command_register, I2C_HID_OPCODE_RESET, 0);
+                if write_with_retry(&self.ctrl, self.addr7, &reset).is_ok() {
+                    wait_for_reset(&self.ctrl, self.addr7);
+                }
+                if !self.precision_mode_writes.is_empty() {
+                    let mut enabled = true;
+                    for write in &self.precision_mode_writes {
+                        if write_with_retry(&self.ctrl, self.addr7, write).is_err() {
+                            enabled = false;
+                            break;
+                        }
+                    }
+                    self.native_mode = enabled;
+                }
+            }
+        }
+
+        let cooldown = (RECOVERY_BASE_COOLDOWN_US << self.recovery_attempts.min(4))
+            .min(RECOVERY_MAX_COOLDOWN_US);
+        self.recovery_attempts = self.recovery_attempts.saturating_add(1);
+        self.next_recovery_us = self.ctrl.now_us().saturating_add(cooldown);
+        self.next_poll_us = self.ctrl.now_us().saturating_add(POLL_INTERVAL_US);
     }
 
     fn back_off(&mut self, out: &mut Vec<HidEvdevEvent>) {

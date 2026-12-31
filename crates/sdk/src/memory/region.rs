@@ -30,6 +30,8 @@ pub(super) struct Header {
     pub(super) prev: usize,
     /// Free or used marker owned by the allocator.
     pub(super) state: usize,
+    /// Offset- and state-bound integrity magic for O(1) `free_raw` validation.
+    pub(super) magic: usize,
 }
 
 pub(super) struct Region<'a> {

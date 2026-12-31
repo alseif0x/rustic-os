@@ -53,6 +53,8 @@ impl<F: BrokerFs> BrokerEngine<F> {
     /// Attaches (or replaces) the isolated Ring-3 `net-srv` backend.
     pub fn attach_net(&mut self, backend: Box<dyn NetBackend>) {
         self.net = Some(backend);
+        self.net_info_backoff.record_success();
+        self.cached_net_info = None;
     }
 
     /// Attaches (or replaces) the isolated Ring-3 `compositor` backend.
@@ -677,6 +679,7 @@ pub(super) fn should_skip_idle_audit(
                         == 0
             }
             ("approval", "list")
+            | ("apps", "status" | "set_state" | "list")
             | ("net", "tcp_io")
             | ("net", "info")
             | ("net", "wifi_status")
@@ -716,6 +719,7 @@ mod tests {
 
     use super::super::mock_fs::MockFs;
     use super::super::tests_core::ADMIN;
+    use super::super::{AUDIT_LOG_PATH, AUDIT_LOG_ROTATED_PATH};
 
     fn req(service: &str, action: &str, resource: &str) -> CallRequest {
         CallRequest {
@@ -772,5 +776,164 @@ mod tests {
         assert_eq!(resp.status, Ok(()));
         assert_eq!(resp.audit_seq, 0);
         assert_eq!(engine.audit_log().entries().len(), before);
+
+        // `apps.{status,set_state,list}` skip idle audit persistence, while `apps.launch` is audited.
+        for action in ["status", "set_state", "list"] {
+            let call = req("apps", action, "service:apps");
+            assert!(should_skip_idle_audit(None, &call, &Value::Null));
+            assert!(!should_skip_idle_audit(Some(9), &call, &Value::Null));
+        }
+        assert!(!should_skip_idle_audit(
+            None,
+            &req("apps", "launch", "service:apps"),
+            &Value::Null
+        ));
+    }
+
+    #[test]
+    fn audit_log_rotates_to_dot_1_when_exceeding_byte_cap() {
+        let mut engine = BrokerEngine::new(MockFs::new());
+        engine.set_audit_log_max_bytes(512);
+        for tick in 1u64..=12 {
+            let _ = engine.record_audit(
+                tick,
+                ADMIN.subject,
+                None,
+                "fs",
+                "write",
+                "/work/test.txt",
+                AuditOutcome::Allowed,
+                "ok",
+            );
+        }
+        let active = engine
+            .fs
+            .read_file(AUDIT_LOG_PATH)
+            .expect("active /var/audit.log exists");
+        let rotated = engine
+            .fs
+            .read_file(AUDIT_LOG_ROTATED_PATH)
+            .expect("rotated /var/audit.log.1 exists");
+        assert!(!active.is_empty());
+        assert!(!rotated.is_empty());
+        assert!(active.len() <= 512);
+        assert!(rotated.len() <= 512);
+    }
+
+    #[test]
+    fn passive_telemetry_backs_off_after_backend_timeout_and_recovers() {
+        use alloc::sync::Arc;
+        use core::sync::atomic::{AtomicUsize, Ordering};
+
+        struct FlakyTelemetryNet {
+            calls: Arc<AtomicUsize>,
+            fail: Arc<core::sync::atomic::AtomicBool>,
+        }
+
+        impl crate::net_client::NetBackend for FlakyTelemetryNet {
+            fn info(
+                &mut self,
+            ) -> Result<crate::net_client::NetInfo, crate::net_client::NetCallError> {
+                self.calls.fetch_add(1, Ordering::Relaxed);
+                if self.fail.load(Ordering::Relaxed) {
+                    return Err(crate::net_client::NetCallError::new(
+                        RBusError::Io,
+                        "timeout",
+                    ));
+                }
+                Ok(crate::net_client::NetInfo {
+                    mac: [0x52, 0x54, 0x00, 0x11, 0x22, 0x33],
+                    ip: [192, 168, 1, 50],
+                    netmask: [255, 255, 255, 0],
+                    gateway: [192, 168, 1, 1],
+                    dns_server: [1, 1, 1, 1],
+                    rules: 2,
+                    anchors: 1,
+                    dhcp_acquired: true,
+                })
+            }
+            fn set_trust(
+                &mut self,
+                _: &[u8],
+                _: u64,
+            ) -> Result<(u64, u64), crate::net_client::NetCallError> {
+                Ok((0, 0))
+            }
+            fn allow_egress(
+                &mut self,
+                _: Option<&str>,
+                _: rustic_net::Protocol,
+                _: u16,
+                _: Option<[u8; 4]>,
+            ) -> Result<u64, crate::net_client::NetCallError> {
+                Ok(0)
+            }
+            fn clear_egress(&mut self) -> Result<(), crate::net_client::NetCallError> {
+                Ok(())
+            }
+            fn dns_resolve(
+                &mut self,
+                _: &str,
+                _: [u8; 4],
+                _: u16,
+            ) -> Result<[u8; 4], crate::net_client::NetCallError> {
+                Ok([1, 1, 1, 1])
+            }
+            fn https_request(
+                &mut self,
+                _: rustic_net::HttpMethod,
+                _: &str,
+                _: Option<[u8; 4]>,
+                _: u16,
+                _: &str,
+                _: &[u8],
+            ) -> Result<crate::net_client::HttpsResult, crate::net_client::NetCallError>
+            {
+                Err(crate::net_client::NetCallError::new(
+                    RBusError::Unsupported,
+                    "unused",
+                ))
+            }
+        }
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let fail = Arc::new(core::sync::atomic::AtomicBool::new(false));
+        let mut engine = BrokerEngine::new(MockFs::new());
+        engine.attach_net(alloc::boxed::Box::new(FlakyTelemetryNet {
+            calls: calls.clone(),
+            fail: fail.clone(),
+        }));
+
+        let net_info = req("net", "info", "service:net");
+        let r1 = engine.handle_call(ADMIN, &net_info, 10);
+        assert_eq!(r1.status, Ok(()));
+        assert_eq!(
+            r1.payload.get("ip"),
+            Some(&Value::Str(String::from("192.168.1.50")))
+        );
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+
+        // Backend times out at tick 20 -> returns cached NetInfo and activates backoff until tick 220.
+        fail.store(true, Ordering::Relaxed);
+        let r2 = engine.handle_call(ADMIN, &net_info, 20);
+        assert_eq!(r2.status, Ok(()));
+        assert_eq!(
+            r2.payload.get("ip"),
+            Some(&Value::Str(String::from("192.168.1.50")))
+        );
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
+
+        // Rapid polls during backoff (ticks 25..215) do NOT touch the slow backend at all.
+        for t in [25u64, 50, 100, 215] {
+            let r = engine.handle_call(ADMIN, &net_info, t);
+            assert_eq!(r.status, Ok(()));
+        }
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
+
+        // Once backoff expires at tick 220 and backend recovers, live query runs again.
+        fail.store(false, Ordering::Relaxed);
+        let r3 = engine.handle_call(ADMIN, &net_info, 220);
+        assert_eq!(r3.status, Ok(()));
+        assert_eq!(calls.load(Ordering::Relaxed), 3);
     }
 }

@@ -14,13 +14,11 @@ use crate::net_client::{HttpsResult, NetBackend};
 use super::*;
 
 impl<F: BrokerFs> BrokerEngine<F> {
-    pub(super) fn exec_net_info(&mut self) -> Result<ExecSuccess, ExecFailure> {
-        let net = self
-            .net
-            .as_deref_mut()
-            .ok_or_else(|| ExecFailure::with_detail(RBusError::Unsupported, "net_unavailable"))?;
-        let info = net.info().map_err(ExecFailure::from_net)?;
-        let v6_info = net.ipv6_info().unwrap_or_default();
+    fn build_net_info_payload(
+        &self,
+        info: crate::net_client::NetInfo,
+        v6_info: crate::net_client::Ipv6Info,
+    ) -> Value {
         let (v6_global, v6_gw) = (v6_info.global, v6_info.gateway);
         let mac_str = format!(
             "{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
@@ -33,7 +31,7 @@ impl<F: BrokerFs> BrokerEngine<F> {
             .map(rustic_net::ipv6::format_ipv6)
             .unwrap_or_default();
         let ipv6_gw_str = v6_gw.map(rustic_net::ipv6::format_ipv6).unwrap_or_default();
-        let payload = Value::Map(vec![
+        Value::Map(vec![
             (String::from("mac"), Value::Str(mac_str)),
             (String::from("ip"), Value::Str(fmt_ip(info.ip))),
             (String::from("netmask"), Value::Str(fmt_ip(info.netmask))),
@@ -58,7 +56,57 @@ impl<F: BrokerFs> BrokerEngine<F> {
                 String::from("ntp_unix_secs"),
                 Value::U64(self.ntp_unix_secs),
             ),
-        ]);
+        ])
+    }
+
+    pub(super) fn exec_net_info(&mut self) -> Result<ExecSuccess, ExecFailure> {
+        if self.net.is_none() {
+            return Err(ExecFailure::with_detail(
+                RBusError::Unsupported,
+                "net_unavailable",
+            ));
+        }
+        let now_tick = self.last_tick;
+        if self.net_info_backoff.in_backoff(now_tick) {
+            if let Some((info, v6_info)) = self.cached_net_info {
+                let payload = self.build_net_info_payload(info, v6_info);
+                return Ok((None, payload, String::from("service:net")));
+            }
+            return Err(ExecFailure::with_detail(RBusError::Io, "timeout"));
+        }
+        let net = self
+            .net
+            .as_deref_mut()
+            .ok_or_else(|| ExecFailure::with_detail(RBusError::Unsupported, "net_unavailable"))?;
+        let info = match net.info() {
+            Ok(info) => info,
+            Err(err) => {
+                if err.detail == "timeout" || err.rbus_error == RBusError::Io {
+                    self.net_info_backoff.record_timeout(now_tick);
+                    if err.detail == "timeout"
+                        && let Some((cached_info, cached_v6)) = self.cached_net_info
+                    {
+                        let payload = self.build_net_info_payload(cached_info, cached_v6);
+                        return Ok((None, payload, String::from("service:net")));
+                    }
+                }
+                return Err(ExecFailure::from_net(err));
+            }
+        };
+        let v6_info = match net.ipv6_info() {
+            Ok(v6) => {
+                self.net_info_backoff.record_success();
+                v6
+            }
+            Err(err) => {
+                if err.detail == "timeout" || err.rbus_error == RBusError::Io {
+                    self.net_info_backoff.record_timeout(now_tick);
+                }
+                self.cached_net_info.map(|(_, v6)| v6).unwrap_or_default()
+            }
+        };
+        self.cached_net_info = Some((info, v6_info));
+        let payload = self.build_net_info_payload(info, v6_info);
         Ok((None, payload, String::from("service:net")))
     }
 
@@ -366,6 +414,8 @@ impl<F: BrokerFs> BrokerEngine<F> {
         let info = net
             .set_static(ip, netmask, gateway, dns)
             .map_err(ExecFailure::from_net)?;
+        self.net_info_backoff.record_success();
+        self.cached_net_info = None;
         self.sync_dns_egress_for_current_profile(dns);
 
         let fmt_ip = |a: [u8; 4]| format!("{}.{}.{}.{}", a[0], a[1], a[2], a[3]);
@@ -405,6 +455,8 @@ impl<F: BrokerFs> BrokerEngine<F> {
             })?;
             net.dhcp_renew().map_err(ExecFailure::from_net)?
         };
+        self.net_info_backoff.record_success();
+        self.cached_net_info = None;
         if info.dhcp_acquired {
             let _ =
                 self.autoconfig_firewall_after_lease(info.dns_server, info.gateway, info.ip, false);

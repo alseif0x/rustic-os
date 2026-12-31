@@ -312,6 +312,7 @@ mod guest {
         vmo::{PAGE_SIZE, RIGHT_MAP, RIGHT_READ, RIGHT_WRITE, Vmo, VmoMapping},
     };
 
+    const STATUS_TIMEOUT_TICKS: u64 = 100;
     const RPC_TIMEOUT_TICKS: u64 = 300;
     const SCAN_TIMEOUT_TICKS: u64 = 1_000;
     const CONNECT_TIMEOUT_TICKS: u64 = 2_200;
@@ -407,6 +408,21 @@ mod guest {
                 match endpoint.send(&msg) {
                     Ok(()) => break,
                     Err(SdkError::Ipc(ipc_abi::Error::WouldBlock)) => {
+                        if let Ok(stale) = endpoint.receive() {
+                            if self.driver_pid != 0 && stale.sender() != self.driver_pid {
+                                return Err(DriverVmCallError::new(
+                                    RBusError::Denied,
+                                    "driver_vm_sender_mismatch",
+                                ));
+                            }
+                            if stale.correlation() < corr {
+                                continue;
+                            }
+                            return Err(DriverVmCallError::new(
+                                RBusError::Io,
+                                "driver_vm_corr_mismatch",
+                            ));
+                        }
                         if runtime::clock() >= deadline {
                             return Err(DriverVmCallError::new(
                                 RBusError::Io,
@@ -552,7 +568,7 @@ mod guest {
                     0,
                     0,
                 ],
-                RPC_TIMEOUT_TICKS,
+                STATUS_TIMEOUT_TICKS,
             )?;
             map_rpc_status(reply[0])?;
             self.read_vmo_utf8(reply[1])
@@ -713,7 +729,7 @@ mod guest {
                     0,
                     0,
                 ],
-                RPC_TIMEOUT_TICKS,
+                STATUS_TIMEOUT_TICKS,
             )?;
             map_rpc_status(reply[0])?;
             let flags = reply[1];
@@ -763,7 +779,7 @@ mod guest {
                     0,
                     0,
                 ],
-                RPC_TIMEOUT_TICKS,
+                STATUS_TIMEOUT_TICKS,
             )?;
             map_rpc_status(reply[0])?;
             self.read_vmo_utf8(reply[1])
@@ -842,7 +858,7 @@ mod guest {
         fn live_status(&mut self) -> Result<DriverVmLiveStatus, DriverVmCallError> {
             let reply = self.rpc(
                 [DRV_RPC_OP_STATUS, 0, 2048, 2048, 64, 0, 0, 0],
-                RPC_TIMEOUT_TICKS,
+                STATUS_TIMEOUT_TICKS,
             )?;
             map_rpc_status(reply[0])?;
             let flags = reply[1] & 0xFFFF_FFFF;

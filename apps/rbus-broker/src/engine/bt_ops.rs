@@ -249,30 +249,48 @@ impl<F: BrokerFs> BrokerEngine<F> {
             self.mark_bt_driver_vm_ready(None);
         }
 
-        let live = self.driver_vm.as_mut().and_then(|vm| vm.live_status().ok());
-        if let Some(live) = live {
-            self.wifi.vm_running = live.vm_running;
-            self.wifi.dd_agent_ready = live.dd_agent_ready;
-            if let Some(log) = live.guest_log
-                && !log.is_empty()
-            {
-                if let Some(addr_opt) = parse_bt_ready_log(&log) {
-                    self.mark_bt_driver_vm_ready(addr_opt.as_deref());
-                }
-                self.wifi.guest_log = log;
-            }
+        let now_tick = self.last_tick;
+        if self.driver_vm_telemetry_backoff.in_backoff(now_tick) {
+            return;
         }
 
-        if (!self.bt.enabled || self.bt.devices.is_empty())
-            && let Some(raw) = self
-                .driver_vm
-                .as_mut()
-                .and_then(|vm| vm.bt_scan_cached().ok())
-        {
-            let parsed = parse_bt_device_lines(&raw, &self.bt.paired_addr);
-            if !parsed.is_empty() {
-                self.bt.devices = parsed;
-                self.mark_bt_driver_vm_ready(None);
+        let live_res = self.driver_vm.as_mut().map(|vm| vm.live_status());
+        match live_res {
+            Some(Ok(live)) => {
+                self.driver_vm_telemetry_backoff.record_success();
+                self.wifi.vm_running = live.vm_running;
+                self.wifi.dd_agent_ready = live.dd_agent_ready;
+                if let Some(log) = live.guest_log
+                    && !log.is_empty()
+                {
+                    if let Some(addr_opt) = parse_bt_ready_log(&log) {
+                        self.mark_bt_driver_vm_ready(addr_opt.as_deref());
+                    }
+                    self.wifi.guest_log = log;
+                }
+            }
+            Some(Err(err)) if err.rbus_error == RBusError::Io || err.detail.contains("timeout") => {
+                self.driver_vm_telemetry_backoff.record_timeout(now_tick);
+                return;
+            }
+            _ => {}
+        }
+
+        if !self.bt.enabled || self.bt.devices.is_empty() {
+            match self.driver_vm.as_mut().map(|vm| vm.bt_scan_cached()) {
+                Some(Ok(raw)) => {
+                    let parsed = parse_bt_device_lines(&raw, &self.bt.paired_addr);
+                    if !parsed.is_empty() {
+                        self.bt.devices = parsed;
+                        self.mark_bt_driver_vm_ready(None);
+                    }
+                }
+                Some(Err(err))
+                    if err.rbus_error == RBusError::Io || err.detail.contains("timeout") =>
+                {
+                    self.driver_vm_telemetry_backoff.record_timeout(now_tick);
+                }
+                _ => {}
             }
         }
     }
@@ -627,5 +645,128 @@ mod tests {
         assert_eq!(from_scan.payload.get("enabled"), Some(&Value::Bool(true)));
         assert_eq!(sf(&from_scan.payload, "backend"), Some("driver-vm-hci"));
         assert_eq!(from_scan.payload.get("devices_count"), Some(&Value::U64(1)));
+    }
+
+    #[test]
+    fn driver_vm_passive_telemetry_backs_off_across_wifi_and_bt_status_after_timeout() {
+        use alloc::sync::Arc;
+        use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        struct SlowDriverVm {
+            live_calls: Arc<AtomicUsize>,
+            link_calls: Arc<AtomicUsize>,
+            fail: Arc<AtomicBool>,
+        }
+
+        impl crate::driver_vm_client::DriverVmBackend for SlowDriverVm {
+            fn wifi_scan(&mut self) -> Result<String, crate::driver_vm_client::DriverVmCallError> {
+                Ok(String::new())
+            }
+            fn wifi_connect(
+                &mut self,
+                _: &str,
+                _: &str,
+            ) -> Result<(), crate::driver_vm_client::DriverVmCallError> {
+                Ok(())
+            }
+            fn wifi_disconnect(
+                &mut self,
+            ) -> Result<(), crate::driver_vm_client::DriverVmCallError> {
+                Ok(())
+            }
+            fn bt_scan(&mut self) -> Result<String, crate::driver_vm_client::DriverVmCallError> {
+                Ok(String::new())
+            }
+            fn bt_pair(
+                &mut self,
+                _: &str,
+            ) -> Result<(), crate::driver_vm_client::DriverVmCallError> {
+                Ok(())
+            }
+            fn bt_disconnect(
+                &mut self,
+                _: Option<&str>,
+            ) -> Result<(), crate::driver_vm_client::DriverVmCallError> {
+                Ok(())
+            }
+            fn restart_domain(
+                &mut self,
+            ) -> Result<(u64, bool), crate::driver_vm_client::DriverVmCallError> {
+                Ok((1, false))
+            }
+            fn live_status(
+                &mut self,
+            ) -> Result<
+                crate::driver_vm_client::DriverVmLiveStatus,
+                crate::driver_vm_client::DriverVmCallError,
+            > {
+                self.live_calls.fetch_add(1, Ordering::Relaxed);
+                if self.fail.load(Ordering::Relaxed) {
+                    return Err(crate::driver_vm_client::DriverVmCallError::new(
+                        RBusError::Io,
+                        "driver_vm_rpc_timeout",
+                    ));
+                }
+                Ok(crate::driver_vm_client::DriverVmLiveStatus {
+                    vm_running: true,
+                    dd_agent_ready: true,
+                    ..Default::default()
+                })
+            }
+            fn wifi_link_status(
+                &mut self,
+            ) -> Result<
+                crate::driver_vm_client::DriverVmWifiLinkStatus,
+                crate::driver_vm_client::DriverVmCallError,
+            > {
+                self.link_calls.fetch_add(1, Ordering::Relaxed);
+                Ok(crate::driver_vm_client::DriverVmWifiLinkStatus::default())
+            }
+        }
+
+        let live_calls = Arc::new(AtomicUsize::new(0));
+        let link_calls = Arc::new(AtomicUsize::new(0));
+        let fail = Arc::new(AtomicBool::new(true));
+        let mut e = BrokerEngine::new(MockFs::new());
+        e.attach_driver_vm(alloc::boxed::Box::new(SlowDriverVm {
+            live_calls: live_calls.clone(),
+            link_calls: link_calls.clone(),
+            fail: fail.clone(),
+        }));
+
+        let wifi_req = CallRequest {
+            service: String::from("net"),
+            action: String::from("wifi_status"),
+            resource: String::from("service:net"),
+            args: Vec::new(),
+            expected_version: None,
+            idempotency_key: None,
+            confirmed: false,
+        };
+        let bt_req = CallRequest {
+            service: String::from("net"),
+            action: String::from("bt_status"),
+            resource: String::from("service:net"),
+            args: Vec::new(),
+            expected_version: None,
+            idempotency_key: None,
+            confirmed: false,
+        };
+
+        // First timeout at tick 10 skips wifi_link_status and engages backoff until tick 210.
+        assert_eq!(e.handle_call(ADMIN, &wifi_req, 10).status, Ok(()));
+        assert_eq!(live_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(link_calls.load(Ordering::Relaxed), 0);
+
+        // Subsequent wifi_status and bt_status polls during backoff return cached immediately.
+        assert_eq!(e.handle_call(ADMIN, &wifi_req, 50).status, Ok(()));
+        assert_eq!(e.handle_call(ADMIN, &bt_req, 100).status, Ok(()));
+        assert_eq!(live_calls.load(Ordering::Relaxed), 1);
+
+        // After backoff expires at tick 210 and backend recovers, live status + link status run.
+        fail.store(false, Ordering::Relaxed);
+        assert_eq!(e.handle_call(ADMIN, &wifi_req, 210).status, Ok(()));
+        assert_eq!(live_calls.load(Ordering::Relaxed), 2);
+        assert_eq!(link_calls.load(Ordering::Relaxed), 1);
     }
 }

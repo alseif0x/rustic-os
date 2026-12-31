@@ -289,11 +289,11 @@ impl NetIpcCore {
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
 mod guest {
     use super::*;
+    use crate::ipc_reply::{OutboundReplyQueue, ReplyDelivery, try_send_endpoint};
     use rustic_sdk::{
         Error,
         abi::{ipc as ipc_abi, runtime as rt_abi},
-        ipc::{Endpoint, Message},
-        runtime as sdk_runtime,
+        ipc::Endpoint,
         vmo::{Vmo, VmoMapping},
     };
 
@@ -315,21 +315,6 @@ mod guest {
                 .as_mut_slice()
                 .and_then(|buf| buf.get_mut(..len))
         }
-    }
-
-    fn send_reply(endpoint: &Endpoint, corr: u64, words: [u64; 8]) -> Result<(), Error> {
-        let encoded = rt_abi::encode(words);
-        let msg = Message::new(corr, &encoded)?;
-        for _ in 0..8 {
-            match endpoint.send(&msg) {
-                Ok(()) => return Ok(()),
-                Err(Error::Ipc(ipc_abi::Error::WouldBlock)) => {
-                    sdk_runtime::wait_set(&[endpoint.token()], 1).map_err(|_| Error::Protocol)?;
-                }
-                Err(err) => return Err(err),
-            }
-        }
-        Err(Error::Ipc(ipc_abi::Error::WouldBlock))
     }
 
     fn attach_vmo(slot: &mut Option<AttachedVmo>, handle: u64, vmo_bytes: u64) -> [u64; 8] {
@@ -377,6 +362,7 @@ mod guest {
         endpoint: Option<Endpoint>,
         vmo: Option<AttachedVmo>,
         core: NetIpcCore,
+        outbound: OutboundReplyQueue,
     }
 
     impl GuestNetIpcServer {
@@ -385,6 +371,7 @@ mod guest {
                 endpoint,
                 vmo: None,
                 core: NetIpcCore::new(chip_code),
+                outbound: OutboundReplyQueue::new(),
             }
         }
 
@@ -396,20 +383,55 @@ mod guest {
             self.endpoint.is_some()
         }
 
+        pub fn cancel_pending_for_restart(&mut self) {
+            let _ = self.core.cancel_pending();
+        }
+
         pub fn pending_remaining_ticks(&self, now_tick: u64) -> Option<u64> {
-            self.core.pending_remaining_ticks(now_tick)
+            match (
+                self.core.pending_remaining_ticks(now_tick),
+                self.outbound.pending_remaining_ticks(),
+            ) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            }
+        }
+
+        fn flush_outbound(&mut self, now_tick: u64) {
+            let closed = if let Some(ep) = self.endpoint.as_ref() {
+                self.outbound
+                    .flush(now_tick, |c, w| try_send_endpoint(ep, c, w))
+                    == ReplyDelivery::PeerClosed
+            } else {
+                false
+            };
+            if closed {
+                self.close();
+            }
+        }
+
+        fn deliver_reply(&mut self, corr: u64, words: [u64; 8], now_tick: u64) {
+            let closed = if let Some(ep) = self.endpoint.as_ref() {
+                self.outbound
+                    .send_or_queue(corr, words, now_tick, |c, w| try_send_endpoint(ep, c, w))
+                    == ReplyDelivery::PeerClosed
+            } else {
+                false
+            };
+            if closed {
+                self.close();
+            }
         }
 
         /// Completes a deferred `NET_OP_RECV_FRAME` if a guest L2 frame arrived or deadline elapsed.
         pub fn poll_pending(&mut self, rt: &mut DriverDomainRuntime, now_tick: u64) {
-            let Some(ep) = self.endpoint.as_ref() else {
+            self.flush_outbound(now_tick);
+            if self.endpoint.is_none() {
                 return;
-            };
+            }
             let vmo_slice = self.vmo.as_mut().and_then(AttachedVmo::slice_mut);
-            if let Some((corr, reply)) = self.core.poll_pending_recv(rt, vmo_slice, now_tick)
-                && send_reply(ep, corr, reply).is_err()
-            {
-                self.close();
+            if let Some((corr, reply)) = self.core.poll_pending_recv(rt, vmo_slice, now_tick) {
+                self.deliver_reply(corr, reply, now_tick);
             }
         }
 
@@ -440,22 +462,14 @@ mod guest {
                 };
                 let corr = msg.correlation();
                 let Ok(words) = rt_abi::decode(msg.payload()) else {
-                    if let Some(ep) = self.endpoint.as_ref()
-                        && send_reply(ep, corr, status_reply(NET_STATUS_INVALID)).is_err()
-                    {
-                        self.close();
-                    }
+                    self.deliver_reply(corr, status_reply(NET_STATUS_INVALID), now_tick);
                     continue;
                 };
 
                 if words[0] == NET_OP_ATTACH_VMO {
                     let _ = self.core.cancel_pending();
                     let reply = attach_vmo(&mut self.vmo, words[1], words[2]);
-                    if let Some(ep) = self.endpoint.as_ref()
-                        && send_reply(ep, corr, reply).is_err()
-                    {
-                        self.close();
-                    }
+                    self.deliver_reply(corr, reply, now_tick);
                     continue;
                 }
 
@@ -468,22 +482,14 @@ mod guest {
                         if words[0] == NET_OP_SEND_FRAME && reply[0] == NET_STATUS_OK {
                             injected = true;
                         }
-                        if let Some(ep) = self.endpoint.as_ref()
-                            && send_reply(ep, corr, reply).is_err()
-                        {
-                            self.close();
-                        }
+                        self.deliver_reply(corr, reply, now_tick);
                     }
                     NetDispatchOutcome::Pending => {}
                     NetDispatchOutcome::DetachAndReply(reply) => {
                         if let Some(attached) = self.vmo.take() {
                             attached.detach();
                         }
-                        if let Some(ep) = self.endpoint.as_ref()
-                            && send_reply(ep, corr, reply).is_err()
-                        {
-                            self.close();
-                        }
+                        self.deliver_reply(corr, reply, now_tick);
                     }
                 }
             }
@@ -491,6 +497,7 @@ mod guest {
         }
 
         pub fn close(&mut self) {
+            self.outbound.clear();
             let _ = self.core.cancel_pending();
             if let Some(attached) = self.vmo.take() {
                 attached.detach();

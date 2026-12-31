@@ -558,6 +558,7 @@ mod guest {
     const OUT_CAP: usize = VMO_BYTES - OUT_OFF;
 
     const CONNECT_TIMEOUT_TICKS: u64 = 300;
+    const INFO_TIMEOUT_TICKS: u64 = 150;
     const RPC_TIMEOUT_TICKS: u64 = 1500;
     const EXIT_TIMEOUT_TICKS: u64 = 150;
 
@@ -678,6 +679,21 @@ mod guest {
                 match endpoint.send(&msg) {
                     Ok(()) => break,
                     Err(SdkError::Ipc(ipc_abi::Error::WouldBlock)) => {
+                        if let Ok(stale) = endpoint.receive() {
+                            if self.expected_pid != 0 && stale.sender() != self.expected_pid {
+                                return Err(NetCallError::new(
+                                    RBusError::Denied,
+                                    "net_sender_mismatch",
+                                ));
+                            }
+                            if crate::net_client_async::is_stale_correlation(
+                                stale.correlation(),
+                                corr,
+                            ) {
+                                continue;
+                            }
+                            return Err(NetCallError::new(RBusError::Io, "ipc_protocol"));
+                        }
                         if runtime::clock() >= deadline {
                             return Err(NetCallError::new(RBusError::Io, "timeout"));
                         }
@@ -735,7 +751,7 @@ mod guest {
 
     impl NetBackend for NetSrvClient {
         fn info(&mut self) -> Result<NetInfo, NetCallError> {
-            let reply = self.rpc([NET_OP_INFO, 0, 0, 0, 0, 0, 0, 0], RPC_TIMEOUT_TICKS)?;
+            let reply = self.rpc([NET_OP_INFO, 0, 0, 0, 0, 0, 0, 0], INFO_TIMEOUT_TICKS)?;
             if reply[0] != NET_STATUS_OK {
                 return Err(map_net_status(reply[0]));
             }
@@ -1092,7 +1108,7 @@ mod guest {
         }
 
         fn ipv6_info(&mut self) -> Result<Ipv6Info, NetCallError> {
-            let reply = self.rpc([NET_OP_IPV6_INFO, 0, 0, 0, 0, 0, 0, 0], RPC_TIMEOUT_TICKS)?;
+            let reply = self.rpc([NET_OP_IPV6_INFO, 0, 0, 0, 0, 0, 0, 0], INFO_TIMEOUT_TICKS)?;
             if reply[0] != NET_STATUS_OK {
                 return Err(map_net_status(reply[0]));
             }

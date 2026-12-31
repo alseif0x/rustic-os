@@ -420,10 +420,11 @@ pub fn dispatch_rpc_request(
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
 mod guest {
     use super::*;
+    use crate::ipc_reply::{OutboundReplyQueue, ReplyDelivery, try_send_endpoint};
     use rustic_sdk::{
         Error,
         abi::{ipc as ipc_abi, runtime as rt_abi},
-        ipc::{Endpoint, Message},
+        ipc::Endpoint,
         runtime as sdk_runtime,
         vmo::{Vmo, VmoMapping},
     };
@@ -446,21 +447,6 @@ mod guest {
                 .as_mut_slice()
                 .and_then(|buf| buf.get_mut(..len))
         }
-    }
-
-    fn send_reply(endpoint: &Endpoint, corr: u64, words: [u64; 8]) -> Result<(), Error> {
-        let encoded = rt_abi::encode(words);
-        let msg = Message::new(corr, &encoded)?;
-        for _ in 0..8 {
-            match endpoint.send(&msg) {
-                Ok(()) => return Ok(()),
-                Err(Error::Ipc(ipc_abi::Error::WouldBlock)) => {
-                    sdk_runtime::wait_set(&[endpoint.token()], 1).map_err(|_| Error::Protocol)?;
-                }
-                Err(err) => return Err(err),
-            }
-        }
-        Err(Error::Ipc(ipc_abi::Error::WouldBlock))
     }
 
     fn attach_vmo(slot: &mut Option<AttachedVmo>, handle: u64, vmo_bytes: u64) -> [u64; 8] {
@@ -519,6 +505,7 @@ mod guest {
         endpoint: Option<Endpoint>,
         vmo: Option<AttachedVmo>,
         core: RpcIpcCore,
+        outbound: OutboundReplyQueue,
     }
 
     impl GuestRpcIpcServer {
@@ -527,6 +514,7 @@ mod guest {
                 endpoint,
                 vmo: None,
                 core: RpcIpcCore::new(),
+                outbound: OutboundReplyQueue::new(),
             }
         }
 
@@ -538,8 +526,44 @@ mod guest {
             self.endpoint.is_some()
         }
 
+        pub fn cancel_pending_for_restart(&mut self) {
+            self.core.cancel_pending_legacy();
+        }
+
         pub fn pending_remaining_ticks(&self, now_tick: u64) -> Option<u64> {
-            self.core.pending_remaining_ticks(now_tick)
+            match (
+                self.core.pending_remaining_ticks(now_tick),
+                self.outbound.pending_remaining_ticks(),
+            ) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            }
+        }
+
+        fn flush_outbound(&mut self, now_tick: u64) {
+            let closed = if let Some(ep) = self.endpoint.as_ref() {
+                self.outbound
+                    .flush(now_tick, |c, w| try_send_endpoint(ep, c, w))
+                    == ReplyDelivery::PeerClosed
+            } else {
+                false
+            };
+            if closed {
+                self.close();
+            }
+        }
+
+        fn deliver_reply(&mut self, corr: u64, words: [u64; 8], now_tick: u64) {
+            let closed = if let Some(ep) = self.endpoint.as_ref() {
+                self.outbound
+                    .send_or_queue(corr, words, now_tick, |c, w| try_send_endpoint(ep, c, w))
+                    == ReplyDelivery::PeerClosed
+            } else {
+                false
+            };
+            if closed {
+                self.close();
+            }
         }
 
         /// Sends the completion reply for a previously deferred [`DRV_RPC_OP_RESTART_DOMAIN`].
@@ -556,22 +580,17 @@ mod guest {
                 DRV_RPC_STATUS_IO
             };
             let words = [status, restart_count, u64::from(flr_done), 0, 0, 0, 0, 0];
-            if let Some(ep) = self.endpoint.as_ref()
-                && send_reply(ep, corr, words).is_err()
-            {
-                self.close();
-            }
+            self.deliver_reply(corr, words, sdk_runtime::clock());
         }
 
         /// Advances async scan/connect jobs and completes any deferred legacy RPCs.
         pub fn poll_pending(&mut self, rt: &DriverDomainRuntime, now_tick: u64) {
+            self.flush_outbound(now_tick);
             let vmo_slice = self.vmo.as_mut().and_then(AttachedVmo::slice_mut);
             let completed = self.core.poll_pending(rt, vmo_slice, now_tick);
             for (corr, reply) in completed {
-                if let Some(ep) = self.endpoint.as_ref()
-                    && send_reply(ep, corr, reply).is_err()
-                {
-                    self.close();
+                self.deliver_reply(corr, reply, now_tick);
+                if self.endpoint.is_none() {
                     break;
                 }
             }
@@ -603,22 +622,14 @@ mod guest {
                 };
                 let corr = msg.correlation();
                 let Ok(words) = rt_abi::decode(msg.payload()) else {
-                    if let Some(ep) = self.endpoint.as_ref()
-                        && send_reply(ep, corr, status_reply(DRV_RPC_STATUS_INVALID)).is_err()
-                    {
-                        self.close();
-                    }
+                    self.deliver_reply(corr, status_reply(DRV_RPC_STATUS_INVALID), now_tick);
                     continue;
                 };
 
                 if words[0] == DRV_RPC_OP_ATTACH_VMO {
                     self.core.cancel_pending_legacy();
                     let reply = attach_vmo(&mut self.vmo, words[1], words[2]);
-                    if let Some(ep) = self.endpoint.as_ref()
-                        && send_reply(ep, corr, reply).is_err()
-                    {
-                        self.close();
-                    }
+                    self.deliver_reply(corr, reply, now_tick);
                     continue;
                 }
 
@@ -634,11 +645,7 @@ mod guest {
                         if injected_guest_work {
                             result.injected_guest_work = true;
                         }
-                        if let Some(ep) = self.endpoint.as_ref()
-                            && send_reply(ep, corr, reply).is_err()
-                        {
-                            self.close();
-                        }
+                        self.deliver_reply(corr, reply, now_tick);
                     }
                     RpcCoreOutcome::Pending {
                         injected_guest_work,
@@ -651,11 +658,7 @@ mod guest {
                         if let Some(attached) = self.vmo.take() {
                             attached.detach();
                         }
-                        if let Some(ep) = self.endpoint.as_ref()
-                            && send_reply(ep, corr, reply).is_err()
-                        {
-                            self.close();
-                        }
+                        self.deliver_reply(corr, reply, now_tick);
                     }
                     RpcCoreOutcome::RestartDomain => {
                         self.core.cancel_pending_legacy();
@@ -668,6 +671,7 @@ mod guest {
         }
 
         pub fn close(&mut self) {
+            self.outbound.clear();
             self.core.cancel_pending_legacy();
             if let Some(attached) = self.vmo.take() {
                 attached.detach();

@@ -16,16 +16,20 @@ use rustic_sdk::{
     vmo::VmoMapping,
 };
 
-use crate::protocol::{
-    ADMIN_CQ_OFFSET, ADMIN_QID, ADMIN_SQ_OFFSET, BLOCK_4K_BYTES, CC_EN, CC_ENABLE_NVM, CC_SHN_MASK,
-    CC_SHN_NORMAL, CQE_BYTES, CSTS_CFS, CSTS_RDY, CSTS_SHST_COMPLETE, CSTS_SHST_MASK, Capabilities,
-    Cqe, DATA_BUF_OFFSET, DMA_PAGES, IDENTIFY_BUF_OFFSET, IO_CQ_OFFSET, IO_QID, IO_SQ_OFFSET,
-    MAX_PCI_SCAN_INDEX, MIN_BAR0_BYTES, NVME_CLASS_SUBCLASS, ONCS_DATASET_MANAGEMENT, PAGE_BYTES,
-    QUEUE_ENTRIES, QUEUE_SIZE_ZERO_BASED, REG_ACQ, REG_AQA, REG_ASQ, REG_CAP, REG_CC, REG_CSTS,
-    SECTOR_BYTES, SQE_BYTES, STATUS_IO, STATUS_TIMEOUT, Sqe, decode_active_ns_list,
-    decode_identify_controller_nn, decode_identify_controller_oncs, decode_identify_namespace,
-    doorbell_offset, encode_aqa, encode_dsm_range, interrupt_mask_write, namespace_512_sectors,
-    translate_4k_discard_range, translate_4k_range, validate_discard_bounds, validate_io_bounds,
+use crate::{
+    protocol::{
+        ADMIN_CQ_OFFSET, ADMIN_QID, ADMIN_SQ_OFFSET, BLOCK_4K_BYTES, CC_EN, CC_ENABLE_NVM,
+        CC_SHN_MASK, CC_SHN_NORMAL, CSTS_CFS, CSTS_RDY, CSTS_SHST_COMPLETE, CSTS_SHST_MASK,
+        Capabilities, Cqe, DATA_BUF_OFFSET, DMA_PAGES, IDENTIFY_BUF_OFFSET, IO_CQ_OFFSET, IO_QID,
+        IO_SQ_OFFSET, MAX_PCI_SCAN_INDEX, MIN_BAR0_BYTES, NVME_CLASS_SUBCLASS,
+        ONCS_DATASET_MANAGEMENT, PAGE_BYTES, QUEUE_ENTRIES, QUEUE_SIZE_ZERO_BASED, REG_ACQ,
+        REG_AQA, REG_ASQ, REG_CAP, REG_CC, REG_CSTS, SECTOR_BYTES, STATUS_IO, STATUS_TIMEOUT, Sqe,
+        decode_active_ns_list, decode_identify_controller_nn, decode_identify_controller_oncs,
+        decode_identify_namespace, doorbell_offset, encode_aqa, encode_dsm_range,
+        interrupt_mask_write, namespace_512_sectors, translate_4k_discard_range,
+        translate_4k_range, validate_discard_bounds, validate_io_bounds,
+    },
+    queue::{QueueIo, QueuePair},
 };
 
 const CTRL_POLL_BUDGET: usize = 2_000_000;
@@ -43,75 +47,48 @@ pub enum DriverError {
     Protocol,
 }
 
-#[derive(Clone, Copy, Debug)]
-struct QueuePair {
-    sq_offset: usize,
-    cq_offset: usize,
-    sq_doorbell: usize,
-    cq_doorbell: usize,
-    sq_tail: u16,
-    cq_head: u16,
-    cq_phase: bool,
-    next_cid: u16,
+struct GuestQueueIo<'a> {
+    bar0: &'a MmioBar,
+    dma: &'a DmaBuffer,
+    wait_token: Option<u64>,
+    irq: Option<IrqHandle>,
 }
 
-impl QueuePair {
-    const fn new(
-        sq_offset: usize,
-        cq_offset: usize,
-        sq_doorbell: usize,
-        cq_doorbell: usize,
-    ) -> Self {
-        Self {
-            sq_offset,
-            cq_offset,
-            sq_doorbell,
-            cq_doorbell,
-            sq_tail: 0,
-            cq_head: 0,
-            cq_phase: true,
-            next_cid: 1,
-        }
+impl QueueIo for GuestQueueIo<'_> {
+    fn dma_read32(&self, offset: usize) -> Result<u32, u64> {
+        self.dma.read32(offset).map_err(|_| STATUS_IO)
     }
 
-    fn alloc_cid(&mut self) -> u16 {
-        let cid = self.next_cid;
-        self.next_cid = self.next_cid.wrapping_add(1).max(1);
-        cid
+    fn dma_write32(&mut self, offset: usize, value: u32) -> Result<(), u64> {
+        self.dma.write32(offset, value).map_err(|_| STATUS_IO)
     }
 
-    fn submit_and_wait(
+    fn bar_write32(&mut self, offset: usize, value: u32) -> Result<(), u64> {
+        self.bar0.write32(offset, value).map_err(|_| STATUS_IO)
+    }
+
+    fn start_deadline(&self) -> Option<u64> {
+        self.irq
+            .map(|h| h.handle())
+            .or(self.wait_token)
+            .map(|_| sdk_runtime::clock().saturating_add(IO_WAIT_TICKS))
+    }
+
+    fn wait_for_cqe(
         &mut self,
-        bar0: &MmioBar,
-        dma: &DmaBuffer,
-        sqe: Sqe,
-        expected_cid: u16,
-        wait_token: Option<u64>,
-        irq: Option<IrqHandle>,
-    ) -> Result<Cqe, u64> {
-        let sqe_off = self.sq_offset + usize::from(self.sq_tail) * SQE_BYTES;
-        for (idx, &dword) in sqe.dwords.iter().enumerate() {
-            dma.write32(sqe_off + idx * 4, dword)
-                .map_err(|_| STATUS_IO)?;
-        }
-
-        self.sq_tail = (self.sq_tail + 1) % QUEUE_ENTRIES;
-        fence(Ordering::SeqCst);
-        bar0.write32(self.sq_doorbell, u32::from(self.sq_tail))
-            .map_err(|_| STATUS_IO)?;
-
-        let cqe_off = self.cq_offset + usize::from(self.cq_head) * CQE_BYTES;
-        let expected_phase = u32::from(self.cq_phase);
-
-        let mut dw3 = dma.read32(cqe_off + 12).map_err(|_| STATUS_IO)?;
-        let spin_budget = if irq.is_some() {
+        cqe_dw3_offset: usize,
+        expected_phase: u32,
+        deadline: Option<u64>,
+    ) -> Result<u32, u64> {
+        let mut dw3 = self.dma.read32(cqe_dw3_offset).map_err(|_| STATUS_IO)?;
+        let spin_budget = if self.irq.is_some() {
             IRQ_FAST_SPIN_BUDGET
         } else {
             FAST_SPIN_BUDGET
         };
         if ((dw3 >> 16) & 1) != expected_phase {
             for _ in 0..spin_budget {
-                dw3 = dma.read32(cqe_off + 12).map_err(|_| STATUS_IO)?;
+                dw3 = self.dma.read32(cqe_dw3_offset).map_err(|_| STATUS_IO)?;
                 if ((dw3 >> 16) & 1) == expected_phase {
                     break;
                 }
@@ -120,17 +97,16 @@ impl QueuePair {
         }
 
         if ((dw3 >> 16) & 1) != expected_phase {
-            let block_token = irq.map(|h| h.handle()).or(wait_token);
-            if let Some(token) = block_token {
-                let deadline = sdk_runtime::clock().saturating_add(IO_WAIT_TICKS);
+            let block_token = self.irq.map(|h| h.handle()).or(self.wait_token);
+            if let (Some(token), Some(dl)) = (block_token, deadline) {
                 while ((dw3 >> 16) & 1) != expected_phase {
                     let now = sdk_runtime::clock();
-                    if now >= deadline {
+                    if now >= dl {
                         break;
                     }
                     match sdk_runtime::wait_set(&[token], 1) {
                         Ok(()) => {
-                            if let Some(h) = irq {
+                            if let Some(h) = self.irq {
                                 let _ = h.ack();
                             } else if sdk_runtime::clock() == now {
                                 core::hint::spin_loop();
@@ -139,11 +115,11 @@ impl QueuePair {
                         Err(rt_abi::Error::Closed) => break,
                         Err(_) => core::hint::spin_loop(),
                     }
-                    dw3 = dma.read32(cqe_off + 12).map_err(|_| STATUS_IO)?;
+                    dw3 = self.dma.read32(cqe_dw3_offset).map_err(|_| STATUS_IO)?;
                 }
             } else {
                 for _ in 0..SLOW_SPIN_BUDGET {
-                    dw3 = dma.read32(cqe_off + 12).map_err(|_| STATUS_IO)?;
+                    dw3 = self.dma.read32(cqe_dw3_offset).map_err(|_| STATUS_IO)?;
                     if ((dw3 >> 16) & 1) == expected_phase {
                         break;
                     }
@@ -151,32 +127,38 @@ impl QueuePair {
                 }
             }
         }
-        if let Some(h) = irq {
+        if let Some(h) = self.irq {
             let _ = h.ack();
         }
-
         if ((dw3 >> 16) & 1) != expected_phase {
             return Err(STATUS_TIMEOUT);
         }
-        fence(Ordering::SeqCst);
-
-        let dw0 = dma.read32(cqe_off).map_err(|_| STATUS_IO)?;
-        let dw1 = dma.read32(cqe_off + 4).map_err(|_| STATUS_IO)?;
-        let dw2 = dma.read32(cqe_off + 8).map_err(|_| STATUS_IO)?;
-        let cqe = Cqe::from_dwords([dw0, dw1, dw2, dw3]);
-
-        self.cq_head = (self.cq_head + 1) % QUEUE_ENTRIES;
-        if self.cq_head == 0 {
-            self.cq_phase = !self.cq_phase;
-        }
-        bar0.write32(self.cq_doorbell, u32::from(self.cq_head))
-            .map_err(|_| STATUS_IO)?;
-
-        if cqe.cid != expected_cid || !cqe.is_success() {
-            return Err(STATUS_IO);
-        }
-        Ok(cqe)
+        Ok(dw3)
     }
+
+    fn on_cqe_drained(&mut self) {
+        if let Some(h) = self.irq {
+            let _ = h.ack();
+        }
+    }
+}
+
+fn submit_and_wait(
+    queue: &mut QueuePair,
+    bar0: &MmioBar,
+    dma: &DmaBuffer,
+    sqe: Sqe,
+    expected_cid: u16,
+    wait_token: Option<u64>,
+    irq: Option<IrqHandle>,
+) -> Result<Cqe, u64> {
+    let mut io = GuestQueueIo {
+        bar0,
+        dma,
+        wait_token,
+        irq,
+    };
+    queue.submit_and_wait_io(&mut io, sqe, expected_cid)
 }
 
 pub struct NvmeDriver {
@@ -299,16 +281,16 @@ impl NvmeDriver {
             // 4. Identify Controller (CNS = 1) to learn `NN` (Number of Namespaces).
             let identify_phys = dma_phys + IDENTIFY_BUF_OFFSET as u64;
             let cid = admin_q.alloc_cid();
-            admin_q
-                .submit_and_wait(
-                    &bar0,
-                    &dma,
-                    Sqe::identify_controller(cid, identify_phys),
-                    cid,
-                    None,
-                    irq,
-                )
-                .map_err(|_| DriverError::Hardware)?;
+            submit_and_wait(
+                &mut admin_q,
+                &bar0,
+                &dma,
+                Sqe::identify_controller(cid, identify_phys),
+                cid,
+                None,
+                irq,
+            )
+            .map_err(|_| DriverError::Hardware)?;
             let mut id_buf = vec![0u8; PAGE_BYTES];
             dma_copy_from(&dma, IDENTIFY_BUF_OFFSET, &mut id_buf)
                 .map_err(|_| DriverError::Hardware)?;
@@ -321,16 +303,16 @@ impl NvmeDriver {
             // first active namespace formatted as 512B or 4Kn (4096B).
             let mut candidates = alloc::vec::Vec::new();
             let cid = admin_q.alloc_cid();
-            if admin_q
-                .submit_and_wait(
-                    &bar0,
-                    &dma,
-                    Sqe::identify_active_ns_list(cid, identify_phys),
-                    cid,
-                    None,
-                    irq,
-                )
-                .is_ok()
+            if submit_and_wait(
+                &mut admin_q,
+                &bar0,
+                &dma,
+                Sqe::identify_active_ns_list(cid, identify_phys),
+                cid,
+                None,
+                irq,
+            )
+            .is_ok()
                 && dma_copy_from(&dma, IDENTIFY_BUF_OFFSET, &mut id_buf).is_ok()
             {
                 candidates = decode_active_ns_list(&id_buf);
@@ -344,16 +326,16 @@ impl NvmeDriver {
             let mut chosen: Option<(u32, u32, u64)> = None;
             for nsid in candidates {
                 let cid = admin_q.alloc_cid();
-                if admin_q
-                    .submit_and_wait(
-                        &bar0,
-                        &dma,
-                        Sqe::identify_namespace(cid, nsid, identify_phys),
-                        cid,
-                        None,
-                        irq,
-                    )
-                    .is_err()
+                if submit_and_wait(
+                    &mut admin_q,
+                    &bar0,
+                    &dma,
+                    Sqe::identify_namespace(cid, nsid, identify_phys),
+                    cid,
+                    None,
+                    irq,
+                )
+                .is_err()
                 {
                     continue;
                 }
@@ -371,40 +353,40 @@ impl NvmeDriver {
 
             // 6. Create I/O Completion Queue (qid = 1) and I/O Submission Queue (qid = 1).
             let cid = admin_q.alloc_cid();
-            admin_q
-                .submit_and_wait(
-                    &bar0,
-                    &dma,
-                    Sqe::create_io_cq_with_irq(
-                        cid,
-                        IO_QID,
-                        QUEUE_SIZE_ZERO_BASED,
-                        dma_phys + IO_CQ_OFFSET as u64,
-                        irq.is_some(),
-                    ),
+            submit_and_wait(
+                &mut admin_q,
+                &bar0,
+                &dma,
+                Sqe::create_io_cq_with_irq(
                     cid,
-                    None,
-                    irq,
-                )
-                .map_err(|_| DriverError::Hardware)?;
+                    IO_QID,
+                    QUEUE_SIZE_ZERO_BASED,
+                    dma_phys + IO_CQ_OFFSET as u64,
+                    irq.is_some(),
+                ),
+                cid,
+                None,
+                irq,
+            )
+            .map_err(|_| DriverError::Hardware)?;
 
             let cid = admin_q.alloc_cid();
-            admin_q
-                .submit_and_wait(
-                    &bar0,
-                    &dma,
-                    Sqe::create_io_sq(
-                        cid,
-                        IO_QID,
-                        IO_QID,
-                        QUEUE_SIZE_ZERO_BASED,
-                        dma_phys + IO_SQ_OFFSET as u64,
-                    ),
+            submit_and_wait(
+                &mut admin_q,
+                &bar0,
+                &dma,
+                Sqe::create_io_sq(
                     cid,
-                    None,
-                    irq,
-                )
-                .map_err(|_| DriverError::Hardware)?;
+                    IO_QID,
+                    IO_QID,
+                    QUEUE_SIZE_ZERO_BASED,
+                    dma_phys + IO_SQ_OFFSET as u64,
+                ),
+                cid,
+                None,
+                irq,
+            )
+            .map_err(|_| DriverError::Hardware)?;
 
             Ok(ControllerSetup {
                 dma,
@@ -459,8 +441,15 @@ impl NvmeDriver {
             let cid = self.io_q.alloc_cid();
             let sqe = Sqe::nvm_read(cid, self.nsid, sector, count as u16, data_phys)
                 .map_err(|_| STATUS_IO)?;
-            self.io_q
-                .submit_and_wait(bar0, &self.dma, sqe, cid, wait_token, self.irq)?;
+            submit_and_wait(
+                &mut self.io_q,
+                bar0,
+                &self.dma,
+                sqe,
+                cid,
+                wait_token,
+                self.irq,
+            )?;
             return dma_copy_from(
                 &self.dma,
                 DATA_BUF_OFFSET,
@@ -477,8 +466,15 @@ impl NvmeDriver {
             let cid = self.io_q.alloc_cid();
             let sqe = Sqe::nvm_read(cid, self.nsid, first_lba + blk_idx, 1, data_phys)
                 .map_err(|_| STATUS_IO)?;
-            self.io_q
-                .submit_and_wait(bar0, &self.dma, sqe, cid, wait_token, self.irq)?;
+            submit_and_wait(
+                &mut self.io_q,
+                bar0,
+                &self.dma,
+                sqe,
+                cid,
+                wait_token,
+                self.irq,
+            )?;
             let src_start = if blk_idx == 0 { byte_off } else { 0 };
             let take = (BLOCK_4K_BYTES - src_start).min(byte_len - copied);
             dma_copy_from(
@@ -513,8 +509,15 @@ impl NvmeDriver {
             let cid = self.io_q.alloc_cid();
             let sqe = Sqe::nvm_write(cid, self.nsid, sector, count as u16, data_phys)
                 .map_err(|_| STATUS_IO)?;
-            self.io_q
-                .submit_and_wait(bar0, &self.dma, sqe, cid, wait_token, self.irq)?;
+            submit_and_wait(
+                &mut self.io_q,
+                bar0,
+                &self.dma,
+                sqe,
+                cid,
+                wait_token,
+                self.irq,
+            )?;
             return Ok(());
         }
 
@@ -531,8 +534,15 @@ impl NvmeDriver {
                 let rcid = self.io_q.alloc_cid();
                 let rsqe =
                     Sqe::nvm_read(rcid, self.nsid, lba, 1, data_phys).map_err(|_| STATUS_IO)?;
-                self.io_q
-                    .submit_and_wait(bar0, &self.dma, rsqe, rcid, wait_token, self.irq)?;
+                submit_and_wait(
+                    &mut self.io_q,
+                    bar0,
+                    &self.dma,
+                    rsqe,
+                    rcid,
+                    wait_token,
+                    self.irq,
+                )?;
             }
             dma_copy_to(
                 &self.dma,
@@ -541,8 +551,15 @@ impl NvmeDriver {
             )?;
             let wcid = self.io_q.alloc_cid();
             let wsqe = Sqe::nvm_write(wcid, self.nsid, lba, 1, data_phys).map_err(|_| STATUS_IO)?;
-            self.io_q
-                .submit_and_wait(bar0, &self.dma, wsqe, wcid, wait_token, self.irq)?;
+            submit_and_wait(
+                &mut self.io_q,
+                bar0,
+                &self.dma,
+                wsqe,
+                wcid,
+                wait_token,
+                self.irq,
+            )?;
             written += take;
         }
         Ok(())
@@ -552,8 +569,15 @@ impl NvmeDriver {
         let bar0 = self.bar0.as_ref().ok_or(STATUS_IO)?;
         let cid = self.io_q.alloc_cid();
         let sqe = Sqe::nvm_flush(cid, self.nsid);
-        self.io_q
-            .submit_and_wait(bar0, &self.dma, sqe, cid, wait_token, self.irq)?;
+        submit_and_wait(
+            &mut self.io_q,
+            bar0,
+            &self.dma,
+            sqe,
+            cid,
+            wait_token,
+            self.irq,
+        )?;
         Ok(())
     }
 
@@ -593,10 +617,15 @@ impl NvmeDriver {
             let cid = self.io_q.alloc_cid();
             let sqe =
                 Sqe::nvm_dsm_deallocate(cid, self.nsid, 1, data_phys).map_err(|_| STATUS_IO)?;
-            match self
-                .io_q
-                .submit_and_wait(bar0, &self.dma, sqe, cid, wait_token, self.irq)
-            {
+            match submit_and_wait(
+                &mut self.io_q,
+                bar0,
+                &self.dma,
+                sqe,
+                cid,
+                wait_token,
+                self.irq,
+            ) {
                 Ok(_) => {
                     trimmed_lbas = trimmed_lbas.saturating_add(u64::from(chunk));
                     cur_lba = cur_lba.saturating_add(u64::from(chunk));

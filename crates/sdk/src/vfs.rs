@@ -70,6 +70,11 @@ fn read_out_slice(buf: &[u8], len: u64) -> Result<&[u8], VfsError> {
 }
 
 #[cfg(any(test, all(target_arch = "x86_64", target_os = "none")))]
+const fn is_stale_correlation(reply_corr: u64, expected_corr: u64) -> bool {
+    reply_corr < expected_corr
+}
+
+#[cfg(any(test, all(target_arch = "x86_64", target_os = "none")))]
 fn pages_for_vmo_file(size: u64) -> Result<(u64, usize), VfsError> {
     if size == 0 {
         return Err(VfsError::InvalidArg);
@@ -895,6 +900,12 @@ mod guest {
                 match endpoint.send(&msg) {
                     Ok(()) => break,
                     Err(crate::Error::Ipc(ipc_abi::Error::WouldBlock)) => {
+                        if let Ok(stale) = endpoint.receive() {
+                            if is_stale_correlation(stale.correlation(), req_id) {
+                                continue;
+                            }
+                            return Err(VfsError::Io);
+                        }
                         if runtime::clock() >= deadline {
                             return Err(VfsError::Io);
                         }
@@ -907,11 +918,17 @@ mod guest {
             loop {
                 match endpoint.receive() {
                     Ok(reply_msg) => {
+                        if is_stale_correlation(reply_msg.correlation(), req_id) {
+                            continue;
+                        }
                         if reply_msg.correlation() != req_id {
                             return Err(VfsError::Io);
                         }
                         let reply =
                             VfsReply::decode(reply_msg.payload()).map_err(|_| VfsError::Io)?;
+                        if is_stale_correlation(reply.request_id, req_id) {
+                            continue;
+                        }
                         if reply.request_id != req_id {
                             reply.status?;
                             return Err(VfsError::Io);
@@ -1028,5 +1045,13 @@ mod tests {
             Ok((crate::vmo::MAX_PAGES, max_bytes as usize))
         );
         assert_eq!(pages_for_vmo_file(max_bytes + 1), Err(VfsError::NoSpace));
+    }
+
+    #[test]
+    fn stale_correlation_predicate_identifies_earlier_replies() {
+        assert!(is_stale_correlation(1, 2));
+        assert!(is_stale_correlation(41, 42));
+        assert!(!is_stale_correlation(42, 42));
+        assert!(!is_stale_correlation(43, 42));
     }
 }

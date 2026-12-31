@@ -135,6 +135,28 @@ pub const fn caps_support_app_vm(caps: u64) -> bool {
         && (caps & CAP_UNRESTRICTED_GUEST) != 0
 }
 
+/// Idle `apps.set_state` heartbeat interval (500 ticks @ 100 Hz = 5 s).
+pub const IDLE_STATE_SYNC_INTERVAL_TICKS: u64 = 500;
+/// Active-guest `apps.set_state` interval (50 ticks @ 100 Hz = 500 ms).
+pub const ACTIVE_STATE_SYNC_INTERVAL_TICKS: u64 = 50;
+
+/// Returns whether `apps.set_state` should be pushed at `elapsed_ticks` since the last sync.
+pub const fn should_sync_app_state(
+    state_dirty: bool,
+    has_active_guest: bool,
+    elapsed_ticks: u64,
+) -> bool {
+    if state_dirty {
+        return true;
+    }
+    let interval = if has_active_guest {
+        ACTIVE_STATE_SYNC_INTERVAL_TICKS
+    } else {
+        IDLE_STATE_SYNC_INTERVAL_TICKS
+    };
+    elapsed_ticks >= interval
+}
+
 pub(crate) fn ks(k: &str, v: &str) -> (String, Value) {
     (String::from(k), Value::Str(String::from(v)))
 }
@@ -750,7 +772,6 @@ mod guest {
     const BOOT_SLICE_EXT_INTR: u32 = 1_024;
     const LOOP_SLICE_STEPS: u32 = 1_024;
     const LOOP_SLICE_EXT_INTR: u32 = 256;
-    const STATE_SYNC_INTERVAL_TICKS: u64 = 15;
 
     struct HardwareVcpu<'a>(&'a Vm);
     impl VcpuRunner for HardwareVcpu<'_> {
@@ -966,8 +987,13 @@ mod guest {
             );
 
             let now_tick = sdk_runtime::clock();
-            if app_vm.state_dirty || now_tick.saturating_sub(last_sync) >= STATE_SYNC_INTERVAL_TICKS
-            {
+            let has_active_guest =
+                !app_vm.procs.is_empty() || !app_vm.wl_state.windows().is_empty();
+            if should_sync_app_state(
+                app_vm.state_dirty,
+                has_active_guest,
+                now_tick.saturating_sub(last_sync),
+            ) {
                 last_sync = now_tick;
                 let req = app_vm.build_set_state_request(pid, true, true);
                 if let Ok(resp) = rbus.call(&req)
@@ -1219,6 +1245,12 @@ mod tests {
         );
         assert_eq!(st.arg("bundle_present"), Some(&Value::Bool(false)));
         assert_eq!(st.arg("linux_running"), Some(&Value::Bool(false)));
+        assert!(should_sync_app_state(true, false, 0));
+        assert!(!should_sync_app_state(false, false, 15));
+        assert!(!should_sync_app_state(false, false, 499));
+        assert!(should_sync_app_state(false, false, 500));
+        assert!(!should_sync_app_state(false, true, 49));
+        assert!(should_sync_app_state(false, true, 50));
     }
 
     #[test]

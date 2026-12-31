@@ -18,6 +18,7 @@ use crate::service::{NetService, POLL_STEP_TICKS};
 use crate::wire::{Reply, Request, STATUS_BOUNDS, STATUS_INVALID};
 
 const IDLE_WAIT_TICKS: u64 = 20;
+const SEND_REPLY_TIMEOUT_TICKS: u64 = 200;
 
 struct AttachedVmo {
     vmo: Vmo,
@@ -82,16 +83,28 @@ fn send_reply(
     reply: Reply,
 ) -> Result<(), rustic_sdk::Error> {
     let message = Message::new(correlation, &reply.encode())?;
+    let deadline = sdk_runtime::clock().saturating_add(SEND_REPLY_TIMEOUT_TICKS);
     loop {
         match endpoint.send(&message) {
             Ok(()) => return Ok(()),
             Err(rustic_sdk::Error::Ipc(ipc_abi::Error::WouldBlock)) => {
+                let now = sdk_runtime::clock();
+                if now >= deadline {
+                    return Err(rustic_sdk::Error::Ipc(ipc_abi::Error::WouldBlock));
+                }
                 sdk_runtime::wait_set(&[endpoint.token()], 2)
-                    .map_err(|_| rustic_sdk::Error::Protocol)?;
+                    .map_err(|_| rustic_sdk::Error::Ipc(ipc_abi::Error::Closed))?;
+                if sdk_runtime::clock() == now {
+                    core::hint::spin_loop();
+                }
             }
             Err(err) => return Err(err),
         }
     }
+}
+
+fn is_fatal_send_err(res: Result<(), rustic_sdk::Error>) -> bool {
+    matches!(res, Err(err) if !matches!(err, rustic_sdk::Error::Ipc(ipc_abi::Error::WouldBlock)))
 }
 
 /// Ring-3 entry point for `net-srv`.
@@ -178,7 +191,11 @@ pub fn run(net_drv_ep: u64, rng_drv_ep: u64, client_ep: u64) -> u64 {
         let request = match Request::decode(msg.payload()) {
             Ok(req) => req,
             Err(_) => {
-                if send_reply(&client, correlation, Reply::error(STATUS_INVALID)).is_err() {
+                if is_fatal_send_err(send_reply(
+                    &client,
+                    correlation,
+                    Reply::error(STATUS_INVALID),
+                )) {
                     break;
                 }
                 continue;
@@ -188,7 +205,7 @@ pub fn run(net_drv_ep: u64, rng_drv_ep: u64, client_ep: u64) -> u64 {
         match request {
             Request::AttachVmo { handle, bytes } => {
                 let reply = attach_vmo(&mut vmo_state, handle, bytes);
-                if send_reply(&client, correlation, reply).is_err() {
+                if is_fatal_send_err(send_reply(&client, correlation, reply)) {
                     break;
                 }
             }
@@ -204,7 +221,7 @@ pub fn run(net_drv_ep: u64, rng_drv_ep: u64, client_ep: u64) -> u64 {
             other => {
                 let vmo_slice = vmo_state.as_mut().and_then(AttachedVmo::slice_mut);
                 let reply = service.dispatch(other, vmo_slice);
-                if send_reply(&client, correlation, reply).is_err() {
+                if is_fatal_send_err(send_reply(&client, correlation, reply)) {
                     break;
                 }
             }

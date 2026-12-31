@@ -139,6 +139,16 @@ impl CompositorClient {
             match endpoint.send(&msg) {
                 Ok(()) => break,
                 Err(SdkError::Ipc(ipc_abi::Error::WouldBlock)) => {
+                    if let Ok(stale) = endpoint.receive() {
+                        if self.expected_pid != 0 && stale.sender() != self.expected_pid {
+                            return Err(UiCallError::new(RBusError::Denied, "ui_sender_mismatch"));
+                        }
+                        if crate::net_client_async::is_stale_correlation(stale.correlation(), corr)
+                        {
+                            continue;
+                        }
+                        return Err(UiCallError::new(RBusError::Io, "ipc_protocol"));
+                    }
                     if runtime::clock() >= deadline {
                         return Err(UiCallError::new(RBusError::Io, "timeout"));
                     }
@@ -152,11 +162,14 @@ impl CompositorClient {
         loop {
             match endpoint.receive() {
                 Ok(reply) => {
-                    if reply.correlation() != corr {
-                        return Err(UiCallError::new(RBusError::Io, "ipc_protocol"));
-                    }
                     if self.expected_pid != 0 && reply.sender() != self.expected_pid {
                         return Err(UiCallError::new(RBusError::Denied, "ui_sender_mismatch"));
+                    }
+                    if crate::net_client_async::is_stale_correlation(reply.correlation(), corr) {
+                        continue;
+                    }
+                    if reply.correlation() != corr {
+                        return Err(UiCallError::new(RBusError::Io, "ipc_protocol"));
                     }
                     return rt_abi::decode(reply.payload())
                         .map_err(|_| UiCallError::new(RBusError::Io, "ipc_protocol"));

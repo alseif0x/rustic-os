@@ -806,12 +806,13 @@ impl SndIpcCore {
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
 mod guest {
     use super::*;
+    use crate::ipc_reply::{OutboundReplyQueue, ReplyDelivery, try_send_endpoint};
     use crate::vmm::guest_hw::HardwareIrqForwarder;
     use alloc::vec::Vec;
     use rustic_sdk::{
         Error,
         abi::{ipc as ipc_abi, runtime as rt_abi},
-        ipc::{Endpoint, Message},
+        ipc::Endpoint,
         runtime as sdk_runtime, time,
         vmo::{Vmo, VmoMapping},
     };
@@ -834,21 +835,6 @@ mod guest {
                 .as_mut_slice()
                 .and_then(|buf| buf.get_mut(..len))
         }
-    }
-
-    fn send_reply(endpoint: &Endpoint, corr: u64, words: [u64; 8]) -> Result<(), Error> {
-        let encoded = rt_abi::encode(words);
-        let msg = Message::new(corr, &encoded)?;
-        for _ in 0..8 {
-            match endpoint.send(&msg) {
-                Ok(()) => return Ok(()),
-                Err(Error::Ipc(ipc_abi::Error::WouldBlock)) => {
-                    sdk_runtime::wait_set(&[endpoint.token()], 1).map_err(|_| Error::Protocol)?;
-                }
-                Err(err) => return Err(err),
-            }
-        }
-        Err(Error::Ipc(ipc_abi::Error::WouldBlock))
     }
 
     fn attach_vmo(slot: &mut Option<AttachedVmo>, handle: u64, vmo_bytes: u64) -> [u64; 8] {
@@ -893,6 +879,7 @@ mod guest {
         endpoint: Option<Endpoint>,
         vmo: Option<AttachedVmo>,
         core: SndIpcCore,
+        outbound: OutboundReplyQueue,
     }
 
     impl GuestSndIpcServer {
@@ -901,6 +888,7 @@ mod guest {
                 endpoint,
                 vmo: None,
                 core: SndIpcCore::new(),
+                outbound: OutboundReplyQueue::new(),
             }
         }
 
@@ -913,6 +901,36 @@ mod guest {
             self.endpoint.as_ref().map(Endpoint::token)
         }
 
+        pub fn pending_remaining_ticks(&self) -> Option<u64> {
+            self.outbound.pending_remaining_ticks()
+        }
+
+        fn flush_outbound(&mut self, now_tick: u64) {
+            let closed = if let Some(ep) = self.endpoint.as_ref() {
+                self.outbound
+                    .flush(now_tick, |c, w| try_send_endpoint(ep, c, w))
+                    == ReplyDelivery::PeerClosed
+            } else {
+                false
+            };
+            if closed {
+                self.close();
+            }
+        }
+
+        fn deliver_reply(&mut self, corr: u64, words: [u64; 8], now_tick: u64) {
+            let closed = if let Some(ep) = self.endpoint.as_ref() {
+                self.outbound
+                    .send_or_queue(corr, words, now_tick, |c, w| try_send_endpoint(ep, c, w))
+                    == ReplyDelivery::PeerClosed
+            } else {
+                false
+            };
+            if closed {
+                self.close();
+            }
+        }
+
         pub(crate) fn poll_requests(
             &mut self,
             rt: &mut DriverDomainRuntime,
@@ -920,6 +938,7 @@ mod guest {
             runner: &mut impl VcpuRunner,
             forwarder: &mut HardwareIrqForwarder<'_>,
         ) -> SndPollResult {
+            self.flush_outbound(sdk_runtime::clock());
             let mut result = SndPollResult::default();
             let mut wait_tokens = Vec::with_capacity(4);
             let mut last_ns = time::monotonic_ns();
@@ -940,11 +959,11 @@ mod guest {
                 };
                 let corr = msg.correlation();
                 let Ok(words) = rt_abi::decode(msg.payload()) else {
-                    if let Some(ep) = self.endpoint.as_ref()
-                        && send_reply(ep, corr, status_reply(SND_STATUS_INVALID)).is_err()
-                    {
-                        self.close();
-                    }
+                    self.deliver_reply(
+                        corr,
+                        status_reply(SND_STATUS_INVALID),
+                        sdk_runtime::clock(),
+                    );
                     continue;
                 };
 
@@ -954,11 +973,7 @@ mod guest {
                     } else {
                         attach_vmo(&mut self.vmo, words[1], words[2])
                     };
-                    if let Some(ep) = self.endpoint.as_ref()
-                        && send_reply(ep, corr, reply).is_err()
-                    {
-                        self.close();
-                    }
+                    self.deliver_reply(corr, reply, sdk_runtime::clock());
                     continue;
                 }
 
@@ -999,11 +1014,7 @@ mod guest {
                         if vm_stopped {
                             result.vm_stopped = true;
                         }
-                        if let Some(ep) = self.endpoint.as_ref()
-                            && send_reply(ep, corr, reply).is_err()
-                        {
-                            self.close();
-                        }
+                        self.deliver_reply(corr, reply, sdk_runtime::clock());
                         if result.vm_stopped {
                             break;
                         }
@@ -1012,11 +1023,7 @@ mod guest {
                         if let Some(attached) = self.vmo.take() {
                             attached.detach();
                         }
-                        if let Some(ep) = self.endpoint.as_ref()
-                            && send_reply(ep, corr, reply).is_err()
-                        {
-                            self.close();
-                        }
+                        self.deliver_reply(corr, reply, sdk_runtime::clock());
                     }
                 }
             }
@@ -1024,6 +1031,7 @@ mod guest {
         }
 
         pub fn close(&mut self) {
+            self.outbound.clear();
             if let Some(attached) = self.vmo.take() {
                 attached.detach();
             }

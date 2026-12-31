@@ -432,6 +432,7 @@ impl<F: BrokerFs> BrokerEngine<F> {
     /// Attaches (or replaces) the isolated Ring-3 `driver-vm-srv` live RPC backend.
     pub fn attach_driver_vm(&mut self, backend: Box<dyn DriverVmBackend>) {
         self.driver_vm = Some(backend);
+        self.driver_vm_telemetry_backoff.record_success();
     }
 
     /// Records an administrative `broker.attach_driver_vm` attempt in the audit log.
@@ -459,64 +460,82 @@ impl<F: BrokerFs> BrokerEngine<F> {
             self.load_wifi_profiles_from_fs();
         }
         let mut bt_ready_addr: Option<Option<String>> = None;
-        if let Some(vm) = self.driver_vm.as_mut() {
-            if let Ok(live) = vm.live_status() {
-                self.wifi.vm_running = live.vm_running;
-                self.wifi.dd_agent_ready = live.dd_agent_ready;
-                self.wifi.restart_count = live.restart_count;
-                self.wifi.l2_bridged_tx = live.l2_bridged_tx;
-                self.wifi.l2_bridged_rx = live.l2_bridged_rx;
-                if live.l2_bridged_tx > self.wifi.tx_frames {
-                    self.wifi.tx_frames = live.l2_bridged_tx;
-                }
-                if live.l2_bridged_rx > self.wifi.rx_frames {
-                    self.wifi.rx_frames = live.l2_bridged_rx;
-                }
-                self.wifi.vmresume_count = live.vmresume_count;
-                if live.guest_exits > 0 {
-                    self.wifi.guest_exits = live.guest_exits;
-                }
-                if live.virtio_mmio_exits > 0 {
-                    self.wifi.virtio_mmio_exits = live.virtio_mmio_exits;
-                }
-                if let Some(log) = live.guest_log
-                    && !log.is_empty()
-                {
-                    if let Some(addr_opt) = super::bt_ops::parse_bt_ready_log(&log) {
-                        bt_ready_addr = Some(addr_opt);
+        let now_tick = self.last_tick;
+        if !self.driver_vm_telemetry_backoff.in_backoff(now_tick)
+            && let Some(vm) = self.driver_vm.as_mut()
+        {
+            match vm.live_status() {
+                Ok(live) => {
+                    self.driver_vm_telemetry_backoff.record_success();
+                    self.wifi.vm_running = live.vm_running;
+                    self.wifi.dd_agent_ready = live.dd_agent_ready;
+                    self.wifi.restart_count = live.restart_count;
+                    self.wifi.l2_bridged_tx = live.l2_bridged_tx;
+                    self.wifi.l2_bridged_rx = live.l2_bridged_rx;
+                    if live.l2_bridged_tx > self.wifi.tx_frames {
+                        self.wifi.tx_frames = live.l2_bridged_tx;
                     }
-                    self.wifi.guest_log = log;
+                    if live.l2_bridged_rx > self.wifi.rx_frames {
+                        self.wifi.rx_frames = live.l2_bridged_rx;
+                    }
+                    self.wifi.vmresume_count = live.vmresume_count;
+                    if live.guest_exits > 0 {
+                        self.wifi.guest_exits = live.guest_exits;
+                    }
+                    if live.virtio_mmio_exits > 0 {
+                        self.wifi.virtio_mmio_exits = live.virtio_mmio_exits;
+                    }
+                    if let Some(log) = live.guest_log
+                        && !log.is_empty()
+                    {
+                        if let Some(addr_opt) = super::bt_ops::parse_bt_ready_log(&log) {
+                            bt_ready_addr = Some(addr_opt);
+                        }
+                        self.wifi.guest_log = log;
+                    }
+                    if let Some(kver) = live.dd_kernel_ver
+                        && !kver.is_empty()
+                    {
+                        self.wifi.dd_kernel_ver = kver;
+                    }
+                    match vm.wifi_link_status() {
+                        Ok(link) if link.link_known => {
+                            self.wifi.connected = link.connected;
+                            if link.connected {
+                                if !link.ssid.is_empty() {
+                                    self.wifi.ssid = link.ssid;
+                                }
+                                if !link.security.is_empty() {
+                                    self.wifi.security = link.security;
+                                }
+                                if link.channel > 0 {
+                                    self.wifi.channel = link.channel;
+                                }
+                                if link.rssi_dbm != 0 {
+                                    self.wifi.rssi_dbm = i64::from(link.rssi_dbm);
+                                }
+                            } else {
+                                self.wifi.ssid.clear();
+                                self.wifi.bssid.clear();
+                                self.wifi.channel = 0;
+                                self.wifi.rssi_dbm = 0;
+                                self.wifi.security = String::from("none");
+                            }
+                        }
+                        Ok(_) => {}
+                        Err(err)
+                            if err.rbus_error == RBusError::Io
+                                || err.detail.contains("timeout") =>
+                        {
+                            self.driver_vm_telemetry_backoff.record_timeout(now_tick);
+                        }
+                        Err(_) => {}
+                    }
                 }
-                if let Some(kver) = live.dd_kernel_ver
-                    && !kver.is_empty()
-                {
-                    self.wifi.dd_kernel_ver = kver;
+                Err(err) if err.rbus_error == RBusError::Io || err.detail.contains("timeout") => {
+                    self.driver_vm_telemetry_backoff.record_timeout(now_tick);
                 }
-            }
-            if let Ok(link) = vm.wifi_link_status()
-                && link.link_known
-            {
-                self.wifi.connected = link.connected;
-                if link.connected {
-                    if !link.ssid.is_empty() {
-                        self.wifi.ssid = link.ssid;
-                    }
-                    if !link.security.is_empty() {
-                        self.wifi.security = link.security;
-                    }
-                    if link.channel > 0 {
-                        self.wifi.channel = link.channel;
-                    }
-                    if link.rssi_dbm != 0 {
-                        self.wifi.rssi_dbm = i64::from(link.rssi_dbm);
-                    }
-                } else {
-                    self.wifi.ssid.clear();
-                    self.wifi.bssid.clear();
-                    self.wifi.channel = 0;
-                    self.wifi.rssi_dbm = 0;
-                    self.wifi.security = String::from("none");
-                }
+                Err(_) => {}
             }
         }
         if let Some(addr_opt) = bt_ready_addr {
@@ -617,6 +636,7 @@ impl<F: BrokerFs> BrokerEngine<F> {
         if let Some(vm) = self.driver_vm.as_mut() {
             vm.wifi_connect(&ssid, &effective_pass)
                 .map_err(|e| ExecFailure::with_detail(e.rbus_error, e.detail))?;
+            self.driver_vm_telemetry_backoff.record_success();
             let force_dhcp = req
                 .arg("auto_dhcp")
                 .and_then(Value::as_bool)
@@ -667,6 +687,7 @@ impl<F: BrokerFs> BrokerEngine<F> {
         if let Some(vm) = self.driver_vm.as_mut() {
             vm.wifi_disconnect()
                 .map_err(|e| ExecFailure::with_detail(e.rbus_error, e.detail))?;
+            self.driver_vm_telemetry_backoff.record_success();
         }
         self.wifi.connected = false;
         self.wifi.ssid.clear();
@@ -692,6 +713,7 @@ impl<F: BrokerFs> BrokerEngine<F> {
         let (restart_count, flr_performed) = vm
             .restart_domain()
             .map_err(|e| ExecFailure::with_detail(e.rbus_error, e.detail))?;
+        self.driver_vm_telemetry_backoff.record_success();
         self.wifi.restart_count = restart_count;
         self.wifi.connected = false;
         self.wifi.ssid.clear();

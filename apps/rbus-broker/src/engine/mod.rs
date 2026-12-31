@@ -120,6 +120,46 @@ pub const BOOT_GEN: u64 = 1;
 pub const AUDIT_LOG_DIR: &str = "/var";
 /// On-disk JSONL audit trail path persisted on `RusticFS`.
 pub const AUDIT_LOG_PATH: &str = "/var/audit.log";
+/// Rotated previous segment of `/var/audit.log`.
+pub const AUDIT_LOG_ROTATED_PATH: &str = "/var/audit.log.1";
+/// Byte cap on `/var/audit.log` before rotating to `/var/audit.log.1` (256 KiB).
+pub const AUDIT_LOG_MAX_BYTES: usize = crate::audit_chain::DEFAULT_ROTATE_MAX_BYTES;
+/// Initial cooldown (2 s) after a passive backend telemetry timeout before re-querying.
+pub(crate) const TELEMETRY_BACKOFF_BASE_TICKS: u64 = 200;
+/// Maximum cooldown (15 s) on consecutive passive backend telemetry timeouts.
+pub(crate) const TELEMETRY_BACKOFF_MAX_TICKS: u64 = 1_500;
+
+/// Exponential backoff tracker for passive telemetry reads (`wifi_status`, `bt_status`, `net.info`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct TelemetryBackoff {
+    backoff_until_tick: u64,
+    consecutive_timeouts: u32,
+}
+
+impl TelemetryBackoff {
+    pub(crate) const fn new() -> Self {
+        Self {
+            backoff_until_tick: 0,
+            consecutive_timeouts: 0,
+        }
+    }
+
+    pub(crate) fn in_backoff(&self, now_tick: u64) -> bool {
+        now_tick < self.backoff_until_tick
+    }
+
+    pub(crate) fn record_success(&mut self) {
+        self.backoff_until_tick = 0;
+        self.consecutive_timeouts = 0;
+    }
+
+    pub(crate) fn record_timeout(&mut self, now_tick: u64) {
+        let shift = self.consecutive_timeouts.min(3);
+        let delay = (TELEMETRY_BACKOFF_BASE_TICKS << shift).min(TELEMETRY_BACKOFF_MAX_TICKS);
+        self.consecutive_timeouts = self.consecutive_timeouts.saturating_add(1);
+        self.backoff_until_tick = now_tick.saturating_add(delay);
+    }
+}
 /// Maximum cached `(SubjectId, idempotency_key)` responses retained in memory.
 pub const MAX_IDEMPOTENCY_ENTRIES: usize = 256;
 /// Maximum pending/recent human-in-the-loop approval tickets retained in memory.
@@ -322,6 +362,11 @@ pub struct BrokerEngine<F: BrokerFs> {
     /// PIDs of connected administrator clients; their windows are off limits to other clients.
     pub(super) admin_pids: BTreeSet<u64>,
     pub(super) audit_dir_ready: bool,
+    pub(super) audit_log_bytes: usize,
+    pub(super) audit_log_max_bytes: usize,
+    pub(crate) driver_vm_telemetry_backoff: TelemetryBackoff,
+    pub(crate) net_info_backoff: TelemetryBackoff,
+    pub(crate) cached_net_info: Option<(crate::net_client::NetInfo, crate::net_client::Ipv6Info)>,
     pub(super) pkg_manager: PkgManager,
     pub(super) net: Option<Box<dyn NetBackend>>,
     pub(crate) ui: Option<Box<dyn UiBackend>>,
@@ -379,6 +424,11 @@ impl<F: BrokerFs> BrokerEngine<F> {
             fs.mkdir(AUDIT_LOG_DIR),
             Ok(_) | Err(VfsError::AlreadyExists)
         );
+        let audit_log_bytes = fs
+            .stat(AUDIT_LOG_PATH)
+            .ok()
+            .and_then(|s| usize::try_from(s.size).ok())
+            .unwrap_or(0);
         let (audit_chain, resume_audit_seq) = AuditChain::load_from_fs(&mut fs);
         let mut audit = AuditLog::new();
         if resume_audit_seq > 0 {
@@ -398,6 +448,11 @@ impl<F: BrokerFs> BrokerEngine<F> {
             next_approval_id: 1,
             admin_pids: BTreeSet::new(),
             audit_dir_ready,
+            audit_log_bytes,
+            audit_log_max_bytes: AUDIT_LOG_MAX_BYTES,
+            driver_vm_telemetry_backoff: TelemetryBackoff::new(),
+            net_info_backoff: TelemetryBackoff::new(),
+            cached_net_info: None,
             pkg_manager: PkgManager::new(),
             net: None,
             ui: None,
@@ -478,6 +533,11 @@ impl<F: BrokerFs> BrokerEngine<F> {
     #[cfg(test)]
     pub fn net_is_none(&self) -> bool {
         self.net.is_none()
+    }
+
+    /// Configures the byte cap for `/var/audit.log` rotation (primarily for unit tests).
+    pub fn set_audit_log_max_bytes(&mut self, max_bytes: usize) {
+        self.audit_log_max_bytes = max_bytes.max(256);
     }
 
     /// Borrows the in-memory append-only [`AuditLog`].
@@ -933,6 +993,23 @@ impl<F: BrokerFs> BrokerEngine<F> {
         seq
     }
 
+    fn rotate_audit_log(&mut self) {
+        let _ = self.fs.unlink(AUDIT_LOG_ROTATED_PATH);
+        let renamed = self
+            .fs
+            .rename(AUDIT_LOG_PATH, AUDIT_LOG_ROTATED_PATH)
+            .is_ok();
+        if !renamed {
+            if let Ok(old_bytes) = self.fs.read_file(AUDIT_LOG_PATH) {
+                let _ = self
+                    .fs
+                    .write_file(AUDIT_LOG_ROTATED_PATH, &old_bytes, false);
+            }
+            let _ = self.fs.unlink(AUDIT_LOG_PATH);
+        }
+        self.audit_log_bytes = 0;
+    }
+
     pub(super) fn persist_audit_line(&mut self, line: &[u8]) {
         if !self.audit_dir_ready {
             self.audit_dir_ready = matches!(
@@ -940,14 +1017,24 @@ impl<F: BrokerFs> BrokerEngine<F> {
                 Ok(_) | Err(VfsError::AlreadyExists)
             );
         }
-        if self.fs.write_file(AUDIT_LOG_PATH, line, true).is_err()
-            && matches!(
-                self.fs.mkdir(AUDIT_LOG_DIR),
-                Ok(_) | Err(VfsError::AlreadyExists)
-            )
+        if self.audit_log_bytes > 0
+            && self.audit_log_bytes.saturating_add(line.len()) > self.audit_log_max_bytes
         {
+            self.rotate_audit_log();
+        }
+        let written = if self.fs.write_file(AUDIT_LOG_PATH, line, true).is_ok() {
+            true
+        } else if matches!(
+            self.fs.mkdir(AUDIT_LOG_DIR),
+            Ok(_) | Err(VfsError::AlreadyExists)
+        ) {
             self.audit_dir_ready = true;
-            let _ = self.fs.write_file(AUDIT_LOG_PATH, line, true);
+            self.fs.write_file(AUDIT_LOG_PATH, line, true).is_ok()
+        } else {
+            false
+        };
+        if written {
+            self.audit_log_bytes = self.audit_log_bytes.saturating_add(line.len());
         }
     }
 }

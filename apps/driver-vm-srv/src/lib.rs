@@ -20,6 +20,7 @@ pub mod dd_ctrl;
 pub mod devices;
 pub mod guest_mem;
 pub mod input_ipc;
+pub mod ipc_reply;
 pub mod linux_boot;
 pub mod mmio_decode;
 pub mod net_ipc;
