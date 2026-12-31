@@ -348,4 +348,59 @@ mod tests {
         let (_, roundtrip) = convert_scene_payload(&[], None, Some(&full[4..]));
         assert_eq!(roundtrip, cmds);
     }
+
+    #[test]
+    fn sdk_uikit_binary_scene_roundtrips_through_compositor_wire_decoder() {
+        use rustic_sdk::ui_kit::{
+            AccentKind, FAMILY_SANS, SceneBuilder, TEXT_ALIGN_CENTER, ThemePack, ThemePalette,
+            WEIGHT_SEMIBOLD, icon,
+        };
+        let pal = ThemePalette::for_pack(ThemePack::Obsidian, AccentKind::Azure);
+        let mut sb = SceneBuilder::new_binary();
+        sb.push_clip(4, 8, 320, 200, 12);
+        sb.rounded_rect(8, 12, 300, 48, 10, pal.bg_surface);
+        sb.rounded_border(8, 12, 300, 48, 10, 1, pal.border_subtle);
+        sb.icon(20, 24, 18, icon::WIFI_4, pal.accent);
+        sb.circle(280, 36, 10, pal.accent);
+        sb.circle_stroke(280, 36, 10, 2, 0xFFFF_FFFF);
+        sb.line(16, 68, 296, 68, 1, pal.border_subtle);
+        sb.text_v6(
+            48,
+            26,
+            200,
+            14,
+            WEIGHT_SEMIBOLD,
+            FAMILY_SANS,
+            TEXT_ALIGN_CENTER,
+            true,
+            pal.text_primary,
+            "Wi-Fi Auto-Connect",
+        );
+        sb.pop_clip();
+        let (_nodes, bin) = sb.finish_binary("WireV6Test", 360, 240);
+        let decoded =
+            decode_scene_bin(&bin).expect("SDK scene_bin must decode cleanly in compositor");
+        assert_eq!(decoded.len(), 9);
+        assert!(matches!(decoded[0], SceneCmd::PushClip { radius: 12, .. }));
+        assert!(matches!(decoded[4], SceneCmd::Circle { radius: 10, .. }));
+        assert!(matches!(
+            decoded[5],
+            SceneCmd::CircleStroke {
+                radius: 10,
+                thickness: 2,
+                ..
+            }
+        ));
+        assert!(matches!(decoded[6], SceneCmd::Line { thickness: 1, .. }));
+        assert!(matches!(
+            decoded[7],
+            SceneCmd::TextV6 {
+                weight: 3,
+                align: 1,
+                flags: 1,
+                ..
+            }
+        ));
+        assert!(matches!(decoded[8], SceneCmd::PopClip));
+    }
 }
