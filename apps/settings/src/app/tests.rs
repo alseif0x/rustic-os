@@ -1069,3 +1069,158 @@ fn settings_appearance_studio_updates_shell_config_and_renders_cleanly() {
         }
     }
 }
+
+#[test]
+fn settings_resize_uses_client_dimensions_without_double_chrome_subtraction() {
+    struct ResizeBus {
+        events: Vec<(u64, &'static str, &'static str)>,
+        scene_sizes: Vec<(u64, u64)>,
+        last_nodes: Vec<Value>,
+    }
+    impl SettingsBus for ResizeBus {
+        fn call(&mut self, req: &CallRequest) -> Result<CallResponse, RBusError> {
+            let ok = |payload: Value| {
+                Ok(CallResponse {
+                    status: Ok(()),
+                    new_version: None,
+                    payload,
+                    audit_seq: 1,
+                })
+            };
+            match (req.service.as_str(), req.action.as_str()) {
+                ("ui", "open") => ok(Value::Map(vec![(String::from("window_id"), Value::U64(4))])),
+                ("ui", "set_scene") => {
+                    if let Some(Value::List(nodes)) = req.arg("nodes") {
+                        if let Some(win) = nodes.first() {
+                            let w = win.get("w").and_then(Value::as_u64).unwrap_or(0);
+                            let h = win.get("h").and_then(Value::as_u64).unwrap_or(0);
+                            self.scene_sizes.push((w, h));
+                        }
+                        self.last_nodes = nodes.clone();
+                    }
+                    ok(Value::Null)
+                }
+                ("ui", "poll_event") => {
+                    if let Some((nid, act, arg)) = self.events.first().copied() {
+                        self.events.remove(0);
+                        ok(Value::Map(vec![
+                            (String::from("has_event"), Value::Bool(true)),
+                            (String::from("node_id"), Value::U64(nid)),
+                            (String::from("action"), Value::Str(String::from(act))),
+                            (String::from("arg"), Value::Str(String::from(arg))),
+                        ]))
+                    } else {
+                        ok(Value::Map(vec![(
+                            String::from("has_event"),
+                            Value::Bool(false),
+                        )]))
+                    }
+                }
+                _ => ok(Value::Null),
+            }
+        }
+        fn sleep_briefly(&mut self) {}
+    }
+
+    let mut bus = ResizeBus {
+        events: vec![
+            (0, "resize", "760x540"),
+            (0, "window_blur", ""),
+            (NODE_BTN_CLOSE, "click", ""),
+        ],
+        scene_sizes: Vec::new(),
+        last_nodes: Vec::new(),
+    };
+    let cfg = SettingsConfig {
+        w: 800,
+        h: 588,
+        max_idle_polls: 2,
+        ..SettingsConfig::default()
+    };
+    // Run resize + blur first (without closing in the same batch so we observe resized scene).
+    bus.events.pop();
+    execute(&mut bus, &cfg).unwrap();
+    // Initial open subtracts chrome (2, 36) ONCE: (800-2, 588-36) = (798, 552).
+    assert_eq!(bus.scene_sizes[0], (798, 552));
+    // Compositor resize arg "760x540" is already client size -> MUST NOT subtract (2, 36) again!
+    assert_eq!(bus.scene_sizes[1], (760, 540));
+    // After window_blur, zero nodes declare focused: true.
+    assert!(
+        bus.last_nodes
+            .iter()
+            .all(|n| n.get("focused").and_then(Value::as_bool) != Some(true)),
+        "window_blur must clear focus on all Settings nodes"
+    );
+}
+
+#[test]
+fn settings_scroll_paginates_wifi_hardware_and_compat_and_single_focus_on_tabs() {
+    let mut state = SettingsState {
+        active_tab: SettingsTab::Wifi,
+        ..SettingsState::default()
+    };
+    for i in 0..14 {
+        state.wifi_aps.push(WifiApRow {
+            ssid: alloc::format!("Net-{i}"),
+            bssid: alloc::format!("00:11:22:33:44:{i:02x}"),
+            channel: 6,
+            rssi_dbm: alloc::format!("{}", -45 - i),
+            security: String::from("WPA2"),
+        });
+    }
+    actions::handle_scroll_event(&mut state, "-1", 720, 544);
+    assert_eq!(state.wifi_flow.wifi_page, 1);
+    actions::handle_scroll_event(&mut state, "1", 720, 544);
+    assert_eq!(state.wifi_flow.wifi_page, 0);
+
+    state.active_tab = SettingsTab::Hardware;
+    for i in 0..10 {
+        state.hardware.devices.push(PciInventoryRow {
+            bdf: alloc::format!("00:0{i}.0"),
+            vid_did: String::from("8086:1234"),
+            class_name: String::from("Net"),
+            owner: String::from("native"),
+            detail: String::from("ok"),
+        });
+    }
+    actions::handle_scroll_event(&mut state, "-1", 720, 544);
+    assert_eq!(state.hardware.pci_page, 1);
+    actions::handle_scroll_event(&mut state, "1", 720, 544);
+    assert_eq!(state.hardware.pci_page, 0);
+
+    state.active_tab = SettingsTab::Compat;
+    for i in 0..10 {
+        state.compat.apps.push(CompatAppRow {
+            id: alloc::format!("app{i}"),
+            name: alloc::format!("App {i}"),
+            exec: alloc::format!("/bin/app{i}"),
+            domain: String::from("linux"),
+            icon: String::new(),
+            categories: String::new(),
+        });
+    }
+    actions::handle_scroll_event(&mut state, "-1", 720, 544);
+    assert_eq!(state.compat.app_page, 1);
+    actions::handle_scroll_event(&mut state, "1", 720, 544);
+    assert_eq!(state.compat.app_page, 0);
+
+    // focus_changed updates/clears focused_input cleanly.
+    actions::apply_focus_event(
+        &mut state,
+        "focus_changed",
+        &alloc::format!("{NODE_WIFI_PASS_INPUT}"),
+    );
+    assert_eq!(state.focused_input, NODE_WIFI_PASS_INPUT);
+    actions::apply_focus_event(&mut state, "focus_changed", "0");
+    assert_eq!(state.focused_input, 0);
+
+    // Appearance tab should have ZERO focused: true nodes (accent/wallpaper selections are not focus).
+    state.active_tab = SettingsTab::Appearance;
+    let (app_nodes, _) = build_scene_client(&state, 760, 540);
+    assert!(
+        app_nodes
+            .iter()
+            .all(|n| n.get("focused").and_then(Value::as_bool) != Some(true)),
+        "Appearance accent/wallpaper swatches must not hijack focus"
+    );
+}

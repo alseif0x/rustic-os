@@ -23,6 +23,7 @@ mod mac_app_domain;
 mod runs;
 mod ssh_ctl;
 mod telemetry;
+mod watchdog;
 
 use desktop::{
     poll_and_launch_gui_app, poll_and_spawn_js_workers, poll_sys_control,
@@ -67,7 +68,7 @@ pub(super) const VFS_SHUTDOWN_GRACE_TICKS: u64 = 400;
 /// an NVMe `CAP.TO` wait legitimately takes seconds on bare metal.
 pub(super) const PROBE_TIMEOUT_TICKS: u64 = 1_000;
 pub(super) const USB_HOTPLUG_POLL_TICKS: u64 = 100;
-pub(super) const MAX_JOBS: usize = 16;
+pub(super) const MAX_JOBS: usize = 32;
 
 /// 64-byte IPC wire opcodes used for startup probing of optional drivers.
 pub(super) const BLK_OP_GEOMETRY: u64 = 1;
@@ -151,12 +152,14 @@ pub(super) struct PendingRBusChild {
     pub(super) rbus_ep: u64,
     pub(super) arg_vmo: u64,
     pub(super) arg_len: u64,
+    pub(super) created_tick: u64,
 }
 
 pub(super) struct TrackedJob {
     pub(super) pid: u64,
     pub(super) auto_reap: bool,
     pub(super) name: String,
+    pub(super) launched_tick: u64,
 }
 
 pub(super) struct LauncherSpec<'a> {
@@ -204,6 +207,7 @@ pub(super) struct DesktopSessionState {
     pub(super) app_domain_autostarted: bool,
     pub(super) last_app_domain_poll_tick: u64,
     pub(super) recent_launches: Vec<(String, u64)>,
+    pub(super) net_poll: watchdog::NetTelemetryCache,
 }
 
 pub(super) enum LaunchOutcome {
@@ -444,6 +448,7 @@ impl KernelControl for RuntimeControl<'_> {
         }
         if !foreground {
             reap_launcher_jobs(self.jobs, self.rbus);
+            app_lifecycle::sweep_expired_pending_rbus(self.pending_rbus, self.rbus);
             if self.jobs.len() + self.pending_rbus.len() >= MAX_JOBS {
                 return Err(ControlError::Busy);
             }
@@ -538,6 +543,7 @@ impl KernelControl for RuntimeControl<'_> {
                 pid: child_pid,
                 auto_reap: false,
                 name: String::from("user-job"),
+                launched_tick: runtime::clock(),
             });
             Ok(ExecOutcome {
                 child_pid,
@@ -555,6 +561,7 @@ impl KernelControl for RuntimeControl<'_> {
             return Err(ControlError::Failed);
         }
         reap_launcher_jobs(self.jobs, self.rbus);
+        app_lifecycle::sweep_expired_pending_rbus(self.pending_rbus, self.rbus);
         if self.jobs.len() + self.pending_rbus.len() >= MAX_JOBS {
             return Err(ControlError::Busy);
         }
@@ -584,6 +591,7 @@ impl KernelControl for RuntimeControl<'_> {
             rbus_ep: child_rbus_ep,
             arg_vmo: child_arg_vmo,
             arg_len: req.arg_len,
+            created_tick: runtime::clock(),
         });
         Ok(child_pid)
     }
@@ -642,6 +650,7 @@ impl KernelControl for RuntimeControl<'_> {
                 pid: child_pid,
                 auto_reap: false,
                 name: String::from("user-job"),
+                launched_tick: runtime::clock(),
             });
             Ok(ExecOutcome {
                 child_pid,
@@ -657,6 +666,7 @@ impl KernelControl for RuntimeControl<'_> {
         }
         if let Some(pos) = self.pending_rbus.iter().position(|c| c.pid == pid) {
             kill_and_reap(pid);
+            app_lifecycle::cleanup_terminated_pid(self.rbus, pid);
             self.pending_rbus.swap_remove(pos);
             return Ok(());
         }
@@ -664,6 +674,7 @@ impl KernelControl for RuntimeControl<'_> {
             return Err(ControlError::Failed);
         };
         kill_and_reap(pid);
+        app_lifecycle::cleanup_terminated_pid(self.rbus, pid);
         self.jobs.swap_remove(pos);
         Ok(())
     }
@@ -677,6 +688,7 @@ impl KernelControl for RuntimeControl<'_> {
         };
         match runtime::control([abi::REAP, pid, 0, 0, 0, 0, 0, 0]) {
             Ok(reaped) => {
+                app_lifecycle::cleanup_terminated_pid(self.rbus, pid);
                 self.jobs.swap_remove(pos);
                 Ok(ChildStatus::Exited {
                     kind: reaped[0],
@@ -685,6 +697,7 @@ impl KernelControl for RuntimeControl<'_> {
             }
             Err(abi::Error::Busy) => Ok(ChildStatus::Running),
             Err(_) => {
+                app_lifecycle::cleanup_terminated_pid(self.rbus, pid);
                 self.jobs.swap_remove(pos);
                 Err(ControlError::Failed)
             }
@@ -699,6 +712,7 @@ impl KernelControl for RuntimeControl<'_> {
             return Err(ControlError::Failed);
         };
         let result = self.wait_for_child(pid);
+        app_lifecycle::cleanup_terminated_pid(self.rbus, pid);
         self.jobs.swap_remove(pos);
         Ok(result)
     }
@@ -1254,6 +1268,7 @@ fn serve(
                 if !reaped.is_empty() {
                     app_lifecycle::on_jobs_reaped(desktop_session, &reaped);
                 }
+                app_lifecycle::sweep_expired_pending_rbus(pending_rbus, rbus);
                 reap_dead_input_drivers(input_drv_pids, usb_storage, driver_vm);
                 poll_driver_watchdog(
                     me,
@@ -1261,6 +1276,7 @@ fn serve(
                     rbus.as_mut(),
                     net,
                     usb_storage,
+                    driver_vm,
                     audio_drv_pid,
                     audio_drv_id,
                     services,
@@ -1297,7 +1313,7 @@ fn serve(
                         rbus_stack,
                         net,
                         usb_storage,
-                        driver_vm.as_mut(),
+                        driver_vm,
                         audio_drv_pid,
                         audio_drv_id,
                         services,
@@ -1349,7 +1365,7 @@ pub(super) fn shutdown(
     me: u64,
     shell_pid: u64,
     channel: Endpoint,
-    rbus: Option<RBusStack>,
+    mut rbus: Option<RBusStack>,
     mcp: Option<McpStack>,
     net: Option<NetStack>,
     compositor_pid: Option<u64>,
@@ -1389,12 +1405,7 @@ pub(super) fn shutdown(
         kill_and_reap(sshd_pid);
         jobs.retain(|job| job.pid != sshd_pid);
     }
-    for child in pending_rbus.drain(..) {
-        kill_and_reap(child.pid);
-    }
-    for job in jobs.drain(..) {
-        kill_and_reap(job.pid);
-    }
+    app_lifecycle::shutdown_user_jobs(&mut jobs, &mut pending_rbus, &mut rbus);
 
     let shared_usb_pid = usb_storage.as_ref().map(|u| u.pid);
     let shared_driver_vm_pid = driver_vm.as_ref().map(|vm| vm.pid);

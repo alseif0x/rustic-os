@@ -42,7 +42,7 @@ mod guest {
     use super::decode_arg_vmo;
     use crate::app::{FilesBus, FilesConfig, FilesFailure, execute};
 
-    const IDLE_POLL_SLEEP_TICKS: u64 = 3;
+    const IDLE_POLL_SLEEP_TICKS: u64 = 1;
 
     struct GuestFilesBus {
         client: RBusClient,

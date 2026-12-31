@@ -20,6 +20,8 @@ struct CompatMockBus {
     opened_files: Vec<String>,
     vfs_stat_paths: Vec<String>,
     vfs_read_paths: Vec<String>,
+    batch_mode: bool,
+    yielded_frame: bool,
     tick: u64,
 }
 
@@ -43,6 +45,8 @@ impl CompatMockBus {
             opened_files: Vec::new(),
             vfs_stat_paths: Vec::new(),
             vfs_read_paths: Vec::new(),
+            batch_mode: false,
+            yielded_frame: false,
             tick: 10,
         }
     }
@@ -151,7 +155,19 @@ impl FilesBus for CompatMockBus {
                 })
             }
             ("ui", "poll_event") => {
+                if !self.batch_mode && self.yielded_frame {
+                    self.yielded_frame = false;
+                    return Ok(CallResponse {
+                        status: Ok(()),
+                        new_version: None,
+                        payload: Value::Map(vec![(String::from("has_event"), Value::Bool(false))]),
+                        audit_seq: 3,
+                    });
+                }
                 if let Some(ev) = self.events.pop_front() {
+                    if !self.batch_mode {
+                        self.yielded_frame = true;
+                    }
                     Ok(CallResponse {
                         status: Ok(()),
                         new_version: None,
@@ -569,4 +585,73 @@ fn responsive_split_pane_collapses_preview_below_680_and_expands_on_resize() {
         }),
         "resizing back to 679px must collapse Preview pane cleanly"
     );
+}
+
+#[test]
+fn files_double_click_opens_directly_window_blur_dismisses_menu_and_batch_drain_coalesces() {
+    let mut bus = CompatMockBus::new();
+    bus.files.insert(
+        String::from("/work/notes.txt"),
+        b"Hello RusticOS\n".to_vec(),
+    );
+    // Step 1 (frame-stepped): double-click "work" dir (NODE_ENTRY_BASE) -> enters /work,
+    // double-click first file ("game.ipa.txt") -> opens directly via sys.open_file,
+    // right-click -> context menu opens -> window_blur dismisses context menu.
+    bus.events.push_back(CompatMockEvent {
+        node_id: NODE_ENTRY_BASE,
+        action: "double_click",
+        arg: String::new(),
+    });
+    bus.events.push_back(CompatMockEvent {
+        node_id: NODE_ENTRY_BASE,
+        action: "double_click",
+        arg: String::new(),
+    });
+    bus.push_context_menu(NODE_ENTRY_BASE, "40,90");
+    bus.events.push_back(CompatMockEvent {
+        node_id: 0,
+        action: "window_blur",
+        arg: String::new(),
+    });
+    bus.push_close();
+
+    let cfg = FilesConfig::parse("path=/").unwrap();
+    let report = execute(&cfg, &mut bus).unwrap();
+    assert_eq!(report.cwd, "/work");
+    assert_eq!(bus.opened_files, vec![String::from("/work/game.ipa.txt")]);
+    // After window_blur, context menu must be dismissed and zero rows declare focused: true.
+    let (final_nodes, _) = bus.scenes.last().unwrap();
+    assert!(CompatMockBus::find_node_by_name(final_nodes, "ctx_open").is_none());
+    assert!(
+        final_nodes
+            .iter()
+            .all(|n| n.get("focused").and_then(Value::as_bool) != Some(true)),
+        "Files rows must not declare focused: true"
+    );
+
+    // Step 2: batch_mode = true drains multiple queued events before calling set_scene ONCE.
+    let mut batch_bus = CompatMockBus::new();
+    batch_bus.batch_mode = true;
+    batch_bus.events.push_back(CompatMockEvent {
+        node_id: 0,
+        action: "resize",
+        arg: String::from("700x480"),
+    });
+    batch_bus.events.push_back(CompatMockEvent {
+        node_id: 0,
+        action: "resize",
+        arg: String::from("760x520"),
+    });
+    batch_bus.events.push_back(CompatMockEvent {
+        node_id: NODE_ENTRY_BASE,
+        action: "double_click",
+        arg: String::new(),
+    });
+    batch_bus.push_close();
+    let cfg_batch = FilesConfig::parse("path=/ max_events=3").unwrap();
+    let rep_batch = execute(&cfg_batch, &mut batch_bus).unwrap();
+    assert_eq!(rep_batch.events_handled, 3);
+    assert_eq!(rep_batch.cwd, "/work");
+    // Initial scene + 1 coalesced scene for all 3 batched events!
+    assert_eq!(batch_bus.scenes.len(), 2);
 }

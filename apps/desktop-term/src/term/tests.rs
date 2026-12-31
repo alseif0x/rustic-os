@@ -19,6 +19,8 @@ struct MockTermBus {
     closed_windows: Vec<u64>,
     clipboard: String,
     poll_not_found_after_empty: bool,
+    batch_mode: bool,
+    yielded_frame: bool,
     tick: u64,
     pty_written: Vec<Vec<u8>>,
     pty_reads: VecDeque<(Vec<u8>, bool, u64)>,
@@ -38,6 +40,8 @@ impl MockTermBus {
             closed_windows: Vec::new(),
             clipboard: String::new(),
             poll_not_found_after_empty: false,
+            batch_mode: false,
+            yielded_frame: false,
             tick: 100,
             pty_written: Vec::new(),
             pty_reads: VecDeque::new(),
@@ -105,7 +109,19 @@ impl TermBus for MockTermBus {
                 })
             }
             ("ui", "poll_event") => {
+                if !self.batch_mode && self.yielded_frame {
+                    self.yielded_frame = false;
+                    return Ok(CallResponse {
+                        status: Ok(()),
+                        new_version: None,
+                        payload: Value::Map(vec![(String::from("has_event"), Value::Bool(false))]),
+                        audit_seq: 3,
+                    });
+                }
                 if let Some((node_id, action, arg)) = self.node_events.pop_front() {
+                    if !self.batch_mode {
+                        self.yielded_frame = true;
+                    }
                     Ok(CallResponse {
                         status: Ok(()),
                         new_version: None,
@@ -118,6 +134,9 @@ impl TermBus for MockTermBus {
                         audit_seq: 3,
                     })
                 } else if let Some((action, arg)) = self.events.pop_front() {
+                    if !self.batch_mode {
+                        self.yielded_frame = true;
+                    }
                     Ok(CallResponse {
                         status: Ok(()),
                         new_version: None,
@@ -1170,4 +1189,19 @@ fn resize_reflows_long_lines_clamps_context_menu_and_preserves_selection_copy_pa
             .any(|n| n.get("name").and_then(Value::as_str) == Some("line_0")),
         "Limpiar consola must clear scrollback lines"
     );
+}
+
+#[test]
+fn terminal_batch_drains_burst_keystrokes_into_single_redraw() {
+    let mut bus = MockTermBus::new();
+    bus.batch_mode = true;
+    bus.push_text("echo hi");
+    bus.push_key("Enter");
+    let cfg = TermConfig::parse("max_events=8").unwrap();
+    let rep = execute(&cfg, &mut bus).unwrap();
+    assert_eq!(rep.events_handled, 8);
+    assert_eq!(rep.commands_run, 1);
+    // Initial scene + ONE coalesced scene for all 8 queued keystrokes!
+    assert_eq!(bus.scenes.len(), 2);
+    assert!(bus.last_node_texts().iter().any(|t| t == "hi"));
 }

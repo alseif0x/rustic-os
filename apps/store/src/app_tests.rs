@@ -2,6 +2,7 @@
 //! Host unit tests for `/bin/store.elf`.
 
 use super::*;
+use crate::scene::build_scene;
 use alloc::collections::VecDeque;
 use rustic_sdk::ui_kit::ThemePalette;
 
@@ -481,8 +482,8 @@ fn system_ab_scene_has_non_overlapping_bounds_and_esp_metadata() {
 
     for (w, h) in [(680u64, 480u64), (600u64, 400u64)] {
         let (nodes, cmds) = build_scene(&state, w, h);
-        let cw = w.saturating_sub(4).max(600);
-        let ch = h.saturating_sub(28).max(400);
+        let cw = w.saturating_sub(2).max(480);
+        let ch = h.saturating_sub(36).max(360);
         assert!(cmds.len() < 160, "expected < 160 cmds, got {}", cmds.len());
 
         let mut rects = Vec::new();
@@ -557,8 +558,8 @@ fn system_ab_scene_has_non_overlapping_bounds_and_esp_metadata() {
     state.slots.boot_pending_slot = String::from("B");
     for (w, h) in [(680u64, 480u64), (600u64, 400u64)] {
         let (nodes, cmds) = build_scene(&state, w, h);
-        let cw = w.saturating_sub(4).max(480);
-        let ch = h.saturating_sub(28).max(360);
+        let cw = w.saturating_sub(2).max(480);
+        let ch = h.saturating_sub(36).max(360);
         assert!(cmds.len() < 160, "expected < 160 cmds, got {}", cmds.len());
         let mut rects = Vec::new();
         let mut has_channel = false;
@@ -832,7 +833,7 @@ fn store_async_ota_polls_progress_and_highlights_reboot_now() {
         "missing completion status in {:?}",
         bus.seen_statuses
     );
-    // Final scene after completion highlights `Reboot Now` and hides `CancelOta`.
+    // Final scene after completion exposes `Reboot Now` (without hijacking focus) and hides `CancelOta`.
     let reboot_node = bus
         .last_nodes
         .iter()
@@ -840,7 +841,7 @@ fn store_async_ota_polls_progress_and_highlights_reboot_now() {
         .expect("expected Reboot Now button after OTA completion");
     assert_eq!(
         reboot_node.get("focused").and_then(Value::as_bool),
-        Some(true)
+        Some(false)
     );
     assert!(
         !bus.last_nodes
@@ -924,8 +925,8 @@ fn system_ab_scene_active_ota_progress_and_cancel_zero_overlap() {
 
     for (w, h) in [(680u64, 480u64), (600u64, 400u64)] {
         let (nodes, cmds) = build_scene(&state, w, h);
-        let cw = w.saturating_sub(4).max(480);
-        let ch = h.saturating_sub(28).max(360);
+        let cw = w.saturating_sub(2).max(480);
+        let ch = h.saturating_sub(36).max(360);
         assert!(cmds.len() < 160, "expected < 160 cmds, got {}", cmds.len());
 
         let mut rects = Vec::new();
@@ -977,4 +978,114 @@ fn system_ab_scene_active_ota_progress_and_cancel_zero_overlap() {
             texts
         );
     }
+}
+
+#[test]
+fn store_resize_uses_client_dimensions_blur_clears_focus_and_scroll_pages_items() {
+    struct StoreResizeScrollBus {
+        events: VecDeque<(u64, &'static str, &'static str)>,
+        scene_sizes: Vec<(u64, u64)>,
+        last_nodes: Vec<Value>,
+        last_cmds: Vec<Value>,
+    }
+    impl StoreBus for StoreResizeScrollBus {
+        fn call(&mut self, req: &CallRequest) -> Result<CallResponse, RBusError> {
+            let ok = |payload: Value| {
+                Ok(CallResponse {
+                    status: Ok(()),
+                    new_version: None,
+                    payload,
+                    audit_seq: 1,
+                })
+            };
+            match (req.service.as_str(), req.action.as_str()) {
+                ("ui", "open") => ok(Value::Map(vec![(String::from("window_id"), Value::U64(5))])),
+                ("ui", "set_scene") => {
+                    if let Some(Value::List(nodes)) = req.arg("nodes") {
+                        if let Some(win) = nodes.first() {
+                            self.scene_sizes.push((
+                                win.get("w").and_then(Value::as_u64).unwrap_or(0),
+                                win.get("h").and_then(Value::as_u64).unwrap_or(0),
+                            ));
+                        }
+                        self.last_nodes = nodes.clone();
+                    }
+                    if let Some(Value::List(cmds)) = req.arg("cmds") {
+                        self.last_cmds = cmds.clone();
+                    }
+                    ok(Value::Null)
+                }
+                ("pkg", "list") => {
+                    let mut list = Vec::new();
+                    for i in 0..8u64 {
+                        list.push(Value::Map(vec![
+                            (String::from("name"), Value::Str(alloc::format!("pkg{i}"))),
+                            (String::from("version"), Value::Str(String::from("1.0.0"))),
+                            (String::from("installed"), Value::Bool(true)),
+                            (String::from("size"), Value::U64(2048)),
+                        ]));
+                    }
+                    ok(Value::Map(vec![(
+                        String::from("packages"),
+                        Value::List(list),
+                    )]))
+                }
+                ("ui", "poll_event") => {
+                    if let Some((nid, act, arg)) = self.events.pop_front() {
+                        ok(Value::Map(vec![
+                            (String::from("has_event"), Value::Bool(true)),
+                            (String::from("node_id"), Value::U64(nid)),
+                            (String::from("action"), Value::Str(String::from(act))),
+                            (String::from("arg"), Value::Str(String::from(arg))),
+                        ]))
+                    } else {
+                        ok(Value::Map(vec![(
+                            String::from("has_event"),
+                            Value::Bool(false),
+                        )]))
+                    }
+                }
+                _ => ok(Value::Map(Vec::new())),
+            }
+        }
+        fn sleep_briefly(&mut self) {}
+    }
+
+    let mut bus = StoreResizeScrollBus {
+        events: VecDeque::from(vec![
+            (NODE_INPUT_REPO_URL, "focus", ""),
+            (0, "resize", "720x500"),
+            (0, "scroll", "-1"),
+            (0, "scroll", "-1"),
+            (0, "window_blur", ""),
+        ]),
+        scene_sizes: Vec::new(),
+        last_nodes: Vec::new(),
+        last_cmds: Vec::new(),
+    };
+    let cfg = StoreConfig {
+        w: 680,
+        h: 480,
+        max_idle_polls: 1,
+        ..StoreConfig::default()
+    };
+    execute(&mut bus, &cfg).unwrap();
+    // Initial open subtracts v5 chrome (2, 36) ONCE: (680-2, 480-36) = (678, 444).
+    assert_eq!(bus.scene_sizes[0], (678, 444));
+    // Compositor resize delivers client dimensions directly -> MUST NOT subtract (2, 36) again!
+    assert_eq!(bus.scene_sizes[1], (720, 500));
+    // Scrolled down twice across 8 packages: pkg7 is now visible and clickable!
+    assert!(
+        bus.last_nodes
+            .iter()
+            .any(|n| n.get("name").and_then(Value::as_str) == Some("PkgAction_pkg7")),
+        "scrolling package list must reveal pkg7"
+    );
+    // After window_blur, zero nodes declare focused: true.
+    assert!(
+        bus.last_nodes
+            .iter()
+            .all(|n| n.get("focused").and_then(Value::as_bool) != Some(true)),
+        "window_blur must clear focus on all Store nodes"
+    );
 }

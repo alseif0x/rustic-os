@@ -93,9 +93,28 @@ fn set_last_node_value(sb: &mut SceneBuilder, val: String) {
     }
 }
 
-pub fn build_scene(state: &StoreState, w: u64, h: u64) -> (Vec<Value>, Vec<Value>) {
-    let cw = w.saturating_sub(4).max(480);
-    let ch = h.saturating_sub(28).max(360);
+pub const STORE_CHROME_W: u64 = 2;
+pub const STORE_CHROME_H: u64 = 36;
+
+/// Builds the App Store scene from outer window dimensions `(outer_w, outer_h)`, subtracting
+/// Aurora Forge v5 window chrome `(2, 36)` once.
+pub fn build_scene(state: &StoreState, outer_w: u64, outer_h: u64) -> (Vec<Value>, Vec<Value>) {
+    build_scene_client(
+        state,
+        outer_w.saturating_sub(STORE_CHROME_W),
+        outer_h.saturating_sub(STORE_CHROME_H),
+    )
+}
+
+/// Builds the App Store scene directly from client-area dimensions `(client_w, client_h)`
+/// without subtracting window chrome a second time.
+pub fn build_scene_client(
+    state: &StoreState,
+    client_w: u64,
+    client_h: u64,
+) -> (Vec<Value>, Vec<Value>) {
+    let cw = client_w.max(480);
+    let ch = client_h.max(360);
     let pal = state.theme.palette();
     let sidebar_w = if cw >= 560 {
         SIDEBAR_WIDE
@@ -333,18 +352,25 @@ fn render_packages_tab(
         50u64
     };
 
-    let filtered: Vec<(usize, &_)> = state
+    let all_filtered: Vec<(usize, &_)> = state
         .items
         .iter()
         .enumerate()
         .filter(|(_, it)| !installed_only || it.kind == PkgKind::Installed)
+        .collect();
+    let total_matching = all_filtered.len();
+    let max_scroll = total_matching.saturating_sub(MAX_VISIBLE_ROWS);
+    let scroll = state.list_scroll.min(max_scroll);
+    let filtered: Vec<(usize, &_)> = all_filtered
+        .into_iter()
+        .skip(scroll)
         .take(MAX_VISIBLE_ROWS)
         .collect();
 
     let list_h = ch.saturating_sub(list_y + 32).max(120);
     sb.card(pal, main_x, list_y, card_w, list_h, 10);
     let hdr = if installed_only {
-        format!("Installed Packages ({})", filtered.len())
+        format!("Installed Packages ({total_matching})")
     } else {
         format!("Packages ({}) — Ed25519 + CoW Atomic", state.items.len())
     };
@@ -617,8 +643,8 @@ fn render_system_ab_tab(
         ),
     );
 
-    // Card 2: Signed System Update & HTTPS OTA Controls (y=180..342).
-    sb.card(pal, main_x, 180, card_w, 162, 10);
+    // Card 2: Signed System Update & HTTPS OTA Controls (y=180..338).
+    sb.card(pal, main_x, 180, card_w, 158, 10);
     let ch_btn_w = 112u64;
     let ch_btn_x = main_x + card_w.saturating_sub(ch_btn_w + 12);
     let is_lan = state.ota_channel == "lan";

@@ -247,6 +247,7 @@ pub(super) fn spawn_bound_launcher_elf_with_session(
         pid: child_pid,
         auto_reap: true,
         name: String::from(job_name),
+        launched_tick: runtime::clock(),
     });
     Some(child_pid)
 }
@@ -1397,7 +1398,7 @@ pub(super) fn dispatch_desktop_app_launch(
     desktop_session: &mut DesktopSessionState,
     app: &str,
 ) {
-    match app {
+    match app.trim() {
         "notes" | "editor" => launch_editor_gui_app(me, vfs, rbus, jobs, pending_rbus, None),
         "store" => launch_store_app(me, vfs, rbus, jobs, pending_rbus, ""),
         "terminal" | "new_terminal" => launch_terminal_app(
@@ -1416,7 +1417,7 @@ pub(super) fn dispatch_desktop_app_launch(
             pending_rbus,
             "win_x=120 win_y=64 win_w=620 win_h=440",
         ),
-        "guard" | "approvals" | "agents" => {
+        "guard" | "approvals" | "agents" | "shield" => {
             let (_, _, is_admin) = query_active_session(rbus);
             if !is_admin {
                 notify_desktop_toast(rbus, "Admin Required", "Agents requires admin role");
@@ -1438,9 +1439,11 @@ pub(super) fn dispatch_desktop_app_launch(
             }
         }
         #[cfg(feature = "assistant")]
-        "ai" => super::assistant_launch::launch_assistant_app(me, vfs, rbus, jobs, pending_rbus),
+        "ai" | "copilot" => {
+            super::assistant_launch::launch_assistant_app(me, vfs, rbus, jobs, pending_rbus)
+        }
         #[cfg(not(feature = "assistant"))]
-        "ai" => {
+        "ai" | "copilot" => {
             notify_desktop_toast(
                 rbus,
                 "AI Assistant Disabled",
@@ -1485,7 +1488,9 @@ pub(super) fn dispatch_desktop_app_launch(
                 );
             }
         }
-        "launcher" => launch_spotlight_app(me, vfs, rbus, jobs, pending_rbus, desktop_session),
+        "launcher" | "apps" | "spotlight" => {
+            launch_spotlight_app(me, vfs, rbus, jobs, pending_rbus, desktop_session)
+        }
         _ => {}
     }
 }

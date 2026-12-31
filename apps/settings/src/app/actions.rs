@@ -789,3 +789,84 @@ pub(super) fn handle_hardware_click(
     }
     true
 }
+
+/// Synchronizes `state.focused_input` with compositor `focus_changed` and `window_blur` events
+/// so stale dual focus rings never remain on blurred text inputs.
+pub(super) fn apply_focus_event(state: &mut SettingsState, action: &str, arg: &str) {
+    if action == "window_blur" {
+        state.focused_input = 0;
+        state.wifi_flow.clear_focus_request();
+        return;
+    }
+    if action != "focus_changed" {
+        return;
+    }
+    let fid = arg.trim().parse::<u64>().unwrap_or(0);
+    state.focused_input = match fid {
+        super::NODE_VAULT_INPUT
+        | super::NODE_OLD_PASS_INPUT
+        | super::NODE_NEW_PASS_INPUT
+        | super::NODE_NEW_USER_INPUT
+        | super::NODE_NEW_USER_PASS_INPUT
+        | super::NODE_NET_HOST_INPUT
+        | super::NODE_NET_PORT_INPUT
+        | super::NODE_NET_IP_INPUT
+        | super::NODE_NET_MASK_INPUT
+        | super::NODE_NET_GW_INPUT
+        | super::NODE_NET_DNS_INPUT
+        | super::NODE_WIFI_SSID_INPUT
+        | super::NODE_WIFI_PASS_INPUT
+        | super::NODE_BTN_WIFI_CONNECT => fid,
+        _ => 0,
+    };
+}
+
+/// Handles mouse-wheel `"scroll"` pagination for Wi-Fi, Hardware, Compat, and Network lists.
+/// Compositor convention: `delta > 0` scrolls up (previous page), `delta < 0` scrolls down (next page).
+pub(super) fn handle_scroll_event(
+    state: &mut SettingsState,
+    arg: &str,
+    client_w: u64,
+    client_h: u64,
+) {
+    let delta = arg.trim().parse::<i64>().unwrap_or(0);
+    if delta == 0 {
+        return;
+    }
+    let forward = delta < 0;
+    match state.active_tab {
+        SettingsTab::Wifi => {
+            let per_page = super::scene_wifi::wifi_rows_per_page(state, client_w, client_h);
+            let pages = super::wifi_flow::total_pages(state.wifi_aps.len(), per_page);
+            if forward && state.wifi_flow.wifi_page + 1 < pages {
+                state.wifi_flow.wifi_page += 1;
+            } else if !forward {
+                state.wifi_flow.wifi_page = state.wifi_flow.wifi_page.saturating_sub(1);
+            }
+        }
+        SettingsTab::Hardware => {
+            if forward {
+                state.hardware.next_page();
+            } else {
+                state.hardware.prev_page();
+            }
+        }
+        SettingsTab::Compat => {
+            if state.compat.app_total_pages() > 1 {
+                state.compat.step_app_page(forward);
+            } else if state.compat.prefix_total_pages() > 1 {
+                state.compat.step_prefix_page(forward);
+            }
+        }
+        SettingsTab::Network => {
+            let pages =
+                super::wifi_flow::total_pages(state.net_rules.len(), super::MAX_VISIBLE_NET_RULES);
+            if forward && state.wifi_flow.net_rules_page + 1 < pages {
+                state.wifi_flow.net_rules_page += 1;
+            } else if !forward {
+                state.wifi_flow.net_rules_page = state.wifi_flow.net_rules_page.saturating_sub(1);
+            }
+        }
+        _ => {}
+    }
+}

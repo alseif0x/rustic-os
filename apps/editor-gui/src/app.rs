@@ -225,6 +225,7 @@ pub struct EditorState {
     pub open_bar_open: bool,
     pub open_bar_focused: bool,
     pub open_path_buf: String,
+    pub window_focused: bool,
 }
 
 impl EditorState {
@@ -247,6 +248,7 @@ impl EditorState {
             open_bar_open: false,
             open_bar_focused: false,
             open_path_buf: parent,
+            window_focused: true,
         }
     }
 
@@ -276,7 +278,7 @@ impl EditorState {
     }
 
     pub fn canvas_focused(&self) -> bool {
-        !self.find_focused && !self.open_bar_focused
+        self.window_focused && !self.find_focused && !self.open_bar_focused
     }
 
     pub fn subbar_open(&self) -> bool {
@@ -759,7 +761,7 @@ pub fn execute(bus: &mut impl EditorBus, cfg: &EditorConfig) -> Result<(), &'sta
     loop {
         let mut handled_any = false;
         let mut closed = false;
-        for _ in 0..32 {
+        for _ in 0..16 {
             let poll = bus
                 .call(&rbus_req(
                     "ui",
@@ -819,11 +821,38 @@ pub fn execute(bus: &mut impl EditorBus, cfg: &EditorConfig) -> Result<(), &'sta
             }
 
             match (node_id, action) {
+                (_, "window_blur") => {
+                    state.window_focused = false;
+                    state.find_focused = false;
+                    state.open_bar_focused = false;
+                }
+                (_, "focus_changed") => {
+                    let fid = arg.trim().parse::<u64>().unwrap_or(0);
+                    if fid == 0 {
+                        state.window_focused = false;
+                        state.find_focused = false;
+                        state.open_bar_focused = false;
+                    } else if fid == NODE_FIND_INPUT {
+                        state.window_focused = true;
+                        state.find_focused = true;
+                        state.open_bar_focused = false;
+                    } else if fid == NODE_OPEN_INPUT {
+                        state.window_focused = true;
+                        state.open_bar_focused = true;
+                        state.find_focused = false;
+                    } else {
+                        state.window_focused = true;
+                        state.find_focused = false;
+                        state.open_bar_focused = false;
+                    }
+                }
                 (NODE_CANVAS, "focus") => {
+                    state.window_focused = true;
                     state.find_focused = false;
                     state.open_bar_focused = false;
                 }
                 (NODE_CANVAS, "click") => {
+                    state.window_focused = true;
                     state.find_focused = false;
                     state.open_bar_focused = false;
                     if let Some((cx, cy, shift)) = parse_canvas_xy(arg) {
@@ -856,6 +885,7 @@ pub fn execute(bus: &mut impl EditorBus, cfg: &EditorConfig) -> Result<(), &'sta
                     }
                 }
                 (NODE_FIND_INPUT, "focus") | (NODE_FIND_INPUT, "click") => {
+                    state.window_focused = true;
                     state.find_focused = true;
                     state.open_bar_focused = false;
                 }

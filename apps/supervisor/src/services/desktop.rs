@@ -245,25 +245,6 @@ pub(super) fn eject_usb_drive(
     }
 }
 
-pub(super) fn terminate_user_desktop_jobs(
-    jobs: &mut Vec<TrackedJob>,
-    rbus: &mut RBusStack,
-    keep_pid: Option<u64>,
-) {
-    let mut kept = Vec::new();
-    for job in jobs.drain(..) {
-        if job.auto_reap && Some(job.pid) != keep_pid && job.name != "sshd" {
-            kill_and_reap(job.pid);
-            let _ = rbus
-                .client
-                .revoke_subject(SubjectId::new(DEFAULT_BOOT_GEN, job.pid));
-        } else {
-            kept.push(job);
-        }
-    }
-    *jobs = kept;
-}
-
 pub(super) fn query_session_locked(rbus: &mut RBusStack) -> bool {
     let req = CallRequest {
         service: String::from("session"),
@@ -417,7 +398,7 @@ pub(super) fn poll_sys_control(
     rbus: &mut RBusStack,
     net: &mut Option<NetStack>,
     usb_storage: &mut Option<UsbStorageHandle>,
-    driver_vm: Option<&mut driver_vm::DriverVmHandle>,
+    driver_vm: &mut Option<driver_vm::DriverVmHandle>,
     audio_drv_pid: &mut Option<u64>,
     audio_drv_id: &mut Option<u64>,
     services: &mut ServiceEndpoints,
@@ -487,7 +468,7 @@ pub(super) fn poll_sys_control(
             app_domain::autostart_linux(me, vfs, rbus, jobs, pending_rbus, desktop_session);
             update_taskbar_status(rbus, desktop_session, true);
         } else if sess_ev == "logout" {
-            terminate_user_desktop_jobs(jobs, rbus, None);
+            super::app_lifecycle::terminate_user_desktop_jobs(jobs, rbus, desktop_session, None);
             desktop_session.app_domain_autostarted = false;
             desktop_session.login_gui_pid = None;
             desktop_session.login_gate_active = true;
@@ -539,6 +520,7 @@ pub(super) fn poll_sys_control(
             Some(rbus),
             net,
             usb_storage,
+            driver_vm,
             audio_drv_pid,
             audio_drv_id,
             services,
@@ -553,8 +535,15 @@ pub(super) fn poll_sys_control(
         && !query_session_locked(rbus)
     {
         if open_path.ends_with(".rpkg") {
-            let arg = format!("pkg={open_path}");
-            launch_store_app(me, vfs, rbus, jobs, pending_rbus, &arg);
+            if !super::app_lifecycle::try_focus_or_debounce_existing(
+                rbus,
+                jobs,
+                desktop_session,
+                "store",
+            ) {
+                let arg = format!("pkg={open_path}");
+                launch_store_app(me, vfs, rbus, jobs, pending_rbus, &arg);
+            }
         } else if open_path.ends_with(".wasm") {
             launch_wasm_ui_app(me, vfs, rbus, jobs, pending_rbus, open_path);
             publish_live_telemetry(rbus, jobs, desktop_session, true);
@@ -586,7 +575,12 @@ pub(super) fn poll_sys_control(
         } else if is_viewer_media_path(open_path) {
             launch_viewer_app(me, vfs, rbus, jobs, pending_rbus, open_path);
             publish_live_telemetry(rbus, jobs, desktop_session, true);
-        } else {
+        } else if !super::app_lifecycle::try_focus_or_debounce_existing(
+            rbus,
+            jobs,
+            desktop_session,
+            "editor",
+        ) {
             launch_editor_gui_app(me, vfs, rbus, jobs, pending_rbus, Some(open_path));
         }
     }
@@ -686,7 +680,7 @@ pub(super) fn poll_sys_control(
             vfs,
             Some(rbus),
             requested_driver,
-            driver_vm,
+            driver_vm.as_mut(),
             false,
             &mut shell_dead,
         );
@@ -1330,6 +1324,7 @@ pub(super) fn poll_and_launch_gui_app(
                     "Network profile change failed"
                 },
             );
+            desktop_session.net_poll.invalidate();
             update_taskbar_status(rbus, desktop_session, true);
         }
         "toggle_bt" => {
@@ -1396,6 +1391,7 @@ pub(super) fn poll_and_launch_gui_app(
                     "settings:bluetooth",
                 );
             }
+            desktop_session.net_poll.invalidate();
             update_taskbar_status(rbus, desktop_session, true);
         }
         "toggle_ssh" => {

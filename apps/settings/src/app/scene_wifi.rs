@@ -20,9 +20,9 @@ use super::scene::{begin_settings_shell, draw_input_opts, finish_settings_shell,
 use super::wifi_flow::{WifiOpStage, sorted_wifi_aps, total_pages};
 use super::*;
 
-/// Computes how many Wi-Fi AP rows fit per page for the current window size and banner state.
-pub(super) fn wifi_rows_per_page(state: &SettingsState, w: u64, h: u64) -> usize {
-    let lay = super::scene::SettingsLayout::compute(w, h);
+/// Computes how many Wi-Fi AP rows fit per page for the current client size and banner state.
+pub(super) fn wifi_rows_per_page(state: &SettingsState, client_w: u64, client_h: u64) -> usize {
+    let lay = super::scene::SettingsLayout::from_client(client_w, client_h);
     let show_banner = state.wifi_flow.stage != WifiOpStage::Idle;
     let list_y = if show_banner { 154u64 } else { 114u64 };
     let footer_card_y = lay.footer_y.saturating_sub(88);
@@ -351,7 +351,7 @@ pub(super) fn build_wifi_scene(state: &SettingsState, w: u64, h: u64) -> (Vec<Va
                 &format!("WifiRow{idx}"),
                 &ap.ssid,
                 "",
-                is_sel && state.focused_input == row_id,
+                false,
                 (inner_x, row_y, text_w, 20),
                 &["focus", "click"],
             );

@@ -38,3 +38,6 @@ pub mod services;
 #[cfg(test)]
 #[path = "services/ssh_ctl.rs"]
 mod ssh_ctl;
+#[cfg(test)]
+#[path = "services/watchdog.rs"]
+mod watchdog;

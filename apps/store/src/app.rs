@@ -5,7 +5,7 @@ use alloc::{format, string::String, vec, vec::Vec};
 use rustic_sdk::rbus::{CallRequest, CallResponse, RBusError, Value};
 use rustic_sdk::ui_kit::{ShellThemeSnapshot, parse_shell_config, query_shell_config_request};
 
-use crate::scene::build_scene;
+use crate::scene::{STORE_CHROME_H, STORE_CHROME_W, build_scene_client};
 
 #[path = "ota_config.rs"]
 pub mod ota_config;
@@ -187,6 +187,7 @@ pub struct StoreState {
     pub auto_confirm: bool,
     pub upgrade_path: String,
     pub focused_input: u64,
+    pub list_scroll: usize,
     pub items: Vec<StoreItem>,
     pub slots: SlotInfo,
     pub ota_job: OtaJobProgress,
@@ -230,6 +231,7 @@ impl StoreState {
             auto_confirm: false,
             upgrade_path,
             focused_input: 0,
+            list_scroll: 0,
             items: Vec::new(),
             slots: SlotInfo::default(),
             ota_job: OtaJobProgress::default(),
@@ -1065,10 +1067,10 @@ fn push_scene(
     bus: &mut impl StoreBus,
     window_id: u64,
     state: &StoreState,
-    w: u64,
-    h: u64,
+    client_w: u64,
+    client_h: u64,
 ) -> Result<(), &'static str> {
-    let (nodes, cmds) = build_scene(state, w, h);
+    let (nodes, cmds) = build_scene_client(state, client_w, client_h);
     let resp = bus
         .call(&rbus_req(
             "ui",
@@ -1126,16 +1128,18 @@ pub fn execute(bus: &mut impl StoreBus, cfg: &StoreConfig) -> Result<(), &'stati
         .and_then(Value::as_u64)
         .ok_or("missing_window_id")?;
 
-    let mut w = cfg.w;
-    let mut h = cfg.h;
-    push_scene(bus, window_id, &state, w, h)?;
+    // Track client-area dimensions directly: subtract v5 window chrome ONCE on initial open;
+    // compositor `"resize"` events already deliver client-area `WxH`.
+    let mut client_w = cfg.w.saturating_sub(STORE_CHROME_W).max(480);
+    let mut client_h = cfg.h.saturating_sub(STORE_CHROME_H).max(360);
+    push_scene(bus, window_id, &state, client_w, client_h)?;
 
     let mut idle_polls = 0u64;
     let mut ota_poll_ticks = 0u64;
     loop {
         let mut handled_any = false;
         let mut closed = false;
-        for _ in 0..32 {
+        for _ in 0..16 {
             let poll = bus
                 .call(&rbus_req(
                     "ui",
@@ -1183,8 +1187,38 @@ pub fn execute(bus: &mut impl StoreBus, cfg: &StoreConfig) -> Result<(), &'stati
                 if let Some((rw, rh)) = arg.split_once('x')
                     && let (Ok(nw), Ok(nh)) = (rw.parse::<u64>(), rh.parse::<u64>())
                 {
-                    w = nw.clamp(480, 3840);
-                    h = nh.clamp(360, 2160);
+                    client_w = nw.clamp(480, 3840);
+                    client_h = nh.clamp(360, 2160);
+                }
+                continue;
+            }
+            if action == "window_blur" {
+                state.focused_input = 0;
+                continue;
+            }
+            if action == "focus_changed" {
+                let fid = arg.trim().parse::<u64>().unwrap_or(0);
+                state.focused_input = match fid {
+                    NODE_INPUT_REPO_URL | NODE_INPUT_UPGRADE_PATH => fid,
+                    _ => 0,
+                };
+                continue;
+            }
+            if action == "scroll" {
+                if matches!(state.tab, StoreTab::Apps | StoreTab::Installed) {
+                    let delta = arg.trim().parse::<i64>().unwrap_or(0);
+                    let installed_only = state.tab == StoreTab::Installed;
+                    let total = state
+                        .items
+                        .iter()
+                        .filter(|it| !installed_only || it.kind == PkgKind::Installed)
+                        .count();
+                    let max_scroll = total.saturating_sub(MAX_VISIBLE_ROWS);
+                    if delta < 0 {
+                        state.list_scroll = (state.list_scroll + 1).min(max_scroll);
+                    } else if delta > 0 {
+                        state.list_scroll = state.list_scroll.saturating_sub(1);
+                    }
                 }
                 continue;
             }
@@ -1192,18 +1226,24 @@ pub fn execute(bus: &mut impl StoreBus, cfg: &StoreConfig) -> Result<(), &'stati
             match (node_id, action) {
                 (NODE_BTN_TAB_APPS, "click") => {
                     state.tab = StoreTab::Apps;
+                    state.list_scroll = 0;
+                    state.focused_input = 0;
                     refresh_catalog(bus, &mut state, false);
                 }
                 (NODE_BTN_TAB_INSTALLED, "click") => {
                     state.tab = StoreTab::Installed;
+                    state.list_scroll = 0;
+                    state.focused_input = 0;
                     refresh_catalog(bus, &mut state, false);
                 }
                 (NODE_BTN_TAB_SYSTEM, "click") => {
                     state.tab = StoreTab::SystemAb;
+                    state.focused_input = 0;
                     refresh_slots(bus, &mut state);
                 }
                 (NODE_BTN_TAB_REPOS, "click") => {
                     state.tab = StoreTab::Repos;
+                    state.focused_input = 0;
                 }
                 (NODE_BTN_REFRESH, "click") => {
                     refresh_theme(bus, &mut state);
@@ -1241,7 +1281,7 @@ pub fn execute(bus: &mut impl StoreBus, cfg: &StoreConfig) -> Result<(), &'stati
                     check_ota_update(bus, &mut state);
                 }
                 (NODE_BTN_SYS_UPGRADE, "click") => {
-                    install_ota_upgrade(bus, window_id, w, h, &mut state);
+                    install_ota_upgrade(bus, window_id, client_w, client_h, &mut state);
                     ota_poll_ticks = 0;
                 }
                 (NODE_BTN_CANCEL_OTA, "click") => {
@@ -1254,22 +1294,18 @@ pub fn execute(bus: &mut impl StoreBus, cfg: &StoreConfig) -> Result<(), &'stati
                 (NODE_BTN_REBOOT_NOW, "click") => {
                     request_system_reboot(bus, &mut state);
                 }
-                (id, "click")
-                    if (NODE_ROW_ACTION_BASE..NODE_ROW_ACTION_BASE + MAX_VISIBLE_ROWS as u64)
-                        .contains(&id) =>
-                {
+                (id, "click") if (NODE_ROW_ACTION_BASE..NODE_ROW_LAUNCH_BASE).contains(&id) => {
                     handle_row_action(
                         bus,
                         window_id,
-                        w,
-                        h,
+                        client_w,
+                        client_h,
                         &mut state,
                         (id - NODE_ROW_ACTION_BASE) as usize,
                     );
                 }
                 (id, "click")
-                    if (NODE_ROW_LAUNCH_BASE..NODE_ROW_LAUNCH_BASE + MAX_VISIBLE_ROWS as u64)
-                        .contains(&id) =>
+                    if (NODE_ROW_LAUNCH_BASE..NODE_ROW_LAUNCH_BASE + 40).contains(&id) =>
                 {
                     handle_row_launch(bus, &mut state, (id - NODE_ROW_LAUNCH_BASE) as usize);
                 }
@@ -1288,7 +1324,7 @@ pub fn execute(bus: &mut impl StoreBus, cfg: &StoreConfig) -> Result<(), &'stati
                     let _ = ota_config::poll_active_ota_job(bus, &mut state);
                 }
             }
-            push_scene(bus, window_id, &state, w, h)?;
+            push_scene(bus, window_id, &state, client_w, client_h)?;
             continue;
         }
 
@@ -1309,7 +1345,7 @@ pub fn execute(bus: &mut impl StoreBus, cfg: &StoreConfig) -> Result<(), &'stati
             needs_redraw = true;
         }
         if needs_redraw {
-            push_scene(bus, window_id, &state, w, h)?;
+            push_scene(bus, window_id, &state, client_w, client_h)?;
         }
         if cfg.max_idle_polls > 0 && idle_polls >= cfg.max_idle_polls {
             let _ = bus.call(&rbus_req(

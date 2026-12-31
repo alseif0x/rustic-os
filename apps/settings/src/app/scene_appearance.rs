@@ -147,7 +147,7 @@ pub(super) fn build_appearance_scene(
             name,
             kind.label(),
             "",
-            is_cur,
+            false,
             (sx, sy, sw_w, sh),
             &["focus", "click"],
         );
@@ -243,7 +243,7 @@ pub(super) fn build_appearance_scene(
             name,
             label,
             "",
-            is_cur,
+            false,
             (wx, wy, wp_w, wh),
             &["focus", "click"],
         );

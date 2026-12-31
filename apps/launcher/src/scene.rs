@@ -153,9 +153,9 @@ fn emit_launchpad_grid(
             &format!("Category:{lbl}"),
             lbl,
             "",
-            active,
+            false,
             (cx, cat_y, pill_w, cat_h),
-            &["focus", "click"],
+            &["click"],
         );
         cx += pill_w + 8;
     }
@@ -338,7 +338,7 @@ fn emit_launchpad_grid(
             &format!("Result:{}:{}", item.badge, item.label),
             &format!("{} · {}", item.label, item.detail),
             "",
-            is_sel,
+            false,
             (tx, ty, tile_w, tile_h),
             &["focus", "click"],
         );
@@ -415,7 +415,7 @@ fn emit_spotlight_list(
             &format!("Result:{}:{}", item.badge, item.label),
             &label_line,
             "",
-            is_sel,
+            false,
             (row_x, ry, row_w, row_h),
             &["focus", "click"],
         );
@@ -491,7 +491,12 @@ pub fn build_scene(state: &LauncherState, win_w: u64, win_h: u64) -> (Vec<Value>
     let query_w = launch_x.saturating_sub(query_x + 8).max(180);
 
     sb.rounded_rect(query_x, bar_y, query_w, bar_h, 10, pal.bg_input);
-    sb.rounded_border(query_x, bar_y, query_w, bar_h, 10, 2, pal.accent);
+    let (q_border, q_thick) = if state.query_focused {
+        (pal.accent, 2)
+    } else {
+        (pal.border_subtle, 1)
+    };
+    sb.rounded_border(query_x, bar_y, query_w, bar_h, 10, q_thick, q_border);
     sb.icon(query_x + 12, bar_y + 10, 16, icon::SEARCH, pal.accent);
 
     let (display_q, q_col) = if state.query.is_empty() {
@@ -505,7 +510,9 @@ pub fn build_scene(state: &LauncherState, win_w: u64, win_h: u64) -> (Vec<Value>
         )
     } else {
         let mut with_caret = state.query.clone();
-        with_caret.push('|');
+        if state.query_focused {
+            with_caret.push('|');
+        }
         (
             fit_line(&with_caret, query_w.saturating_sub(44), 13),
             pal.text_primary,
@@ -520,15 +527,20 @@ pub fn build_scene(state: &LauncherState, win_w: u64, win_h: u64) -> (Vec<Value>
         q_col,
         &display_q,
     );
+    let q_actions: &[&str] = if state.refocus_query {
+        &["focus", "click", "set_value", "submit", "focus_request"]
+    } else {
+        &["focus", "click", "set_value", "submit"]
+    };
     sb.push_node(
         NODE_QUERY,
         "text_input",
         "SpotlightQuery",
         "",
         &state.query,
-        true,
+        state.query_focused,
         (query_x, bar_y, query_w, bar_h),
-        &["focus", "click", "set_value", "submit"],
+        q_actions,
     );
 
     sb.button(
@@ -1046,6 +1058,8 @@ mod tests {
             theme: String::from("dark"),
             shell_theme: ShellThemeSnapshot::default(),
             query: String::new(),
+            query_focused: true,
+            refocus_query: false,
             category: AppCategory::All,
             page: 0,
             firefox_available: false,

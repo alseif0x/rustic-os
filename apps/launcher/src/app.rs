@@ -156,6 +156,8 @@ pub struct LauncherState {
     pub theme: String,
     pub shell_theme: ShellThemeSnapshot,
     pub query: String,
+    pub query_focused: bool,
+    pub refocus_query: bool,
     pub category: AppCategory,
     pub page: usize,
     pub firefox_available: bool,
@@ -175,6 +177,8 @@ impl LauncherState {
             theme: String::from("dark"),
             shell_theme: ShellThemeSnapshot::default(),
             query: String::new(),
+            query_focused: true,
+            refocus_query: false,
             category: AppCategory::All,
             page: 0,
             firefox_available: false,
@@ -433,213 +437,270 @@ pub fn execute(bus: &mut impl LauncherBus, cfg: &LauncherConfig) -> Result<(), &
 
     let mut idle_polls = 0u64;
     loop {
-        let poll = bus
-            .call(&rbus_req(
-                "ui",
-                "poll_event",
-                "service:ui",
-                vec![(String::from("window_id"), Value::U64(window_id))],
-            ))
-            .map_err(|_| "poll_ipc")?;
-        if poll.status.is_err() {
-            break;
-        }
-        let has_event = poll
-            .payload
-            .get("has_event")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-        if !has_event {
-            idle_polls = idle_polls.saturating_add(1);
-            if cfg.max_idle_polls > 0 && idle_polls >= cfg.max_idle_polls {
-                let _ = bus.call(&rbus_req(
+        let mut handled_any = false;
+        let mut dirty = false;
+        let mut should_close = false;
+        let mut flush_before_close = false;
+        let mut closed_externally = false;
+
+        for _ in 0..16 {
+            let poll = bus
+                .call(&rbus_req(
                     "ui",
-                    "close",
+                    "poll_event",
                     "service:ui",
                     vec![(String::from("window_id"), Value::U64(window_id))],
-                ));
+                ))
+                .map_err(|_| "poll_ipc")?;
+            if poll.status.is_err() {
+                closed_externally = true;
                 break;
             }
-            bus.sleep_briefly();
-            continue;
-        }
-        idle_polls = 0;
+            let has_event = poll
+                .payload
+                .get("has_event")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            if !has_event {
+                break;
+            }
+            handled_any = true;
+            idle_polls = 0;
 
-        let action = poll
-            .payload
-            .get("action")
-            .and_then(Value::as_str)
-            .unwrap_or("");
-        let node_id = poll
-            .payload
-            .get("node_id")
-            .and_then(Value::as_u64)
-            .unwrap_or(0);
-        let arg = poll
-            .payload
-            .get("arg")
-            .and_then(Value::as_str)
-            .unwrap_or("");
+            let action = poll
+                .payload
+                .get("action")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let node_id = poll
+                .payload
+                .get("node_id")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let arg = poll
+                .payload
+                .get("arg")
+                .and_then(Value::as_str)
+                .unwrap_or("");
 
-        if action == "close"
-            || (action == "key" && arg == "Escape")
-            || (action == "click" && node_id == NODE_BTN_CLOSE)
-        {
-            let _ = bus.call(&rbus_req(
-                "ui",
-                "close",
-                "service:ui",
-                vec![(String::from("window_id"), Value::U64(window_id))],
-            ));
-            break;
-        }
+            if action == "close"
+                || action == "window_blur"
+                || (action == "key" && arg == "Escape")
+                || (action == "click" && node_id == NODE_BTN_CLOSE)
+            {
+                should_close = true;
+                break;
+            }
 
-        let mut should_close = false;
-        let mut dirty = false;
-
-        match action {
-            "resize" => {
-                if let Some((rw, rh)) = arg.split_once('x')
-                    && let (Ok(nw), Ok(nh)) = (rw.parse::<u64>(), rh.parse::<u64>())
-                {
-                    w = nw.clamp(440, 1200);
-                    h = nh.clamp(300, 800);
-                    dirty = true;
+            match action {
+                "resize" => {
+                    if let Some((rw, rh)) = arg.split_once('x')
+                        && let (Ok(nw), Ok(nh)) = (rw.parse::<u64>(), rh.parse::<u64>())
+                    {
+                        w = nw.clamp(440, 1200);
+                        h = nh.clamp(300, 800);
+                        dirty = true;
+                    }
                 }
-            }
-            "set_value" if node_id == NODE_QUERY => {
-                state.query = String::from(arg);
-                state.selected = 0;
-                state.page = 0;
-                rebuild_results(bus, &mut state);
-                dirty = true;
-            }
-            "submit" if node_id == NODE_QUERY => {
-                if !arg.is_empty() && arg != state.query {
+                "focus_changed" => {
+                    let focused_node = arg.trim().parse::<u64>().unwrap_or(0);
+                    let next_focus = focused_node == NODE_QUERY;
+                    if state.query_focused != next_focus {
+                        state.query_focused = next_focus;
+                        dirty = true;
+                    }
+                }
+                "focus" | "click" if node_id == NODE_QUERY => {
+                    if !state.query_focused {
+                        state.query_focused = true;
+                        dirty = true;
+                    }
+                }
+                "set_value" if node_id == NODE_QUERY => {
                     state.query = String::from(arg);
-                    state.selected = 0;
-                    state.page = 0;
-                    rebuild_results(bus, &mut state);
-                }
-                if let Some(item) = state.results.get(state.selected) {
-                    let target = item.target.clone();
-                    should_close = activate_result(bus, &target);
-                    if !should_close {
-                        state.status_line = String::from("Launch denied or unavailable");
-                        dirty = true;
-                    }
-                }
-            }
-            "click" if node_id == NODE_BTN_LAUNCH => {
-                if let Some(item) = state.results.get(state.selected) {
-                    let target = item.target.clone();
-                    should_close = activate_result(bus, &target);
-                    if !should_close {
-                        state.status_line = String::from("Launch denied or unavailable");
-                        dirty = true;
-                    }
-                }
-            }
-            "click" if (NODE_CAT_BASE..NODE_CAT_BASE + 4).contains(&node_id) => {
-                if let Some(cat) = AppCategory::from_index((node_id - NODE_CAT_BASE) as usize)
-                    && state.category != cat
-                {
-                    state.category = cat;
+                    state.query_focused = true;
                     state.selected = 0;
                     state.page = 0;
                     rebuild_results(bus, &mut state);
                     dirty = true;
                 }
-            }
-            "click" if node_id == NODE_PAGE_PREV => {
-                if state.page > 0 {
-                    state.page -= 1;
-                    state.selected = state.page * GRID_PAGE_SIZE;
-                    dirty = true;
-                }
-            }
-            "click" if node_id == NODE_PAGE_NEXT => {
-                if state.page + 1 < state.total_pages() {
-                    state.page += 1;
-                    state.selected = state.page * GRID_PAGE_SIZE;
-                    dirty = true;
-                }
-            }
-            "click" if node_id >= NODE_RESULT_BASE => {
-                let slot = (node_id - NODE_RESULT_BASE) as usize;
-                let idx = if state.is_grid_mode() {
-                    state.page * GRID_PAGE_SIZE + slot
-                } else {
-                    slot
-                };
-                if let Some(item) = state.results.get(idx) {
-                    let target = item.target.clone();
-                    should_close = activate_result(bus, &target);
-                    if !should_close {
+                "submit" if node_id == NODE_QUERY => {
+                    if !arg.is_empty() && arg != state.query {
+                        state.query = String::from(arg);
+                        state.selected = 0;
+                        state.page = 0;
+                        rebuild_results(bus, &mut state);
+                        dirty = true;
+                    }
+                    if let Some(item) = state.results.get(state.selected) {
+                        let target = item.target.clone();
+                        should_close = activate_result(bus, &target);
+                        if should_close {
+                            flush_before_close = dirty;
+                            break;
+                        }
                         state.status_line = String::from("Launch denied or unavailable");
                         dirty = true;
                     }
                 }
-            }
-            "key" => match arg {
-                "Right" if state.is_grid_mode() && !state.results.is_empty() => {
-                    state.selected = (state.selected + 1) % state.results.len();
-                    state.page = state.selected / GRID_PAGE_SIZE;
+                "click" if node_id == NODE_BTN_LAUNCH => {
+                    if let Some(item) = state.results.get(state.selected) {
+                        let target = item.target.clone();
+                        should_close = activate_result(bus, &target);
+                        if should_close {
+                            flush_before_close = dirty;
+                            break;
+                        }
+                        state.status_line = String::from("Launch denied or unavailable");
+                        dirty = true;
+                    }
+                }
+                "click" if (NODE_CAT_BASE..NODE_CAT_BASE + 4).contains(&node_id) => {
+                    if let Some(cat) = AppCategory::from_index((node_id - NODE_CAT_BASE) as usize)
+                        && state.category != cat
+                    {
+                        state.category = cat;
+                        state.selected = 0;
+                        state.page = 0;
+                        rebuild_results(bus, &mut state);
+                    }
+                    state.query_focused = true;
+                    state.refocus_query = true;
                     dirty = true;
                 }
-                "Left" if state.is_grid_mode() && !state.results.is_empty() => {
-                    state.selected = if state.selected == 0 {
-                        state.results.len() - 1
+                "click" if node_id == NODE_PAGE_PREV => {
+                    if state.page > 0 {
+                        state.page -= 1;
+                        state.selected = state.page * GRID_PAGE_SIZE;
+                    }
+                    state.query_focused = true;
+                    state.refocus_query = true;
+                    dirty = true;
+                }
+                "click" if node_id == NODE_PAGE_NEXT => {
+                    if state.page + 1 < state.total_pages() {
+                        state.page += 1;
+                        state.selected = state.page * GRID_PAGE_SIZE;
+                    }
+                    state.query_focused = true;
+                    state.refocus_query = true;
+                    dirty = true;
+                }
+                "click" if node_id >= NODE_RESULT_BASE => {
+                    let slot = (node_id - NODE_RESULT_BASE) as usize;
+                    let idx = if state.is_grid_mode() {
+                        state.page * GRID_PAGE_SIZE + slot
                     } else {
-                        state.selected - 1
+                        slot
                     };
-                    state.page = state.selected / GRID_PAGE_SIZE;
-                    dirty = true;
-                }
-                "Down" if !state.results.is_empty() => {
-                    if state.is_grid_mode() {
-                        state.selected = (state.selected + GRID_COLS).min(state.results.len() - 1);
-                        state.page = state.selected / GRID_PAGE_SIZE;
-                    } else {
-                        state.selected = (state.selected + 1) % state.results.len();
+                    if let Some(item) = state.results.get(idx) {
+                        let target = item.target.clone();
+                        should_close = activate_result(bus, &target);
+                        if should_close {
+                            flush_before_close = dirty;
+                            break;
+                        }
+                        state.status_line = String::from("Launch denied or unavailable");
+                        dirty = true;
                     }
-                    dirty = true;
                 }
-                "Up" if !state.results.is_empty() => {
+                "scroll" => {
+                    let delta = arg.trim().parse::<i64>().unwrap_or(0);
                     if state.is_grid_mode() {
-                        state.selected = state.selected.saturating_sub(GRID_COLS);
+                        if delta < 0 && state.page + 1 < state.total_pages() {
+                            state.page += 1;
+                            state.selected = state.page * GRID_PAGE_SIZE;
+                            dirty = true;
+                        } else if delta > 0 && state.page > 0 {
+                            state.page -= 1;
+                            state.selected = state.page * GRID_PAGE_SIZE;
+                            dirty = true;
+                        }
+                    } else if !state.results.is_empty() {
+                        let next = if delta < 0 {
+                            (state.selected + 1).min(state.results.len() - 1)
+                        } else if delta > 0 {
+                            state.selected.saturating_sub(1)
+                        } else {
+                            state.selected
+                        };
+                        if next != state.selected {
+                            state.selected = next;
+                            dirty = true;
+                        }
+                    }
+                }
+                "key" => match arg {
+                    "Right" if state.is_grid_mode() && !state.results.is_empty() => {
+                        state.selected = (state.selected + 1) % state.results.len();
                         state.page = state.selected / GRID_PAGE_SIZE;
-                    } else {
+                        dirty = true;
+                    }
+                    "Left" if state.is_grid_mode() && !state.results.is_empty() => {
                         state.selected = if state.selected == 0 {
                             state.results.len() - 1
                         } else {
                             state.selected - 1
                         };
+                        state.page = state.selected / GRID_PAGE_SIZE;
+                        dirty = true;
                     }
-                    dirty = true;
-                }
-                "PageDown" if state.is_grid_mode() && state.page + 1 < state.total_pages() => {
-                    state.page += 1;
-                    state.selected = state.page * GRID_PAGE_SIZE;
-                    dirty = true;
-                }
-                "PageUp" if state.is_grid_mode() && state.page > 0 => {
-                    state.page -= 1;
-                    state.selected = state.page * GRID_PAGE_SIZE;
-                    dirty = true;
-                }
-                "Enter" => {
-                    if let Some(item) = state.results.get(state.selected) {
-                        let target = item.target.clone();
-                        should_close = activate_result(bus, &target);
+                    "Down" if !state.results.is_empty() => {
+                        if state.is_grid_mode() {
+                            state.selected =
+                                (state.selected + GRID_COLS).min(state.results.len() - 1);
+                            state.page = state.selected / GRID_PAGE_SIZE;
+                        } else {
+                            state.selected = (state.selected + 1) % state.results.len();
+                        }
+                        dirty = true;
                     }
-                }
+                    "Up" if !state.results.is_empty() => {
+                        if state.is_grid_mode() {
+                            state.selected = state.selected.saturating_sub(GRID_COLS);
+                            state.page = state.selected / GRID_PAGE_SIZE;
+                        } else {
+                            state.selected = if state.selected == 0 {
+                                state.results.len() - 1
+                            } else {
+                                state.selected - 1
+                            };
+                        }
+                        dirty = true;
+                    }
+                    "PageDown" if state.is_grid_mode() && state.page + 1 < state.total_pages() => {
+                        state.page += 1;
+                        state.selected = state.page * GRID_PAGE_SIZE;
+                        dirty = true;
+                    }
+                    "PageUp" if state.is_grid_mode() && state.page > 0 => {
+                        state.page -= 1;
+                        state.selected = state.page * GRID_PAGE_SIZE;
+                        dirty = true;
+                    }
+                    "Enter" => {
+                        if let Some(item) = state.results.get(state.selected) {
+                            let target = item.target.clone();
+                            should_close = activate_result(bus, &target);
+                            if should_close {
+                                flush_before_close = dirty;
+                                break;
+                            }
+                        }
+                    }
+                    _ => {}
+                },
                 _ => {}
-            },
-            _ => {}
+            }
         }
 
+        if closed_externally {
+            break;
+        }
         if should_close {
+            if flush_before_close {
+                push_scene(bus, window_id, &state, w, h)?;
+            }
             let _ = bus.call(&rbus_req(
                 "ui",
                 "close",
@@ -650,7 +711,23 @@ pub fn execute(bus: &mut impl LauncherBus, cfg: &LauncherConfig) -> Result<(), &
         }
         if dirty {
             push_scene(bus, window_id, &state, w, h)?;
+            state.refocus_query = false;
         }
+        if handled_any {
+            continue;
+        }
+
+        idle_polls = idle_polls.saturating_add(1);
+        if cfg.max_idle_polls > 0 && idle_polls >= cfg.max_idle_polls {
+            let _ = bus.call(&rbus_req(
+                "ui",
+                "close",
+                "service:ui",
+                vec![(String::from("window_id"), Value::U64(window_id))],
+            ));
+            break;
+        }
+        bus.sleep_briefly();
     }
 
     Ok(())
@@ -673,6 +750,9 @@ mod tests {
         open_size: (u64, u64),
         last_cmds_len: usize,
         last_cmds: Vec<Value>,
+        last_nodes: Vec<Value>,
+        scene_pushes: usize,
+        closes: usize,
     }
 
     impl MockLauncherBus {
@@ -689,6 +769,9 @@ mod tests {
                 open_size: (0, 0),
                 last_cmds_len: 0,
                 last_cmds: Vec::new(),
+                last_nodes: Vec::new(),
+                scene_pushes: 0,
+                closes: 0,
             }
         }
     }
@@ -768,6 +851,10 @@ mod tests {
                     ok(Value::Map(vec![(String::from("window_id"), Value::U64(9))]))
                 }
                 ("ui", "set_scene") => {
+                    self.scene_pushes += 1;
+                    if let Some(Value::List(nodes)) = req.arg("nodes") {
+                        self.last_nodes = nodes.clone();
+                    }
                     if let Some(Value::List(cmds)) = req.arg("cmds") {
                         self.last_cmds_len = cmds.len();
                         self.last_cmds = cmds.clone();
@@ -775,7 +862,10 @@ mod tests {
                     }
                     ok(Value::Map(Vec::new()))
                 }
-                ("ui", "close") => ok(Value::Map(Vec::new())),
+                ("ui", "close") => {
+                    self.closes += 1;
+                    ok(Value::Map(Vec::new()))
+                }
                 ("ui", "poll_event") => {
                     if let Some((action, node_id, arg)) = self.events.pop_front() {
                         ok(Value::Map(vec![
@@ -1129,5 +1219,45 @@ mod tests {
         execute(&mut wine_bus, &LauncherConfig::default()).unwrap();
         assert_eq!(wine_bus.launched_linux_apps.len(), 1);
         assert_eq!(wine_bus.launched_linux_apps[0].2, "windows");
+    }
+
+    #[test]
+    fn spotlight_dismisses_on_window_blur_scrolls_pages_and_keeps_single_query_focus() {
+        // Clicking outside Spotlight (`window_blur`) dismisses it cleanly.
+        let mut blur_bus = MockLauncherBus::with_events([("window_blur", 0, "")]);
+        execute(&mut blur_bus, &LauncherConfig::default()).unwrap();
+        assert_eq!(blur_bus.closes, 1);
+        assert!(blur_bus.launched_apps.is_empty());
+
+        // Clicking a category pill + scrolling + focus stays solely on NODE_QUERY (no duplicate focused nodes).
+        let mut bus = MockLauncherBus::with_events([
+            ("click", NODE_CAT_BASE + 1, ""),
+            ("click", NODE_CAT_BASE, ""),
+            ("scroll", 0, "-1"),
+        ]);
+        let cfg = LauncherConfig {
+            max_idle_polls: 1,
+            ..LauncherConfig::default()
+        };
+        execute(&mut bus, &cfg).unwrap();
+        // Initial push + 1 batched push for all 3 queued events!
+        assert_eq!(bus.scene_pushes, 2);
+        let focused_ids: Vec<u64> = bus
+            .last_nodes
+            .iter()
+            .filter(|n| n.get("focused").and_then(Value::as_bool) == Some(true))
+            .filter_map(|n| n.get("id").and_then(Value::as_u64))
+            .collect();
+        assert_eq!(
+            focused_ids,
+            vec![NODE_QUERY],
+            "only SpotlightQuery may declare focused: true"
+        );
+        // Verify scroll advanced to page 2 (rendered in pager indicator "2/").
+        assert!(bus.last_cmds.iter().any(|c| {
+            c.get("text")
+                .and_then(Value::as_str)
+                .is_some_and(|t| t.starts_with("2/"))
+        }));
     }
 }

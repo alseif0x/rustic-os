@@ -624,6 +624,45 @@ impl FilesState {
         true
     }
 
+    /// Handles compositor `"window_blur"` by dismissing any active transient context menu.
+    pub fn handle_window_blur(&mut self) -> bool {
+        self.context_menu.take().is_some()
+    }
+
+    /// Handles compositor `"focus_changed"`; clearing focus (`"0"`) dismisses transient menus.
+    pub fn handle_focus_changed(&mut self, arg: &str) -> bool {
+        if arg.trim() == "0" {
+            self.context_menu.take().is_some()
+        } else {
+            false
+        }
+    }
+
+    /// Handles a real compositor `"double_click"` event on a file or directory entry row:
+    /// directories are entered immediately and files/bundles are opened directly in their app.
+    pub fn handle_double_click(&mut self, node_id: u64, bus: &mut impl FilesBus) -> bool {
+        let dismissed_menu = self.context_menu.take().is_some();
+        if (NODE_ENTRY_BASE..NODE_PREVIEW_BASE).contains(&node_id) {
+            let idx = (node_id - NODE_ENTRY_BASE) as usize;
+            let Some(entry) = self.entries.get(idx).cloned() else {
+                return dismissed_menu;
+            };
+            let full_path = join_path(&self.cwd, &entry.name);
+            if entry.is_dir && !is_macos_app_bundle(&entry.name) {
+                self.cwd = full_path;
+                self.dir_scroll = 0;
+                self.preview_path = None;
+                self.preview_lines.clear();
+                self.refresh_dir(bus);
+                self.status = format!("Opened {}", self.cwd);
+            } else {
+                self.open_file_in_app(&full_path, bus);
+            }
+            return true;
+        }
+        dismissed_menu
+    }
+
     /// Handles a `"click"` semantic action on `node_id`. Returns `true` when state/scene changed.
     pub fn handle_click(&mut self, node_id: u64, bus: &mut impl FilesBus) -> bool {
         if matches!(

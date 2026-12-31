@@ -639,6 +639,8 @@ fn render_process_table(
     let row_stride = row_h + 2;
     let max_fit = ((table_h.saturating_sub(38)) / row_stride).max(1) as usize;
     let visible_procs = snap.procs.len().min(MAX_VISIBLE_PROCS).min(max_fit);
+    let max_scroll = snap.procs.len().saturating_sub(visible_procs);
+    let scroll = snap.proc_scroll.min(max_scroll);
 
     if visible_procs == 0 {
         sb.text_px(
@@ -656,7 +658,13 @@ fn render_process_table(
     let row_x = pad + 8;
     let row_w = card_w.saturating_sub(16);
     let show_type_pill = row_w >= 320;
-    for (idx, p) in snap.procs.iter().take(visible_procs).enumerate() {
+    for (idx, p) in snap
+        .procs
+        .iter()
+        .skip(scroll)
+        .take(visible_procs)
+        .enumerate()
+    {
         let ry = rows_top + (idx as u64) * row_stride;
         let row_id = NODE_PROC_ROW_BASE + idx as u64;
         let is_sel = p.pid == snap.selected_pid;
@@ -741,7 +749,7 @@ fn render_process_table(
             &format!("ProcRow{idx}"),
             &node_label,
             &format!("{}", p.pid),
-            is_sel,
+            false,
             (row_x, ry, row_w, row_h),
             &["focus", "click"],
         );
@@ -845,6 +853,32 @@ fn render_footer(
         btn_h,
         pal,
     );
+}
+
+/// Returns the number of process rows visible in the table for outer window dimensions `(w, h)`.
+pub fn visible_proc_capacity(w: u64, h: u64) -> usize {
+    let cw = w.saturating_sub(2).clamp(320, 3840);
+    let ch = h.saturating_sub(35).clamp(240, 2160);
+    let hdr_h = if ch < 300 { 32u64 } else { 38u64 };
+    let footer_y = ch.saturating_sub(36);
+    let top_y = hdr_h + 8;
+    let after_metrics = if cw >= 520 {
+        let card_h = if ch >= 360 { 68u64 } else { 54u64 };
+        top_y + card_h + 8
+    } else {
+        let row_h = if ch >= 320 { 52u64 } else { 32u64 };
+        top_y + row_h + 6 + row_h + 6
+    };
+    let table_y = if ch < 330 {
+        after_metrics
+    } else {
+        after_metrics + 66 + 8
+    };
+    let table_h = footer_y.saturating_sub(table_y + 8).max(60);
+    let row_h = if table_h < 110 { 20u64 } else { 24u64 };
+    let row_stride = row_h + 2;
+    let max_fit = ((table_h.saturating_sub(38)) / row_stride).max(1) as usize;
+    MAX_VISIBLE_PROCS.min(max_fit)
 }
 
 /// Builds the Aurora Forge v5 semantic tree and draw commands for System Monitor.

@@ -646,96 +646,138 @@ pub fn execute(config: &FilesConfig, bus: &mut impl FilesBus) -> Result<FilesRep
             break;
         }
 
-        let poll_req = ui_request(
-            "poll_event",
-            vec![(String::from("window_id"), Value::U64(window_id))],
-        );
-        let poll_resp = match bus.call(&poll_req) {
-            Ok(resp) => resp,
-            Err(_) => break,
-        };
-        if let Err(err) = poll_resp.status {
-            if err == RBusError::NotFound {
-                close_files_window(window_id, bus);
+        let mut handled_any = false;
+        let mut redraw = false;
+        let mut should_close = false;
+        let mut ipc_disconnected = false;
+        let mut poll_failure: Option<FilesFailure> = None;
+
+        for _ in 0..16 {
+            if config.max_events > 0 && events_handled >= config.max_events {
                 break;
             }
-            close_files_window(window_id, bus);
-            return Err(FilesFailure {
-                stage: "poll_event",
-                reason: String::from(call_error_detail(&poll_resp, err)),
-                exit_code: 4,
-            });
-        }
-
-        let has_event = poll_resp
-            .payload
-            .get("has_event")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-        if !has_event {
-            idle_polls = idle_polls.saturating_add(1);
-            if idle_polls >= THEME_POLL_INTERVAL {
-                idle_polls = 0;
-                if state.sync_theme(bus)
-                    && matches!(
-                        push_files_scene(window_id, &state, bus),
-                        Ok(ScenePushOutcome::WindowClosed)
-                    )
-                {
-                    close_files_window(window_id, bus);
+            let poll_req = ui_request(
+                "poll_event",
+                vec![(String::from("window_id"), Value::U64(window_id))],
+            );
+            let poll_resp = match bus.call(&poll_req) {
+                Ok(resp) => resp,
+                Err(_) => {
+                    ipc_disconnected = true;
                     break;
                 }
-            }
-            bus.sleep_briefly();
-            continue;
-        }
-        idle_polls = 0;
-
-        events_handled = events_handled.saturating_add(1);
-        let node_id = poll_resp
-            .payload
-            .get("node_id")
-            .and_then(Value::as_u64)
-            .unwrap_or(0);
-        let action = poll_resp
-            .payload
-            .get("action")
-            .and_then(Value::as_str)
-            .unwrap_or("");
-        let arg = poll_resp
-            .payload
-            .get("arg")
-            .and_then(Value::as_str)
-            .unwrap_or("");
-
-        let redraw = match action {
-            "close" => {
-                close_files_window(window_id, bus);
-                break;
-            }
-            "resize" => {
-                if let Some((new_w, new_h)) = parse_size_arg(arg) {
-                    state.resize(new_w, new_h);
-                    true
-                } else {
-                    false
+            };
+            if let Err(err) = poll_resp.status {
+                if err == RBusError::NotFound {
+                    should_close = true;
+                    break;
                 }
-            }
-            "click" => state.handle_click(node_id, bus),
-            "context_menu" => state.handle_context_menu(node_id, arg),
-            "clipboard_copy" => state.handle_copy(bus),
-            "scroll" => arg
-                .trim()
-                .parse::<i32>()
-                .ok()
-                .is_some_and(|delta| state.handle_scroll(delta)),
-            "shortcut" if arg == "ctrl+w" => {
-                close_files_window(window_id, bus);
+                poll_failure = Some(FilesFailure {
+                    stage: "poll_event",
+                    reason: String::from(call_error_detail(&poll_resp, err)),
+                    exit_code: 4,
+                });
                 break;
             }
-            _ => false,
-        };
 
+            let has_event = poll_resp
+                .payload
+                .get("has_event")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            if !has_event {
+                break;
+            }
+            handled_any = true;
+            idle_polls = 0;
+
+            events_handled = events_handled.saturating_add(1);
+            let node_id = poll_resp
+                .payload
+                .get("node_id")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let action = poll_resp
+                .payload
+                .get("action")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let arg = poll_resp
+                .payload
+                .get("arg")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+
+            match action {
+                "close" => {
+                    should_close = true;
+                    break;
+                }
+                "resize" => {
+                    if let Some((new_w, new_h)) = parse_size_arg(arg) {
+                        state.resize(new_w, new_h);
+                        redraw = true;
+                    }
+                }
+                "click" => {
+                    if state.handle_click(node_id, bus) {
+                        redraw = true;
+                    }
+                }
+                "double_click" => {
+                    if state.handle_double_click(node_id, bus) {
+                        redraw = true;
+                    }
+                }
+                "window_blur" => {
+                    if state.handle_window_blur() {
+                        redraw = true;
+                    }
+                }
+                "focus_changed" => {
+                    if state.handle_focus_changed(arg) {
+                        redraw = true;
+                    }
+                }
+                "context_menu" => {
+                    if state.handle_context_menu(node_id, arg) {
+                        redraw = true;
+                    }
+                }
+                "clipboard_copy" => {
+                    if state.handle_copy(bus) {
+                        redraw = true;
+                    }
+                }
+                "scroll" => {
+                    if arg
+                        .trim()
+                        .parse::<i32>()
+                        .ok()
+                        .is_some_and(|delta| state.handle_scroll(delta))
+                    {
+                        redraw = true;
+                    }
+                }
+                "shortcut" if arg == "ctrl+w" => {
+                    should_close = true;
+                    break;
+                }
+                _ => {}
+            }
+        }
+
+        if let Some(err) = poll_failure {
+            close_files_window(window_id, bus);
+            return Err(err);
+        }
+        if ipc_disconnected {
+            break;
+        }
+        if should_close {
+            close_files_window(window_id, bus);
+            break;
+        }
         if redraw {
             match push_files_scene(window_id, &state, bus) {
                 Ok(ScenePushOutcome::Ok) => {}
@@ -749,6 +791,24 @@ pub fn execute(config: &FilesConfig, bus: &mut impl FilesBus) -> Result<FilesRep
                 }
             }
         }
+        if handled_any {
+            continue;
+        }
+
+        idle_polls = idle_polls.saturating_add(1);
+        if idle_polls >= THEME_POLL_INTERVAL {
+            idle_polls = 0;
+            if state.sync_theme(bus)
+                && matches!(
+                    push_files_scene(window_id, &state, bus),
+                    Ok(ScenePushOutcome::WindowClosed)
+                )
+            {
+                close_files_window(window_id, bus);
+                break;
+            }
+        }
+        bus.sleep_briefly();
     }
 
     Ok(FilesReport {

@@ -530,7 +530,7 @@ impl FilesState {
                     &entry.name,
                     &label,
                     "",
-                    selected,
+                    false,
                     (row_x, row_y, row_w, row_h),
                     actions,
                 );

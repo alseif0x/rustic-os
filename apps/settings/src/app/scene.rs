@@ -23,6 +23,9 @@ pub const NODE_BTN_BROWSER_AUTO: u64 = 140;
 pub const NODE_BTN_BROWSER_FIREFOX: u64 = 141;
 pub const NODE_BTN_BROWSER_LITE: u64 = 142;
 
+pub const SETTINGS_CHROME_W: u64 = 2;
+pub const SETTINGS_CHROME_H: u64 = 36;
+
 pub(super) struct SettingsLayout {
     pub(super) cw: u64,
     pub(super) ch: u64,
@@ -33,9 +36,10 @@ pub(super) struct SettingsLayout {
 }
 
 impl SettingsLayout {
-    pub(super) fn compute(w: u64, h: u64) -> Self {
-        let cw = w.saturating_sub(2).max(460);
-        let ch = h.saturating_sub(36).max(460);
+    /// Computes Settings layout directly from client-area dimensions `(client_w, client_h)`.
+    pub(super) fn from_client(client_w: u64, client_h: u64) -> Self {
+        let cw = client_w.max(460);
+        let ch = client_h.max(460);
         let sidebar_w = if cw >= 680 { 188 } else { 118 };
         let main_x = sidebar_w + 10;
         let main_w = cw.saturating_sub(main_x + 12);
@@ -168,12 +172,12 @@ pub(super) fn draw_input_opts(
 /// Renders the shared Aurora Forge Settings chrome: translucent left sidebar + page title + footer.
 pub(super) fn begin_settings_shell(
     state: &SettingsState,
-    w: u64,
-    h: u64,
+    client_w: u64,
+    client_h: u64,
     section_title: &str,
 ) -> (SceneBuilder, ThemePalette, SettingsLayout) {
     let pal = active_palette(state);
-    let lay = SettingsLayout::compute(w, h);
+    let lay = SettingsLayout::from_client(client_w, client_h);
     let mut sb = SceneBuilder::new();
 
     sb.window_bg(&pal, lay.cw, lay.ch);
@@ -384,17 +388,33 @@ pub(super) fn finish_settings_shell(
     sb.finish("Settings", lay.cw, lay.ch)
 }
 
-pub fn build_scene(state: &SettingsState, w: u64, h: u64) -> (Vec<Value>, Vec<Value>) {
+/// Builds the Settings scene from client-area dimensions `(client_w, client_h)` without
+/// subtracting window chrome a second time.
+pub fn build_scene_client(
+    state: &SettingsState,
+    client_w: u64,
+    client_h: u64,
+) -> (Vec<Value>, Vec<Value>) {
     match state.active_tab {
-        SettingsTab::Appearance => build_appearance_scene(state, w, h),
-        SettingsTab::General => build_general_scene(state, w, h),
-        SettingsTab::Users => build_users_scene(state, w, h),
-        SettingsTab::Network => build_network_scene(state, w, h),
-        SettingsTab::Wifi => build_wifi_scene(state, w, h),
-        SettingsTab::Bluetooth => build_bluetooth_scene(state, w, h),
-        SettingsTab::Hardware => build_hardware_scene(state, w, h),
-        SettingsTab::Compat => build_compat_scene(state, w, h),
+        SettingsTab::Appearance => build_appearance_scene(state, client_w, client_h),
+        SettingsTab::General => build_general_scene(state, client_w, client_h),
+        SettingsTab::Users => build_users_scene(state, client_w, client_h),
+        SettingsTab::Network => build_network_scene(state, client_w, client_h),
+        SettingsTab::Wifi => build_wifi_scene(state, client_w, client_h),
+        SettingsTab::Bluetooth => build_bluetooth_scene(state, client_w, client_h),
+        SettingsTab::Hardware => build_hardware_scene(state, client_w, client_h),
+        SettingsTab::Compat => build_compat_scene(state, client_w, client_h),
     }
+}
+
+/// Builds the Settings scene from outer window dimensions `(outer_w, outer_h)`, subtracting
+/// window chrome `(2, 36)` once.
+pub fn build_scene(state: &SettingsState, outer_w: u64, outer_h: u64) -> (Vec<Value>, Vec<Value>) {
+    build_scene_client(
+        state,
+        outer_w.saturating_sub(SETTINGS_CHROME_W),
+        outer_h.saturating_sub(SETTINGS_CHROME_H),
+    )
 }
 
 fn build_general_scene(state: &SettingsState, w: u64, h: u64) -> (Vec<Value>, Vec<Value>) {

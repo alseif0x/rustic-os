@@ -10,9 +10,9 @@ pub mod tokens;
 pub mod trusted;
 
 pub use scene::{
-    BadgeTone, ButtonStyle, FAMILY_MONO, FAMILY_SANS, GRADIENT_DIAGONAL, GRADIENT_HORIZONTAL,
-    GRADIENT_VERTICAL, SHADOW_ACTIVE, SHADOW_CARD, SHADOW_FLOATING, SHADOW_WINDOW, SceneBuilder,
-    WEIGHT_BOLD, WEIGHT_MEDIUM, WEIGHT_REGULAR, center_text_y,
+    BadgeTone, ButtonOpts, ButtonStyle, FAMILY_MONO, FAMILY_SANS, GRADIENT_DIAGONAL,
+    GRADIENT_HORIZONTAL, GRADIENT_VERTICAL, SHADOW_ACTIVE, SHADOW_CARD, SHADOW_FLOATING,
+    SHADOW_WINDOW, SceneBuilder, WEIGHT_BOLD, WEIGHT_MEDIUM, WEIGHT_REGULAR, center_text_y,
 };
 pub use text_metrics::text_width;
 pub use tokens::{

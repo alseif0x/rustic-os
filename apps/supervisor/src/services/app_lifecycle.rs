@@ -31,15 +31,34 @@ pub struct OpenWindowSnapshot {
     pub title: String,
 }
 
+/// Timeout in kernel ticks (100 Hz -> 1500 ticks = 15.0 s) after which an unstarted
+/// `PendingRBusChild` entry is considered abandoned and reaped to prevent slot leaks.
+pub const PENDING_RBUS_TIMEOUT_TICKS: u64 = 1_500;
+
+/// Descriptor of a tracked job for pure logout/teardown policy evaluation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct JobTeardownSpec {
+    pub pid: u64,
+    pub auto_reap: bool,
+    pub name: String,
+}
+
 /// Decision made before spawning a desktop app process.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LaunchDecision {
     /// Proceed with spawning the app, recording `canonical_id` if present.
     AllowSpawn { canonical_id: Option<&'static str> },
     /// An instance window is already open; focus/raise it instead of spawning a duplicate.
     ActivateWindow(u64),
-    /// An instance is already starting up (live job or recent VM launch); suppress duplicate.
+    /// An instance is already starting up (live job within grace window or recent VM launch);
+    /// suppress duplicate.
     DebounceExisting,
+    /// One or more live jobs for this app still have 0 open windows after exceeding
+    /// `LAUNCH_DEBOUNCE_TICKS`; kill/reap them and launch a fresh instance.
+    ReclaimAndLaunch {
+        canonical_id: Option<&'static str>,
+        stale_pids: Vec<u64>,
+    },
 }
 
 const APP_SPECS: &[AppSpec] = &[
@@ -66,7 +85,7 @@ const APP_SPECS: &[AppSpec] = &[
     },
     AppSpec {
         canonical_id: "browser",
-        job_names: &["browser"],
+        job_names: &["browser", "browser-tab"],
         title_keywords: &["firefox", "browser"],
         single_instance: true,
         async_vm_backed: true,
@@ -217,11 +236,13 @@ fn title_matches_spec(title: &str, spec: &AppSpec) -> bool {
 }
 
 /// Decides whether launching `app` should focus an existing window, debounce an in-flight
-/// startup, or proceed to spawn a new process.
+/// startup, reclaim hung zero-window jobs, or proceed to spawn a new process.
+///
+/// Each entry in `running_jobs` is `(pid, job_name, launched_tick)`.
 pub fn decide_launch(
     app: &str,
     windows: &[OpenWindowSnapshot],
-    running_jobs: &[(u64, &str)],
+    running_jobs: &[(u64, &str, u64)],
     recent_launches: &[(String, u64)],
     now_tick: u64,
 ) -> LaunchDecision {
@@ -232,21 +253,21 @@ pub fn decide_launch(
         return LaunchDecision::AllowSpawn { canonical_id: None };
     }
 
-    let live_pids: Vec<u64> = running_jobs
+    let live_jobs: Vec<(u64, u64)> = running_jobs
         .iter()
-        .filter(|&&(_, name)| {
+        .filter(|&&(_, name, _)| {
             let clean = name.trim_end_matches(".elf");
             spec.job_names.contains(&clean)
         })
-        .map(|&(pid, _)| pid)
+        .map(|&(pid, _, launched_tick)| (pid, launched_tick))
         .collect();
 
     // 1. Prefer an open window directly owned by a live job for this app.
-    if !live_pids.is_empty()
+    if !live_jobs.is_empty()
         && let Some(win) = windows
             .iter()
             .rev()
-            .find(|w| w.id > 0 && live_pids.contains(&w.owner_pid))
+            .find(|w| w.id > 0 && live_jobs.iter().any(|&(pid, _)| pid == w.owner_pid))
     {
         return LaunchDecision::ActivateWindow(win.id);
     }
@@ -260,9 +281,21 @@ pub fn decide_launch(
         return LaunchDecision::ActivateWindow(win.id);
     }
 
-    // 3. No window yet: if the process is already alive and initializing, suppress duplicate.
-    if !live_pids.is_empty() {
-        return LaunchDecision::DebounceExisting;
+    // 3. No window yet: debounce only within the startup grace window (`LAUNCH_DEBOUNCE_TICKS`).
+    //    If all matching live jobs have exceeded the grace period with 0 windows, treat them
+    //    as hung/orphaned GUI processes and reclaim them before launching a fresh instance.
+    if !live_jobs.is_empty() {
+        let any_still_starting = live_jobs.iter().any(|&(_, launched_tick)| {
+            now_tick.saturating_sub(launched_tick) < LAUNCH_DEBOUNCE_TICKS
+        });
+        if any_still_starting {
+            return LaunchDecision::DebounceExisting;
+        }
+        let stale_pids = live_jobs.into_iter().map(|(pid, _)| pid).collect();
+        return LaunchDecision::ReclaimAndLaunch {
+            canonical_id: Some(spec.canonical_id),
+            stale_pids,
+        };
     }
 
     // 4. For async VM-backed apps (e.g. Firefox in `app-vm-srv`), debounce rapid double-clicks
@@ -278,6 +311,50 @@ pub fn decide_launch(
     LaunchDecision::AllowSpawn {
         canonical_id: Some(spec.canonical_id),
     }
+}
+
+/// Ordered lifecycle action executed while tearing down a user desktop job.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TeardownStep {
+    CloseWindows,
+    KillReap,
+    RevokeSubject,
+}
+
+/// Closes compositor windows (before and after kill), kills/reaps, and revokes grants for
+/// every auto-reaped user desktop job (preserving `keep_pid` and `sshd`). Returns the
+/// terminated PIDs in order.
+pub fn teardown_user_jobs<F>(
+    jobs: &[JobTeardownSpec],
+    keep_pid: Option<u64>,
+    mut on_step: F,
+) -> Vec<u64>
+where
+    F: FnMut(TeardownStep, u64),
+{
+    let mut terminated = Vec::new();
+    for job in jobs {
+        if job.auto_reap && Some(job.pid) != keep_pid && job.name != "sshd" {
+            on_step(TeardownStep::CloseWindows, job.pid);
+            on_step(TeardownStep::KillReap, job.pid);
+            on_step(TeardownStep::CloseWindows, job.pid);
+            on_step(TeardownStep::RevokeSubject, job.pid);
+            terminated.push(job.pid);
+        }
+    }
+    terminated
+}
+
+/// Returns indices of `PendingRBusChild` entries whose age has reached or exceeded
+/// `PENDING_RBUS_TIMEOUT_TICKS`.
+pub fn expired_pending_indices(created_ticks: &[u64], now_tick: u64) -> Vec<usize> {
+    created_ticks
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, &created)| {
+            (now_tick.saturating_sub(created) >= PENDING_RBUS_TIMEOUT_TICKS).then_some(idx)
+        })
+        .collect()
 }
 
 /// Records `canonical_id` launch timestamp in `recent_launches` (bounded to `MAX_RECENT_LAUNCHES`).
@@ -310,15 +387,19 @@ pub fn clear_recent_for_job_name(recent_launches: &mut Vec<(String, u64)>, job_n
 mod guest {
     use alloc::{string::String, vec, vec::Vec};
     use rustic_sdk::{
-        rbus::{CallRequest, Value},
+        rbus::{CallRequest, DEFAULT_BOOT_GEN, SubjectId, Value},
         runtime,
     };
 
     use super::{
-        LaunchDecision, OpenWindowSnapshot, clear_recent_for_job_name, decide_launch,
-        record_recent_launch,
+        JobTeardownSpec, LaunchDecision, OpenWindowSnapshot, TeardownStep,
+        clear_recent_for_job_name, decide_launch, expired_pending_indices, record_recent_launch,
+        teardown_user_jobs,
     };
-    use crate::services::{DesktopSessionState, RBusStack, TrackedJob};
+    use crate::services::{
+        DesktopSessionState, PendingRBusChild, RBusStack, TrackedJob, kill_and_reap,
+        launchers::close_windows_for_pid,
+    };
 
     fn query_open_windows(rbus: &mut RBusStack) -> Vec<OpenWindowSnapshot> {
         let Ok(resp) = rbus.client.call(&CallRequest {
@@ -364,15 +445,19 @@ mod guest {
 
     /// Checks whether `app` is already open or starting up; if so, focuses its window or
     /// suppresses the duplicate launch and returns `true` (caller must NOT spawn a new instance).
+    /// Hung zero-window processes past `LAUNCH_DEBOUNCE_TICKS` are reclaimed cleanly and return `false`.
     pub(in crate::services) fn try_focus_or_debounce_existing(
         rbus: &mut RBusStack,
-        jobs: &[TrackedJob],
+        jobs: &mut Vec<TrackedJob>,
         desktop_session: &mut DesktopSessionState,
         app: &str,
     ) -> bool {
         let now_tick = runtime::clock();
         let windows = query_open_windows(rbus);
-        let running: Vec<(u64, &str)> = jobs.iter().map(|j| (j.pid, j.name.as_str())).collect();
+        let running: Vec<(u64, &str, u64)> = jobs
+            .iter()
+            .map(|j| (j.pid, j.name.as_str(), j.launched_tick))
+            .collect();
         match decide_launch(
             app,
             &windows,
@@ -401,12 +486,144 @@ mod guest {
                 true
             }
             LaunchDecision::DebounceExisting => true,
+            LaunchDecision::ReclaimAndLaunch {
+                canonical_id,
+                stale_pids,
+            } => {
+                for pid in &stale_pids {
+                    close_windows_for_pid(rbus, *pid);
+                    kill_and_reap(*pid);
+                    close_windows_for_pid(rbus, *pid);
+                    let _ = rbus
+                        .client
+                        .revoke_subject(SubjectId::new(DEFAULT_BOOT_GEN, *pid));
+                    if desktop_session.launcher_pid == Some(*pid) {
+                        desktop_session.launcher_pid = None;
+                    }
+                    if desktop_session.login_gui_pid == Some(*pid) {
+                        desktop_session.login_gui_pid = None;
+                    }
+                }
+                jobs.retain(|j| !stale_pids.contains(&j.pid));
+                if let Some(cid) = canonical_id {
+                    record_recent_launch(&mut desktop_session.recent_launches, cid, now_tick);
+                }
+                false
+            }
             LaunchDecision::AllowSpawn { canonical_id } => {
                 if let Some(cid) = canonical_id {
                     record_recent_launch(&mut desktop_session.recent_launches, cid, now_tick);
                 }
                 false
             }
+        }
+    }
+
+    /// Cleanly closes all compositor windows (before and after kill), terminates user desktop
+    /// jobs, and revokes their broker grants so zero ghost windows survive logout.
+    pub(in crate::services) fn terminate_user_desktop_jobs(
+        jobs: &mut Vec<TrackedJob>,
+        rbus: &mut RBusStack,
+        desktop_session: &mut DesktopSessionState,
+        keep_pid: Option<u64>,
+    ) {
+        let specs: Vec<JobTeardownSpec> = jobs
+            .iter()
+            .map(|j| JobTeardownSpec {
+                pid: j.pid,
+                auto_reap: j.auto_reap,
+                name: j.name.clone(),
+            })
+            .collect();
+        let terminated = teardown_user_jobs(&specs, keep_pid, |step, pid| match step {
+            TeardownStep::CloseWindows => close_windows_for_pid(rbus, pid),
+            TeardownStep::KillReap => kill_and_reap(pid),
+            TeardownStep::RevokeSubject => {
+                let _ = rbus
+                    .client
+                    .revoke_subject(SubjectId::new(DEFAULT_BOOT_GEN, pid));
+            }
+        });
+        jobs.retain(|j| !terminated.contains(&j.pid));
+        if desktop_session
+            .launcher_pid
+            .is_some_and(|p| terminated.contains(&p))
+        {
+            desktop_session.launcher_pid = None;
+        }
+        if desktop_session
+            .login_gui_pid
+            .is_some_and(|p| terminated.contains(&p))
+        {
+            desktop_session.login_gui_pid = None;
+        }
+        if keep_pid.is_none() {
+            desktop_session.recent_launches.clear();
+        }
+    }
+
+    /// Cleanly closes compositor windows and terminates all remaining jobs/pending children
+    /// during system shutdown or reboot.
+    pub(in crate::services) fn shutdown_user_jobs(
+        jobs: &mut Vec<TrackedJob>,
+        pending_rbus: &mut Vec<PendingRBusChild>,
+        rbus: &mut Option<RBusStack>,
+    ) {
+        if let Some(broker) = rbus.as_mut() {
+            for job in jobs.iter() {
+                close_windows_for_pid(broker, job.pid);
+            }
+        }
+        for child in pending_rbus.drain(..) {
+            kill_and_reap(child.pid);
+            if let Some(broker) = rbus.as_mut() {
+                let _ = broker
+                    .client
+                    .revoke_subject(SubjectId::new(DEFAULT_BOOT_GEN, child.pid));
+            }
+        }
+        for job in jobs.drain(..) {
+            kill_and_reap(job.pid);
+            if let Some(broker) = rbus.as_mut() {
+                close_windows_for_pid(broker, job.pid);
+                let _ = broker
+                    .client
+                    .revoke_subject(SubjectId::new(DEFAULT_BOOT_GEN, job.pid));
+            }
+        }
+    }
+
+    /// Reaps abandoned `PendingRBusChild` entries older than `PENDING_RBUS_TIMEOUT_TICKS`
+    /// so client/job slots never leak over multi-hour uptime.
+    pub(in crate::services) fn sweep_expired_pending_rbus(
+        pending_rbus: &mut Vec<PendingRBusChild>,
+        rbus: &mut Option<RBusStack>,
+    ) {
+        if pending_rbus.is_empty() {
+            return;
+        }
+        let now_tick = runtime::clock();
+        let created: Vec<u64> = pending_rbus.iter().map(|c| c.created_tick).collect();
+        let expired = expired_pending_indices(&created, now_tick);
+        for idx in expired.into_iter().rev() {
+            let child = pending_rbus.swap_remove(idx);
+            kill_and_reap(child.pid);
+            if let Some(broker) = rbus.as_mut() {
+                close_windows_for_pid(broker, child.pid);
+                let _ = broker
+                    .client
+                    .revoke_subject(SubjectId::new(DEFAULT_BOOT_GEN, child.pid));
+            }
+        }
+    }
+
+    /// Closes any windows owned by `pid` and revokes its RBus grants after termination.
+    pub(in crate::services) fn cleanup_terminated_pid(rbus: &mut Option<RBusStack>, pid: u64) {
+        if let Some(broker) = rbus.as_mut() {
+            close_windows_for_pid(broker, pid);
+            let _ = broker
+                .client
+                .revoke_subject(SubjectId::new(DEFAULT_BOOT_GEN, pid));
         }
     }
 
@@ -419,13 +636,19 @@ mod guest {
             if desktop_session.launcher_pid == Some(*pid) {
                 desktop_session.launcher_pid = None;
             }
+            if desktop_session.login_gui_pid == Some(*pid) {
+                desktop_session.login_gui_pid = None;
+            }
             clear_recent_for_job_name(&mut desktop_session.recent_launches, name);
         }
     }
 }
 
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
-pub(super) use guest::{on_jobs_reaped, try_focus_or_debounce_existing};
+pub(super) use guest::{
+    cleanup_terminated_pid, on_jobs_reaped, shutdown_user_jobs, sweep_expired_pending_rbus,
+    terminate_user_desktop_jobs, try_focus_or_debounce_existing,
+};
 
 #[cfg(test)]
 mod tests {
@@ -446,7 +669,7 @@ mod tests {
             win(1, 20, "RusticOS Terminal"),
             win(2, 21, "RusticOS Settings"),
         ];
-        let jobs = [(20, "desktop-term"), (21, "settings")];
+        let jobs = [(20, "desktop-term", 100), (21, "settings", 100)];
         let recent = Vec::new();
 
         assert_eq!(
@@ -472,22 +695,35 @@ mod tests {
     }
 
     #[test]
-    fn live_job_without_window_yet_debounces_double_click_and_allows_reopen_after_reap() {
+    fn live_job_without_window_yet_debounces_within_grace_and_reclaims_when_hung() {
         let windows = Vec::new();
-        let jobs = [(42, "settings")];
+        let jobs = [(42, "settings", 100)];
         let mut recent = Vec::new();
         record_recent_launch(&mut recent, "settings", 100);
 
-        // Live job initializing (window not open yet) -> debounce.
+        // Within startup grace window (< 300 ticks) -> debounce double-click.
         assert_eq!(
             decide_launch("settings", &windows, &jobs, &recent, 110),
             LaunchDecision::DebounceExisting
+        );
+        assert_eq!(
+            decide_launch("settings", &windows, &jobs, &recent, 399),
+            LaunchDecision::DebounceExisting
+        );
+
+        // At/past startup grace window (>= 300 ticks) with 0 windows -> reclaim hung PID & launch fresh!
+        assert_eq!(
+            decide_launch("settings", &windows, &jobs, &recent, 400),
+            LaunchDecision::ReclaimAndLaunch {
+                canonical_id: Some("settings"),
+                stale_pids: vec![42],
+            }
         );
 
         // Once the app exits and is reaped, it can be reopened immediately.
         clear_recent_for_job_name(&mut recent, "settings");
         assert_eq!(
-            decide_launch("settings", &windows, &[], &recent, 115),
+            decide_launch("settings", &windows, &[], &recent, 405),
             LaunchDecision::AllowSpawn {
                 canonical_id: Some("settings")
             }
@@ -495,7 +731,7 @@ mod tests {
     }
 
     #[test]
-    fn vm_backed_browser_matches_firefox_title_and_debounces_cold_start() {
+    fn vm_backed_browser_matches_firefox_title_browser_tab_and_debounces_cold_start() {
         let mut recent = Vec::new();
         assert_eq!(
             decide_launch("browser", &[], &[], &recent, 1000),
@@ -515,6 +751,21 @@ mod tests {
             decide_launch("browser", &windows, &[], &recent, 1500),
             LaunchDecision::ActivateWindow(7)
         );
+        // Native browser fallback (`browser-tab` job) is recognized by browser spec!
+        assert_eq!(canonical_id_for_job_name("browser-tab"), Some("browser"));
+        let tab_jobs = [(77, "browser-tab", 2000)];
+        let tab_wins = vec![win(9, 77, "RusticOS Web")];
+        assert_eq!(
+            decide_launch("browser", &tab_wins, &tab_jobs, &[], 2050),
+            LaunchDecision::ActivateWindow(9)
+        );
+        assert_eq!(
+            decide_launch("browser", &[], &tab_jobs, &[], 2300),
+            LaunchDecision::ReclaimAndLaunch {
+                canonical_id: Some("browser"),
+                stale_pids: vec![77],
+            }
+        );
     }
 
     #[test]
@@ -529,15 +780,31 @@ mod tests {
             LaunchDecision::ActivateWindow(3)
         );
         assert_eq!(
+            decide_launch("shield", &windows, &[], &[], 200),
+            LaunchDecision::ActivateWindow(3)
+        );
+        assert_eq!(
             decide_launch("apps", &windows, &[], &[], 200),
             LaunchDecision::ActivateWindow(4)
+        );
+        assert_eq!(
+            decide_launch("spotlight", &windows, &[], &[], 200),
+            LaunchDecision::ActivateWindow(4)
+        );
+        assert_eq!(
+            lookup_app_spec("copilot").map(|s| s.canonical_id),
+            Some("ai")
+        );
+        assert_eq!(
+            lookup_app_spec("editor").map(|s| s.canonical_id),
+            Some("notes")
         );
     }
 
     #[test]
     fn settings_tab_aliases_activate_existing_and_map_tab_nodes() {
         let windows = vec![win(2, 21, "RusticOS Settings")];
-        let jobs = [(21, "settings")];
+        let jobs = [(21, "settings", 100)];
         assert_eq!(
             decide_launch("settings:wifi", &windows, &jobs, &[], 300),
             LaunchDecision::ActivateWindow(2)
@@ -552,5 +819,51 @@ mod tests {
         assert_eq!(settings_tab_node_id("settings:bluetooth"), Some(220));
         assert_eq!(settings_tab_node_id("settings:network"), Some(35));
         assert_eq!(settings_tab_node_id("settings"), None);
+    }
+
+    #[test]
+    fn logout_teardown_closes_windows_before_and_after_kill_and_preserves_sshd() {
+        let jobs = vec![
+            JobTeardownSpec {
+                pid: 10,
+                auto_reap: true,
+                name: String::from("settings"),
+            },
+            JobTeardownSpec {
+                pid: 11,
+                auto_reap: true,
+                name: String::from("sshd"),
+            },
+            JobTeardownSpec {
+                pid: 12,
+                auto_reap: false,
+                name: String::from("user-job"),
+            },
+            JobTeardownSpec {
+                pid: 13,
+                auto_reap: true,
+                name: String::from("files"),
+            },
+        ];
+        let mut events: Vec<(TeardownStep, u64)> = Vec::new();
+        let terminated = teardown_user_jobs(&jobs, Some(13), |step, pid| events.push((step, pid)));
+        assert_eq!(terminated, vec![10]);
+        assert_eq!(
+            events,
+            vec![
+                (TeardownStep::CloseWindows, 10),
+                (TeardownStep::KillReap, 10),
+                (TeardownStep::CloseWindows, 10),
+                (TeardownStep::RevokeSubject, 10),
+            ]
+        );
+    }
+
+    #[test]
+    fn expired_pending_rbus_sweep_reclaims_entries_at_or_beyond_1500_ticks() {
+        let created = [100, 500, 1_500, 1_601];
+        assert_eq!(expired_pending_indices(&created, 1_599), vec![]);
+        assert_eq!(expired_pending_indices(&created, 1_600), vec![0]);
+        assert_eq!(expired_pending_indices(&created, 3_000), vec![0, 1, 2]);
     }
 }

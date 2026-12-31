@@ -435,7 +435,7 @@ pub fn execute(bus: &mut impl LoginBus, cfg: &LoginConfig) -> Result<(), &'stati
     loop {
         let mut handled_any = false;
         let mut dismissed_unauth = false;
-        for _ in 0..32 {
+        for _ in 0..16 {
             let poll = bus
                 .call(&rbus_req(
                     "ui",
@@ -445,8 +445,9 @@ pub fn execute(bus: &mut impl LoginBus, cfg: &LoginConfig) -> Result<(), &'stati
                 ))
                 .map_err(|_| "poll_failed")?;
             if poll.status.is_err() {
-                dismissed_unauth = !state.authenticated;
-                break;
+                // Window closed externally (e.g. logout/reboot teardown by supervisor):
+                // exit cleanly rather than triggering a respawn loop.
+                return Ok(());
             }
             let has_event = poll
                 .payload
@@ -492,6 +493,21 @@ pub fn execute(bus: &mut impl LoginBus, cfg: &LoginConfig) -> Result<(), &'stati
             }
 
             match (node_id, action) {
+                (_, "window_blur") => {
+                    state.focused_input = 0;
+                }
+                (_, "focus_changed") => {
+                    let fid = arg.trim().parse::<u64>().unwrap_or(0);
+                    state.focused_input = if fid == NODE_INPUT_PASS {
+                        NODE_INPUT_PASS
+                    } else if fid == NODE_INPUT_USER
+                        && (state.mode == LoginMode::Login || state.initial_setup)
+                    {
+                        NODE_INPUT_USER
+                    } else {
+                        0
+                    };
+                }
                 (NODE_INPUT_USER, "focus" | "click")
                     if state.mode == LoginMode::Login || state.initial_setup =>
                 {
@@ -926,5 +942,89 @@ mod tests {
             vec![(String::from("joe"), String::from("FreshAdmin2026!"))]
         );
         assert_eq!(bus.closes, 1);
+    }
+
+    #[test]
+    fn external_window_close_exits_cleanly_without_respawn_and_blur_clears_focus() {
+        struct ExternalCloseBus {
+            opens: u64,
+            polls: u64,
+            last_nodes: Vec<Value>,
+        }
+        impl LoginBus for ExternalCloseBus {
+            fn call(&mut self, req: &CallRequest) -> Result<CallResponse, RBusError> {
+                match (req.service.as_str(), req.action.as_str()) {
+                    ("ui", "info") => Ok(ok_resp(Value::Map(vec![
+                        (String::from("width"), Value::U64(1280)),
+                        (String::from("height"), Value::U64(800)),
+                    ]))),
+                    ("ui", "open") => {
+                        self.opens += 1;
+                        Ok(ok_resp(Value::Map(vec![(
+                            String::from("window_id"),
+                            Value::U64(self.opens),
+                        )])))
+                    }
+                    ("ui", "set_scene") => {
+                        if let Some(Value::List(nodes)) = req.arg("nodes") {
+                            self.last_nodes = nodes.clone();
+                        }
+                        Ok(ok_resp(Value::Null))
+                    }
+                    ("ui", "poll_event") => {
+                        self.polls += 1;
+                        if self.polls == 1 {
+                            Ok(ok_resp(Value::Map(vec![
+                                (String::from("has_event"), Value::Bool(true)),
+                                (String::from("node_id"), Value::U64(0)),
+                                (
+                                    String::from("action"),
+                                    Value::Str(String::from("window_blur")),
+                                ),
+                                (String::from("arg"), Value::Str(String::new())),
+                            ])))
+                        } else if self.polls == 2 {
+                            Ok(ok_resp(Value::Map(vec![(
+                                String::from("has_event"),
+                                Value::Bool(false),
+                            )])))
+                        } else {
+                            // Supervisor closed the window -> compositor returns NotFound.
+                            Ok(CallResponse {
+                                status: Err(RBusError::NotFound),
+                                new_version: None,
+                                payload: Value::Null,
+                                audit_seq: 1,
+                            })
+                        }
+                    }
+                    _ => Ok(ok_resp(Value::Null)),
+                }
+            }
+            fn sleep_briefly(&mut self) {}
+        }
+
+        let mut bus = ExternalCloseBus {
+            opens: 0,
+            polls: 0,
+            last_nodes: Vec::new(),
+        };
+        let cfg = LoginConfig {
+            mode: LoginMode::Login,
+            max_idle_polls: 4,
+            ..LoginConfig::default()
+        };
+        execute(&mut bus, &cfg).unwrap();
+        assert_eq!(
+            bus.opens, 1,
+            "external window closure must exit cleanly instead of respawning"
+        );
+        // After window_blur, zero nodes should declare focused: true.
+        assert!(
+            bus.last_nodes
+                .iter()
+                .all(|n| n.get("focused").and_then(Value::as_bool) != Some(true)),
+            "window_blur must clear stale focus rings"
+        );
     }
 }

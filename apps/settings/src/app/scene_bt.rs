@@ -197,7 +197,7 @@ pub(super) fn build_bluetooth_scene(
                 &format!("BtRow{idx}"),
                 &dev.name,
                 &dev.addr,
-                is_sel,
+                false,
                 (inner_x, row_y, text_w, 21),
                 &["focus", "click"],
             );

@@ -40,10 +40,11 @@ mod wifi_actions;
 mod wifi_flow;
 
 use actions::{
-    create_user, delete_selected_user, eject_usb, handle_browser_click, handle_hardware_click,
-    lock_vault, logout_session, play_test_tone, refresh_apps_status, set_display_mode, set_keymap,
-    set_shell_accent, set_shell_controls, set_shell_layout, set_shell_topbar, set_shell_wallpaper,
-    set_theme, set_timezone, set_volume, unlock_vault, update_password,
+    apply_focus_event, create_user, delete_selected_user, eject_usb, handle_browser_click,
+    handle_hardware_click, handle_scroll_event, lock_vault, logout_session, play_test_tone,
+    refresh_apps_status, set_display_mode, set_keymap, set_shell_accent, set_shell_controls,
+    set_shell_layout, set_shell_topbar, set_shell_wallpaper, set_theme, set_timezone, set_volume,
+    unlock_vault, update_password,
 };
 use net_actions::{
     add_net_rule, apply_static_net, begin_dhcp_ui, clear_net_rules, remove_net_rule,
@@ -51,7 +52,8 @@ use net_actions::{
 };
 pub use net_actions::{refresh_network, refresh_ssh};
 pub use scene::{
-    NODE_BTN_BROWSER_AUTO, NODE_BTN_BROWSER_FIREFOX, NODE_BTN_BROWSER_LITE, build_scene,
+    NODE_BTN_BROWSER_AUTO, NODE_BTN_BROWSER_FIREFOX, NODE_BTN_BROWSER_LITE, SETTINGS_CHROME_H,
+    SETTINGS_CHROME_W, build_scene, build_scene_client,
 };
 pub use scene_compat::*;
 pub use scene_compat_ios::*;
@@ -284,8 +286,10 @@ pub fn execute(bus: &mut impl SettingsBus, cfg: &SettingsConfig) -> Result<(), &
         .and_then(Value::as_u64)
         .ok_or("missing_window_id")?;
 
-    let mut w = cfg.w;
-    let mut h = cfg.h;
+    // Track client-area dimensions directly: subtract v5 window chrome ONCE on initial open;
+    // compositor `"resize"` events already deliver client-area `WxH`.
+    let mut client_w = cfg.w.saturating_sub(SETTINGS_CHROME_W).max(460);
+    let mut client_h = cfg.h.saturating_sub(SETTINGS_CHROME_H).max(460);
     let mut state = SettingsState::default();
     if let Some(tab) = cfg.initial_tab {
         state.active_tab = tab;
@@ -300,13 +304,13 @@ pub fn execute(bus: &mut impl SettingsBus, cfg: &SettingsConfig) -> Result<(), &
     if state.active_tab == SettingsTab::Bluetooth {
         refresh_bt(bus, &mut state);
     }
-    push_scene(bus, window_id, &mut state, w, h)?;
+    push_scene(bus, window_id, &mut state, client_w, client_h)?;
 
     let mut idle_polls = 0u64;
     loop {
         let mut handled_any = false;
         let mut should_close = false;
-        for _ in 0..32 {
+        for _ in 0..16 {
             let poll = bus
                 .call(&rbus_req(
                     "ui",
@@ -362,9 +366,15 @@ pub fn execute(bus: &mut impl SettingsBus, cfg: &SettingsConfig) -> Result<(), &
                     if let Some((rw, rh)) = arg.split_once('x')
                         && let (Ok(nw), Ok(nh)) = (rw.parse::<u64>(), rh.parse::<u64>())
                     {
-                        w = nw.clamp(560, 1920);
-                        h = nh.clamp(460, 1200);
+                        client_w = nw.clamp(460, 1920);
+                        client_h = nh.clamp(460, 1200);
                     }
+                }
+                (_, "focus_changed" | "window_blur") => {
+                    apply_focus_event(&mut state, action, arg);
+                }
+                (_, "scroll") => {
+                    handle_scroll_event(&mut state, arg, client_w, client_h);
                 }
                 (NODE_TAB_APPEARANCE, "click") => {
                     switch_tab_scoped(&mut state, SettingsTab::Appearance);
@@ -489,13 +499,13 @@ pub fn execute(bus: &mut impl SettingsBus, cfg: &SettingsConfig) -> Result<(), &
                 (id, "click") if handle_compat_click(id, bus, &mut state) => {}
                 (NODE_BTN_WIFI_SCAN, "click") => {
                     begin_wifi_scan_ui(&mut state);
-                    push_scene(bus, window_id, &mut state, w, h)?;
+                    push_scene(bus, window_id, &mut state, client_w, client_h)?;
                     start_wifi_scan_rpc(bus, &mut state);
                     break;
                 }
                 (NODE_BTN_WIFI_DISCONNECT, "click") => {
                     set_tab_status(&mut state, String::from("Disconnecting Wi-Fi..."));
-                    push_scene(bus, window_id, &mut state, w, h)?;
+                    push_scene(bus, window_id, &mut state, client_w, client_h)?;
                     wifi_disconnect(bus, &mut state);
                     break;
                 }
@@ -511,7 +521,7 @@ pub fn execute(bus: &mut impl SettingsBus, cfg: &SettingsConfig) -> Result<(), &
                     state.wifi_flow.wifi_page = state.wifi_flow.wifi_page.saturating_sub(1);
                 }
                 (NODE_BTN_WIFI_NEXT, "click") => {
-                    let per_page = wifi_rows_per_page(&state, w, h);
+                    let per_page = wifi_rows_per_page(&state, client_w, client_h);
                     let pages = wifi_flow::total_pages(state.wifi_aps.len(), per_page);
                     if state.wifi_flow.wifi_page + 1 < pages {
                         state.wifi_flow.wifi_page += 1;
@@ -530,7 +540,7 @@ pub fn execute(bus: &mut impl SettingsBus, cfg: &SettingsConfig) -> Result<(), &
                     });
                     if is_open {
                         if begin_wifi_connect_ui(&mut state) {
-                            push_scene(bus, window_id, &mut state, w, h)?;
+                            push_scene(bus, window_id, &mut state, client_w, client_h)?;
                             start_wifi_connect_rpc(bus, &mut state);
                             break;
                         }
@@ -549,7 +559,7 @@ pub fn execute(bus: &mut impl SettingsBus, cfg: &SettingsConfig) -> Result<(), &
                 }
                 (NODE_WIFI_PASS_INPUT, "submit") | (NODE_BTN_WIFI_CONNECT, "click") => {
                     if begin_wifi_connect_ui(&mut state) {
-                        push_scene(bus, window_id, &mut state, w, h)?;
+                        push_scene(bus, window_id, &mut state, client_w, client_h)?;
                         start_wifi_connect_rpc(bus, &mut state);
                         break;
                     }
@@ -561,7 +571,7 @@ pub fn execute(bus: &mut impl SettingsBus, cfg: &SettingsConfig) -> Result<(), &
                     let idx = (id - NODE_WIFI_ROW_BASE) as usize;
                     let sorted =
                         sorted_wifi_aps(&state.wifi_aps, state.wifi_connected, &state.wifi_ssid);
-                    let per_page = wifi_rows_per_page(&state, w, h);
+                    let per_page = wifi_rows_per_page(&state, client_w, client_h);
                     let pages = wifi_flow::total_pages(sorted.len(), per_page);
                     let page = state.wifi_flow.wifi_page.min(pages.saturating_sub(1));
                     if let Some(ap) = sorted.get(page * per_page + idx) {
@@ -588,7 +598,7 @@ pub fn execute(bus: &mut impl SettingsBus, cfg: &SettingsConfig) -> Result<(), &
                 }
                 (NODE_BTN_BT_SCAN, "click") => {
                     set_tab_status(&mut state, String::from("Scanning Bluetooth devices..."));
-                    push_scene(bus, window_id, &mut state, w, h)?;
+                    push_scene(bus, window_id, &mut state, client_w, client_h)?;
                     bt_scan_start(bus, &mut state);
                     break;
                 }
@@ -704,7 +714,7 @@ pub fn execute(bus: &mut impl SettingsBus, cfg: &SettingsConfig) -> Result<(), &
                 }
                 (NODE_BTN_NET_DHCP, "click") => {
                     begin_dhcp_ui(&mut state);
-                    push_scene(bus, window_id, &mut state, w, h)?;
+                    push_scene(bus, window_id, &mut state, client_w, client_h)?;
                     start_dhcp_rpc(bus, &mut state);
                     break;
                 }
@@ -782,7 +792,7 @@ pub fn execute(bus: &mut impl SettingsBus, cfg: &SettingsConfig) -> Result<(), &
             break;
         }
         if handled_any {
-            push_scene(bus, window_id, &mut state, w, h)?;
+            push_scene(bus, window_id, &mut state, client_w, client_h)?;
             continue;
         }
 
@@ -792,7 +802,7 @@ pub fn execute(bus: &mut impl SettingsBus, cfg: &SettingsConfig) -> Result<(), &
             if state.wifi_flow.poll_tick_accum >= wifi_flow::ASYNC_POLL_INTERVAL_TICKS {
                 state.wifi_flow.poll_tick_accum = 0;
                 if wifi_flow::poll_active_async_jobs(bus, &mut state) {
-                    push_scene(bus, window_id, &mut state, w, h)?;
+                    push_scene(bus, window_id, &mut state, client_w, client_h)?;
                 }
             }
         } else if cfg.max_idle_polls == 0
@@ -803,9 +813,9 @@ pub fn execute(bus: &mut impl SettingsBus, cfg: &SettingsConfig) -> Result<(), &
         {
             state.wifi_flow.auto_scan_triggered = true;
             begin_wifi_scan_ui(&mut state);
-            push_scene(bus, window_id, &mut state, w, h)?;
+            push_scene(bus, window_id, &mut state, client_w, client_h)?;
             start_wifi_scan_rpc(bus, &mut state);
-            push_scene(bus, window_id, &mut state, w, h)?;
+            push_scene(bus, window_id, &mut state, client_w, client_h)?;
         }
         if cfg.max_idle_polls > 0 && idle_polls >= cfg.max_idle_polls {
             let _ = bus.call(&rbus_req(
@@ -826,10 +836,10 @@ fn push_scene(
     bus: &mut impl SettingsBus,
     window_id: u64,
     state: &mut SettingsState,
-    w: u64,
-    h: u64,
+    client_w: u64,
+    client_h: u64,
 ) -> Result<(), &'static str> {
-    let (nodes, cmds) = build_scene(state, w, h);
+    let (nodes, cmds) = build_scene_client(state, client_w, client_h);
     let resp = bus
         .call(&rbus_req(
             "ui",

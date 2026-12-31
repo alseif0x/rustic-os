@@ -82,7 +82,7 @@ pub(super) fn build_users_scene(state: &SettingsState, w: u64, h: u64) -> (Vec<V
                 &format!("UserRow{idx}"),
                 &label,
                 &acct.username,
-                is_sel,
+                false,
                 (inner_x, row_y, inner_w, 22),
                 &["focus", "click"],
             );

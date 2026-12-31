@@ -1187,164 +1187,204 @@ pub fn execute(config: &TermConfig, bus: &mut impl TermBus) -> Result<TermReport
             }
         }
 
-        let poll_req = ui_request(
-            "poll_event",
-            vec![(String::from("window_id"), Value::U64(window_id))],
-        );
-        let poll_resp = match bus.call(&poll_req) {
-            Ok(resp) => resp,
-            Err(_) => break,
-        };
-        if let Err(err) = poll_resp.status {
-            if err == RBusError::NotFound {
-                close_term_window(window_id, &state, bus);
-                break;
-            }
-            close_term_window(window_id, &state, bus);
-            return Err(TermFailure {
-                stage: "poll_event",
-                reason: String::from(call_error_detail(&poll_resp, err)),
-                exit_code: 4,
-            });
-        }
-
-        let has_event = poll_resp
-            .payload
-            .get("has_event")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-        if !has_event {
-            bus.sleep_briefly();
-            continue;
-        }
-
-        events_handled = events_handled.saturating_add(1);
-        let node_id = poll_resp
-            .payload
-            .get("node_id")
-            .and_then(Value::as_u64)
-            .unwrap_or(0);
-        let action = poll_resp
-            .payload
-            .get("action")
-            .and_then(Value::as_str)
-            .unwrap_or("");
-        let arg = poll_resp
-            .payload
-            .get("arg")
-            .and_then(Value::as_str)
-            .unwrap_or("");
-
+        let mut handled_any = false;
         let mut needs_redraw = false;
-        match action {
-            "close" => {
-                close_term_window(window_id, &state, bus);
+        let mut should_close = false;
+        let mut ipc_disconnected = false;
+        let mut poll_failure: Option<TermFailure> = None;
+
+        for _ in 0..16 {
+            if config.max_events > 0 && events_handled >= config.max_events {
                 break;
             }
-            "click" => {
-                needs_redraw = selection::handle_click(&mut state, node_id, arg, bus);
+            let poll_req = ui_request(
+                "poll_event",
+                vec![(String::from("window_id"), Value::U64(window_id))],
+            );
+            let poll_resp = match bus.call(&poll_req) {
+                Ok(resp) => resp,
+                Err(_) => {
+                    ipc_disconnected = true;
+                    break;
+                }
+            };
+            if let Err(err) = poll_resp.status {
+                if err == RBusError::NotFound {
+                    should_close = true;
+                    break;
+                }
+                poll_failure = Some(TermFailure {
+                    stage: "poll_event",
+                    reason: String::from(call_error_detail(&poll_resp, err)),
+                    exit_code: 4,
+                });
+                break;
             }
-            "drag" => {
-                needs_redraw = selection::handle_drag(&mut state, arg);
+
+            let has_event = poll_resp
+                .payload
+                .get("has_event")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            if !has_event {
+                break;
             }
-            "context_menu" => {
-                needs_redraw = selection::handle_context_menu(&mut state, arg);
-            }
-            "resize" => {
-                if let Some((new_w, new_h)) = parse_size_arg(arg) {
-                    state.resize(new_w, new_h);
-                    if let Some(pty) = state.active_pty.clone() {
-                        let _ = bus.call(&pty_request(
-                            "resize",
-                            vec![
-                                (String::from("pty_id"), Value::U64(pty.pty_id)),
-                                (String::from("cols"), Value::U64(state.vt.cols() as u64)),
-                                (String::from("rows"), Value::U64(state.vt.rows() as u64)),
-                            ],
-                        ));
+            handled_any = true;
+            events_handled = events_handled.saturating_add(1);
+            let node_id = poll_resp
+                .payload
+                .get("node_id")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let action = poll_resp
+                .payload
+                .get("action")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let arg = poll_resp
+                .payload
+                .get("arg")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+
+            match action {
+                "close" => {
+                    should_close = true;
+                    break;
+                }
+                "window_blur" => {
+                    if state.context_menu.take().is_some() {
+                        needs_redraw = true;
                     }
-                    needs_redraw = true;
                 }
-            }
-            "scroll" => {
-                if !state.has_active_pty()
-                    && let Ok(delta) = arg.trim().parse::<i32>()
-                    && state.scroll_by(delta.saturating_mul(3))
-                {
-                    needs_redraw = true;
+                "click" => {
+                    if selection::handle_click(&mut state, node_id, arg, bus) {
+                        needs_redraw = true;
+                    }
                 }
-            }
-            "drop_file" => {
-                if arg.starts_with('/') && !arg.contains("..") {
+                "drag" => {
+                    if selection::handle_drag(&mut state, arg) {
+                        needs_redraw = true;
+                    }
+                }
+                "context_menu" => {
+                    if selection::handle_context_menu(&mut state, arg) {
+                        needs_redraw = true;
+                    }
+                }
+                "resize" => {
+                    if let Some((new_w, new_h)) = parse_size_arg(arg) {
+                        state.resize(new_w, new_h);
+                        if let Some(pty) = state.active_pty.clone() {
+                            let _ = bus.call(&pty_request(
+                                "resize",
+                                vec![
+                                    (String::from("pty_id"), Value::U64(pty.pty_id)),
+                                    (String::from("cols"), Value::U64(state.vt.cols() as u64)),
+                                    (String::from("rows"), Value::U64(state.vt.rows() as u64)),
+                                ],
+                            ));
+                        }
+                        needs_redraw = true;
+                    }
+                }
+                "scroll" => {
+                    if !state.has_active_pty()
+                        && let Ok(delta) = arg.trim().parse::<i32>()
+                        && state.scroll_by(delta.saturating_mul(3))
+                    {
+                        needs_redraw = true;
+                    }
+                }
+                "drop_file" => {
+                    if arg.starts_with('/') && !arg.contains("..") {
+                        if let Some(pty) = state.active_pty.clone() {
+                            let _ = pty_write_master(bus, pty.pty_id, arg.as_bytes());
+                        } else if state.paste_text(arg) {
+                            needs_redraw = true;
+                        }
+                    }
+                }
+                "clipboard_paste" => {
                     if let Some(pty) = state.active_pty.clone() {
-                        let _ = pty_write_master(bus, pty.pty_id, arg.as_bytes());
+                        if !arg.is_empty() {
+                            let _ = pty_write_master(bus, pty.pty_id, arg.as_bytes());
+                        }
                     } else if state.paste_text(arg) {
                         needs_redraw = true;
                     }
                 }
-            }
-            "clipboard_paste" => {
-                if let Some(pty) = state.active_pty.clone() {
-                    if !arg.is_empty() {
-                        let _ = pty_write_master(bus, pty.pty_id, arg.as_bytes());
-                    }
-                } else if state.paste_text(arg) {
-                    needs_redraw = true;
-                }
-            }
-            "clipboard_copy" => {
-                needs_redraw = selection::handle_clipboard_copy(&mut state, bus);
-            }
-            "clipboard_cut" => {
-                if !state.has_active_pty()
-                    && let Some(text) = state.cut_input()
-                {
-                    let _ = bus.call(&ui_request(
-                        "clipboard_set",
-                        vec![(String::from("text"), Value::Str(text))],
-                    ));
-                    needs_redraw = true;
-                }
-            }
-            "shortcut" if arg == "ctrl+w" && !state.has_active_pty() => {
-                close_term_window(window_id, &state, bus);
-                break;
-            }
-            "shortcut" => {
-                if let Some(pty) = state.active_pty.clone() {
-                    if let Some(ctrl_byte) = encode_shortcut_for_pty(arg) {
-                        let _ = pty_write_master(bus, pty.pty_id, &[ctrl_byte]);
-                    }
-                } else if arg == "ctrl+l" {
-                    state.clear_scrollback();
-                    needs_redraw = true;
-                }
-            }
-            "key" if !state.has_active_pty() && matches!(arg, "PageUp" | "PageDown") => {
-                let delta = if arg == "PageUp" { 6 } else { -6 };
-                if state.scroll_by(delta) {
-                    needs_redraw = true;
-                }
-            }
-            "key" if arg == "Escape" && state.context_menu.is_some() => {
-                state.context_menu = None;
-                needs_redraw = true;
-            }
-            "key" => {
-                let had_overlay = state.context_menu.take().is_some();
-                let had_sel = state.selection.take().is_some_and(|s| s.is_non_empty());
-                match state.handle_key(arg, bus) {
-                    KeyOutcome::Unchanged => needs_redraw = had_overlay || had_sel,
-                    KeyOutcome::Redraw => needs_redraw = true,
-                    KeyOutcome::Exit => {
-                        close_term_window(window_id, &state, bus);
-                        break;
+                "clipboard_copy" => {
+                    if selection::handle_clipboard_copy(&mut state, bus) {
+                        needs_redraw = true;
                     }
                 }
+                "clipboard_cut" => {
+                    if !state.has_active_pty()
+                        && let Some(text) = state.cut_input()
+                    {
+                        let _ = bus.call(&ui_request(
+                            "clipboard_set",
+                            vec![(String::from("text"), Value::Str(text))],
+                        ));
+                        needs_redraw = true;
+                    }
+                }
+                "shortcut" if arg == "ctrl+w" && !state.has_active_pty() => {
+                    should_close = true;
+                    break;
+                }
+                "shortcut" => {
+                    if let Some(pty) = state.active_pty.clone() {
+                        if let Some(ctrl_byte) = encode_shortcut_for_pty(arg) {
+                            let _ = pty_write_master(bus, pty.pty_id, &[ctrl_byte]);
+                        }
+                    } else if arg == "ctrl+l" {
+                        state.clear_scrollback();
+                        needs_redraw = true;
+                    }
+                }
+                "key" if !state.has_active_pty() && matches!(arg, "PageUp" | "PageDown") => {
+                    let delta = if arg == "PageUp" { 6 } else { -6 };
+                    if state.scroll_by(delta) {
+                        needs_redraw = true;
+                    }
+                }
+                "key" if arg == "Escape" && state.context_menu.is_some() => {
+                    state.context_menu = None;
+                    needs_redraw = true;
+                }
+                "key" => {
+                    let had_overlay = state.context_menu.take().is_some();
+                    let had_sel = state.selection.take().is_some_and(|s| s.is_non_empty());
+                    match state.handle_key(arg, bus) {
+                        KeyOutcome::Unchanged => {
+                            if had_overlay || had_sel {
+                                needs_redraw = true;
+                            }
+                        }
+                        KeyOutcome::Redraw => needs_redraw = true,
+                        KeyOutcome::Exit => {
+                            should_close = true;
+                            break;
+                        }
+                    }
+                }
+                _ => {}
             }
-            _ => {}
         }
 
+        if let Some(err) = poll_failure {
+            close_term_window(window_id, &state, bus);
+            return Err(err);
+        }
+        if ipc_disconnected {
+            break;
+        }
+        if should_close {
+            close_term_window(window_id, &state, bus);
+            break;
+        }
         if needs_redraw {
             match push_term_scene(window_id, &state, bus) {
                 Ok(ScenePushOutcome::Ok) => {}
@@ -1358,6 +1398,10 @@ pub fn execute(config: &TermConfig, bus: &mut impl TermBus) -> Result<TermReport
                 }
             }
         }
+        if handled_any {
+            continue;
+        }
+        bus.sleep_briefly();
     }
 
     Ok(TermReport {
