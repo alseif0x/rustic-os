@@ -15,6 +15,8 @@ pub const WIN_FLAG_FULLSCREEN: u64 = 1 << 1;
 pub const WIN_FLAG_OVERLAY: u64 = 1 << 2;
 pub const WIN_FLAG_CENTERED: u64 = 1 << 3;
 pub const WIN_FLAG_ALWAYS_ON_TOP: u64 = 1 << 4;
+/// Opt-in Desktop v6 unified CSD headerbar (compositor renders Forge Capsules overlay).
+pub const WIN_FLAG_UNIFIED_HEADER: u64 = 1 << 5;
 
 /// Curated global RusticOS v6 theme packs (lockstep with `rustic_ui::compositor::ThemePack`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -643,4 +645,56 @@ pub const fn app_badge_color(icon_id: u16, accent: u32) -> u32 {
 pub const fn app_badge_tint(badge_color: u32, dark: bool) -> u32 {
     let alpha: u32 = if dark { 0x38 } else { 0x26 };
     (badge_color & 0x00FF_FFFF) | (alpha << 24)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dark_and_light_palettes_contrast_and_accent_sync() {
+        let dark = ThemePalette::dark();
+        let light = ThemePalette::light();
+        assert!(dark.dark && !light.dark);
+        assert_ne!(dark.bg_window, light.bg_window);
+        assert_ne!(dark.text_primary, light.text_primary);
+        assert_eq!((dark.accent, light.accent), (0xFF35_84E4, 0xFF2B_66BF));
+        assert_eq!(WIN_FLAG_UNIFIED_HEADER, 1 << 5);
+
+        let tokyo = ThemePalette::for_pack(ThemePack::TokyoNight, AccentKind::Azure);
+        let cat = ThemePalette::for_pack(ThemePack::CatppuccinMocha, AccentKind::Amethyst);
+        let nord = ThemePalette::for_pack(ThemePack::Nord, AccentKind::Copper);
+        assert_eq!(tokyo.bg_window, 0xFF1A_1B26);
+        assert_eq!(cat.bg_window, 0xFF1E_1E2E);
+        assert_eq!(nord.bg_window, 0xFF2E_3440);
+        for pack in ThemePack::ALL {
+            assert_eq!(ThemePack::from_name(pack.as_str()), Some(pack));
+            assert_eq!(ThemePack::from_u8(pack as u8), Some(pack));
+        }
+
+        assert_eq!((icon::WIFI_0, icon::BOOKMARK), (60, 90));
+        assert_eq!(app_badge_color(icon::TERMINAL, dark.accent), 0xFF10_B981);
+        assert_eq!(app_badge_color(icon::HEX_LOGO, dark.accent), dark.accent);
+        assert_eq!(app_badge_tint(0xFF10_B981, true), 0x3810_B981);
+        assert_eq!(app_badge_tint(0xFF10_B981, false), 0x2610_B981);
+
+        let payload = Value::Map(vec![
+            (String::from("theme"), Value::Str(String::from("light"))),
+            (String::from("accent"), Value::Str(String::from("emerald"))),
+            (
+                String::from("layout_mode"),
+                Value::Str(String::from("taskbar")),
+            ),
+            (
+                String::from("controls_side"),
+                Value::Str(String::from("left")),
+            ),
+        ]);
+        let snap = parse_shell_config(&payload);
+        assert!(!snap.dark && snap.theme_pack == ThemePack::Alabaster);
+        assert_eq!(snap.accent, AccentKind::Emerald);
+        assert_eq!(snap.layout_mode, "taskbar");
+        assert_eq!(snap.controls_side, "left");
+        assert_eq!(snap.palette().accent, 0xFF1F_8A56);
+    }
 }
