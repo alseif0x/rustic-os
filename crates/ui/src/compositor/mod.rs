@@ -44,12 +44,12 @@ use crate::glyph_atlas::{AtlasStats, FontFamily, TypographyEngine};
 use crate::gradient::WallpaperPreset;
 use crate::icons::{CursorShape, IconAtlas};
 use crate::input::{DeadKey, Keymap, Modifiers, PointerState};
-use crate::semantic::WindowId;
+use crate::semantic::{NodeId, Role, WindowId};
 use crate::shadow::{ShadowCache, ShadowElevation};
 use crate::surface::{CaptureResult, DamageTracker, Rect, Surface};
 
 use damage_render::CursorSaveUnder;
-use render::{days_in_month, render_v5_window_complete};
+use render::{WindowInteractionState, days_in_month, render_v5_window_complete};
 
 /// Default lifetime (milliseconds) before an on-screen floating toast auto-dismisses while
 /// staying archived inside the Quick Access Drawer notification inbox.
@@ -86,6 +86,9 @@ pub struct Desktop {
     wallpaper_dirty: bool,
     wallpaper_explicit: bool,
     hovered_chrome_btn: Option<(WindowId, ChromeButton)>,
+    hovered_node: Option<(WindowId, NodeId)>,
+    pressed_node: Option<(WindowId, NodeId)>,
+    pressed_inside: bool,
     hovered_dock_idx: Option<usize>,
     hovered_top_bar_item: Option<u8>,
     hovered_context_item: Option<usize>,
@@ -104,6 +107,10 @@ pub struct Desktop {
     window_menu: Option<window_menu::WindowContextMenu>,
     tray_popup: Option<TrayPopup>,
     last_titlebar_click: Option<(WindowId, u64, i32, i32)>,
+    last_client_click: Option<(WindowId, NodeId, u64, i32, i32)>,
+    text_caret: Option<(WindowId, NodeId, usize)>,
+    text_select_all: bool,
+    caret_blink_epoch_ms: u64,
     show_desktop_restore: Vec<WindowId>,
     fullscreen_restore: Vec<(WindowId, Rect)>,
     volume_pct: u8,
@@ -159,6 +166,9 @@ impl Desktop {
             wallpaper_dirty: true,
             wallpaper_explicit: false,
             hovered_chrome_btn: None,
+            hovered_node: None,
+            pressed_node: None,
+            pressed_inside: false,
             hovered_dock_idx: None,
             hovered_top_bar_item: None,
             hovered_context_item: None,
@@ -177,6 +187,10 @@ impl Desktop {
             window_menu: None,
             tray_popup: None,
             last_titlebar_click: None,
+            last_client_click: None,
+            text_caret: None,
+            text_select_all: false,
+            caret_blink_epoch_ms: 0,
             show_desktop_restore: Vec::new(),
             fullscreen_restore: Vec::new(),
             volume_pct: 80,
@@ -299,6 +313,113 @@ impl Desktop {
     /// Returns the currently hovered Proposal A Forge Capsule `(window_id, button)`, if any.
     pub const fn hovered_chrome_button(&self) -> Option<(WindowId, ChromeButton)> {
         self.hovered_chrome_btn
+    }
+
+    /// Returns the currently hovered client semantic node `(window_id, node_id)`, if any.
+    pub const fn hovered_node(&self) -> Option<(WindowId, NodeId)> {
+        self.hovered_node
+    }
+
+    /// Returns the currently mouse-pressed client semantic node `(window_id, node_id)`, if any.
+    pub const fn pressed_node(&self) -> Option<(WindowId, NodeId)> {
+        self.pressed_node
+    }
+
+    /// Returns the active `Role::TextInput` caret state `(window_id, node_id, char_index)`, if any.
+    pub const fn text_caret(&self) -> Option<(WindowId, NodeId, usize)> {
+        self.text_caret
+    }
+
+    /// Computes the exact client content rectangle for `win` in desktop coordinates, honoring
+    /// active HiDPI `scale_pct` and maximized corner mode (matching [`render_v5_window_complete`]).
+    pub fn window_client_rect(&self, win: &Window) -> Rect {
+        let scale = u32::from(self.scale_pct);
+        if (win.flags & (WIN_FLAG_FRAMELESS | WIN_FLAG_FULLSCREEN | WIN_FLAG_OVERLAY)) != 0 {
+            win.bounds
+        } else if self.window_corner_mode(win) == WindowCornerMode::Maximized {
+            let bar = WindowChrome::v5_title_bar_rect(win.bounds, scale);
+            Rect::new(
+                win.bounds.x,
+                win.bounds.y.saturating_add_unsigned(bar.h),
+                win.bounds.w,
+                win.bounds.h.saturating_sub(bar.h),
+            )
+        } else {
+            WindowChrome::v5_client_rect(win.bounds, scale)
+        }
+    }
+
+    pub(super) fn caret_blink_visible_at(&self, now_ms: u64) -> bool {
+        self.m92.reduced_motion
+            || ((now_ms.saturating_sub(self.caret_blink_epoch_ms)) / 530).is_multiple_of(2)
+    }
+
+    pub(super) fn node_desktop_bounds(&self, win_id: WindowId, node_id: NodeId) -> Option<Rect> {
+        let win = self.window(win_id)?;
+        let node = win.tree.get(node_id)?;
+        if node.bounds.is_empty() {
+            return None;
+        }
+        let client = self.window_client_rect(win);
+        let abs = Rect::new(
+            client.x.saturating_add(node.bounds.x),
+            client.y.saturating_add(node.bounds.y),
+            node.bounds.w,
+            node.bounds.h,
+        );
+        let pad = shell_theme::dp(4, u32::from(self.scale_pct)) as i32;
+        let expanded = Rect::new(
+            abs.x.saturating_sub(pad),
+            abs.y.saturating_sub(pad),
+            abs.w.saturating_add((pad as u32).saturating_mul(2)),
+            abs.h.saturating_add((pad as u32).saturating_mul(2)),
+        );
+        expanded.intersect(client)
+    }
+
+    pub(super) fn mark_node_dirty(&mut self, win_id: WindowId, node_id: NodeId) {
+        if let Some(rect) = self.node_desktop_bounds(win_id, node_id) {
+            self.mark_clamped_dirty(rect);
+        }
+    }
+
+    fn window_interaction_state(&self, win: &Window) -> WindowInteractionState {
+        let dragging = matches!(
+            self.drag,
+            Some(
+                DragMode::Move { .. }
+                    | DragMode::Resize { .. }
+                    | DragMode::CanvasSelect { .. }
+                    | DragMode::FileDrop { active: true, .. }
+                    | DragMode::VolumeSlider { .. }
+            )
+        );
+        let caret = self
+            .text_caret
+            .and_then(|(wid, nid, pos)| (wid == win.id).then_some((nid, pos)));
+        WindowInteractionState {
+            hovered_btn: self
+                .hovered_chrome_btn
+                .and_then(|(wid, b)| (wid == win.id).then_some(b)),
+            hovered_node: (!dragging)
+                .then(|| {
+                    self.hovered_node
+                        .and_then(|(wid, nid)| (wid == win.id).then_some(nid))
+                })
+                .flatten(),
+            pressed_node: (!dragging)
+                .then(|| {
+                    self.pressed_node
+                        .and_then(|(wid, nid)| (wid == win.id).then_some(nid))
+                })
+                .flatten(),
+            pointer_pos: (self.pointer.x, self.pointer.y),
+            focus_visible: self.focus_visible,
+            caret_node: caret.map(|(nid, _)| nid),
+            caret_pos: caret.map_or(0, |(_, pos)| pos),
+            caret_visible: self.caret_blink_visible_at(self.clock_ms),
+            select_all: self.text_select_all && caret.is_some(),
+        }
     }
 
     /// Returns the currently hovered Dock/Taskbar tile index, if any.
@@ -501,11 +622,28 @@ impl Desktop {
         }
     }
 
-    /// Advances the desktop monotonic clock (milliseconds), arming any pending trusted prompt
-    /// and expiring aged floating toast notifications while keeping them in the drawer inbox.
+    /// Advances the desktop monotonic clock (milliseconds), arming any pending trusted prompt,
+    /// blinking the active `Role::TextInput` caret when motion is enabled, and expiring aged
+    /// floating toast notifications while keeping them in the drawer inbox.
     pub fn sync_clock_ms(&mut self, now_ms: u64) -> bool {
+        let prev_ms = self.clock_ms;
+        let prev_caret_vis = self.caret_blink_visible_at(prev_ms);
         let mut changed = self.set_trusted_prompt_clock_ms(now_ms);
         self.clock_ms = now_ms;
+        if !self.m92.reduced_motion
+            && prev_caret_vis != self.caret_blink_visible_at(now_ms)
+            && let Some(active_wid) = self.active_window_id()
+            && let Some(fid) = self.window(active_wid).and_then(|w| {
+                let fid = w.tree.focused_node()?;
+                w.tree
+                    .get(fid)
+                    .filter(|n| n.role == Role::TextInput)
+                    .map(|_| fid)
+            })
+        {
+            self.mark_node_dirty(active_wid, fid);
+            changed = true;
+        }
         if now_ms == 0 || self.notifications.is_empty() {
             return changed;
         }
@@ -613,12 +751,16 @@ impl Desktop {
         self.tray_popup = None;
         self.snap_preview = None;
         self.hovered_chrome_btn = None;
+        self.hovered_node = None;
+        self.pressed_node = None;
+        self.pressed_inside = false;
         self.hovered_dock_idx = None;
         self.hovered_top_bar_item = None;
         self.hovered_context_item = None;
         self.hovered_window_menu_item = None;
         self.hovered_tray_popup_btn = None;
         self.last_titlebar_click = None;
+        self.last_client_click = None;
         self.dock_edge_reveal = false;
         self.m92.snap_assist = None;
         self.m92.top_snap_bar_active = false;
@@ -751,17 +893,7 @@ impl Desktop {
                     .saturating_sub(r.saturating_mul(2).saturating_add(2)),
             ));
         }
-        let title_bar = WindowChrome::v5_title_bar_rect(win.bounds, scale);
-        let client_rect = if corner_mode == WindowCornerMode::Maximized {
-            Rect::new(
-                win.bounds.x,
-                win.bounds.y.saturating_add_unsigned(title_bar.h),
-                win.bounds.w,
-                win.bounds.h.saturating_sub(title_bar.h),
-            )
-        } else {
-            WindowChrome::v5_client_rect(win.bounds, scale)
-        };
+        let client_rect = self.window_client_rect(win);
         if client.width() < client_rect.w || client.height() < client_rect.h {
             return None;
         }
@@ -844,13 +976,15 @@ impl Desktop {
             let a11y = self.a11y;
             let scale_pct = self.scale_pct;
             let controls_side = self.shell_config.controls_side;
-            let hovered = self.hovered_chrome_btn;
-            let ring_a11y = A11yConfig {
-                focus_ring: a11y.focus_ring && (self.focus_visible || a11y.high_contrast),
-                ..a11y
-            };
             let pad = shell_theme::dp(48, u32::from(scale_pct)) as i32;
-            let vis_windows: Vec<(usize, WindowCornerMode, Rect, bool, Option<Rect>)> = self
+            let vis_windows: Vec<(
+                usize,
+                WindowCornerMode,
+                Rect,
+                bool,
+                Option<Rect>,
+                WindowInteractionState,
+            )> = self
                 .windows
                 .iter()
                 .enumerate()
@@ -868,7 +1002,8 @@ impl Desktop {
                     .intersect(screen)?;
                     let opaque = self.is_client_opaque(win.id);
                     let inner = self.window_opaque_inner_rect(win, corner_mode);
-                    Some((idx, corner_mode, shadow_b, opaque, inner))
+                    let interaction = self.window_interaction_state(win);
+                    Some((idx, corner_mode, shadow_b, opaque, inner, interaction))
                 })
                 .collect();
             let top_bounds = shell_bar::top_bar_shadow_bounds(self);
@@ -891,14 +1026,11 @@ impl Desktop {
             let dirty_rects = self.last_damage.clone();
 
             for clip in dirty_rects {
-                let start_idx =
-                    vis_windows
-                        .iter()
-                        .enumerate()
-                        .rev()
-                        .find_map(|(pos, &(_, _, _, _, inner))| {
-                            inner.is_some_and(|r| r.contains_rect(clip)).then_some(pos)
-                        });
+                let start_idx = vis_windows.iter().enumerate().rev().find_map(
+                    |(pos, &(_, _, _, _, inner, _))| {
+                        inner.is_some_and(|r| r.contains_rect(clip)).then_some(pos)
+                    },
+                );
                 if start_idx.is_none()
                     && let Some(ref wp) = self.wallpaper_cache
                 {
@@ -915,7 +1047,7 @@ impl Desktop {
                     }
                 }
                 let begin = start_idx.unwrap_or(0);
-                for (pos, &(win_idx, corner_mode, shadow_b, client_opaque, _)) in
+                for (pos, &(win_idx, corner_mode, shadow_b, client_opaque, _, interaction)) in
                     vis_windows.iter().enumerate().skip(begin)
                 {
                     let Some(win_vis) = shadow_b.intersect(clip) else {
@@ -924,14 +1056,13 @@ impl Desktop {
                     let occluded =
                         vis_windows[pos + 1..]
                             .iter()
-                            .any(|&(_, _, _, _, higher_inner)| {
+                            .any(|&(_, _, _, _, higher_inner, _)| {
                                 higher_inner.is_some_and(|r| r.contains_rect(win_vis))
                             });
                     if occluded {
                         continue;
                     }
                     let win = &self.windows[win_idx];
-                    let hovered_btn = hovered.and_then(|(wid, b)| (wid == win.id).then_some(b));
                     render_v5_window_complete(
                         &mut self.surface,
                         &mut self.typography,
@@ -941,8 +1072,8 @@ impl Desktop {
                         win,
                         corner_mode,
                         controls_side,
-                        hovered_btn,
-                        ring_a11y,
+                        interaction,
+                        a11y,
                         scale_pct,
                         client_opaque,
                         clip,
@@ -999,19 +1130,19 @@ impl Desktop {
             let a11y = self.a11y;
             let scale_pct = self.scale_pct;
             let controls_side = self.shell_config.controls_side;
-            let hovered = self.hovered_chrome_btn;
-            let modes: Vec<(WindowCornerMode, bool)> = self
+            let modes: Vec<(WindowCornerMode, bool, WindowInteractionState)> = self
                 .windows
                 .iter()
-                .map(|w| (self.window_corner_mode(w), self.is_client_opaque(w.id)))
+                .map(|w| {
+                    (
+                        self.window_corner_mode(w),
+                        self.is_client_opaque(w.id),
+                        self.window_interaction_state(w),
+                    )
+                })
                 .collect();
-            for (win, (corner_mode, client_opaque)) in self.windows.iter().zip(modes) {
+            for (win, (corner_mode, client_opaque, interaction)) in self.windows.iter().zip(modes) {
                 if win.visible && win.workspace == self.active_workspace {
-                    let hovered_btn = hovered.and_then(|(wid, b)| (wid == win.id).then_some(b));
-                    let ring_a11y = A11yConfig {
-                        focus_ring: a11y.focus_ring && (self.focus_visible || a11y.high_contrast),
-                        ..a11y
-                    };
                     let full_clip = self.surface.bounds();
                     render_v5_window_complete(
                         &mut self.surface,
@@ -1022,8 +1153,8 @@ impl Desktop {
                         win,
                         corner_mode,
                         controls_side,
-                        hovered_btn,
-                        ring_a11y,
+                        interaction,
+                        a11y,
                         scale_pct,
                         client_opaque,
                         full_clip,
@@ -1103,6 +1234,10 @@ impl Desktop {
         );
         let iso_bounds = isolated.bounds();
         let client_opaque = self.is_client_opaque(window_id);
+        let cap_interaction = WindowInteractionState {
+            focus_visible: self.focus_visible,
+            ..WindowInteractionState::default()
+        };
         render_v5_window_complete(
             &mut isolated,
             &mut self.typography,
@@ -1112,7 +1247,7 @@ impl Desktop {
             &self.windows[win_pos],
             corner_mode,
             controls_side,
-            None,
+            cap_interaction,
             a11y,
             scale_pct,
             client_opaque,

@@ -113,6 +113,7 @@ pub struct SemanticNode {
     pub value: String,
     pub href: String,
     pub focused: bool,
+    pub disabled: bool,
     pub bounds: Rect,
     pub bg_color: Option<Color>,
     pub fg_color: Color,
@@ -131,6 +132,7 @@ impl SemanticNode {
             value: String::new(),
             href: String::new(),
             focused: false,
+            disabled: false,
             bounds,
             bg_color: None,
             fg_color: Color::TEXT_PRIMARY,
@@ -139,8 +141,16 @@ impl SemanticNode {
         }
     }
 
+    /// Returns `true` if this node is disabled (via `self.disabled` or a `"disabled"` action).
+    pub fn is_disabled(&self) -> bool {
+        self.disabled || self.actions.iter().any(|a| a == "disabled")
+    }
+
     /// Returns `true` if this node accepts keyboard/API focus.
     pub fn is_focusable(&self) -> bool {
+        if self.is_disabled() {
+            return false;
+        }
         matches!(self.role, Role::Button | Role::TextInput | Role::Link)
             || self
                 .actions
@@ -151,6 +161,9 @@ impl SemanticNode {
     /// Returns `true` if `Enter`/`Space` should click this node: buttons, links and any
     /// other clickable role, except text fields and documents that consume raw keys.
     pub fn is_pressable(&self) -> bool {
+        if self.is_disabled() {
+            return false;
+        }
         match self.role {
             Role::Button | Role::Link => true,
             Role::TextInput | Role::Document => false,
@@ -194,6 +207,9 @@ impl SemanticTree {
             node.id = self.next_unused_id();
         }
         let id = node.id;
+        if node.is_disabled() {
+            node.focused = false;
+        }
         if node.focused {
             for existing in &mut self.nodes {
                 existing.focused = false;
@@ -272,7 +288,24 @@ impl SemanticTree {
 
     /// Returns the currently focused node ID, if any.
     pub fn focused_node(&self) -> Option<NodeId> {
-        self.nodes.iter().find(|n| n.focused).map(|n| n.id)
+        self.nodes
+            .iter()
+            .find(|n| n.focused && !n.is_disabled())
+            .map(|n| n.id)
+    }
+
+    /// Clears focus from all nodes in the tree and returns the previously focused node ID, if any.
+    pub fn clear_focus(&mut self) -> Option<NodeId> {
+        let mut prev = None;
+        for node in &mut self.nodes {
+            if node.focused {
+                if !node.is_disabled() && prev.is_none() {
+                    prev = Some(node.id);
+                }
+                node.focused = false;
+            }
+        }
+        prev
     }
 
     /// Moves focus exclusively to `id`. Returns `false` if `id` is missing or not focusable.

@@ -12,7 +12,6 @@ use crate::glyph_atlas::{DEFAULT_UI_FONT_PX, FontFamily, FontWeight};
 use crate::shadow::ShadowElevation;
 use crate::surface::Rect;
 
-use super::chrome::v5_client_rect;
 use super::render::{
     days_in_month, draw_frosted_card, draw_frosted_card_clipped, draw_text_w, draw_vcentered,
     draw_vcentered_clipped, month_name, split_status_clock, weekday_mon0,
@@ -969,12 +968,11 @@ impl Desktop {
     }
 
     fn magnifier_focus_center(&self) -> (i32, i32) {
-        let s = u32::from(self.scale_pct);
         if let Some(win) = self.active_window_id().and_then(|id| self.window(id))
             && let Some(node) = win.tree.focused_node().and_then(|id| win.tree.get(id))
             && !node.bounds.is_empty()
         {
-            let c = v5_client_rect(win.bounds, win.flags, s);
+            let c = self.window_client_rect(win);
             return (
                 c.x + node.bounds.x + (node.bounds.w / 2) as i32,
                 c.y + node.bounds.y + (node.bounds.h / 2) as i32,

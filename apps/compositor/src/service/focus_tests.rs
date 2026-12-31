@@ -253,3 +253,234 @@ fn explicit_focus_request_transfers_focus_after_row_click_and_redacts_password_t
         "plaintext password leaked into GetTree output"
     );
 }
+
+#[test]
+fn window_focus_blur_lifecycle_empty_space_blur_hidpi_and_input_backoff() {
+    use crate::wire::{decode_action_payload, decode_scene};
+    use rustic_ui::{
+        ABS_MAX, ABS_X, ABS_Y, BTN_LEFT, EV_ABS, EV_KEY, EV_SYN, WIN_FLAG_FRAMELESS,
+        WIN_FLAG_OVERLAY,
+    };
+
+    let mut svc = CompositorService::new(1024, 768, MockGopSink::new(1024, 768));
+    let mut vmo = vec![0u8; 131_072];
+
+    let poll_one = |svc: &mut CompositorService<MockGopSink>,
+                    vmo: &mut [u8],
+                    wid: u32,
+                    pid: u64|
+     -> Option<(u32, String, String)> {
+        let rep = svc.dispatch(
+            Request::PollEvent {
+                window_id: wid,
+                caller_pid: pid,
+                is_admin: false,
+                out_offset: 65_536,
+                out_cap: 4096,
+            },
+            Some(vmo),
+        );
+        if rep.status != UI_STATUS_OK || rep.w1 == 0 {
+            return None;
+        }
+        let (act, arg) = decode_action_payload(&vmo[65_536..65_536 + rep.w3 as usize]).unwrap();
+        Some((rep.w2 as u32, act, arg))
+    };
+
+    // 1. Open w1 (PID 10) -> starts active cleanly with empty initial queue.
+    vmo[..4].copy_from_slice(b"Win1");
+    let w1 = svc
+        .dispatch(
+            Request::OpenWindow {
+                owner_pid: 10,
+                title_offset: 0,
+                title_len: 4,
+                bounds: Rect::new(40, 80, 360, 240),
+                flags: 0,
+            },
+            Some(&mut vmo),
+        )
+        .w1 as u32;
+    assert_eq!(poll_one(&mut svc, &mut vmo, w1, 10), None);
+
+    // 2. Open w2 (PID 20) -> w1 receives window_blur, w2 starts active cleanly!
+    vmo[..4].copy_from_slice(b"Win2");
+    let w2 = svc
+        .dispatch(
+            Request::OpenWindow {
+                owner_pid: 20,
+                title_offset: 0,
+                title_len: 4,
+                bounds: Rect::new(440, 80, 360, 240),
+                flags: 0,
+            },
+            Some(&mut vmo),
+        )
+        .w1 as u32;
+    assert_eq!(
+        poll_one(&mut svc, &mut vmo, w1, 10),
+        Some((0, String::from("window_blur"), String::new()))
+    );
+    assert_eq!(poll_one(&mut svc, &mut vmo, w2, 20), None);
+
+    // 3. Activate w1 -> w2 receives window_blur, w1 receives window_focus; repeating does NOT spam!
+    assert_eq!(
+        svc.dispatch(Request::ActivateWindow { window_id: w1 }, Some(&mut vmo))
+            .status,
+        UI_STATUS_OK
+    );
+    assert_eq!(
+        svc.dispatch(Request::ActivateWindow { window_id: w1 }, Some(&mut vmo))
+            .status,
+        UI_STATUS_OK
+    );
+    assert_eq!(
+        poll_one(&mut svc, &mut vmo, w2, 20),
+        Some((0, String::from("window_blur"), String::new()))
+    );
+    assert_eq!(poll_one(&mut svc, &mut vmo, w2, 20), None);
+    assert_eq!(
+        poll_one(&mut svc, &mut vmo, w1, 10),
+        Some((0, String::from("window_focus"), String::new()))
+    );
+    assert_eq!(poll_one(&mut svc, &mut vmo, w1, 10), None);
+
+    // 4. Spotlight overlay (WIN_FLAG_OVERLAY) receives window_blur on empty wallpaper click!
+    vmo[..9].copy_from_slice(b"Spotlight");
+    let w_spot = svc
+        .dispatch(
+            Request::OpenWindow {
+                owner_pid: 30,
+                title_offset: 0,
+                title_len: 9,
+                bounds: Rect::new(300, 380, 420, 220),
+                flags: WIN_FLAG_FRAMELESS | WIN_FLAG_OVERLAY,
+            },
+            Some(&mut vmo),
+        )
+        .w1 as u32;
+    assert_eq!(
+        poll_one(&mut svc, &mut vmo, w1, 10),
+        Some((0, String::from("window_blur"), String::new()))
+    );
+    // Click empty desktop wallpaper at (10, 600).
+    svc.handle_raw_evdev_deferred(EV_ABS, ABS_X, (10 * u32::from(ABS_MAX)) / 1023);
+    svc.handle_raw_evdev_deferred(EV_ABS, ABS_Y, (600 * u32::from(ABS_MAX)) / 767);
+    svc.handle_raw_evdev(EV_SYN, 0, 0);
+    svc.handle_raw_evdev(EV_KEY, BTN_LEFT, 1);
+    svc.handle_raw_evdev(EV_KEY, BTN_LEFT, 0);
+    assert_eq!(
+        poll_one(&mut svc, &mut vmo, w_spot, 30),
+        Some((0, String::from("window_blur"), String::new()))
+    );
+    let _ = svc.dispatch(
+        Request::CloseWindow {
+            window_id: w_spot,
+            caller_pid: 30,
+            is_admin: false,
+        },
+        Some(&mut vmo),
+    );
+
+    // 5. Empty-space click clears focus (`focus_changed("0")`) and survives a stale `set_scene`!
+    assert_eq!(
+        svc.dispatch(Request::ActivateWindow { window_id: w1 }, Some(&mut vmo))
+            .status,
+        UI_STATUS_OK
+    );
+    let _ = poll_one(&mut svc, &mut vmo, w1, 10);
+    let w1_client = svc
+        .desktop()
+        .window_client_rect(svc.desktop().window(w1).unwrap());
+    let mut root = SemanticNode::new(
+        0,
+        Role::Window,
+        "Win1",
+        Rect::new(0, 0, w1_client.w, w1_client.h),
+    );
+    root.children = vec![10, 11];
+    let mut inp = SemanticNode::new(10, Role::TextInput, "Search", Rect::new(12, 12, 140, 28));
+    inp.focused = true;
+    inp.actions = vec![String::from("focus"), String::from("set_value")];
+    let mut dis = SemanticNode::new(11, Role::Button, "DisabledBtn", Rect::new(12, 52, 120, 28));
+    dis.disabled = true;
+    dis.actions = vec![String::from("click")];
+    let scene = encode_scene(&[root, inp, dis], &[]).unwrap();
+    // Wire round-trip preserves `disabled` cleanly without breaking binary format!
+    let (decoded_nodes, _) = decode_scene(&scene).unwrap();
+    assert!(decoded_nodes[2].disabled);
+    assert!(decoded_nodes[2].is_disabled());
+
+    vmo[..scene.len()].copy_from_slice(&scene);
+    assert_eq!(
+        svc.dispatch(
+            Request::SetScene {
+                window_id: w1,
+                caller_pid: 10,
+                is_admin: false,
+                in_offset: 0,
+                in_len: scene.len() as u64,
+            },
+            Some(&mut vmo),
+        )
+        .status,
+        UI_STATUS_OK
+    );
+    assert_eq!(
+        svc.desktop().window(w1).unwrap().tree.focused_node(),
+        Some(10)
+    );
+
+    // Click empty space inside w1 client -> emits focus_changed("0") and clears focus.
+    let ex = (w1_client.x + 260) as u32;
+    let ey = (w1_client.y + 140) as u32;
+    svc.handle_raw_evdev_deferred(EV_ABS, ABS_X, (ex * u32::from(ABS_MAX)).div_ceil(1023));
+    svc.handle_raw_evdev_deferred(EV_ABS, ABS_Y, (ey * u32::from(ABS_MAX)).div_ceil(767));
+    svc.handle_raw_evdev(EV_SYN, 0, 0);
+    svc.handle_raw_evdev(EV_KEY, BTN_LEFT, 1);
+    svc.handle_raw_evdev(EV_KEY, BTN_LEFT, 0);
+    assert_eq!(svc.desktop().window(w1).unwrap().tree.focused_node(), None);
+
+    // Stale `set_scene` still marking node 10 focused arrives before app polls `focus_changed("0")`!
+    vmo[..scene.len()].copy_from_slice(&scene);
+    assert_eq!(
+        svc.dispatch(
+            Request::SetScene {
+                window_id: w1,
+                caller_pid: 10,
+                is_admin: false,
+                in_offset: 0,
+                in_len: scene.len() as u64,
+            },
+            Some(&mut vmo),
+        )
+        .status,
+        UI_STATUS_OK
+    );
+    assert_eq!(
+        svc.desktop().window(w1).unwrap().tree.focused_node(),
+        None,
+        "stale set_scene must not re-focus input after empty-space blur"
+    );
+    assert_eq!(
+        poll_one(&mut svc, &mut vmo, w1, 10),
+        Some((0, String::from("focus_changed"), String::from("0")))
+    );
+
+    // 6. InputBackoffState follows 5 -> 20 -> 50 -> 100 exponential backoff and resets on success!
+    let mut backoff = InputBackoffState::default();
+    assert!(!backoff.is_backed_off(100));
+    assert_eq!(backoff.record_timeout(100), 5);
+    assert!(backoff.is_backed_off(104));
+    assert!(!backoff.is_backed_off(105));
+    assert_eq!(backoff.record_timeout(105), 20);
+    assert_eq!(backoff.backoff_until_tick, 125);
+    assert_eq!(backoff.record_timeout(125), 50);
+    assert_eq!(backoff.backoff_until_tick, 175);
+    assert_eq!(backoff.record_timeout(175), 100);
+    assert_eq!(backoff.backoff_until_tick, 275);
+    assert_eq!(backoff.record_timeout(275), 100);
+    backoff.record_success();
+    assert_eq!(backoff.consecutive_timeouts, 0);
+    assert!(!backoff.is_backed_off(275));
+}

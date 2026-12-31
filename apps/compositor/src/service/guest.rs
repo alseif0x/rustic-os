@@ -20,7 +20,8 @@ const INPUT_OP_INFO: u64 = 2;
 const INPUT_OP_POLL: u64 = 3;
 const INPUT_OP_EXIT: u64 = 4;
 const INPUT_STATUS_OK: u64 = 0;
-const INPUT_RPC_TIMEOUT_TICKS: u64 = 100;
+const INPUT_RPC_TIMEOUT_TICKS: u64 = 25;
+const REPLY_SEND_TIMEOUT_TICKS: u64 = 200;
 
 const GPU_OP_ATTACH_VMO: u64 = 1;
 const GPU_OP_INFO: u64 = 2;
@@ -43,6 +44,7 @@ enum InputRpcError {
 struct InputClient {
     endpoint: Endpoint,
     next_corr: u64,
+    backoff: InputBackoffState,
 }
 
 impl InputClient {
@@ -50,6 +52,7 @@ impl InputClient {
         Self {
             endpoint,
             next_corr: 1,
+            backoff: InputBackoffState::default(),
         }
     }
 
@@ -269,6 +272,10 @@ impl VirtioGpuClient {
         loop {
             match endpoint.receive() {
                 Ok(reply) => {
+                    if reply.correlation() < corr {
+                        // Discard stale reply from an earlier timed-out GPU RPC and keep waiting.
+                        continue;
+                    }
                     if reply.correlation() != corr {
                         return Err(());
                     }
@@ -570,10 +577,14 @@ fn send_reply(
     reply: Reply,
 ) -> Result<(), rustic_sdk::Error> {
     let message = Message::new(correlation, &reply.encode())?;
+    let deadline = sdk_runtime::clock().saturating_add(REPLY_SEND_TIMEOUT_TICKS);
     loop {
         match endpoint.send(&message) {
             Ok(()) => return Ok(()),
             Err(rustic_sdk::Error::Ipc(ipc_abi::Error::WouldBlock)) => {
+                if sdk_runtime::clock() >= deadline {
+                    return Err(rustic_sdk::Error::Ipc(ipc_abi::Error::WouldBlock));
+                }
                 sdk_runtime::wait_set(&[endpoint.token()], 2)
                     .map_err(|_| rustic_sdk::Error::Protocol)?;
             }
@@ -680,11 +691,19 @@ pub fn run(client_ep: u64, expected_pid: u64, packed_driver_eps: u64) -> u64 {
             last_input_poll_tick = Some(poll_tick);
             let mut idx = 0usize;
             while idx < input_clients.len() {
+                if input_clients[idx].backoff.is_backed_off(poll_tick) {
+                    idx += 1;
+                    continue;
+                }
                 let mut input_dead = false;
                 for _ in 0..8 {
                     match input_clients[idx].poll() {
-                        Ok((0, _)) => break,
+                        Ok((0, _)) => {
+                            input_clients[idx].backoff.record_success();
+                            break;
+                        }
                         Ok((count, packed)) => {
+                            input_clients[idx].backoff.record_success();
                             got_input = true;
                             for &raw in &packed[..count] {
                                 let ev_type = (raw & 0xffff) as u16;
@@ -700,7 +719,11 @@ pub fn run(client_ep: u64, expected_pid: u64, packed_driver_eps: u64) -> u64 {
                             }
                         }
                         Err(InputRpcError::Timeout) => {
-                            // Never close/drop the I2C touchpad or input client on transient timeout!
+                            // Never close/drop the I2C touchpad or input client on transient timeout;
+                            // apply exponential backoff (5 -> 20 -> 50 -> 100 ticks) so rendering stays fluid.
+                            let _ = input_clients[idx]
+                                .backoff
+                                .record_timeout(sdk_runtime::clock());
                             break;
                         }
                         Err(InputRpcError::Closed) => {
@@ -763,9 +786,13 @@ pub fn run(client_ep: u64, expected_pid: u64, packed_driver_eps: u64) -> u64 {
 
             let correlation = msg.correlation();
             if expected_pid != 0 && msg.sender() != expected_pid {
-                if send_reply(&client, correlation, Reply::error(UI_STATUS_UNAUTHORIZED)).is_err() {
-                    ipc_closed = true;
-                    break;
+                match send_reply(&client, correlation, Reply::error(UI_STATUS_UNAUTHORIZED)) {
+                    Ok(()) => {}
+                    Err(rustic_sdk::Error::Ipc(ipc_abi::Error::WouldBlock)) => break,
+                    Err(_) => {
+                        ipc_closed = true;
+                        break;
+                    }
                 }
                 continue;
             }
@@ -773,9 +800,13 @@ pub fn run(client_ep: u64, expected_pid: u64, packed_driver_eps: u64) -> u64 {
             let request = match Request::decode(msg.payload()) {
                 Ok(req) => req,
                 Err(_) => {
-                    if send_reply(&client, correlation, Reply::error(UI_STATUS_INVALID)).is_err() {
-                        ipc_closed = true;
-                        break;
+                    match send_reply(&client, correlation, Reply::error(UI_STATUS_INVALID)) {
+                        Ok(()) => {}
+                        Err(rustic_sdk::Error::Ipc(ipc_abi::Error::WouldBlock)) => break,
+                        Err(_) => {
+                            ipc_closed = true;
+                            break;
+                        }
                     }
                     continue;
                 }
@@ -784,9 +815,13 @@ pub fn run(client_ep: u64, expected_pid: u64, packed_driver_eps: u64) -> u64 {
             match request {
                 Request::AttachVmo { handle, bytes } => {
                     let reply = attach_vmo(&mut vmo_state, handle, bytes);
-                    if send_reply(&client, correlation, reply).is_err() {
-                        ipc_closed = true;
-                        break;
+                    match send_reply(&client, correlation, reply) {
+                        Ok(()) => {}
+                        Err(rustic_sdk::Error::Ipc(ipc_abi::Error::WouldBlock)) => break,
+                        Err(_) => {
+                            ipc_closed = true;
+                            break;
+                        }
                     }
                 }
                 Request::Exit => {
@@ -802,9 +837,13 @@ pub fn run(client_ep: u64, expected_pid: u64, packed_driver_eps: u64) -> u64 {
                     let _ = service.sync_clock_ms(sdk_runtime::clock().saturating_mul(10));
                     let vmo_slice = vmo_state.as_mut().and_then(AttachedVmo::slice_mut);
                     let reply = service.dispatch(other, vmo_slice);
-                    if send_reply(&client, correlation, reply).is_err() {
-                        ipc_closed = true;
-                        break;
+                    match send_reply(&client, correlation, reply) {
+                        Ok(()) => {}
+                        Err(rustic_sdk::Error::Ipc(ipc_abi::Error::WouldBlock)) => break,
+                        Err(_) => {
+                            ipc_closed = true;
+                            break;
+                        }
                     }
                 }
             }

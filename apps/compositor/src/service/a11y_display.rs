@@ -253,6 +253,7 @@ impl<S: BlitSink> CompositorService<S> {
         };
         match self.desktop.focus_cycle(window_id, reverse) {
             Ok(Some(entry)) => {
+                self.sync_active_window_focus_events(rustic_ui::InputOrigin::Synthetic);
                 let bytes = entry.announcement.as_bytes();
                 if bytes.len() > dst.len() {
                     return Reply::error(UI_STATUS_BOUNDS);
@@ -262,6 +263,7 @@ impl<S: BlitSink> CompositorService<S> {
                 reply_focus_cycle(true, entry.node_id, bytes.len() as u64, self.blits)
             }
             Ok(None) => {
+                self.sync_active_window_focus_events(rustic_ui::InputOrigin::Synthetic);
                 self.render_and_blit();
                 reply_focus_cycle(false, 0, 0, self.blits)
             }
@@ -320,7 +322,7 @@ impl<S: BlitSink> CompositorService<S> {
         } else {
             p.stride_pixels
         };
-        if win.client_rect().is_empty()
+        if self.desktop.window_client_rect(win).is_empty()
             || p.width == 0
             || p.height == 0
             || p.width > MAX_DESKTOP_WIDTH

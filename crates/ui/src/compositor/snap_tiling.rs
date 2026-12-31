@@ -248,7 +248,7 @@ impl Desktop {
         let new_bounds = self.extended_snap_bounds(zone);
         self.windows[pos].bounds = new_bounds;
         self.windows[pos].visible = true;
-        let new_client = self.windows[pos].client_rect();
+        let new_client = self.window_client_rect(&self.windows[pos]);
         let root_id = self.windows[pos].tree.root;
         if let Some(root_node) = self.windows[pos].tree.get_mut(root_id) {
             root_node.bounds = Rect::new(0, 0, new_client.w, new_client.h);

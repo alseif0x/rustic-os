@@ -374,9 +374,11 @@ impl Desktop {
                 .quick_drawer_focused_item()
                 .and_then(|id| self.quick_drawer_focus_rect(id))
         {
+            let clip = self.surface.bounds();
             super::a11y::draw_focus_ring(
                 &mut self.surface,
                 r,
+                clip,
                 pal.accent,
                 self.a11y,
                 self.scale_pct,

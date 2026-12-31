@@ -36,11 +36,17 @@ impl Desktop {
         self.alt_tab = None;
         self.window_menu = None;
         self.hovered_window_menu_item = None;
+        self.hovered_node = None;
+        self.pressed_node = None;
+        self.pressed_inside = false;
         self.last_titlebar_click = None;
+        self.last_client_click = None;
+        self.text_select_all = false;
         self.show_desktop_restore.clear();
         for w in &mut self.windows {
             w.active = false;
         }
+        let mut promoted = None;
         if let Some(top) = self
             .windows
             .iter_mut()
@@ -48,7 +54,9 @@ impl Desktop {
             .find(|w| w.visible && w.workspace == ws)
         {
             top.active = true;
+            promoted = Some(top.id);
         }
+        self.sync_caret_for_active_window(promoted);
         self.maybe_apply_workspace_tiling();
         self.mark_full_dirty();
         true
@@ -71,6 +79,8 @@ impl Desktop {
         self.windows[pos].workspace = ws;
         if ws != self.active_workspace {
             self.windows[pos].active = false;
+            self.clear_interaction_for_window(id);
+            let mut promoted = None;
             if let Some(next) = self
                 .windows
                 .iter_mut()
@@ -78,7 +88,9 @@ impl Desktop {
                 .find(|w| w.visible && w.workspace == self.active_workspace)
             {
                 next.active = true;
+                promoted = Some(next.id);
             }
+            self.sync_caret_for_active_window(promoted);
         }
         self.maybe_apply_workspace_tiling();
         self.mark_full_dirty();
@@ -171,7 +183,7 @@ impl Desktop {
             self.mark_window_dirty(old_b, old_f);
         }
 
-        let client_rect = chrome::v5_client_rect(bounds, flags, 100);
+        let client_rect = chrome::v5_client_rect(bounds, flags, u32::from(self.scale_pct));
         let tree = SemanticTree::for_window(title.clone(), client_rect);
         let win = Window {
             id,
@@ -187,6 +199,17 @@ impl Desktop {
             client_surface: None,
         };
         insert_window_z_order(&mut self.windows, win);
+        if let Some(idx) = self.windows.iter().position(|w| w.id == id) {
+            let exact_client = self.window_client_rect(&self.windows[idx]);
+            let root_id = self.windows[idx].tree.root;
+            if let Some(root_node) = self.windows[idx].tree.get_mut(root_id) {
+                root_node.bounds = Rect::new(0, 0, exact_client.w, exact_client.h);
+            }
+        }
+        self.pressed_node = None;
+        self.pressed_inside = false;
+        self.text_caret = None;
+        self.text_select_all = false;
 
         self.maybe_apply_workspace_tiling();
         self.mark_window_dirty(bounds, flags);
@@ -217,6 +240,15 @@ impl Desktop {
         let was_hidden = !win.visible;
         let target_ws = win.workspace;
         let switched_ws = target_ws != self.active_workspace;
+        if self.pressed_node.is_some_and(|(wid, _)| wid != id) {
+            self.pressed_node = None;
+            self.pressed_inside = false;
+        }
+        if self.hovered_node.is_some_and(|(wid, _)| wid != id) {
+            self.hovered_node = None;
+        }
+        self.sync_caret_for_active_window(Some(id));
+
         if switched_ws {
             self.active_workspace = target_ws;
         }
@@ -228,6 +260,15 @@ impl Desktop {
         if was_hidden || switched_ws {
             self.maybe_apply_workspace_tiling();
         }
+
+        if self.pressed_node.is_some_and(|(wid, _)| wid != id) {
+            self.pressed_node = None;
+            self.pressed_inside = false;
+        }
+        if self.hovered_node.is_some_and(|(wid, _)| wid != id) {
+            self.hovered_node = None;
+        }
+        self.sync_caret_for_active_window(Some(id));
 
         if switched_ws {
             self.mark_full_dirty();
@@ -259,7 +300,9 @@ impl Desktop {
         {
             self.last_titlebar_click = None;
         }
+        self.clear_interaction_for_window(id);
         self.mark_window_dirty(old_bounds, old_flags);
+        let mut promoted = None;
         if let Some(next) = self
             .windows
             .iter_mut()
@@ -267,10 +310,12 @@ impl Desktop {
             .find(|w| w.visible && w.workspace == self.active_workspace)
         {
             next.active = true;
+            promoted = Some(next.id);
             let nb = next.bounds;
             let nf = next.flags;
             self.mark_window_dirty(nb, nf);
         }
+        self.sync_caret_for_active_window(promoted);
         self.maybe_apply_workspace_tiling();
         self.mark_shell_bars_dirty();
         Ok(())
@@ -291,7 +336,7 @@ impl Desktop {
         };
         self.windows[pos].bounds = new_bounds;
         self.windows[pos].visible = true;
-        let new_client = self.windows[pos].client_rect();
+        let new_client = self.window_client_rect(&self.windows[pos]);
         let root_id = self.windows[pos].tree.root;
         if let Some(root_node) = self.windows[pos].tree.get_mut(root_id) {
             root_node.bounds = Rect::new(0, 0, new_client.w, new_client.h);
@@ -348,11 +393,9 @@ impl Desktop {
             self.windows[pos].flags |= WIN_FLAG_FULLSCREEN;
             Rect::new(0, 0, self.surface.width(), self.surface.height())
         };
-        let new_flags = self.windows[pos].flags;
-        let scale = u32::from(self.scale_pct);
         self.windows[pos].bounds = new_bounds;
         self.windows[pos].visible = true;
-        let new_client = chrome::v5_client_rect(new_bounds, new_flags, scale);
+        let new_client = self.window_client_rect(&self.windows[pos]);
         let root_id = self.windows[pos].tree.root;
         if let Some(root_node) = self.windows[pos].tree.get_mut(root_id) {
             root_node.bounds = Rect::new(0, 0, new_client.w, new_client.h);
@@ -389,6 +432,12 @@ impl Desktop {
                 }
             }
             self.hovered_chrome_btn = None;
+            self.hovered_node = None;
+            self.pressed_node = None;
+            self.pressed_inside = false;
+            self.last_client_click = None;
+            self.text_caret = None;
+            self.text_select_all = false;
             self.dismiss_window_menu();
             self.mark_full_dirty();
             true
@@ -419,8 +468,63 @@ impl Desktop {
     }
 
     pub(super) fn window_client_rect_scaled(&self, id: WindowId, bounds: Rect) -> Rect {
-        let flags = self.window(id).map_or(0, |w| w.flags);
-        chrome::v5_client_rect(bounds, flags, u32::from(self.scale_pct))
+        if let Some(win) = self.window(id) {
+            if win.bounds == bounds {
+                return self.window_client_rect(win);
+            }
+            return chrome::v5_client_rect(bounds, win.flags, u32::from(self.scale_pct));
+        }
+        chrome::v5_client_rect(bounds, 0, u32::from(self.scale_pct))
+    }
+
+    pub(super) fn clear_interaction_for_window(&mut self, id: WindowId) {
+        if self.hovered_node.is_some_and(|(wid, _)| wid == id) {
+            self.hovered_node = None;
+        }
+        if self.pressed_node.is_some_and(|(wid, _)| wid == id) {
+            self.pressed_node = None;
+            self.pressed_inside = false;
+        }
+        if self
+            .last_client_click
+            .is_some_and(|(wid, _, _, _, _)| wid == id)
+        {
+            self.last_client_click = None;
+        }
+        if self.text_caret.is_some_and(|(wid, _, _)| wid == id) {
+            self.text_caret = None;
+            self.text_select_all = false;
+        }
+    }
+
+    pub(super) fn sync_caret_for_active_window(&mut self, active_id: Option<WindowId>) {
+        let Some(wid) = active_id else {
+            self.text_caret = None;
+            self.text_select_all = false;
+            return;
+        };
+        let focused_input = self.window(wid).and_then(|w| {
+            let fid = w.tree.focused_node()?;
+            w.tree
+                .get(fid)
+                .filter(|n| n.role == Role::TextInput)
+                .map(|n| (fid, n.value.chars().count()))
+        });
+        if let Some((fid, len)) = focused_input {
+            if let Some((cw, cn, pos)) = self.text_caret
+                && cw == wid
+                && cn == fid
+            {
+                self.text_caret = Some((wid, fid, pos.min(len)));
+            } else {
+                self.text_caret = Some((wid, fid, len));
+                self.text_select_all = false;
+                self.caret_blink_epoch_ms = self.clock_ms;
+            }
+        } else {
+            self.text_caret = None;
+            self.text_select_all = false;
+        }
     }
 
     pub(super) fn emit_window_resize_outcomes(
@@ -468,7 +572,7 @@ impl Desktop {
 
         self.windows[pos].bounds = new_bounds;
         self.windows[pos].visible = true;
-        let new_client = self.windows[pos].client_rect();
+        let new_client = self.window_client_rect(&self.windows[pos]);
         let root_id = self.windows[pos].tree.root;
         if let Some(root_node) = self.windows[pos].tree.get_mut(root_id) {
             root_node.bounds = Rect::new(0, 0, new_client.w, new_client.h);
@@ -530,6 +634,7 @@ impl Desktop {
         {
             self.last_titlebar_click = None;
         }
+        self.clear_interaction_for_window(id);
         self.show_desktop_restore.retain(|&wid| wid != id);
         self.fullscreen_restore.retain(|&(wid, _)| wid != id);
         self.opaque_clients.retain(|&wid| wid != id);
@@ -552,6 +657,7 @@ impl Desktop {
         }
         self.mark_window_dirty(removed.bounds, removed.flags);
 
+        let mut promoted = None;
         let next_active_rect = if removed.active {
             self.windows
                 .iter_mut()
@@ -559,6 +665,7 @@ impl Desktop {
                 .find(|w| w.visible && w.workspace == self.active_workspace)
                 .map(|next_active| {
                     next_active.active = true;
+                    promoted = Some(next_active.id);
                     (next_active.bounds, next_active.flags)
                 })
         } else {
@@ -566,6 +673,9 @@ impl Desktop {
         };
         if let Some((bounds, flags)) = next_active_rect {
             self.mark_window_dirty(bounds, flags);
+        }
+        if removed.active {
+            self.sync_caret_for_active_window(promoted);
         }
 
         self.maybe_apply_workspace_tiling();
@@ -652,11 +762,10 @@ impl Desktop {
         let was_dock_hidden = self.dock_is_hidden();
         let old_bounds = self.windows[pos].bounds;
         let flags = self.windows[pos].flags;
-        let win = &mut self.windows[pos];
-        win.bounds = new_bounds;
-        let new_client = win.client_rect();
-        let root_id = win.tree.root;
-        if let Some(root_node) = win.tree.get_mut(root_id) {
+        self.windows[pos].bounds = new_bounds;
+        let new_client = self.window_client_rect(&self.windows[pos]);
+        let root_id = self.windows[pos].tree.root;
+        if let Some(root_node) = self.windows[pos].tree.get_mut(root_id) {
             root_node.bounds = Rect::new(0, 0, new_client.w, new_client.h);
         }
 
@@ -681,6 +790,8 @@ impl Desktop {
         self.windows[pos].visible = visible;
         if !visible {
             self.windows[pos].active = false;
+            self.clear_interaction_for_window(id);
+            let mut promoted = None;
             let next_active_rect = if was_active {
                 self.windows
                     .iter_mut()
@@ -688,6 +799,7 @@ impl Desktop {
                     .find(|w| w.visible && w.workspace == self.active_workspace)
                     .map(|next_active| {
                         next_active.active = true;
+                        promoted = Some(next_active.id);
                         (next_active.bounds, next_active.flags)
                     })
             } else {
@@ -696,8 +808,12 @@ impl Desktop {
             if let Some((next_bounds, next_flags)) = next_active_rect {
                 self.mark_window_dirty(next_bounds, next_flags);
             }
+            if was_active {
+                self.sync_caret_for_active_window(promoted);
+            }
         } else if self.active_window_id().is_none() {
             self.windows[pos].active = true;
+            self.sync_caret_for_active_window(Some(id));
         }
         self.maybe_apply_workspace_tiling();
         self.mark_window_dirty(bounds, flags);
@@ -730,17 +846,71 @@ impl Desktop {
 
     /// Replaces the [`SemanticTree`] of window `id` and marks it dirty.
     pub fn set_window_tree(&mut self, id: WindowId, tree: SemanticTree) -> Result<(), UiError> {
-        let win = self
+        let pos = self
             .windows
-            .iter_mut()
-            .find(|w| w.id == id)
+            .iter()
+            .position(|w| w.id == id)
             .ok_or(UiError::WindowNotFound)?;
-        win.tree = tree;
-        let dirty = if win.client_surface.is_some() {
-            win.client_rect()
+        let old_focused_val = self.windows[pos].tree.focused_node().and_then(|fid| {
+            self.windows[pos]
+                .tree
+                .get(fid)
+                .filter(|n| n.role == Role::TextInput)
+                .map(|n| (fid, n.value.clone()))
+        });
+        let new_focused_val = tree.focused_node().and_then(|fid| {
+            tree.get(fid)
+                .filter(|n| n.role == Role::TextInput)
+                .map(|n| (fid, n.value.clone()))
+        });
+        self.windows[pos].tree = tree;
+        let dirty = if self.windows[pos].client_surface.is_some() {
+            self.window_client_rect(&self.windows[pos])
         } else {
-            win.bounds
+            self.windows[pos].bounds
         };
+
+        if let Some((hwid, hnid)) = self.hovered_node
+            && hwid == id
+            && self.windows[pos]
+                .tree
+                .get(hnid)
+                .is_none_or(|n| n.is_disabled())
+        {
+            self.hovered_node = None;
+        }
+        if let Some((pwid, pnid)) = self.pressed_node
+            && pwid == id
+            && self.windows[pos]
+                .tree
+                .get(pnid)
+                .is_none_or(|n| n.is_disabled())
+        {
+            self.pressed_node = None;
+            self.pressed_inside = false;
+        }
+
+        if let Some((fid, new_val)) = new_focused_val {
+            let char_len = new_val.chars().count();
+            let same_val = old_focused_val
+                .as_ref()
+                .is_some_and(|(oid, ov)| *oid == fid && *ov == new_val);
+            if same_val
+                && let Some((cw, cn, pos_idx)) = self.text_caret
+                && cw == id
+                && cn == fid
+            {
+                self.text_caret = Some((id, fid, pos_idx.min(char_len)));
+            } else if self.windows[pos].active || self.text_caret.is_some_and(|(w, _, _)| w == id) {
+                self.text_caret = Some((id, fid, char_len));
+                self.text_select_all = false;
+                self.caret_blink_epoch_ms = self.clock_ms;
+            }
+        } else if self.text_caret.is_some_and(|(w, _, _)| w == id) {
+            self.text_caret = None;
+            self.text_select_all = false;
+        }
+
         self.mark_clamped_dirty(dirty);
         Ok(())
     }
@@ -758,23 +928,20 @@ impl Desktop {
     /// Supplies or replaces the pre-rendered client pixel surface for window `id`.
     pub fn set_window_surface(&mut self, id: WindowId, surface: Surface) -> Result<(), UiError> {
         let opaque = crate::draw::span_all_opaque(surface.pixels());
-        let scale = u32::from(self.scale_pct);
-        let dirty = {
-            let win = self
-                .windows
-                .iter_mut()
-                .find(|w| w.id == id)
-                .ok_or(UiError::WindowNotFound)?;
-            let same_size = win
-                .client_surface
-                .as_ref()
-                .is_some_and(|s| s.width() == surface.width() && s.height() == surface.height());
-            win.client_surface = Some(surface);
-            if same_size {
-                chrome::v5_client_rect(win.bounds, win.flags, scale)
-            } else {
-                win.bounds
-            }
+        let pos = self
+            .windows
+            .iter()
+            .position(|w| w.id == id)
+            .ok_or(UiError::WindowNotFound)?;
+        let same_size = self.windows[pos]
+            .client_surface
+            .as_ref()
+            .is_some_and(|s| s.width() == surface.width() && s.height() == surface.height());
+        self.windows[pos].client_surface = Some(surface);
+        let dirty = if same_size {
+            self.window_client_rect(&self.windows[pos])
+        } else {
+            self.windows[pos].bounds
         };
         self.set_client_opaque_flag(id, opaque);
         self.mark_clamped_dirty(dirty);
@@ -798,7 +965,7 @@ impl Desktop {
             .iter()
             .position(|w| w.id == window_id)
             .ok_or(UiError::WindowNotFound)?;
-        let client_rect = self.windows[pos].client_rect();
+        let client_rect = self.window_client_rect(&self.windows[pos]);
         if client_rect.is_empty() || width == 0 || height == 0 || stride_pixels < width {
             return Err(UiError::InvalidGeometry);
         }
@@ -880,7 +1047,8 @@ impl Desktop {
             .ok_or(UiError::WindowNotFound)?;
         let focused = win.tree.focus_next();
         let bounds = win.bounds;
-        if focused.is_some() {
+        if let Some(fid) = focused {
+            self.sync_caret_to_end(window_id, fid);
             self.mark_clamped_dirty(bounds);
         }
         Ok(focused)
@@ -895,12 +1063,18 @@ impl Desktop {
         action: &str,
         arg: &str,
     ) -> Result<ActionEvent, UiError> {
-        let win = self
+        let pos = self
             .windows
-            .iter_mut()
-            .find(|w| w.id == window_id)
+            .iter()
+            .position(|w| w.id == window_id)
             .ok_or(UiError::WindowNotFound)?;
-        let node = win.tree.get(node_id).ok_or(UiError::NodeNotFound)?;
+        let node = self.windows[pos]
+            .tree
+            .get(node_id)
+            .ok_or(UiError::NodeNotFound)?;
+        if node.is_disabled() {
+            return Err(UiError::UnsupportedAction);
+        }
 
         let explicit = node.actions.iter().any(|a| a == action);
         let use_role_defaults = node.actions.is_empty();
@@ -912,7 +1086,8 @@ impl Desktop {
                 if !focusable {
                     return Err(UiError::UnsupportedAction);
                 }
-                win.tree.set_focus(node_id);
+                self.windows[pos].tree.set_focus(node_id);
+                self.sync_caret_to_end(window_id, node_id);
             }
             "click" => {
                 let allowed =
@@ -921,7 +1096,8 @@ impl Desktop {
                     return Err(UiError::UnsupportedAction);
                 }
                 if focusable {
-                    win.tree.set_focus(node_id);
+                    self.windows[pos].tree.set_focus(node_id);
+                    self.sync_caret_to_end(window_id, node_id);
                 }
             }
             "set_value" => {
@@ -930,11 +1106,12 @@ impl Desktop {
                     return Err(UiError::UnsupportedAction);
                 }
                 if focusable {
-                    win.tree.set_focus(node_id);
+                    self.windows[pos].tree.set_focus(node_id);
                 }
-                if let Some(target) = win.tree.get_mut(node_id) {
+                if let Some(target) = self.windows[pos].tree.get_mut(node_id) {
                     target.value = String::from(arg);
                 }
+                self.sync_caret_to_end(window_id, node_id);
             }
             "submit" => {
                 let allowed = explicit
@@ -944,16 +1121,17 @@ impl Desktop {
                     return Err(UiError::UnsupportedAction);
                 }
                 if focusable {
-                    win.tree.set_focus(node_id);
+                    self.windows[pos].tree.set_focus(node_id);
+                    self.sync_caret_to_end(window_id, node_id);
                 }
             }
             _ => return Err(UiError::UnsupportedAction),
         }
 
-        let dirty = if win.client_surface.is_some() {
-            win.client_rect()
+        let dirty = if self.windows[pos].client_surface.is_some() {
+            self.window_client_rect(&self.windows[pos])
         } else {
-            win.bounds
+            self.windows[pos].bounds
         };
         self.mark_clamped_dirty(dirty);
 

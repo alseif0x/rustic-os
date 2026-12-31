@@ -382,7 +382,7 @@ fn open_window_with_flags_centered_fullscreen_frameless_overlay_and_always_on_to
         x_norm: ((395u64 * u64::from(rustic_ui::ABS_MAX)) / 1279) as u16,
         y_norm: ((30u64 * u64::from(rustic_ui::ABS_MAX)) / 799) as u16,
     });
-    let click_out = desktop.handle_input(InputEvent::PointerButton {
+    let mut click_out = desktop.handle_input(InputEvent::PointerButton {
         button: MouseButton::Left,
         pressed: true,
     });
@@ -390,14 +390,14 @@ fn open_window_with_flags_centered_fullscreen_frameless_overlay_and_always_on_to
         desktop.window(w_frameless).is_some(),
         "clicking top-right of frameless window must not trigger chrome close"
     );
+    click_out.extend(desktop.handle_input(InputEvent::PointerButton {
+        button: MouseButton::Left,
+        pressed: false,
+    }));
     assert!(click_out.iter().any(|o| matches!(
         o,
         DesktopOutcome::Action(ev) if ev.window_id == w_frameless && ev.node_id == btn_id && ev.action == "click"
     )));
-    let _ = desktop.handle_input(InputEvent::PointerButton {
-        button: MouseButton::Left,
-        pressed: false,
-    });
 
     // 5. WIN_FLAG_OVERLAY + WIN_FLAG_CENTERED + WIN_FLAG_ALWAYS_ON_TOP (Spotlight pattern):
     //    omitted from taskbar pills and pinned above subsequently opened standard windows!

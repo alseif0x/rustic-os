@@ -10,6 +10,7 @@ use alloc::vec::Vec;
 
 use crate::icons::CursorShape;
 
+use super::input::{hit_test_node, is_hoverable_client_node, semantic_cursor_for_node};
 use super::shell_bar::{
     DOCK_EDGE_REVEAL_PX, dock_hover_dirty_rect, dock_nominal_top_y, has_active_fullscreen,
     hit_dock_tile_index, hit_shell_bar_hover_item, is_window_maximized,
@@ -22,6 +23,13 @@ impl Desktop {
     pub(super) fn handle_left_button_up(&mut self, outcomes: &mut Vec<DesktopOutcome>) {
         self.pointer.left_down = false;
         let (px, py) = (self.pointer.x, self.pointer.y);
+        let pressed = self.pressed_node.take();
+        let was_pressed_inside = core::mem::replace(&mut self.pressed_inside, false);
+        if let Some((pwid, pnid)) = pressed
+            && was_pressed_inside
+        {
+            self.mark_node_dirty(pwid, pnid);
+        }
         if self.handle_mission_control_up(px, py, outcomes) {
             return;
         }
@@ -30,7 +38,7 @@ impl Desktop {
         let top_bar_was_active = self.m92.top_snap_bar_active;
         self.m92.top_snap_bar_active = false;
         match self.drag.take() {
-            Some(DragMode::VolumeSlider { .. }) => {}
+            Some(DragMode::VolumeSlider { .. }) | Some(DragMode::CanvasSelect { .. }) => {}
             Some(DragMode::Move {
                 id, origin_bounds, ..
             }) => {
@@ -82,7 +90,6 @@ impl Desktop {
                         }));
                     }
                 }
-                self.update_hover_states(self.pointer.x, self.pointer.y);
             }
             Some(DragMode::FileDrop {
                 source_win,
@@ -115,12 +122,63 @@ impl Desktop {
                     }));
                 }
             }
-            _ => {
+            Some(DragMode::FileDrop { active: false, .. }) | None => {
+                if let Some((pwid, pnid)) = pressed {
+                    let hit_rel = self.window(pwid).and_then(|win| {
+                        if !win.visible || win.workspace != self.active_workspace {
+                            return None;
+                        }
+                        let node = win.tree.get(pnid)?;
+                        if node.is_disabled() || node.bounds.is_empty() {
+                            return None;
+                        }
+                        let client = self.window_client_rect(win);
+                        let abs = Rect::new(
+                            client.x.saturating_add(node.bounds.x),
+                            client.y.saturating_add(node.bounds.y),
+                            node.bounds.w,
+                            node.bounds.h,
+                        );
+                        (client.contains_point(px, py) && abs.contains_point(px, py))
+                            .then(|| (px.saturating_sub(client.x), py.saturating_sub(client.y)))
+                    });
+                    if let Some((cx, cy)) = hit_rel {
+                        outcomes.push(DesktopOutcome::Action(ActionEvent {
+                            window_id: pwid,
+                            node_id: pnid,
+                            action: String::from("click"),
+                            arg: String::new(),
+                        }));
+                        let now = self.clock_ms;
+                        let is_double =
+                            self.last_client_click.is_some_and(|(lw, ln, lms, lx, ly)| {
+                                lw == pwid
+                                    && ln == pnid
+                                    && now.saturating_sub(lms) <= 400
+                                    && (px - lx).abs() <= 6
+                                    && (py - ly).abs() <= 6
+                            });
+                        if is_double {
+                            self.last_client_click = None;
+                            outcomes.push(DesktopOutcome::Action(ActionEvent {
+                                window_id: pwid,
+                                node_id: pnid,
+                                action: String::from("double_click"),
+                                arg: format!("{cx},{cy}"),
+                            }));
+                        } else {
+                            self.last_client_click = Some((pwid, pnid, now, px, py));
+                        }
+                    } else {
+                        self.last_client_click = None;
+                    }
+                }
                 if preview.is_some() {
                     self.mark_full_dirty();
                 }
             }
         }
+        self.update_hover_states(px, py);
     }
 
     pub(super) fn update_hover_states(&mut self, px: i32, py: i32) {
@@ -253,19 +311,97 @@ impl Desktop {
             }
         }
 
-        let next_cursor = if next_chrome_btn.is_some() || over_shell_bar || over_popup {
-            CursorShape::Arrow
+        let resize_edge = if next_chrome_btn.is_some() || over_shell_bar || over_popup {
+            None
         } else if let Some((_, bounds, flags, is_max)) = top_win {
             let decorated =
                 (flags & (WIN_FLAG_FRAMELESS | WIN_FLAG_FULLSCREEN | WIN_FLAG_OVERLAY)) == 0;
             if decorated && !is_max {
                 WindowChrome::v5_hit_resize_edge(bounds, px, py, scale)
-                    .map_or(CursorShape::Arrow, ResizeEdge::cursor_shape)
+            } else {
+                None
+            }
+        } else {
+            self.windows.iter().rev().find_map(|w| {
+                let decorated =
+                    (w.flags & (WIN_FLAG_FRAMELESS | WIN_FLAG_FULLSCREEN | WIN_FLAG_OVERLAY)) == 0;
+                if w.visible
+                    && w.workspace == self.active_workspace
+                    && decorated
+                    && !is_window_maximized(self, w)
+                {
+                    WindowChrome::v5_hit_resize_edge_with_outer(w.bounds, px, py, scale)
+                } else {
+                    None
+                }
+            })
+        };
+
+        let (next_hovered_node, client_cursor) =
+            if over_shell_bar || over_popup || next_chrome_btn.is_some() || resize_edge.is_some() {
+                (None, CursorShape::Arrow)
+            } else if let Some((wid, bounds, flags, _)) = top_win {
+                let frameless =
+                    (flags & (WIN_FLAG_FRAMELESS | WIN_FLAG_FULLSCREEN | WIN_FLAG_OVERLAY)) != 0;
+                if !frameless
+                    && WindowChrome::v5_title_bar_rect(bounds, scale).contains_point(px, py)
+                {
+                    (None, CursorShape::Arrow)
+                } else if let Some(win) = self.window(wid) {
+                    let client = self.window_client_rect(win);
+                    if client.contains_point(px, py) {
+                        let cx = px.saturating_sub(client.x);
+                        let cy = py.saturating_sub(client.y);
+                        if let Some(nid) = hit_test_node(&win.tree, cx, cy)
+                            && let Some(node) = win.tree.get(nid)
+                        {
+                            let hov = (win.active && is_hoverable_client_node(node))
+                                .then_some((wid, nid));
+                            (hov, semantic_cursor_for_node(node))
+                        } else {
+                            (None, CursorShape::Arrow)
+                        }
+                    } else {
+                        (None, CursorShape::Arrow)
+                    }
+                } else {
+                    (None, CursorShape::Arrow)
+                }
+            } else {
+                (None, CursorShape::Arrow)
+            };
+
+        if next_hovered_node != self.hovered_node {
+            let old = self.hovered_node;
+            self.hovered_node = next_hovered_node;
+            if let Some((ow, on)) = old {
+                self.mark_node_dirty(ow, on);
+            }
+            if let Some((nw, nn)) = next_hovered_node {
+                self.mark_node_dirty(nw, nn);
+            }
+        }
+
+        let next_cursor = if over_popup {
+            if self.hovered_context_item.is_some()
+                || self.hovered_window_menu_item.is_some()
+                || self.hovered_tray_popup_btn.is_some()
+            {
+                CursorShape::Hand
             } else {
                 CursorShape::Arrow
             }
-        } else {
+        } else if self.hovered_dock_idx.is_some()
+            || self.hovered_top_bar_item.is_some()
+            || next_chrome_btn.is_some()
+        {
+            CursorShape::Hand
+        } else if over_shell_bar {
             CursorShape::Arrow
+        } else if let Some(edge) = resize_edge {
+            edge.cursor_shape()
+        } else {
+            client_cursor
         };
         self.set_cursor_shape(next_cursor);
     }
@@ -309,6 +445,32 @@ impl Desktop {
         }
         if self.handle_m92_pointer_move(px, py) {
             return;
+        }
+
+        if let Some((pwid, pnid)) = self.pressed_node {
+            let now_inside = self.window(pwid).is_some_and(|win| {
+                if !win.visible || win.workspace != self.active_workspace {
+                    return false;
+                }
+                let Some(node) = win.tree.get(pnid) else {
+                    return false;
+                };
+                if node.is_disabled() || node.bounds.is_empty() {
+                    return false;
+                }
+                let client = self.window_client_rect(win);
+                let abs = Rect::new(
+                    client.x.saturating_add(node.bounds.x),
+                    client.y.saturating_add(node.bounds.y),
+                    node.bounds.w,
+                    node.bounds.h,
+                );
+                client.contains_point(px, py) && abs.contains_point(px, py)
+            });
+            if now_inside != self.pressed_inside {
+                self.pressed_inside = now_inside;
+                self.mark_node_dirty(pwid, pnid);
+            }
         }
 
         match self.drag.clone() {
@@ -453,9 +615,8 @@ impl Desktop {
                 last_cx,
                 last_cy,
             }) => {
-                let scale = u32::from(self.scale_pct);
                 if let Some(win) = self.window(id) {
-                    let client = chrome::v5_client_rect(win.bounds, win.flags, scale);
+                    let client = self.window_client_rect(win);
                     let cx = px.saturating_sub(client.x).clamp(0, client.w as i32);
                     let cy = py.saturating_sub(client.y).clamp(0, client.h as i32);
                     if (cx - last_cx).abs() >= 4 || (cy - last_cy).abs() >= 6 {
@@ -483,6 +644,10 @@ impl Desktop {
             }) => {
                 let now_active = active || (px - start_px).abs() >= 8 || (py - start_py).abs() >= 8;
                 if now_active {
+                    if !active {
+                        self.pressed_node = None;
+                        self.pressed_inside = false;
+                    }
                     self.drag = Some(DragMode::FileDrop {
                         source_win,
                         path,

@@ -174,11 +174,16 @@ fn double_click_titlebar_toggles_maximize_restore_and_uses_scaled_client_rect() 
     let _ = click_at(&mut desktop, cx, cy);
     assert_eq!(desktop.window(wid).unwrap().bounds, orig);
 
-    // Rapid second click (<= 400ms, within 6px) maximizes and emits scaled v5_client_rect!
+    // Rapid second click (<= 400ms, within 6px) maximizes and emits scaled maximized client_rect!
     desktop.sync_clock_ms(1_720);
     let max_out = click_at(&mut desktop, cx + 2, cy - 1);
     assert_eq!(desktop.window(wid).unwrap().bounds, work);
-    let expected_client = v5_client_rect(work, 0, 150);
+    let expected_client = desktop.window_client_rect(desktop.window(wid).unwrap());
+    assert_eq!(expected_client.w, work.w);
+    assert_eq!(
+        expected_client.h,
+        work.h - WindowChrome::v5_title_bar_rect(work, 150).h
+    );
     assert!(max_out.iter().any(|o| matches!(
         o,
         DesktopOutcome::WindowResized { id, w, h } if *id == wid && *w == work.w && *h == work.h

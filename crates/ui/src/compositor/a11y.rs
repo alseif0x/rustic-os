@@ -121,23 +121,27 @@ pub const fn ui_font_px_for_scale(scale_pct: u16) -> u32 {
 /// Focus ring corner radius (dp), matching the UI kit control radius.
 const FOCUS_RING_RADIUS: u32 = 6;
 
-/// Draws a focused semantic node ring in `accent`, obeying [`A11yConfig`] and HiDPI
-/// `scale_pct`. High contrast keeps its fixed double ring.
+/// Draws a focused semantic node ring in `accent`, clipped to `clip`, obeying [`A11yConfig`]
+/// and HiDPI `scale_pct`. High contrast keeps its fixed double ring.
 pub(super) fn draw_focus_ring(
     target: &mut Surface,
     rect: Rect,
+    clip: Rect,
     accent: Color,
     a11y: A11yConfig,
     scale_pct: u16,
 ) {
-    if !a11y.focus_ring || rect.is_empty() {
+    let Some(vis_clip) = clip.intersect(target.bounds()) else {
+        return;
+    };
+    if !a11y.focus_ring || rect.is_empty() || rect.intersect(vis_clip).is_none() {
         return;
     }
     if a11y.high_contrast {
-        target.draw_rect_outline(rect, 3, HC_FOCUS_OUTER);
+        draw_rect_outline_clipped(target, rect, 3, HC_FOCUS_OUTER, vis_clip);
         if rect.w > 8 && rect.h > 8 {
             let inner = Rect::new(rect.x + 3, rect.y + 3, rect.w - 6, rect.h - 6);
-            target.draw_rect_outline(inner, 1, HC_FOCUS_INNER);
+            draw_rect_outline_clipped(target, inner, 1, HC_FOCUS_INNER, vis_clip);
         }
     } else {
         let t = if scale_pct == 200 {
@@ -148,8 +152,31 @@ pub(super) fn draw_focus_ring(
             2
         };
         let radius = super::shell_theme::dp(FOCUS_RING_RADIUS, u32::from(scale_pct));
-        let clip = target.bounds();
-        crate::draw::stroke_rounded_rect(target, rect, radius, t, accent, clip);
+        crate::draw::stroke_rounded_rect(target, rect, radius, t, accent, vis_clip);
+    }
+}
+
+fn draw_rect_outline_clipped(
+    target: &mut Surface,
+    rect: Rect,
+    thickness: u32,
+    color: Color,
+    clip: Rect,
+) {
+    if rect.is_empty() || thickness == 0 {
+        return;
+    }
+    let t = thickness.min(rect.w).min(rect.h);
+    let edges = [
+        Rect::new(rect.x, rect.y, rect.w, t),
+        Rect::new(rect.x, rect.bottom().saturating_sub(t as i32), rect.w, t),
+        Rect::new(rect.x, rect.y, t, rect.h),
+        Rect::new(rect.right().saturating_sub(t as i32), rect.y, t, rect.h),
+    ];
+    for edge in edges {
+        if let Some(vis) = edge.intersect(clip) {
+            target.fill_rect(vis, color);
+        }
     }
 }
 
@@ -316,7 +343,8 @@ impl Desktop {
             .find(|w| w.id == window_id)
             .ok_or(UiError::WindowNotFound)?;
         let (focused, bounds) = (win.tree.focus_prev(), win.bounds);
-        if focused.is_some() {
+        if let Some(fid) = focused {
+            self.sync_caret_to_end(window_id, fid);
             self.mark_clamped_dirty(bounds);
         }
         Ok(focused)

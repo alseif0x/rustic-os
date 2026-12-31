@@ -518,7 +518,7 @@ impl Desktop {
             .iter()
             .position(|w| w.id == id)
             .ok_or(UiError::WindowNotFound)?;
-        let client_rect = self.windows[pos].client_rect();
+        let client_rect = self.window_client_rect(&self.windows[pos]);
         let win_bounds = self.windows[pos].bounds;
         if client_rect.is_empty() || width == 0 || height == 0 {
             return Err(UiError::InvalidGeometry);

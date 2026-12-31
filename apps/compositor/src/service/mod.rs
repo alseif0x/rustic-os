@@ -2,8 +2,11 @@
 //! Pure `#![no_std]` compositor service state machine and Ring-3 IPC event loop.
 
 mod a11y_display;
+mod lifecycle;
 mod scene_v5;
 mod trusted;
+
+pub use lifecycle::InputBackoffState;
 
 use alloc::collections::{BTreeMap, VecDeque};
 use alloc::format;
@@ -128,6 +131,7 @@ pub struct CompositorService<S: BlitSink> {
     /// Focus each app declared in its last scene, to tell a real focus request from an
     /// app repeating its default on every redraw.
     declared_focus: BTreeMap<WindowId, Option<NodeId>>,
+    last_active_window: Option<WindowId>,
     closed_events: BTreeMap<WindowId, (u64, VecDeque<QueuedEvent>)>,
     launch_queue: VecDeque<String>,
     abs_x: u16,
@@ -156,6 +160,7 @@ impl<S: BlitSink> CompositorService<S> {
             window_owners: BTreeMap::new(),
             window_flags: BTreeMap::new(),
             declared_focus: BTreeMap::new(),
+            last_active_window: None,
             closed_events: BTreeMap::new(),
             launch_queue: VecDeque::new(),
             abs_x: 0,
@@ -182,6 +187,7 @@ impl<S: BlitSink> CompositorService<S> {
     /// coalesce into a single dirty-rect blit pass.
     fn handle_input_event_deferred_with_origin(&mut self, event: InputEvent, origin: InputOrigin) {
         let outcomes = self.desktop.handle_input_with_origin(event, origin);
+        self.sync_active_window_focus_events(origin);
         for outcome in outcomes {
             match outcome {
                 DesktopOutcome::Action(ev) => {
@@ -496,6 +502,7 @@ impl<S: BlitSink> CompositorService<S> {
             Request::ActivateWindow { window_id } => {
                 match self.desktop.activate_window(window_id) {
                     Ok(()) => {
+                        self.sync_active_window_focus_events(InputOrigin::Synthetic);
                         self.render_and_blit();
                         Reply::ok()
                     }
@@ -521,6 +528,7 @@ impl<S: BlitSink> CompositorService<S> {
                         self.window_owners.remove(&window_id);
                         self.window_flags.remove(&window_id);
                         self.declared_focus.remove(&window_id);
+                        self.sync_active_window_focus_events(InputOrigin::Synthetic);
                         self.render_and_blit();
                         Reply::ok()
                     }
@@ -901,6 +909,7 @@ impl<S: BlitSink> CompositorService<S> {
                     self.window_flags.remove(&id);
                 }
                 self.closed_events.remove(&id);
+                self.on_window_opened_focus_sync(id);
                 self.render_and_blit();
                 Reply::window_opened(id)
             }
@@ -924,7 +933,7 @@ impl<S: BlitSink> CompositorService<S> {
         if !is_admin && win.owner_pid != caller_pid {
             return Reply::error(UI_STATUS_UNAUTHORIZED);
         }
-        let client_rect = win.client_rect();
+        let client_rect = self.desktop.window_client_rect(win);
         let win_title = win.title.clone();
 
         let Some(buf) = vmo else {
@@ -948,55 +957,7 @@ impl<S: BlitSink> CompositorService<S> {
                 .map_or(nodes[0].id, |n| n.id);
             SemanticTree { root, nodes }
         };
-
-        // Preserve live `TextInput` buffers and keyboard focus while the app still has unconsumed
-        // `focus`, `click`, or `set_value` events queued, preventing a stale `set_scene` from
-        // overwriting newer keystrokes or stealing focus back to the previous field (e.g. from
-        // password -> user or notes -> password after a mouse click).
-        //
-        // Focus otherwise belongs to the user: it survives redraws unless the app declares a
-        // *different* focus than in its previous scene or the focused control disappeared.
-        let explicit_focus = tree
-            .nodes
-            .iter()
-            .find(|n| n.actions.iter().any(|a| a == "focus_request"))
-            .map(|n| n.id);
-        if explicit_focus.is_some() {
-            for node in &mut tree.nodes {
-                node.actions.retain(|a| a != "focus_request");
-            }
-        }
-        let declared = explicit_focus.or_else(|| tree.focused_node());
-        let previously_declared = self.declared_focus.insert(window_id, declared);
-        if let Some(old_win) = self.desktop.window(window_id) {
-            let mut preserve_focus = explicit_focus.is_none()
-                && (declared.is_none() || previously_declared == Some(declared));
-            for queued in self.events.get(&window_id).into_iter().flatten() {
-                let ev = &queued.event;
-                if ev.action == "focus" || ev.action == "click" {
-                    preserve_focus = true;
-                } else if ev.action == "set_value" {
-                    preserve_focus = true;
-                    if let Some(old_node) = old_win.tree.get(ev.node_id)
-                        && old_node.role == rustic_ui::Role::TextInput
-                        && let Some(new_node) = tree.get_mut(ev.node_id)
-                        && new_node.role == rustic_ui::Role::TextInput
-                    {
-                        new_node.value = old_node.value.clone();
-                    }
-                }
-            }
-            let kept = old_win
-                .tree
-                .focused_node()
-                .filter(|_| preserve_focus)
-                .is_some_and(|old_focused| tree.set_focus(old_focused));
-            if !kept && let Some(id) = declared {
-                tree.set_focus(id);
-            }
-        } else if let Some(id) = explicit_focus {
-            tree.set_focus(id);
-        }
+        self.preserve_scene_focus_and_text(window_id, &mut tree);
 
         let mut replaced_chars: u64 = 0;
         if !cmds.is_empty() {
@@ -1113,7 +1074,7 @@ impl<S: BlitSink> CompositorService<S> {
         if !is_admin && win.owner_pid != caller_pid {
             return Reply::error(UI_STATUS_UNAUTHORIZED);
         }
-        let client_rect = win.client_rect();
+        let client_rect = self.desktop.window_client_rect(win);
         if client_rect.is_empty() {
             return Reply::error(UI_STATUS_INVALID);
         }
@@ -1212,7 +1173,7 @@ impl<S: BlitSink> CompositorService<S> {
         if !args.is_admin && win.owner_pid != args.caller_pid {
             return Reply::error(UI_STATUS_UNAUTHORIZED);
         }
-        if win.client_rect().is_empty()
+        if self.desktop.window_client_rect(win).is_empty()
             || args.width == 0
             || args.height == 0
             || args.width > MAX_DESKTOP_WIDTH
@@ -1412,7 +1373,11 @@ impl<S: BlitSink> CompositorService<S> {
     }
 
     pub(super) fn push_window_resize_event(&mut self, window_id: WindowId) {
-        let Some(client) = self.desktop.window(window_id).map(|w| w.client_rect()) else {
+        let Some(client) = self
+            .desktop
+            .window(window_id)
+            .map(|w| self.desktop.window_client_rect(w))
+        else {
             return;
         };
         let q = self.events.entry(window_id).or_default();

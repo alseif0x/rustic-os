@@ -1277,7 +1277,9 @@ fn write_str(out: &mut Vec<u8>, s: &str, max_len: usize) -> Result<(), u64> {
 }
 
 fn write_node(out: &mut Vec<u8>, node: &SemanticNode) -> Result<(), u64> {
-    if node.actions.len() > MAX_NODE_ACTIONS || node.children.len() > MAX_NODE_CHILDREN {
+    let extra_disabled = node.disabled && !node.actions.iter().any(|a| a == "disabled");
+    let action_len = node.actions.len() + usize::from(extra_disabled);
+    if action_len > MAX_NODE_ACTIONS || node.children.len() > MAX_NODE_CHILDREN {
         return Err(UI_STATUS_BOUNDS);
     }
     out.extend_from_slice(&node.id.to_le_bytes());
@@ -1291,9 +1293,12 @@ fn write_node(out: &mut Vec<u8>, node: &SemanticNode) -> Result<(), u64> {
     out.extend_from_slice(&node.bounds.y.to_le_bytes());
     out.extend_from_slice(&node.bounds.w.to_le_bytes());
     out.extend_from_slice(&node.bounds.h.to_le_bytes());
-    out.extend_from_slice(&(node.actions.len() as u16).to_le_bytes());
+    out.extend_from_slice(&(action_len as u16).to_le_bytes());
     for action in &node.actions {
         write_str(out, action, 64)?;
+    }
+    if extra_disabled {
+        write_str(out, "disabled", 64)?;
     }
     out.extend_from_slice(&(node.children.len() as u16).to_le_bytes());
     for &child_id in &node.children {
@@ -1335,6 +1340,7 @@ fn read_node(r: &mut Reader<'_>) -> Result<SemanticNode, u64> {
     for _ in 0..child_count {
         children.push(r.read_u32()?);
     }
+    let disabled = actions.iter().any(|a| a == "disabled");
     Ok(SemanticNode {
         id,
         role,
@@ -1342,7 +1348,8 @@ fn read_node(r: &mut Reader<'_>) -> Result<SemanticNode, u64> {
         text,
         value,
         href,
-        focused,
+        focused: focused && !disabled,
+        disabled,
         bounds: Rect::new(x, y, w, h),
         bg_color: None,
         fg_color: Color::TEXT_PRIMARY,

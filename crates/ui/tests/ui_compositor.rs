@@ -230,14 +230,18 @@ fn semantic_tree_focus_actions_and_visible_focus_ring() {
 
     desktop.set_window_tree(wid, tree).expect("set tree");
 
-    // Programmatic focus alone draws no ring; keyboard navigation reveals it in the accent.
+    // Focused TextInput always renders its accent ring; buttons wait for keyboard navigation.
     let accent = desktop.shell_palette().accent;
     let ring_at = |desktop: &mut Desktop, rect: Rect| {
         let (surf, _) = desktop.render();
         surf.get_pixel(client.x + rect.x + (rect.w / 2) as i32, client.y + rect.y) == Some(accent)
     };
-    assert!(!ring_at(&mut desktop, input_rect));
-    for expected in [button_id, link_id, input_id] {
+    assert!(ring_at(&mut desktop, input_rect));
+    let _ = desktop
+        .dispatch_action(wid, button_id, "focus", "")
+        .unwrap();
+    assert!(!ring_at(&mut desktop, button_rect));
+    for expected in [link_id, input_id] {
         let _ = desktop.handle_input(InputEvent::Key {
             code: KEY_TAB,
             pressed: true,
@@ -764,50 +768,35 @@ fn interactive_drag_close_taskbar_pills_and_keyboard_routing() {
         dx: input_abs_x - cur.x,
         dy: input_abs_y - cur.y,
     });
-    let click_in = desktop.handle_input(InputEvent::PointerButton {
-        button: MouseButton::Left,
-        pressed: true,
-    });
-    assert_eq!(
-        click_in,
+    let input_ev = |action: &str, arg: &str| {
         vec![DesktopOutcome::Action(ActionEvent {
             window_id: w1,
             node_id: input_id,
-            action: String::from("click"),
-            arg: String::new(),
+            action: String::from(action),
+            arg: String::from(arg),
         })]
-    );
-    let _ = desktop.handle_input(InputEvent::PointerButton {
+    };
+    let down_in = desktop.handle_input(InputEvent::PointerButton {
+        button: MouseButton::Left,
+        pressed: true,
+    });
+    assert_eq!(down_in, input_ev("focus", ""));
+    let click_in = desktop.handle_input(InputEvent::PointerButton {
         button: MouseButton::Left,
         pressed: false,
     });
+    assert_eq!(click_in, input_ev("click", ""));
 
     let typed = desktop.handle_input(InputEvent::Key {
         code: KEY_A,
         pressed: true,
     });
-    assert_eq!(
-        typed,
-        vec![DesktopOutcome::Action(ActionEvent {
-            window_id: w1,
-            node_id: input_id,
-            action: String::from("set_value"),
-            arg: String::from("a"),
-        })]
-    );
+    assert_eq!(typed, input_ev("set_value", "a"));
     let bs = desktop.handle_input(InputEvent::Key {
         code: KEY_BACKSPACE,
         pressed: true,
     });
-    assert_eq!(
-        bs,
-        vec![DesktopOutcome::Action(ActionEvent {
-            window_id: w1,
-            node_id: input_id,
-            action: String::from("set_value"),
-            arg: String::new(),
-        })]
-    );
+    assert_eq!(bs, input_ev("set_value", ""));
     let _ = desktop.handle_input(InputEvent::Key {
         code: KEY_A,
         pressed: true,

@@ -5,8 +5,9 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
+use crate::icons::CursorShape;
 use crate::input::{ABS_MAX, InputEvent, InputOrigin, MouseButton};
-use crate::semantic::{NodeId, Role, SemanticTree};
+use crate::semantic::{NodeId, Role, SemanticNode, SemanticTree};
 
 use super::shell_bar::{
     dock_launcher_id_to_index, dock_pinned_id, full_taskbar_clock_rect, full_taskbar_overview_rect,
@@ -82,6 +83,10 @@ impl Desktop {
                 self.pointer.left_down = true;
                 self.pointer.visible = true;
                 self.super_tap_clean = false;
+                if let Some((pwid, pnid)) = self.pressed_node.take() {
+                    self.mark_node_dirty(pwid, pnid);
+                }
+                self.pressed_inside = false;
                 self.mark_cursor_dirty();
                 let (px, py) = (self.pointer.x, self.pointer.y);
 
@@ -201,7 +206,7 @@ impl Desktop {
                             w.id,
                             w.bounds,
                             w.flags,
-                            chrome::v5_client_rect(w.bounds, w.flags, scale),
+                            self.window_client_rect(w),
                             is_window_maximized(self, w),
                         )
                     });
@@ -311,46 +316,82 @@ impl Desktop {
                             let hit_node = self
                                 .window(win_id)
                                 .and_then(|w| hit_test_node(&w.tree, cx, cy));
-                            if let Some(node_id) = hit_node {
-                                let (is_canvas_doc, drag_file_path) = self
-                                    .window(win_id)
-                                    .and_then(|w| w.tree.get(node_id))
-                                    .map(|n| {
-                                        let canvas = n.role == Role::Document
-                                            && n.actions.iter().any(|a| a == "drag");
-                                        let file_path =
-                                            if n.actions.iter().any(|a| a == "drag_file")
-                                                && !n.href.is_empty()
-                                            {
-                                                Some(n.href.clone())
-                                            } else {
-                                                None
-                                            };
-                                        (canvas, file_path)
-                                    })
-                                    .unwrap_or((false, None));
+                            let hit_info = hit_node.and_then(|nid| {
+                                self.window(win_id).and_then(|w| w.tree.get(nid)).map(|n| {
+                                    let interactive = is_interactive_client_node(n);
+                                    let canvas = n.role == Role::Document
+                                        && n.actions.iter().any(|a| a == "drag");
+                                    let file_path = if n.actions.iter().any(|a| a == "drag_file")
+                                        && !n.href.is_empty()
+                                    {
+                                        Some(n.href.clone())
+                                    } else {
+                                        None
+                                    };
+                                    (nid, interactive, canvas, n.role, file_path)
+                                })
+                            });
+
+                            if let Some((node_id, true, is_canvas_doc, role, drag_file_path)) =
+                                hit_info
+                            {
+                                let prev_focused =
+                                    self.window(win_id).and_then(|w| w.tree.focused_node());
                                 let mut focus_updated = false;
                                 if let Some(win) = self.windows.iter_mut().find(|w| w.id == win_id)
                                     && win.tree.set_focus(node_id)
                                 {
                                     focus_updated = true;
                                 }
-                                if focus_updated {
-                                    self.mark_clamped_dirty(win_bounds);
+                                let focus_changed = focus_updated && prev_focused != Some(node_id);
+                                if focus_changed {
+                                    if let Some(old_fid) = prev_focused {
+                                        self.mark_node_dirty(win_id, old_fid);
+                                    }
+                                    self.sync_caret_to_end(win_id, node_id);
+                                    self.mark_node_dirty(win_id, node_id);
+                                } else if role == Role::TextInput {
+                                    self.text_select_all = false;
+                                    self.caret_blink_epoch_ms = self.clock_ms;
+                                    if !self
+                                        .text_caret
+                                        .is_some_and(|(cw, cn, _)| cw == win_id && cn == node_id)
+                                    {
+                                        self.sync_caret_to_end(win_id, node_id);
+                                    }
+                                    self.mark_node_dirty(win_id, node_id);
                                 }
-                                let click_arg = if is_canvas_doc {
+
+                                if is_canvas_doc {
+                                    let click_arg = if self.modifiers.shift {
+                                        format!("{cx},{cy},shift")
+                                    } else {
+                                        format!("{cx},{cy}")
+                                    };
                                     self.drag = Some(DragMode::CanvasSelect {
                                         id: win_id,
                                         node_id,
                                         last_cx: cx,
                                         last_cy: cy,
                                     });
-                                    if self.modifiers.shift {
-                                        format!("{cx},{cy},shift")
-                                    } else {
-                                        format!("{cx},{cy}")
-                                    }
+                                    outcomes.push(DesktopOutcome::Action(ActionEvent {
+                                        window_id: win_id,
+                                        node_id,
+                                        action: String::from("click"),
+                                        arg: click_arg,
+                                    }));
                                 } else {
+                                    if focus_changed {
+                                        outcomes.push(DesktopOutcome::Action(ActionEvent {
+                                            window_id: win_id,
+                                            node_id,
+                                            action: String::from("focus"),
+                                            arg: String::new(),
+                                        }));
+                                    }
+                                    self.pressed_node = Some((win_id, node_id));
+                                    self.pressed_inside = true;
+                                    self.mark_node_dirty(win_id, node_id);
                                     if let Some(path) = drag_file_path {
                                         self.drag = Some(DragMode::FileDrop {
                                             source_win: win_id,
@@ -360,15 +401,77 @@ impl Desktop {
                                             active: false,
                                         });
                                     }
-                                    String::new()
-                                };
-                                outcomes.push(DesktopOutcome::Action(ActionEvent {
-                                    window_id: win_id,
-                                    node_id,
-                                    action: String::from("click"),
-                                    arg: click_arg,
-                                }));
+                                }
+                            } else {
+                                // Empty-space click inside client: clear focused node if any and
+                                // notify the app via `focus_changed("0")`.
+                                let cleared = self
+                                    .windows
+                                    .iter_mut()
+                                    .find(|w| w.id == win_id)
+                                    .and_then(|w| w.tree.clear_focus());
+                                if let Some(old_fid) = cleared {
+                                    if self.text_caret.is_some_and(|(w, _, _)| w == win_id) {
+                                        self.text_caret = None;
+                                        self.text_select_all = false;
+                                    }
+                                    self.mark_node_dirty(win_id, old_fid);
+                                    outcomes.push(DesktopOutcome::Action(ActionEvent {
+                                        window_id: win_id,
+                                        node_id: 0,
+                                        action: String::from("focus_changed"),
+                                        arg: String::from("0"),
+                                    }));
+                                }
                             }
+                        }
+                    }
+                } else {
+                    self.last_titlebar_click = None;
+                    // Check outer resize apron (3dp outside window bounds) on visible floating windows.
+                    let outer_hit = self.windows.iter().rev().find_map(|w| {
+                        let decorated = (w.flags
+                            & (WIN_FLAG_FRAMELESS | WIN_FLAG_FULLSCREEN | WIN_FLAG_OVERLAY))
+                            == 0;
+                        if w.visible
+                            && w.workspace == self.active_workspace
+                            && decorated
+                            && !is_window_maximized(self, w)
+                        {
+                            WindowChrome::v5_hit_resize_edge_with_outer(w.bounds, px, py, scale)
+                                .map(|edge| (w.id, w.bounds, w.flags, edge))
+                        } else {
+                            None
+                        }
+                    });
+                    if let Some((win_id, win_bounds, win_flags, edge)) = outer_hit {
+                        if self.activate_window(win_id).is_ok() {
+                            self.paired_resize_partners.clear();
+                            self.drag = Some(DragMode::Resize {
+                                id: win_id,
+                                edge,
+                                start_px: px,
+                                start_py: py,
+                                start_bounds: win_bounds,
+                                last_resize_emit_ms: self.clock_ms,
+                                last_resize_emit_size: (win_bounds.w, win_bounds.h),
+                            });
+                            self.mark_window_dirty(win_bounds, win_flags);
+                            self.set_cursor_shape(edge.cursor_shape());
+                            outcomes.push(DesktopOutcome::WindowActivated(win_id));
+                        }
+                    } else if let Some(aid) = self.active_window_id()
+                        && self
+                            .window(aid)
+                            .is_some_and(|w| (w.flags & WIN_FLAG_OVERLAY) != 0)
+                    {
+                        // Clicking empty desktop wallpaper blurs active floating overlays (e.g. Spotlight).
+                        if let Some(pos) = self.windows.iter().position(|w| w.id == aid) {
+                            let b = self.windows[pos].bounds;
+                            let f = self.windows[pos].flags;
+                            self.windows[pos].active = false;
+                            self.clear_interaction_for_window(aid);
+                            self.mark_window_dirty(b, f);
                         }
                     }
                 }
@@ -385,6 +488,10 @@ impl Desktop {
             } => {
                 self.pointer.visible = true;
                 self.super_tap_clean = false;
+                if let Some((pwid, pnid)) = self.pressed_node.take() {
+                    self.mark_node_dirty(pwid, pnid);
+                }
+                self.pressed_inside = false;
                 self.mark_cursor_dirty();
                 let (px, py) = (self.pointer.x, self.pointer.y);
 
@@ -416,14 +523,7 @@ impl Desktop {
                             && w.workspace == self.active_workspace
                             && w.bounds.contains_point(px, py)
                     })
-                    .map(|w| {
-                        (
-                            w.id,
-                            w.bounds,
-                            w.flags,
-                            chrome::v5_client_rect(w.bounds, w.flags, scale),
-                        )
-                    });
+                    .map(|w| (w.id, w.bounds, w.flags, self.window_client_rect(w)));
                 if let Some((win_id, win_bounds, win_flags, client)) = hit {
                     let was_active = self.active_window_id() == Some(win_id);
                     if self.activate_window(win_id).is_ok() && !was_active {
@@ -764,14 +864,14 @@ impl Desktop {
     }
 }
 
-fn hit_test_node(tree: &SemanticTree, cx: i32, cy: i32) -> Option<NodeId> {
+pub(super) fn hit_test_node(tree: &SemanticTree, cx: i32, cy: i32) -> Option<NodeId> {
     let mut best_interactive: Option<NodeId> = None;
     let mut best_fallback: Option<NodeId> = None;
     for id in tree.ordered_ids() {
         let Some(node) = tree.get(id) else {
             continue;
         };
-        if !node.bounds.contains_point(cx, cy) {
+        if node.is_disabled() || !node.bounds.contains_point(cx, cy) {
             continue;
         }
         if matches!(node.role, Role::Button | Role::TextInput | Role::Link) || node.is_focusable() {
@@ -781,4 +881,49 @@ fn hit_test_node(tree: &SemanticTree, cx: i32, cy: i32) -> Option<NodeId> {
         }
     }
     best_interactive.or(best_fallback)
+}
+
+pub(super) fn is_interactive_client_node(node: &SemanticNode) -> bool {
+    !node.is_disabled()
+        && (node.is_focusable()
+            || node
+                .actions
+                .iter()
+                .any(|a| matches!(a.as_str(), "click" | "drag" | "drag_file")))
+}
+
+pub(super) fn is_hoverable_client_node(node: &SemanticNode) -> bool {
+    if node.is_disabled() {
+        return false;
+    }
+    match node.role {
+        Role::Button | Role::Link | Role::TextInput => true,
+        Role::Document | Role::Window => false,
+        _ => node.actions.iter().any(|a| a == "click"),
+    }
+}
+
+pub(super) fn semantic_cursor_for_node(node: &SemanticNode) -> CursorShape {
+    if node.is_disabled() {
+        return CursorShape::Arrow;
+    }
+    match node.role {
+        Role::TextInput => CursorShape::Text,
+        Role::Document => {
+            if node.actions.iter().any(|a| a == "drag" || a == "key") {
+                CursorShape::Text
+            } else {
+                CursorShape::Arrow
+            }
+        }
+        Role::Button | Role::Link => CursorShape::Hand,
+        Role::Window => CursorShape::Arrow,
+        _ => {
+            if node.actions.iter().any(|a| a == "click") {
+                CursorShape::Hand
+            } else {
+                CursorShape::Arrow
+            }
+        }
+    }
 }
