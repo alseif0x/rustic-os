@@ -2,6 +2,7 @@
 //! Unit tests for M91 Wave 1A: Aurora Forge v5 shell theme palette, Proposal A ("Forge Capsules")
 //! rounded window chrome geometry/rendering, and 8-edge/4-corner resize hit-testing.
 
+use rustic_ui::compositor::ThemePack;
 use rustic_ui::{
     AccentPreset, ChromeButton, Color, CursorShape, IconAtlas, IconId, Rect, ResizeEdge,
     SemanticTree, ShadowCache, ShadowElevation, ShellConfig, ShellLayoutMode, ShellPalette,
@@ -60,6 +61,7 @@ fn shell_config_pack_unpack_lossless_and_invalid_rejected() {
     assert_eq!(def.layout_mode, ShellLayoutMode::FloatingDock);
     assert_eq!(def.top_bar_mode, TopBarMode::Adaptive);
     assert_eq!(def.controls_side, WindowControlsSide::Right);
+    assert_eq!(def.theme_pack, ThemePack::Obsidian);
     assert_eq!(ShellConfig::unpack_u64(def.pack_u64()), Some(def));
 
     let wallpapers = [
@@ -74,27 +76,31 @@ fn shell_config_pack_unpack_lossless_and_invalid_rejected() {
             for layout_mode in ShellLayoutMode::ALL {
                 for top_bar_mode in TopBarMode::ALL {
                     for controls_side in WindowControlsSide::ALL {
-                        let cfg = ShellConfig {
-                            accent,
-                            wallpaper,
-                            layout_mode,
-                            top_bar_mode,
-                            controls_side,
-                        };
-                        let packed = cfg.pack_u64();
-                        assert_eq!((packed & 0xFF) as u8, accent as u8);
-                        assert_eq!(((packed >> 8) & 0xFF) as u8, wi as u8);
-                        assert_eq!(((packed >> 16) & 0xFF) as u8, layout_mode as u8);
-                        assert_eq!(((packed >> 24) & 0xFF) as u8, top_bar_mode as u8);
-                        assert_eq!(((packed >> 32) & 0xFF) as u8, controls_side as u8);
-                        assert_eq!(ShellConfig::unpack_u64(packed), Some(cfg));
-                        count += 1;
+                        for theme_pack in ThemePack::ALL {
+                            let cfg = ShellConfig {
+                                accent,
+                                wallpaper,
+                                layout_mode,
+                                top_bar_mode,
+                                controls_side,
+                                theme_pack,
+                            };
+                            let packed = cfg.pack_u64();
+                            assert_eq!((packed & 0xFF) as u8, accent as u8);
+                            assert_eq!(((packed >> 8) & 0xFF) as u8, wi as u8);
+                            assert_eq!(((packed >> 16) & 0xFF) as u8, layout_mode as u8);
+                            assert_eq!(((packed >> 24) & 0xFF) as u8, top_bar_mode as u8);
+                            assert_eq!(((packed >> 32) & 0xFF) as u8, controls_side as u8);
+                            assert_eq!(((packed >> 40) & 0xFF) as u8, theme_pack as u8);
+                            assert_eq!(ShellConfig::unpack_u64(packed), Some(cfg));
+                            count += 1;
+                        }
                     }
                 }
             }
         }
     }
-    assert_eq!(count, 5 * 4 * 2 * 3 * 2);
+    assert_eq!(count, 5 * 4 * 2 * 3 * 2 * 5);
 
     // Invalid discriminants in any lane must return None.
     assert_eq!(ShellConfig::unpack_u64(5), None);
@@ -102,6 +108,8 @@ fn shell_config_pack_unpack_lossless_and_invalid_rejected() {
     assert_eq!(ShellConfig::unpack_u64(2 << 16), None);
     assert_eq!(ShellConfig::unpack_u64(3 << 24), None);
     assert_eq!(ShellConfig::unpack_u64(2 << 32), None);
+    assert_eq!(ShellConfig::unpack_u64(5 << 40), None);
+    assert_eq!(ShellConfig::unpack_u64(1 << 48), None);
     assert_eq!(ShellConfig::unpack_u64(u64::MAX), None);
 
     // Enum decoders validate exact bounds.
@@ -110,58 +118,60 @@ fn shell_config_pack_unpack_lossless_and_invalid_rejected() {
     assert_eq!(ShellLayoutMode::from_u8(2), None);
     assert_eq!(TopBarMode::from_u8(3), None);
     assert_eq!(WindowControlsSide::from_u8(2), None);
+    assert_eq!(ThemePack::from_u8(4), Some(ThemePack::Nord));
+    assert_eq!(ThemePack::from_u8(5), None);
 }
 
 #[test]
 fn shell_palette_dark_light_high_contrast_and_dp_scaling() {
-    // Exact preset RGB verification.
+    // Exact v6 preset RGB verification (synced with rustic_sdk::ui_kit::tokens::AccentKind).
     assert_eq!(
         AccentPreset::EmberCopper.primary(true),
-        Color::rgb(0xE8, 0x70, 0x3A)
+        Color::rgb(0xE9, 0x54, 0x20)
     );
     assert_eq!(
         AccentPreset::EmberCopper.hover(true),
-        Color::rgb(0xF3, 0x85, 0x52)
+        Color::rgb(0xF4, 0x6D, 0x3B)
     );
     assert_eq!(
         AccentPreset::EmberCopper.primary(false),
-        Color::rgb(0xD9, 0x5F, 0x28)
+        Color::rgb(0xD0, 0x48, 0x18)
     );
     assert_eq!(
         AccentPreset::EmberCopper.hover(false),
-        Color::rgb(0xE8, 0x70, 0x3A)
+        Color::rgb(0xE9, 0x54, 0x20)
     );
     assert_eq!(
         AccentPreset::DeepinAzure.primary(true),
-        Color::rgb(0x3B, 0x7A, 0xD6)
+        Color::rgb(0x35, 0x84, 0xE4)
     );
     assert_eq!(
         AccentPreset::DeepinAzure.hover(true),
-        Color::rgb(0x5A, 0x93, 0xE3)
+        Color::rgb(0x52, 0x9B, 0xF0)
     );
     assert_eq!(
         AccentPreset::EmeraldMoss.primary(true),
-        Color::rgb(0x10, 0xB9, 0x81)
+        Color::rgb(0x2E, 0xC2, 0x7E)
     );
     assert_eq!(
         AccentPreset::EmeraldMoss.hover(true),
-        Color::rgb(0x34, 0xD3, 0x99)
+        Color::rgb(0x4C, 0xD6, 0x95)
     );
     assert_eq!(
         AccentPreset::Amethyst.primary(true),
-        Color::rgb(0x8B, 0x5C, 0xF6)
+        Color::rgb(0x91, 0x41, 0xAC)
     );
     assert_eq!(
         AccentPreset::Amethyst.hover(true),
-        Color::rgb(0xA7, 0x8B, 0xFA)
+        Color::rgb(0xA9, 0x5C, 0xC4)
     );
     assert_eq!(
         AccentPreset::Graphite.primary(true),
-        Color::rgb(0x94, 0xA3, 0xB8)
+        Color::rgb(0x77, 0x88, 0x99)
     );
     assert_eq!(
         AccentPreset::Graphite.hover(true),
-        Color::rgb(0xCB, 0xD5, 0xE1)
+        Color::rgb(0x92, 0xA3, 0xB4)
     );
     for preset in AccentPreset::ALL {
         assert!(preset.subtle_tint(true).a > 0 && preset.subtle_tint(true).a < 128);
@@ -169,6 +179,7 @@ fn shell_palette_dark_light_high_contrast_and_dp_scaling() {
     }
 
     let dark = ShellPalette::new(ThemeMode::Dark, AccentPreset::EmberCopper, false);
+    let dark_azure = ShellPalette::new(ThemeMode::Dark, AccentPreset::DeepinAzure, false);
     let light = ShellPalette::new(ThemeMode::Light, AccentPreset::EmberCopper, false);
     let hc_dark = ShellPalette::new(ThemeMode::Dark, AccentPreset::EmberCopper, true);
     let hc_light = ShellPalette::new(ThemeMode::Light, AccentPreset::EmberCopper, true);
@@ -178,18 +189,32 @@ fn shell_palette_dark_light_high_contrast_and_dp_scaling() {
     assert!(!hc_dark.is_light());
     assert!(hc_light.is_light());
 
-    // Light Mode MUST use bright #FFFFFF / #F3F4F6, NEVER dark navy.
-    assert_eq!(light.window_bg, Color::rgb(0xFF, 0xFF, 0xFF));
-    assert_eq!(light.title_active, Color::rgb(0xF3, 0xF4, 0xF6));
+    // Zero-neon invariant: active window border is calm neutral hairline, NOT accent-lerped.
+    assert_eq!(dark.border_active, dark_azure.border_active);
+    assert_eq!(dark.border_active, Color::rgb(0x3E, 0x3E, 0x46));
+    assert_eq!(dark.window_bg, Color::rgb(0x1E, 0x1E, 0x22));
+    assert_eq!(dark.title_active, Color::rgb(0x26, 0x26, 0x2B));
+
+    // Light Mode (`Alabaster`) uses crisp paper #FAFAFB / #EBEBED, NEVER dark navy.
+    assert_eq!(light.window_bg, Color::rgb(0xFA, 0xFA, 0xFB));
+    assert_eq!(light.title_active, Color::rgb(0xEB, 0xEB, 0xED));
     assert!(luma(light.canvas_bg) > 220.0);
     assert!(luma(light.title_inactive) > 225.0);
     assert!(luma(light.text_primary) < 40.0);
 
-    // Dark Mode uses deep Obsidian Mist surfaces and crisp light text.
+    // Dark Mode (`Obsidian`) uses neutral graphite surfaces and crisp light text.
     assert!(luma(dark.canvas_bg) < 30.0);
     assert!(luma(dark.window_bg) < 40.0);
     assert!(luma(dark.title_active) < 50.0);
     assert!(luma(dark.text_primary) > 230.0);
+
+    // Curated global ThemePacks produce distinct tonal surfaces.
+    let tokyo = ShellPalette::for_pack(ThemePack::TokyoNight, AccentPreset::DeepinAzure, false);
+    let cat = ShellPalette::for_pack(ThemePack::CatppuccinMocha, AccentPreset::Amethyst, false);
+    let nord = ShellPalette::for_pack(ThemePack::Nord, AccentPreset::EmberCopper, false);
+    assert_eq!(tokyo.window_bg, Color::rgb(0x1A, 0x1B, 0x26));
+    assert_eq!(cat.window_bg, Color::rgb(0x1E, 0x1E, 0x2E));
+    assert_eq!(nord.window_bg, Color::rgb(0x2E, 0x34, 0x40));
 
     // Distinct palettes and WCAG AA/AAA text contrast across all modes.
     assert_ne!(dark, light);
@@ -197,8 +222,8 @@ fn shell_palette_dark_light_high_contrast_and_dp_scaling() {
     assert_ne!(light, hc_light);
     assert!(contrast_ratio(dark.text_primary, dark.window_bg) >= 12.0);
     assert!(contrast_ratio(dark.text_primary, dark.title_active) >= 10.0);
-    assert!(contrast_ratio(light.text_primary, light.window_bg) >= 15.0);
-    assert!(contrast_ratio(light.text_primary, light.title_active) >= 14.0);
+    assert!(contrast_ratio(light.text_primary, light.window_bg) >= 14.0);
+    assert!(contrast_ratio(light.text_primary, light.title_active) >= 12.0);
     assert!(contrast_ratio(hc_dark.text_primary, hc_dark.window_bg) >= 18.0);
     assert!(contrast_ratio(hc_light.text_primary, hc_light.window_bg) >= 18.0);
 

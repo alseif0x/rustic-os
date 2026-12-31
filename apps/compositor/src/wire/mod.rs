@@ -778,6 +778,48 @@ impl Reply {
         windows: u64,
         blits: u64,
     ) -> Self {
+        Self::info_with_hidpi(
+            width,
+            height,
+            bpp,
+            1,
+            width,
+            height,
+            gop,
+            gpu_accel,
+            virgl,
+            vsync_hz,
+            ttf_enabled,
+            atlas_entries,
+            atlas_misses,
+            atlas_hits,
+            windows,
+            blits,
+        )
+    }
+
+    /// Builds a `UI_OP_INFO` reply carrying logical `(width, height)` in `w1/w2` and optional
+    /// native HiDPI metadata `(display_scale, physical_width, physical_height)` packed into
+    /// upper bits of `w3` (remaining `w3 == bpp as u64` when `display_scale <= 1`).
+    #[allow(clippy::too_many_arguments)]
+    pub const fn info_with_hidpi(
+        width: u32,
+        height: u32,
+        bpp: u8,
+        display_scale: u8,
+        physical_width: u32,
+        physical_height: u32,
+        gop: bool,
+        gpu_accel: bool,
+        virgl: bool,
+        vsync_hz: u32,
+        ttf_enabled: bool,
+        atlas_entries: u64,
+        atlas_misses: u64,
+        atlas_hits: u64,
+        windows: u64,
+        blits: u64,
+    ) -> Self {
         let mut flags = 0u64;
         if gop {
             flags |= 1 << 0;
@@ -809,11 +851,19 @@ impl Reply {
             atlas_hits
         };
         flags |= (ent << 8) | (mis << 20) | (hit << 40);
+        let w3 = pack_bpp_hidpi(
+            bpp,
+            display_scale,
+            physical_width,
+            physical_height,
+            width,
+            height,
+        );
         Self {
             status: UI_STATUS_OK,
             w1: width as u64,
             w2: height as u64,
-            w3: bpp as u64,
+            w3,
             w4: flags,
             w5: windows,
             w6: blits,

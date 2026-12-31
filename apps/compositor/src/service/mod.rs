@@ -2,6 +2,7 @@
 //! Pure `#![no_std]` compositor service state machine and Ring-3 IPC event loop.
 
 mod a11y_display;
+mod hidpi;
 mod lifecycle;
 mod scene_v5;
 mod trusted;
@@ -13,6 +14,10 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
+use rustic_ui::compositor::hidpi::{
+    scale_rect, scale_semantic_tree, scale_u32, unscale_i32, unscale_rect, unscale_semantic_tree,
+    unscale_u32,
+};
 use rustic_ui::{
     ABS_MAX, ABS_X, ABS_Y, ActionEvent, Color, DEFAULT_MONO_FONT_PX, DEFAULT_UI_FONT_PX, Desktop,
     DesktopOutcome, EV_ABS, EV_REL, EV_SYN, FontFamily, InputEvent, InputOrigin, Keymap, NodeId,
@@ -149,10 +154,16 @@ pub struct CompositorService<S: BlitSink> {
 }
 
 impl<S: BlitSink> CompositorService<S> {
-    /// Creates a compositor service of `width x height` pixels and renders the initial desktop frame.
+    /// Creates a 1x compositor service of `width x height` pixels and renders the initial desktop frame.
     pub fn new(width: u32, height: u32, sink: S) -> Self {
+        Self::new_hidpi(width, height, 1, sink)
+    }
+
+    /// Creates a native HiDPI compositor service with physical resolution `phys_w x phys_h`
+    /// and integer `display_scale` (`1..=2`, exposing logical `phys / display_scale` over IPC).
+    pub fn new_hidpi(phys_w: u32, phys_h: u32, display_scale: u8, sink: S) -> Self {
         let mut service = Self {
-            desktop: Desktop::new(width, height),
+            desktop: Desktop::new_hidpi(phys_w, phys_h, display_scale),
             sink,
             blits: 0,
             zero_copy_presents: 0,
@@ -194,7 +205,8 @@ impl<S: BlitSink> CompositorService<S> {
         self.sync_active_window_focus_events(origin);
         for outcome in outcomes {
             match outcome {
-                DesktopOutcome::Action(ev) => {
+                DesktopOutcome::Action(mut ev) => {
+                    hidpi::unscale_action_event(&mut ev, self.desktop.display_scale());
                     let queued = QueuedEvent {
                         event: ev,
                         origin,
@@ -485,10 +497,13 @@ impl<S: BlitSink> CompositorService<S> {
         match request {
             Request::Info => {
                 let ts = self.desktop.typography_stats();
-                Reply::info_with_gpu_caps(
-                    self.desktop.width(),
-                    self.desktop.height(),
+                Reply::info_with_hidpi(
+                    self.desktop.logical_width(),
+                    self.desktop.logical_height(),
                     self.sink.bpp(),
+                    self.desktop.display_scale(),
+                    self.desktop.physical_width(),
+                    self.desktop.physical_height(),
                     self.sink.is_gop(),
                     self.sink.is_gpu_accel(),
                     self.sink.is_virgl(),
@@ -556,7 +571,13 @@ impl<S: BlitSink> CompositorService<S> {
                     Ok(r) => r,
                     Err(status) => return Reply::error(status),
                 };
-                let windows = self.desktop.list_windows();
+                let ds = self.desktop.display_scale();
+                let mut windows = self.desktop.list_windows();
+                if ds > 1 {
+                    for w in &mut windows {
+                        w.bounds = unscale_rect(w.bounds, ds);
+                    }
+                }
                 let encoded = match encode_windows(&windows) {
                     Ok(bytes) => bytes,
                     Err(status) => return Reply::error(status),
@@ -589,7 +610,15 @@ impl<S: BlitSink> CompositorService<S> {
                 let Some(win) = self.desktop.window(window_id) else {
                     return Reply::error(UI_STATUS_NOT_FOUND);
                 };
-                let (encoded, count) = match a11y_display::encode_redacted_tree(&win.tree) {
+                let ds = self.desktop.display_scale();
+                let logical_tree;
+                let tree_ref = if ds > 1 {
+                    logical_tree = unscale_semantic_tree(&win.tree, ds);
+                    &logical_tree
+                } else {
+                    &win.tree
+                };
+                let (encoded, count) = match a11y_display::encode_redacted_tree(tree_ref) {
                     Ok(res) => res,
                     Err(status) => return Reply::error(status),
                 };
@@ -629,16 +658,18 @@ impl<S: BlitSink> CompositorService<S> {
                     return Reply::error(UI_STATUS_DENIED);
                 }
                 self.render_and_blit();
-                match self
-                    .desktop
-                    .capture_authorized_region(window_id, auth_rect, req_rect)
-                {
+                let ds = self.desktop.display_scale();
+                match self.desktop.capture_authorized_region(
+                    window_id,
+                    scale_rect(auth_rect, ds),
+                    scale_rect(req_rect, ds),
+                ) {
                     Ok(cap) => Reply::capture_ok(
                         cap.fnv1a_hash,
                         u64::from(cap.non_bg_pixels),
                         u64::from(cap.distinct_colors),
-                        u64::from(cap.rect.w),
-                        u64::from(cap.rect.h),
+                        u64::from(unscale_u32(cap.rect.w, ds)),
+                        u64::from(unscale_u32(cap.rect.h, ds)),
                     ),
                     Err(UiError::WindowNotFound) => Reply::error(UI_STATUS_NOT_FOUND),
                     Err(UiError::Unauthorized) => Reply::error(UI_STATUS_UNAUTHORIZED),
@@ -649,9 +680,10 @@ impl<S: BlitSink> CompositorService<S> {
             }
             Request::Cursor => {
                 let p = self.desktop.pointer();
+                let ds = self.desktop.display_scale();
                 Reply::cursor(
-                    p.x,
-                    p.y,
+                    unscale_i32(p.x, ds),
+                    unscale_i32(p.y, ds),
                     p.left_down,
                     p.visible,
                     self.input_devices,
@@ -843,9 +875,7 @@ impl<S: BlitSink> CompositorService<S> {
                     Err(status) => return Reply::error(status),
                 };
                 self.render_and_blit();
-                let Some((w, h, png)) =
-                    rustic_ui::encode_surface_png(self.desktop.surface(), Some(cap))
-                else {
+                let Some((w, h, png)) = hidpi::encode_screenshot_png(&self.desktop, cap) else {
                     return Reply::error(UI_STATUS_BOUNDS);
                 };
                 buf[start..start + png.len()].copy_from_slice(&png);
@@ -907,9 +937,11 @@ impl<S: BlitSink> CompositorService<S> {
             String::from(text)
         };
 
-        match self.desktop.open_window_with_flags(
-            owner_pid, title, bounds.x, bounds.y, bounds.w, bounds.h, flags,
-        ) {
+        let phys = scale_rect(bounds, self.desktop.display_scale());
+        match self
+            .desktop
+            .open_window_with_flags(owner_pid, title, phys.x, phys.y, phys.w, phys.h, flags)
+        {
             Ok(id) => {
                 self.window_owners.insert(id, owner_pid);
                 if flags != 0 {
@@ -957,6 +989,7 @@ impl<S: BlitSink> CompositorService<S> {
             Err(status) => return Reply::error(status),
         };
 
+        let ds = self.desktop.display_scale();
         let mut tree = if nodes.is_empty() {
             SemanticTree::for_window(win_title, client_rect)
         } else {
@@ -964,7 +997,9 @@ impl<S: BlitSink> CompositorService<S> {
                 .iter()
                 .find(|n| n.id == 0)
                 .map_or(nodes[0].id, |n| n.id);
-            SemanticTree { root, nodes }
+            let mut t = SemanticTree { root, nodes };
+            scale_semantic_tree(&mut t, ds);
+            t
         };
         self.preserve_scene_focus_and_text(window_id, &mut tree);
 
@@ -980,15 +1015,16 @@ impl<S: BlitSink> CompositorService<S> {
                 }
                 _ => Surface::new(client_rect.w, client_rect.h, bg),
             };
-            for cmd in cmds {
-                match cmd {
+            let dsu = u32::from(ds);
+            for raw_cmd in cmds {
+                match hidpi::scale_scene_cmd(raw_cmd, ds) {
                     SceneCmd::FillRect { x, y, w, h, color } => {
                         surface.fill_rect(Rect::new(x, y, w, h), Color::from_argb_u32(color));
                     }
                     SceneCmd::Border { x, y, w, h, color } => {
                         surface.draw_rect_outline(
                             Rect::new(x, y, w, h),
-                            1,
+                            dsu,
                             Color::from_argb_u32(color),
                         );
                     }
@@ -996,7 +1032,7 @@ impl<S: BlitSink> CompositorService<S> {
                         let stats = self.desktop.draw_scene_text(
                             &mut surface,
                             FontFamily::Sans,
-                            DEFAULT_UI_FONT_PX,
+                            DEFAULT_UI_FONT_PX.saturating_mul(dsu),
                             x,
                             y,
                             Color::from_argb_u32(color),
@@ -1016,7 +1052,7 @@ impl<S: BlitSink> CompositorService<S> {
                         let stats = self.desktop.draw_scene_text(
                             &mut surface,
                             FontFamily::Sans,
-                            scaled_px_size(scale),
+                            scaled_px_size(scale).saturating_mul(dsu),
                             x,
                             y,
                             Color::from_argb_u32(color),
@@ -1030,7 +1066,7 @@ impl<S: BlitSink> CompositorService<S> {
                         let stats = self.desktop.draw_scene_text(
                             &mut surface,
                             FontFamily::Mono,
-                            DEFAULT_MONO_FONT_PX,
+                            DEFAULT_MONO_FONT_PX.saturating_mul(dsu),
                             x,
                             y,
                             Color::from_argb_u32(color),
@@ -1134,34 +1170,14 @@ impl<S: BlitSink> CompositorService<S> {
             }
         }
 
-        let mut surface = Surface::new(
-            client_rect.w,
-            client_rect.h,
-            Color::from_argb_u32(0xFF14_1922),
+        let factor = hidpi::effective_surface_scale(
+            width,
+            height,
+            scale,
+            client_rect,
+            self.desktop.display_scale(),
         );
-        let factor = if scale <= 1 { 1 } else { scale.min(4) };
-        if factor == 1 {
-            surface.blit_argb_slice(0, 0, width, height, &argb, None);
-        } else {
-            let sw = width.saturating_mul(factor);
-            let sh = height.saturating_mul(factor);
-            if sw <= MAX_DESKTOP_WIDTH
-                && sh <= MAX_DESKTOP_HEIGHT
-                && let Some(total) = (sw as usize).checked_mul(sh as usize)
-            {
-                let mut scaled = Vec::with_capacity(total);
-                for sy in 0..sh {
-                    let src_row = ((sy / factor) as usize) * (width as usize);
-                    for sx in 0..sw {
-                        let px = argb[src_row + (sx / factor) as usize];
-                        scaled.push(px);
-                    }
-                }
-                surface.blit_argb_slice(0, 0, sw, sh, &scaled, None);
-            } else {
-                surface.blit_argb_slice(0, 0, width, height, &argb, None);
-            }
-        }
+        let surface = hidpi::build_presented_surface(client_rect, width, height, &argb, factor);
         if self.desktop.set_window_surface(window_id, surface).is_err() {
             return Reply::error(UI_STATUS_NOT_FOUND);
         }
@@ -1211,13 +1227,23 @@ impl<S: BlitSink> CompositorService<S> {
         for chunk in raw.as_chunks::<4>().0 {
             argb.push(u32::from_le_bytes(*chunk));
         }
-        match self.desktop.blit_window_surface_rect(
-            args.window_id,
+        let Some((dst_x, dst_y, w, h, pixels)) = hidpi::scale_surface_rect_tile(
             args.dst_x,
             args.dst_y,
             args.width,
             args.height,
-            &argb,
+            argb,
+            self.desktop.display_scale(),
+        ) else {
+            return Reply::error(UI_STATUS_BOUNDS);
+        };
+        match self.desktop.blit_window_surface_rect(
+            args.window_id,
+            dst_x,
+            dst_y,
+            w,
+            h,
+            &pixels,
             args.reset,
         ) {
             Ok(()) => {}
@@ -1389,8 +1415,13 @@ impl<S: BlitSink> CompositorService<S> {
         else {
             return;
         };
+        let ds = self.desktop.display_scale();
         let q = self.events.entry(window_id).or_default();
-        let arg = format!("{}x{}", client.w, client.h);
+        let arg = format!(
+            "{}x{}",
+            unscale_u32(client.w, ds),
+            unscale_u32(client.h, ds)
+        );
         if let Some(last) = q.back_mut()
             && last.event.action == "resize"
         {
@@ -1413,11 +1444,15 @@ impl<S: BlitSink> CompositorService<S> {
     }
 
     fn handle_resize_window(&mut self, window_id: WindowId, w: u32, h: u32) -> Reply {
-        match self.desktop.resize_window(window_id, w, h) {
+        let ds = self.desktop.display_scale();
+        match self
+            .desktop
+            .resize_window(window_id, scale_u32(w, ds), scale_u32(h, ds))
+        {
             Ok(bounds) => {
                 self.push_window_resize_event(window_id);
                 self.render_and_blit();
-                Reply::resized(bounds.w, bounds.h)
+                Reply::resized(unscale_u32(bounds.w, ds), unscale_u32(bounds.h, ds))
             }
             Err(UiError::WindowNotFound) => Reply::error(UI_STATUS_NOT_FOUND),
             Err(_) => Reply::error(UI_STATUS_INVALID),

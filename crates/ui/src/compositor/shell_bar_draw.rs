@@ -177,7 +177,9 @@ pub(super) fn draw_tiling_pill_clipped(
     };
     let fg = if hov { Color::WHITE } else { palette.accent };
     fill_rounded_rect_clipped(&mut desktop.surface, rect, r, bg, clip);
-    stroke_rounded_rect(&mut desktop.surface, rect, r, 1, palette.accent, clip);
+    if desktop.a11y.high_contrast {
+        stroke_rounded_rect(&mut desktop.surface, rect, r, 1, palette.glass_border, clip);
+    }
     let icon_sz = dp(12, s);
     let ix = rect.x + dp(5, s) as i32;
     draw_centered_icon_clipped(
@@ -534,20 +536,14 @@ fn draw_tile_clipped(
     };
     fill_rounded_rect_clipped(&mut desktop.surface, rect, r, fill, clip);
 
-    let border_c = if hc {
-        if hovered || active {
+    if hc {
+        let border_c = if hovered || active {
             pal.accent
         } else {
             pal.glass_border
-        }
-    } else if hovered {
-        tile_c.lighten(42).with_alpha(230)
-    } else if active {
-        tile_c.with_alpha(165)
-    } else {
-        tile_c.with_alpha(if light { 72 } else { 82 })
-    };
-    stroke_rounded_rect(&mut desktop.surface, rect, r, 1, border_c, clip);
+        };
+        stroke_rounded_rect(&mut desktop.surface, rect, r, 1, border_c, clip);
+    }
 
     let fg = if hc {
         if active || hovered {
@@ -730,7 +726,7 @@ pub(super) fn render_dock_tooltip_clipped(
     if tr.is_empty() || label.is_empty() {
         return;
     }
-    let s = u32::from(desktop.scale_pct);
+    let s = desktop.chrome_scale_pct();
     let px = dp(12, s);
     let (tw, th) = desktop
         .typography

@@ -36,7 +36,7 @@ impl Desktop {
             return None;
         }
         let client = win.client_surface.as_ref()?;
-        let scale = u32::from(self.scale_pct);
+        let scale = self.chrome_scale_pct();
         if (win.flags & WIN_FLAG_FULLSCREEN) != 0 {
             return (client.width() >= win.bounds.w && client.height() >= win.bounds.h)
                 .then_some(win.bounds);
@@ -143,7 +143,7 @@ impl Desktop {
         if self.can_partial_repaint() {
             let _ = self.cursor_save.restore(&mut self.surface);
             let a11y = self.a11y;
-            let scale_pct = self.scale_pct;
+            let scale_pct = self.chrome_scale_pct().min(u32::from(u16::MAX)) as u16;
             let controls_side = self.shell_config.controls_side;
             let pad = shell_theme::dp(48, u32::from(scale_pct)) as i32;
             let vis_windows: Vec<(
@@ -297,7 +297,7 @@ impl Desktop {
             shell_bar::render_shell_bars_for_overview(self);
         } else {
             let a11y = self.a11y;
-            let scale_pct = self.scale_pct;
+            let scale_pct = self.chrome_scale_pct().min(u32::from(u16::MAX)) as u16;
             let controls_side = self.shell_config.controls_side;
             let modes: Vec<(WindowCornerMode, bool, WindowInteractionState)> = self
                 .windows

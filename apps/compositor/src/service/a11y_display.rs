@@ -329,7 +329,8 @@ impl<S: BlitSink> CompositorService<S> {
         } else {
             p.stride_pixels
         };
-        if self.desktop.window_client_rect(win).is_empty()
+        let client_rect = self.desktop.window_client_rect(win);
+        if client_rect.is_empty()
             || p.width == 0
             || p.height == 0
             || p.width > MAX_DESKTOP_WIDTH
@@ -352,13 +353,20 @@ impl<S: BlitSink> CompositorService<S> {
         if raw_slice.len() < req_bytes {
             return Reply::error(UI_STATUS_BOUNDS);
         }
+        let eff_scale = super::hidpi::effective_surface_scale(
+            p.width,
+            p.height,
+            p.scale,
+            client_rect,
+            self.desktop.display_scale(),
+        );
         let px_n = match self.desktop.present_surface_zero_copy(
             p.window_id,
             &raw_slice[..req_bytes],
             p.width,
             p.height,
             stride,
-            p.scale,
+            eff_scale,
         ) {
             Ok(n) => n,
             Err(UiError::WindowNotFound) => return Reply::error(UI_STATUS_NOT_FOUND),

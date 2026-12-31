@@ -202,31 +202,7 @@ impl CompositorClient {
 impl UiBackend for CompositorClient {
     fn info(&mut self) -> Result<UiInfo, UiCallError> {
         let reply = self.rpc([UI_OP_INFO, 0, 0, 0, 0, 0, 0, 0], RPC_TIMEOUT_TICKS)?;
-        if reply[0] != UI_STATUS_OK {
-            return Err(map_ui_status(reply[0]));
-        }
-        let width =
-            u32::try_from(reply[1]).map_err(|_| UiCallError::new(RBusError::Io, "ipc_protocol"))?;
-        let height =
-            u32::try_from(reply[2]).map_err(|_| UiCallError::new(RBusError::Io, "ipc_protocol"))?;
-        let bpp =
-            u8::try_from(reply[3]).map_err(|_| UiCallError::new(RBusError::Io, "ipc_protocol"))?;
-        let hz_step = ((reply[4] >> 4) & 0x0F) as u32;
-        Ok(UiInfo {
-            width,
-            height,
-            bpp,
-            gop: (reply[4] & 1) != 0,
-            gpu_accel: (reply[4] & 2) != 0,
-            virgl: (reply[4] & 8) != 0,
-            vsync_hz: if hz_step == 0 { 60 } else { hz_step * 15 },
-            ttf_enabled: (reply[4] & 4) != 0,
-            atlas_entries: (reply[4] >> 8) & 0xFFF,
-            atlas_misses: (reply[4] >> 20) & 0xF_FFFF,
-            atlas_hits: (reply[4] >> 40) & 0xFF_FFFF,
-            windows: reply[5],
-            blits: reply[6],
-        })
+        decode_info_reply(reply)
     }
 
     fn list_windows(&mut self) -> Result<Vec<UiWindowSummary>, UiCallError> {

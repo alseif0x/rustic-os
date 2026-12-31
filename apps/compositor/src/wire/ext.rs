@@ -115,20 +115,22 @@ pub const SHELL_CFG_MASK_LAYOUT: u8 = 1 << 2;
 pub const SHELL_CFG_MASK_TOPBAR: u8 = 1 << 3;
 pub const SHELL_CFG_MASK_CONTROLS: u8 = 1 << 4;
 pub const SHELL_CFG_MASK_THEME: u8 = 1 << 5;
-pub const SHELL_CFG_MASK_ALL: u8 = 0x3F;
+pub const SHELL_CFG_MASK_THEME_PACK: u8 = 1 << 6;
+pub const SHELL_CFG_MASK_ALL: u8 = 0x7F;
 
-/// Valid inclusive upper bounds for packed M91 shell configuration enum fields.
+/// Valid inclusive upper bounds for packed M91/v6 shell configuration enum fields.
 pub const SHELL_CFG_ACCENT_MAX: u8 = 4;
 pub const SHELL_CFG_WALLPAPER_MAX: u8 = 3;
 pub const SHELL_CFG_LAYOUT_MAX: u8 = 1;
 pub const SHELL_CFG_TOPBAR_MAX: u8 = 2;
 pub const SHELL_CFG_CONTROLS_MAX: u8 = 1;
 pub const SHELL_CFG_THEME_MAX: u8 = 2;
+pub const SHELL_CFG_THEME_PACK_MAX: u8 = 4;
 
-/// Mask covering the five persisted shell configuration bytes (`bits 0..40`).
-pub const SHELL_CFG_FIELDS_MASK: u64 = 0x0000_00FF_FFFF_FFFF;
+/// Mask covering the six persisted shell configuration bytes (`bits 0..48`, including `theme_pack`).
+pub const SHELL_CFG_FIELDS_MASK: u64 = 0x0000_FFFF_FFFF_FFFF;
 
-/// Packs M91 shell configuration fields, optional theme change (`0=unchanged, 1=dark, 2=light`),
+/// Packs M91/v6 shell configuration fields, optional theme/theme-pack byte (`bits 40..48`),
 /// and partial `update_mask` (`bits 48..56`) into a single `u64` wire word.
 pub const fn pack_shell_config(
     accent: u8,
@@ -156,9 +158,18 @@ pub const fn is_valid_shell_config_packed(packed: u64) -> bool {
     let layout = ((packed >> 16) & 0xFF) as u8;
     let topbar = ((packed >> 24) & 0xFF) as u8;
     let controls = ((packed >> 32) & 0xFF) as u8;
-    let theme = ((packed >> 40) & 0xFF) as u8;
+    let lane5 = ((packed >> 40) & 0xFF) as u8;
     let mask = ((packed >> 48) & 0xFF) as u8;
     let reserved = ((packed >> 56) & 0xFF) as u8;
+    let has_theme = (mask & SHELL_CFG_MASK_THEME) != 0;
+    let has_pack = (mask & SHELL_CFG_MASK_THEME_PACK) != 0;
+    let lane5_ok = if has_theme && has_pack {
+        false
+    } else if has_theme {
+        lane5 <= SHELL_CFG_THEME_MAX
+    } else {
+        lane5 <= SHELL_CFG_THEME_PACK_MAX
+    };
     reserved == 0
         && (mask & !SHELL_CFG_MASK_ALL) == 0
         && accent <= SHELL_CFG_ACCENT_MAX
@@ -166,11 +177,11 @@ pub const fn is_valid_shell_config_packed(packed: u64) -> bool {
         && layout <= SHELL_CFG_LAYOUT_MAX
         && topbar <= SHELL_CFG_TOPBAR_MAX
         && controls <= SHELL_CFG_CONTROLS_MAX
-        && theme <= SHELL_CFG_THEME_MAX
+        && lane5_ok
 }
 
-/// Applies masked partial field updates (`bits 0..40`) from `patch` onto `current`,
-/// preserving all unmasked fields and keeping `bits 40..64` cleared.
+/// Applies masked partial field updates (`bits 0..48`) from `patch` onto `current`,
+/// preserving all unmasked fields and keeping `bits 48..64` cleared.
 pub const fn apply_shell_config_patch(current: u64, patch: u64) -> u64 {
     let mask = ((patch >> 48) & 0xFF) as u8;
     let mut out = current & SHELL_CFG_FIELDS_MASK;
@@ -189,7 +200,60 @@ pub const fn apply_shell_config_patch(current: u64, patch: u64) -> u64 {
     if (mask & SHELL_CFG_MASK_CONTROLS) != 0 {
         out = (out & !0x00FF_0000_0000) | (patch & 0x00FF_0000_0000);
     }
+    if (mask & SHELL_CFG_MASK_THEME_PACK) != 0 {
+        out = (out & !0x0000_FF00_0000_0000) | (patch & 0x0000_FF00_0000_0000);
+    } else if (mask & SHELL_CFG_MASK_THEME) != 0 {
+        let theme_opt = ((patch >> 40) & 0xFF) as u8;
+        let cur_pack = ((out >> 40) & 0xFF) as u8;
+        let next_pack: u64 = match theme_opt {
+            1 => {
+                if cur_pack == 1 {
+                    0
+                } else {
+                    cur_pack as u64
+                }
+            }
+            2 => 1,
+            _ => cur_pack as u64,
+        };
+        out = (out & !0x0000_FF00_0000_0000) | (next_pack << 40);
+    }
     out
+}
+
+/// Packs `(bpp, display_scale, physical_width, physical_height)` into `UI_OP_INFO` reply word 3.
+///
+/// When `display_scale <= 1` and physical dimensions match logical dimensions, bits `8..64`
+/// remain zero (`w3 == bpp as u64`) for 100% backwards compatibility with 1x clients/tests.
+pub const fn pack_bpp_hidpi(
+    bpp: u8,
+    display_scale: u8,
+    physical_width: u32,
+    physical_height: u32,
+    logical_width: u32,
+    logical_height: u32,
+) -> u64 {
+    if display_scale <= 1 && physical_width == logical_width && physical_height == logical_height {
+        return bpp as u64;
+    }
+    let ds = if display_scale > 2 {
+        2
+    } else if display_scale == 0 {
+        1
+    } else {
+        display_scale
+    };
+    let pw = if physical_width > u16::MAX as u32 {
+        u16::MAX as u64
+    } else {
+        physical_width as u64
+    };
+    let ph = if physical_height > u16::MAX as u32 {
+        u16::MAX as u64
+    } else {
+        physical_height as u64
+    };
+    (bpp as u64) | ((ds as u64) << 8) | (pw << 16) | (ph << 32)
 }
 
 /// Flag bits in `UI_OP_A11Y_STATUS` / `UI_OP_A11Y_CONFIG` word 1.

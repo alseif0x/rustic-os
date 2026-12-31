@@ -18,7 +18,7 @@ use crate::wire::{
 };
 
 const MAX_SHADOW_CACHES: usize = 16;
-const MAX_CACHED_SHADOW_RADIUS: u32 = 64;
+const MAX_CACHED_SHADOW_RADIUS: u32 = 128;
 
 /// Reusable v5 scene rasterization caches owned by [`super::CompositorService`].
 pub(super) struct SceneV5State {
@@ -146,7 +146,7 @@ impl SceneV5State {
                 color,
                 text,
             } => {
-                let px = u32::from(px_size).clamp(8, 72);
+                let px = u32::from(px_size).clamp(8, 144);
                 let engine = self.typography.get_or_insert_with(TypographyEngine::new);
                 let stats = engine.draw_text_weighted(
                     surface,

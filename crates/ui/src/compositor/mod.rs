@@ -7,6 +7,7 @@ pub mod chrome;
 pub mod control_center;
 pub mod damage_render;
 mod frame_render;
+pub mod hidpi;
 mod input;
 mod keyboard_focus;
 pub mod mission_control;
@@ -27,6 +28,7 @@ mod window_ops;
 pub use a11y::*;
 pub use chrome::*;
 pub use control_center::*;
+pub use hidpi::*;
 pub use quick_drawer::*;
 pub use shell_bar::*;
 pub use shell_state::*;
@@ -123,6 +125,7 @@ pub struct Desktop {
     snap_preview: Option<WindowSnap>,
     power_status: Option<PowerStatus>,
     a11y: A11yConfig,
+    display_scale: u8,
     scale_pct: u16,
     monitors: Vec<MonitorDesc>,
     sr_log: Vec<ScreenReaderEntry>,
@@ -134,9 +137,16 @@ pub struct Desktop {
 }
 
 impl Desktop {
-    /// Creates a new `width x height` desktop surface and marks the initial frame dirty.
+    /// Creates a new `width x height` desktop surface at `1x` display scale and marks the initial frame dirty.
     pub fn new(width: u32, height: u32) -> Self {
-        let surface = Surface::new(width, height, Color::DESKTOP_BG);
+        Self::new_hidpi(width, height, 1)
+    }
+
+    /// Creates a new native HiDPI desktop surface of `phys_w x phys_h` physical pixels at
+    /// `display_scale` (`1..=2`) and marks the initial frame dirty.
+    pub fn new_hidpi(phys_w: u32, phys_h: u32, display_scale: u8) -> Self {
+        let ds = hidpi::clamp_display_scale(display_scale);
+        let surface = Surface::new(phys_w, phys_h, Color::DESKTOP_BG);
         let mut damage = DamageTracker::new();
         damage.mark_dirty(surface.bounds());
         Self {
@@ -203,8 +213,9 @@ impl Desktop {
             snap_preview: None,
             power_status: None,
             a11y: A11yConfig::default(),
+            display_scale: ds,
             scale_pct: 100,
-            monitors: Self::default_monitors(width, height),
+            monitors: Self::default_monitors(phys_w, phys_h, u16::from(ds) * 100),
             sr_log: Vec::new(),
             next_sr_seq: 1,
             m92: ShellOverlayState::default(),
@@ -270,18 +281,28 @@ impl Desktop {
         ShellPalette::from_config(self.theme, self.shell_config, self.a11y.high_contrast)
     }
 
-    /// Replaces the active Aurora Forge v5 [`ShellConfig`] and schedules a full repaint.
+    /// Replaces the active [`ShellConfig`] and schedules a full repaint.
     pub fn set_shell_config(&mut self, cfg: ShellConfig) {
         if cfg.wallpaper != self.shell_config.wallpaper {
             self.wallpaper_dirty = true;
             self.wallpaper_explicit = true;
         }
+        let pack_changed = cfg.theme_pack != self.shell_config.theme_pack;
         if cfg != self.shell_config {
             self.shell_config = cfg;
+            if pack_changed && cfg.theme_pack != ThemePack::Obsidian {
+                self.theme = cfg.theme_pack.theme_mode();
+            }
             self.hovered_dock_idx = None;
             self.dock_edge_reveal = false;
             self.mark_full_dirty();
         }
+    }
+
+    /// Switches the active global [`ThemePack`], synchronizing [`Self::theme`] and repainting.
+    pub fn set_theme_pack(&mut self, pack: ThemePack) {
+        self.shell_config.theme_pack = pack;
+        self.set_theme(pack.theme_mode());
     }
 
     /// Applies a masked `u64` wire shell configuration patch (bits `48..54` = update mask matching
@@ -334,7 +355,7 @@ impl Desktop {
     /// Computes the exact client content rectangle for `win` in desktop coordinates, honoring
     /// active HiDPI `scale_pct` and maximized corner mode (matching [`render_v5_window_complete`]).
     pub fn window_client_rect(&self, win: &Window) -> Rect {
-        let scale = u32::from(self.scale_pct);
+        let scale = self.chrome_scale_pct();
         if (win.flags & (WIN_FLAG_FRAMELESS | WIN_FLAG_FULLSCREEN | WIN_FLAG_OVERLAY)) != 0 {
             win.bounds
         } else if self.window_corner_mode(win) == WindowCornerMode::Maximized {
@@ -368,7 +389,7 @@ impl Desktop {
             node.bounds.w,
             node.bounds.h,
         );
-        let pad = shell_theme::dp(4, u32::from(self.scale_pct)) as i32;
+        let pad = shell_theme::dp(4, self.chrome_scale_pct()) as i32;
         let expanded = Rect::new(
             abs.x.saturating_sub(pad),
             abs.y.saturating_sub(pad),
@@ -442,6 +463,16 @@ impl Desktop {
     /// unless a wallpaper was explicitly overridden, and repaints the full desktop surface.
     pub fn set_theme(&mut self, theme: ThemeMode) {
         self.theme = theme;
+        match theme {
+            ThemeMode::Light => {
+                self.shell_config.theme_pack = ThemePack::Alabaster;
+            }
+            ThemeMode::Dark => {
+                if self.shell_config.theme_pack == ThemePack::Alabaster {
+                    self.shell_config.theme_pack = ThemePack::Obsidian;
+                }
+            }
+        }
         if !self.wallpaper_explicit {
             match (theme, self.shell_config.wallpaper) {
                 (ThemeMode::Light, WallpaperPreset::EmberDusk | WallpaperPreset::NordicFjord) => {
@@ -883,7 +914,7 @@ impl Desktop {
         // Render ONLY the authorized window into a cropped surface for strict pixel isolation.
         let mut isolated = Surface::new(requested_rect.w, requested_rect.h, Color::DESKTOP_BG);
         let a11y = self.a11y;
-        let scale_pct = self.scale_pct;
+        let scale_pct = self.chrome_scale_pct().min(u32::from(u16::MAX)) as u16;
         let palette = self.shell_palette();
         let controls_side = self.shell_config.controls_side;
         let corner_mode = self.window_corner_mode(&self.windows[win_pos]);
@@ -948,7 +979,7 @@ impl Desktop {
     }
 
     pub(super) fn mark_shell_bars_dirty(&mut self) {
-        let scale = u32::from(self.scale_pct);
+        let scale = self.chrome_scale_pct();
         let float_spec = ShadowElevation::Floating.spec();
         let shadow_pad = float_spec
             .blur_radius

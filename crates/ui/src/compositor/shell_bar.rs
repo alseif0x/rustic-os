@@ -105,7 +105,7 @@ pub fn top_bar_is_docked(desktop: &Desktop) -> bool {
         TopBarMode::AlwaysDocked => true,
         TopBarMode::AlwaysFloating => false,
         TopBarMode::Adaptive => {
-            let s = u32::from(desktop.scale_pct);
+            let s = desktop.chrome_scale_pct();
             let thresh = (dp(TOP_BAR_HEIGHT_DP, s) + dp(TOP_BAR_DOCK_SNAP_MARGIN_DP, s)) as i32;
             desktop.windows.iter().any(|w| {
                 w.visible
@@ -122,7 +122,7 @@ pub fn top_bar_rect(desktop: &Desktop) -> Option<Rect> {
     if top_bar_is_hidden(desktop) || desktop.width() == 0 || desktop.height() == 0 {
         return None;
     }
-    let s = u32::from(desktop.scale_pct);
+    let s = desktop.chrome_scale_pct();
     let h = dp(TOP_BAR_HEIGHT_DP, s).min(desktop.height());
     if h == 0 {
         return None;
@@ -139,7 +139,7 @@ pub fn top_bar_rect(desktop: &Desktop) -> Option<Rect> {
 }
 
 pub(super) fn dock_nominal_top_y(desktop: &Desktop) -> i32 {
-    let s = u32::from(desktop.scale_pct);
+    let s = desktop.chrome_scale_pct();
     match desktop.shell_config.layout_mode {
         ShellLayoutMode::FloatingDock => {
             let h = dp(DOCK_HEIGHT_DP, s).min(desktop.height());
@@ -162,7 +162,7 @@ fn floating_dock_nominal_rect(desktop: &Desktop) -> Option<Rect> {
     {
         return None;
     }
-    let s = u32::from(desktop.scale_pct);
+    let s = desktop.chrome_scale_pct();
     let h = dp(DOCK_HEIGHT_DP, s).min(desktop.height());
     let y = desktop
         .height()
@@ -214,7 +214,7 @@ pub fn dock_is_hidden(desktop: &Desktop) -> bool {
 
 /// Returns the active Desktop work area available for snapping, maximizing, and tiling windows.
 pub fn work_area(desktop: &Desktop) -> Rect {
-    let s = u32::from(desktop.scale_pct);
+    let s = desktop.chrome_scale_pct();
     let (w, h) = (desktop.width(), desktop.height());
     match desktop.shell_config.layout_mode {
         ShellLayoutMode::FloatingDock => {
@@ -334,7 +334,7 @@ fn tray_slot_widths(desktop: &Desktop, s: u32) -> [u32; TRAY_COUNT] {
 
 fn compute_top_bar_layout(desktop: &Desktop) -> Option<TopBarLayout> {
     let bar = top_bar_rect(desktop)?;
-    let s = u32::from(desktop.scale_pct);
+    let s = desktop.chrome_scale_pct();
     let (pad_x, gap, tgap) = (dp(10, s) as i32, dp(6, s) as i32, dp(4, s) as i32);
     let slot_ws = tray_slot_widths(desktop, s);
     let ih = dp(24, s).min(bar.h.saturating_sub(4).max(1));
@@ -498,7 +498,7 @@ fn compute_floating_dock_layout(desktop: &Desktop) -> Option<FloatingDockLayout>
     {
         return None;
     }
-    let s = u32::from(desktop.scale_pct);
+    let s = desktop.chrome_scale_pct();
     let h = dp(DOCK_HEIGHT_DP, s).min(desktop.height());
     let y = desktop
         .height()
@@ -538,7 +538,7 @@ fn compute_full_taskbar_layout(desktop: &Desktop) -> Option<FullTaskbarLayout> {
     {
         return None;
     }
-    let s = u32::from(desktop.scale_pct);
+    let s = desktop.chrome_scale_pct();
     let h = dp(FULL_TASKBAR_HEIGHT_DP, s).min(desktop.height());
     let bar = Rect::new(0, (desktop.height() - h) as i32, desktop.width(), h);
     let (pad_x, gap, tgap) = (dp(10, s) as i32, dp(6, s) as i32, dp(3, s) as i32);
@@ -693,7 +693,7 @@ pub(super) fn dock_hover_dirty_rect(desktop: &Desktop) -> Option<Rect> {
     let dock = dock_rect(desktop)?;
     let y = dock
         .y
-        .saturating_sub(dp(40, u32::from(desktop.scale_pct)) as i32)
+        .saturating_sub(dp(40, desktop.chrome_scale_pct()) as i32)
         .max(0);
     Some(Rect::new(
         0,
@@ -831,7 +831,7 @@ pub(super) fn dock_shadow_bounds(desktop: &Desktop) -> Option<Rect> {
     if desktop.shell_config.layout_mode == ShellLayoutMode::FloatingDock
         && desktop.hovered_dock_idx.is_some()
     {
-        let s = u32::from(desktop.scale_pct);
+        let s = desktop.chrome_scale_pct();
         let tip_h = dp(56, s);
         let tip_band = Rect::new(
             0,
@@ -858,7 +858,7 @@ pub(super) fn render_top_bar_clipped(desktop: &mut Desktop, clip: Rect) {
     let Some(layout) = compute_top_bar_layout(desktop) else {
         return;
     };
-    let s = u32::from(desktop.scale_pct);
+    let s = desktop.chrome_scale_pct();
     let pal = desktop.shell_palette();
     let radii = if layout.docked {
         [0; 4]
@@ -985,7 +985,7 @@ pub(super) fn render_floating_dock_clipped(desktop: &mut Desktop, clip: Rect) {
     let Some(layout) = compute_floating_dock_layout(desktop) else {
         return;
     };
-    let s = u32::from(desktop.scale_pct);
+    let s = desktop.chrome_scale_pct();
     let pal = desktop.shell_palette();
     draw_glass_surface_clipped(
         desktop,
@@ -1016,7 +1016,7 @@ pub(super) fn render_full_taskbar_clipped(desktop: &mut Desktop, clip: Rect) {
     if layout.bar.intersect(clip).is_none() {
         return;
     }
-    let s = u32::from(desktop.scale_pct);
+    let s = desktop.chrome_scale_pct();
     let pal = desktop.shell_palette();
     draw_glass_surface_clipped(desktop, layout.bar, [0; 4], None, &pal, clip);
     let ov_active = desktop.m92.active_overlay == super::ShellOverlayKind::MissionControl;

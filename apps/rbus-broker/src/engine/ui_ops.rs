@@ -28,6 +28,18 @@ impl<F: BrokerFs> BrokerEngine<F> {
         let payload = Value::Map(vec![
             (String::from("width"), Value::U64(u64::from(info.width))),
             (String::from("height"), Value::U64(u64::from(info.height))),
+            (
+                String::from("physical_width"),
+                Value::U64(u64::from(info.physical_width)),
+            ),
+            (
+                String::from("physical_height"),
+                Value::U64(u64::from(info.physical_height)),
+            ),
+            (
+                String::from("display_scale"),
+                Value::U64(u64::from(info.display_scale)),
+            ),
             (String::from("bpp"), Value::U64(u64::from(info.bpp))),
             (String::from("gop"), Value::Bool(info.gop)),
             (String::from("gpu_accel"), Value::Bool(info.gpu_accel)),
