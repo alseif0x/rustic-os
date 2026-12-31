@@ -403,7 +403,11 @@ static bool card_is_virtio_snd(const sys_paths_t *paths, unsigned int card_num) 
     return strstr(target, "virtio_snd") != NULL || strstr(target, "virtio-snd") != NULL;
 }
 
-static bool pcm_node_looks_hdmi(const sys_paths_t *paths, const char *pcm_name) {
+static bool pcm_node_matches_tag(const sys_paths_t *paths,
+                                 const char *pcm_name,
+                                 const char *needle1,
+                                 const char *needle2,
+                                 const char *needle3) {
     if (!paths || !paths->proc_root || !pcm_name || strncmp(pcm_name, "pcmC", 4) != 0) {
         return false;
     }
@@ -444,8 +448,17 @@ static bool pcm_node_looks_hdmi(const sys_paths_t *paths, const char *pcm_name) 
     }
     memcpy(line, hit, llen);
     line[llen] = '\0';
-    return strstr(line, "HDMI") != NULL || strstr(line, "hdmi") != NULL ||
-           strstr(line, "DisplayPort") != NULL;
+    return (needle1 && strstr(line, needle1) != NULL) ||
+           (needle2 && strstr(line, needle2) != NULL) ||
+           (needle3 && strstr(line, needle3) != NULL);
+}
+
+static bool pcm_node_looks_hdmi(const sys_paths_t *paths, const char *pcm_name) {
+    return pcm_node_matches_tag(paths, pcm_name, "HDMI", "hdmi", "DisplayPort");
+}
+
+static bool pcm_node_looks_dmic(const sys_paths_t *paths, const char *pcm_name) {
+    return pcm_node_matches_tag(paths, pcm_name, "DMIC", "dmic", "Digital Mic");
 }
 
 static bool scan_alsa_devices(audio_bridge_t *aud) {
@@ -511,21 +524,28 @@ static bool scan_alsa_devices(audio_bridge_t *aud) {
                     ptrs[i] = cap_names[i];
                 }
                 qsort(ptrs, n_cap, sizeof(ptrs[0]), cmp_pcm_names);
-                for (size_t i = 0u; i < n_cap; i++) {
-                    char cand[256];
-                    int pn = snprintf(cand, sizeof(cand), "%.180s/%.60s", snd_dir, ptrs[i]);
-                    if (pn <= 0 || (size_t)pn >= sizeof(cand)) {
-                        continue;
-                    }
-                    int fd = open(cand, O_RDWR | O_NONBLOCK | O_CLOEXEC);
-                    if (fd >= 0) {
-                        aud_copy_str(aud->capture_dev, sizeof(aud->capture_dev), cand);
-                        aud->capture_fd = fd;
-                        aud->is_alsa_capture = true;
-                        aud->hw_capture_present = true;
-                        aud->has_audio = true;
-                        opened_new = true;
-                        break;
+                /* Pass 0: prefer built-in laptop DMIC when exposed by SOF; Pass 1: any capture node. */
+                for (int pass = 0; pass < 2 && aud->capture_fd < 0; pass++) {
+                    for (size_t i = 0u; i < n_cap; i++) {
+                        bool is_dmic = pcm_node_looks_dmic(&aud->paths, ptrs[i]);
+                        if ((pass == 0 && !is_dmic) || (pass == 1 && is_dmic)) {
+                            continue;
+                        }
+                        char cand[256];
+                        int pn = snprintf(cand, sizeof(cand), "%.180s/%.60s", snd_dir, ptrs[i]);
+                        if (pn <= 0 || (size_t)pn >= sizeof(cand)) {
+                            continue;
+                        }
+                        int fd = open(cand, O_RDWR | O_NONBLOCK | O_CLOEXEC);
+                        if (fd >= 0) {
+                            aud_copy_str(aud->capture_dev, sizeof(aud->capture_dev), cand);
+                            aud->capture_fd = fd;
+                            aud->is_alsa_capture = true;
+                            aud->hw_capture_present = true;
+                            aud->has_audio = true;
+                            opened_new = true;
+                            break;
+                        }
                     }
                 }
             }
@@ -814,6 +834,10 @@ size_t audio_bridge_handle_capture(audio_bridge_t *aud,
             return write_cap_hdr(resp, resp_cap, DD_AUDIO_STATUS_OK, aud_capture_flags(aud), 0u);
 
         case DD_AUDIO_CAP_CMD_STOP:
+            if (aud->is_alsa_capture && aud->capture_fd >= 0 && aud->alsa_cap_prepared) {
+                (void)ioctl(aud->capture_fd, SNDRV_PCM_IOCTL_DROP);
+                (void)ioctl(aud->capture_fd, SNDRV_PCM_IOCTL_PREPARE);
+            }
             aud->capturing = false;
             aud->loopback = false;
             aud_ring_clear(aud);
@@ -828,6 +852,16 @@ size_t audio_bridge_handle_capture(audio_bridge_t *aud,
             aud_ring_clear(aud);
             aud->capturing = true;
             aud->loopback = (loopback != 0u);
+            if (!aud->loopback && aud->is_alsa_capture && aud->capture_fd >= 0) {
+                if (!aud->alsa_cap_prepared) {
+                    (void)alsa_configure_capture(aud);
+                } else {
+                    (void)ioctl(aud->capture_fd, SNDRV_PCM_IOCTL_PREPARE);
+                }
+                if (aud->alsa_cap_prepared) {
+                    (void)ioctl(aud->capture_fd, SNDRV_PCM_IOCTL_START);
+                }
+            }
             return write_cap_hdr(resp, resp_cap, DD_AUDIO_STATUS_OK, aud_capture_flags(aud), 0u);
 
         case DD_AUDIO_CAP_CMD_READ: {
