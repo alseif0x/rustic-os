@@ -6,11 +6,15 @@
 use std::collections::BTreeSet;
 
 use rustic_ui::{
-    Color, CursorSaveUnder, CursorShape, DEFAULT_ATLAS_CAPACITY, DEFAULT_ICON_ATLAS_CAPACITY,
-    FontFamily, FontWeight, GlyphAtlas, IconAtlas, IconId, Q16_ONE, Rect, Spring1D, Surface,
-    TtfFont, Tween, TypographyEngine, blit_surface_clipped, cursor_bounds, damage_union,
-    draw_cursor_aa, ease_in_out_cubic, ease_out_cubic, ease_out_quad, glyph_atlas, lerp_q16,
+    Color, CursorSaveUnder, CursorShape, DEFAULT_ICON_ATLAS_CAPACITY, IconAtlas, IconId,
+    MAX_ICON_SIZE_PX, Q16_ONE, Rect, Spring1D, Surface, Tween, blit_surface_clipped, cursor_bounds,
+    damage_union, draw_cursor_aa, ease_in_out_cubic, ease_out_cubic, ease_out_quad, lerp_q16,
     rasterize_icon, rect_intersects_damage,
+};
+#[cfg(feature = "bundled-fonts")]
+use rustic_ui::{
+    DEFAULT_ATLAS_CAPACITY, FontFamily, FontWeight, GlyphAtlas, TtfFont, TypographyEngine,
+    glyph_atlas,
 };
 
 fn fnv1a_bytes(bytes: &[u8]) -> u64 {
@@ -39,11 +43,43 @@ fn fnv1a_u32s(words: &[u32]) -> u64 {
 
 #[test]
 fn icon_id_catalog_complete_and_roundtrips_u16() {
-    assert_eq!(IconId::ALL.len(), 59);
+    assert_eq!(IconId::ALL.len(), 90);
+    assert_eq!(MAX_ICON_SIZE_PX, 96);
     assert_eq!(IconId::HexLogo as u16, 1);
     assert_eq!(IconId::Calendar as u16, 59);
+    assert_eq!(IconId::Wifi0 as u16, 60);
+    assert_eq!(IconId::Wifi1 as u16, 61);
+    assert_eq!(IconId::Wifi2 as u16, 62);
+    assert_eq!(IconId::Wifi3 as u16, 63);
+    assert_eq!(IconId::Wifi4 as u16, 64);
+    assert_eq!(IconId::LockOpen as u16, 65);
+    assert_eq!(IconId::Eye as u16, 66);
+    assert_eq!(IconId::EyeOff as u16, 67);
+    assert_eq!(IconId::ChevronUp as u16, 68);
+    assert_eq!(IconId::CheckCircle as u16, 69);
+    assert_eq!(IconId::Spinner as u16, 70);
+    assert_eq!(IconId::Warning as u16, 71);
+    assert_eq!(IconId::Info as u16, 72);
+    assert_eq!(IconId::Trash as u16, 73);
+    assert_eq!(IconId::Copy as u16, 74);
+    assert_eq!(IconId::Edit as u16, 75);
+    assert_eq!(IconId::BrightnessLow as u16, 76);
+    assert_eq!(IconId::BrightnessHigh as u16, 77);
+    assert_eq!(IconId::Battery0 as u16, 78);
+    assert_eq!(IconId::Battery25 as u16, 79);
+    assert_eq!(IconId::Battery50 as u16, 80);
+    assert_eq!(IconId::Battery75 as u16, 81);
+    assert_eq!(IconId::Battery100 as u16, 82);
+    assert_eq!(IconId::BatteryCharging as u16, 83);
+    assert_eq!(IconId::VolumeLow as u16, 84);
+    assert_eq!(IconId::VolumeMed as u16, 85);
+    assert_eq!(IconId::VolumeHigh as u16, 86);
+    assert_eq!(IconId::Star as u16, 87);
+    assert_eq!(IconId::StarFilled as u16, 88);
+    assert_eq!(IconId::Download as u16, 89);
+    assert_eq!(IconId::Bookmark as u16, 90);
     assert_eq!(IconId::from_u16(0), None);
-    assert_eq!(IconId::from_u16(60), None);
+    assert_eq!(IconId::from_u16(91), None);
     assert_eq!(IconId::from_u16(u16::MAX), None);
 
     for (idx, &icon) in IconId::ALL.iter().enumerate() {
@@ -87,6 +123,15 @@ fn all_icons_rasterize_cleanly_antialiased_and_distinct() {
         );
     }
     assert_eq!(hashes_24.len(), IconId::ALL.len());
+
+    // Native 2x HiDPI icon sizes up to 96px (48dp@2x) rasterize cleanly and clamp above 96px.
+    let (sz96, alpha96) = rasterize_icon(IconId::StarFilled, 96);
+    assert_eq!(sz96, 96);
+    assert_eq!(alpha96.len(), 96 * 96);
+    assert!(alpha96.contains(&255));
+    assert!(alpha96.iter().any(|&a| a > 0 && a < 255));
+    let (sz_clamped, _) = rasterize_icon(IconId::StarFilled, 160);
+    assert_eq!(sz_clamped, MAX_ICON_SIZE_PX);
 }
 
 #[test]
@@ -388,9 +433,10 @@ fn spring1d_critically_damped_converges_without_overshoot_or_jitter() {
 // 4. Synthetic Font Weights & Vertical Centering in GlyphAtlas / TypographyEngine
 // ---------------------------------------------------------------------------
 
+#[cfg(feature = "bundled-fonts")]
 #[test]
 fn synthetic_font_weights_dilate_cleanly_and_cache_separately() {
-    assert_eq!(DEFAULT_ATLAS_CAPACITY, 1024);
+    assert_eq!(DEFAULT_ATLAS_CAPACITY, 2048);
 
     let sans = TtfFont::parse(glyph_atlas::BUNDLED_SANS_TTF).expect("parse sans");
     let mut atlas = GlyphAtlas::new(DEFAULT_ATLAS_CAPACITY);
@@ -404,30 +450,46 @@ fn synthetic_font_weights_dilate_cleanly_and_cache_separately() {
             .get_or_rasterize_weighted(FontFamily::Sans, &sans, gid, 16, FontWeight::Medium)
             .expect("medium")
             .clone();
+        let semi = atlas
+            .get_or_rasterize_weighted(FontFamily::Sans, &sans, gid, 16, FontWeight::SemiBold)
+            .expect("semibold")
+            .clone();
         let bold = atlas
             .get_or_rasterize_weighted(FontFamily::Sans, &sans, gid, 16, FontWeight::Bold)
             .expect("bold")
             .clone();
 
         assert_eq!(med.width, reg.width + 1, "Medium must widen '{ch}' by 1px");
+        assert_eq!(
+            semi.width,
+            reg.width + 1,
+            "SemiBold must widen '{ch}' by 1px"
+        );
         assert_eq!(bold.width, reg.width + 1, "Bold must widen '{ch}' by 1px");
         assert_eq!(med.height, reg.height);
+        assert_eq!(semi.height, reg.height);
         assert_eq!(bold.height, reg.height);
 
         let sum_reg: u32 = reg.alpha.iter().map(|&a| u32::from(a)).sum();
         let sum_med: u32 = med.alpha.iter().map(|&a| u32::from(a)).sum();
+        let sum_semi: u32 = semi.alpha.iter().map(|&a| u32::from(a)).sum();
         let sum_bold: u32 = bold.alpha.iter().map(|&a| u32::from(a)).sum();
         assert!(
-            sum_reg < sum_med && sum_med < sum_bold,
-            "expected monotonic weight alpha sum for '{ch}': reg={sum_reg}, med={sum_med}, bold={sum_bold}"
+            sum_reg < sum_med && sum_med < sum_semi && sum_semi < sum_bold,
+            "expected monotonic weight alpha sum for '{ch}': reg={sum_reg}, med={sum_med}, semi={sum_semi}, bold={sum_bold}"
         );
     }
 
-    // Re-fetching all 3 weights for 'H' must hit the cache with zero extra misses.
+    // Re-fetching all 4 weights for 'H' must hit the cache with zero extra misses.
     let misses_before = atlas.misses();
     let hits_before = atlas.hits();
     let gid_h = sans.glyph_id('H');
-    for w in [FontWeight::Regular, FontWeight::Medium, FontWeight::Bold] {
+    for w in [
+        FontWeight::Regular,
+        FontWeight::Medium,
+        FontWeight::SemiBold,
+        FontWeight::Bold,
+    ] {
         assert!(
             atlas
                 .get_or_rasterize_weighted(FontFamily::Sans, &sans, gid_h, 16, w)
@@ -435,18 +497,20 @@ fn synthetic_font_weights_dilate_cleanly_and_cache_separately() {
         );
     }
     assert_eq!(atlas.misses(), misses_before);
-    assert_eq!(atlas.hits(), hits_before + 3);
+    assert_eq!(atlas.hits(), hits_before + 4);
 }
 
+#[cfg(feature = "bundled-fonts")]
 #[test]
 fn typography_engine_weighted_draw_measure_and_vertical_center() {
     let mut engine = TypographyEngine::new();
-    assert_eq!(engine.stats().capacity, 1024);
+    assert_eq!(engine.stats().capacity, 2048);
 
     let text = "Aurora Forge 2026";
     let mut s_reg = Surface::new(260, 40, Color::BLACK);
     let mut s_legacy = Surface::new(260, 40, Color::BLACK);
     let mut s_med = Surface::new(260, 40, Color::BLACK);
+    let mut s_semi = Surface::new(260, 40, Color::BLACK);
     let mut s_bold = Surface::new(260, 40, Color::BLACK);
 
     let st_legacy = engine.draw_text(
@@ -481,6 +545,17 @@ fn typography_engine_weighted_draw_measure_and_vertical_center() {
         Color::WHITE,
         None,
     );
+    let st_semi = engine.draw_text_weighted(
+        &mut s_semi,
+        FontFamily::Sans,
+        FontWeight::SemiBold,
+        14,
+        8,
+        8,
+        text,
+        Color::WHITE,
+        None,
+    );
     let st_bold = engine.draw_text_weighted(
         &mut s_bold,
         FontFamily::Sans,
@@ -497,7 +572,7 @@ fn typography_engine_weighted_draw_measure_and_vertical_center() {
     assert_eq!(st_legacy, st_reg);
     assert_eq!(s_legacy.pixels(), s_reg.pixels());
 
-    // Measure and draw widths agree across all weights.
+    // Measure and draw widths agree across all 4 weights.
     assert_eq!(
         engine.measure_text_weighted(FontFamily::Sans, FontWeight::Regular, 14, text),
         (st_reg.width, st_reg.height)
@@ -505,6 +580,10 @@ fn typography_engine_weighted_draw_measure_and_vertical_center() {
     assert_eq!(
         engine.measure_text_weighted(FontFamily::Sans, FontWeight::Medium, 14, text),
         (st_med.width, st_med.height)
+    );
+    assert_eq!(
+        engine.measure_text_weighted(FontFamily::Sans, FontWeight::SemiBold, 14, text),
+        (st_semi.width, st_semi.height)
     );
     assert_eq!(
         engine.measure_text_weighted(FontFamily::Sans, FontWeight::Bold, 14, text),

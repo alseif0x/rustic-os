@@ -15,6 +15,7 @@ pub mod color;
 pub mod compositor;
 pub mod draw;
 pub mod font;
+pub mod gamma;
 pub mod glyph_atlas;
 pub mod gradient;
 pub mod hid_report;
@@ -27,6 +28,7 @@ pub mod semantic;
 pub mod shadow;
 pub mod surface;
 pub mod ttf;
+mod ttf_raster;
 pub mod universal_clipboard;
 
 pub use agent_workspaces::{

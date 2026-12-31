@@ -13,8 +13,8 @@ use crate::surface::{Rect, Surface};
 pub const DEFAULT_ICON_ATLAS_CAPACITY: usize = 256;
 /// Minimum supported rasterized icon dimension in pixels.
 pub const MIN_ICON_SIZE_PX: u32 = 12;
-/// Maximum supported rasterized icon dimension in pixels.
-pub const MAX_ICON_SIZE_PX: u32 = 48;
+/// Maximum supported rasterized icon dimension in pixels (supports 48dp@2× HiDPI).
+pub const MAX_ICON_SIZE_PX: u32 = 96;
 
 const GRID: i64 = 240; // Normalized 24.0×24.0 icon grid in tenths.
 const Q8: i64 = 256; // 8-bit subpixel fixed-point scale (1 px = 256).
@@ -53,7 +53,10 @@ define_icons! {
     Check, ChevronLeft, ChevronRight, ChevronDown, Wifi, Ethernet, Bluetooth, Volume,
     VolumeMute, Battery, Power, Lock, Reboot, Usb, Sun, Moon, Sliders, MoreDots, Bell,
     Bolt, Snapshot, Folder, File, Code, Package, Ssh, Tiling, Clipboard, Pin, Keyboard,
-    Calendar,
+    Calendar, Wifi0, Wifi1, Wifi2, Wifi3, Wifi4, LockOpen, Eye, EyeOff, ChevronUp,
+    CheckCircle, Spinner, Warning, Info, Trash, Copy, Edit, BrightnessLow, BrightnessHigh,
+    Battery0, Battery25, Battery50, Battery75, Battery100, BatteryCharging, VolumeLow,
+    VolumeMed, VolumeHigh, Star, StarFilled, Download, Bookmark,
 }
 
 /// Anti-aliased vector pointer cursor shapes for desktop and resize interactions.
@@ -288,6 +291,12 @@ const SPEAKER_XY: &[u8] = &[32, 92, 74, 92, 124, 52, 124, 188, 74, 148, 32, 148]
 const BOLT_XY: &[u8] = &[138, 24, 52, 132, 114, 132, 98, 216, 188, 106, 126, 106];
 const PENCIL_XY: &[u8] = &[44, 196, 56, 148, 156, 48, 192, 84, 92, 184];
 const USB_TIP_XY: &[u8] = &[120, 28, 142, 62, 98, 62];
+const STAR_XY: &[u8] = &[
+    120, 34, 142, 94, 206, 96, 155, 135, 173, 197, 120, 161, 67, 197, 85, 135, 34, 96, 98, 94,
+];
+const WARN_TRI_XY: &[u8] = &[120, 30, 212, 196, 28, 196];
+const BOOKMARK_XY: &[u8] = &[58, 32, 182, 32, 182, 208, 120, 164, 58, 208];
+const BAT_BOLT_XY: &[u8] = &[114, 84, 82, 122, 106, 122, 98, 156, 132, 118, 108, 118];
 
 fn icon_shapes(icon: IconId) -> &'static [Shape] {
     use Shape::*;
@@ -539,10 +548,140 @@ fn icon_shapes(icon: IconId) -> &'static [Shape] {
             Segs(&[80, 28, 80, 62, 160, 28, 160, 62, 36, 96, 204, 96], 17),
             Dots(&[84, 134, 120, 134, 156, 134, 84, 172, 120, 172], 11),
         ],
+        IconId::Wifi0 => &[
+            C(120, 190, 15),
+            A(120, 190, 84, 224, 256, 16),
+            A(120, 190, 84, 284, 316, 16),
+            L(46, 46, 194, 194, 18),
+        ],
+        IconId::Wifi1 => &[C(120, 190, 18), A(120, 190, 48, 226, 314, 16)],
+        IconId::Wifi2 => &[
+            C(120, 190, 16),
+            A(120, 190, 48, 226, 314, 16),
+            A(120, 190, 84, 226, 314, 16),
+        ],
+        IconId::Wifi3 => &[
+            C(120, 190, 16),
+            A(120, 190, 48, 226, 314, 16),
+            A(120, 190, 84, 226, 314, 16),
+            A(120, 190, 120, 226, 314, 16),
+        ],
+        IconId::Wifi4 => &[
+            C(120, 196, 15),
+            A(120, 196, 44, 226, 314, 15),
+            A(120, 196, 76, 226, 314, 15),
+            A(120, 196, 108, 226, 314, 15),
+            A(120, 196, 140, 226, 314, 15),
+        ],
+        IconId::LockOpen => &[
+            Rs(48, 108, 144, 102, 20, 18),
+            A(120, 82, 44, 180, 320, 18),
+            L(76, 82, 76, 108, 18),
+            C(120, 158, 14),
+        ],
+        IconId::Eye => &[
+            A(120, 198, 120, 220, 320, 18),
+            A(120, 42, 120, 40, 140, 18),
+            O(120, 120, 26, 17),
+        ],
+        IconId::EyeOff => &[
+            A(120, 198, 120, 220, 320, 18),
+            A(120, 42, 120, 40, 140, 18),
+            O(120, 120, 26, 17),
+            L(42, 42, 198, 198, 19),
+        ],
+        IconId::ChevronUp => &[Pl(&[48, 152, 120, 82, 192, 152], 20)],
+        IconId::CheckCircle => &[O(120, 120, 86, 17), Pl(&[78, 124, 108, 154, 166, 92], 18)],
+        IconId::Spinner => &[A(120, 120, 74, 270, 480, 20), C(54, 146, 11)],
+        IconId::Warning => &[
+            Ps(WARN_TRI_XY, 18),
+            L(120, 92, 120, 142, 18),
+            C(120, 170, 11),
+        ],
+        IconId::Info => &[
+            O(120, 120, 86, 17),
+            C(120, 78, 12),
+            L(120, 110, 120, 168, 19),
+        ],
+        IconId::Trash => &[
+            L(38, 62, 202, 62, 18),
+            Pl(&[92, 62, 92, 36, 148, 36, 148, 62], 17),
+            Pl(&[58, 62, 68, 202, 172, 202, 182, 62], 17),
+            Segs(&[100, 96, 102, 172, 140, 96, 138, 172], 14),
+        ],
+        IconId::Copy => &[
+            Rs(82, 78, 116, 134, 16, 17),
+            Pl(&[158, 78, 158, 34, 42, 34, 42, 166, 82, 166], 17),
+        ],
+        IconId::Edit => &[
+            Ps(PENCIL_XY, 18),
+            L(136, 68, 172, 104, 17),
+            L(56, 148, 92, 184, 15),
+        ],
+        IconId::BrightnessLow => &[
+            O(120, 120, 32, 18),
+            Dots(&[120, 42, 120, 198, 42, 120, 198, 120], 11),
+        ],
+        IconId::BrightnessHigh => &[
+            C(120, 120, 38),
+            Segs(
+                &[
+                    120, 26, 120, 52, 120, 188, 120, 214, 26, 120, 52, 120, 188, 120, 214, 120, 54,
+                    54, 72, 72, 168, 168, 186, 186, 186, 54, 168, 72, 72, 168, 54, 186,
+                ],
+                18,
+            ),
+        ],
+        IconId::Battery0 => &[Rs(22, 68, 168, 104, 18, 17), R(196, 96, 20, 48, 6)],
+        IconId::Battery25 => &[
+            Rs(22, 68, 168, 104, 18, 17),
+            R(196, 96, 20, 48, 6),
+            R(46, 92, 32, 56, 8),
+        ],
+        IconId::Battery50 => &[
+            Rs(22, 68, 168, 104, 18, 17),
+            R(196, 96, 20, 48, 6),
+            R(46, 92, 64, 56, 8),
+        ],
+        IconId::Battery75 => &[
+            Rs(22, 68, 168, 104, 18, 17),
+            R(196, 96, 20, 48, 6),
+            R(46, 92, 100, 56, 8),
+        ],
+        IconId::Battery100 => &[
+            Rs(22, 68, 168, 104, 18, 17),
+            R(196, 96, 20, 48, 6),
+            R(46, 92, 124, 56, 8),
+        ],
+        IconId::BatteryCharging => &[
+            Rs(22, 68, 168, 104, 18, 17),
+            R(196, 96, 20, 48, 6),
+            P(BAT_BOLT_XY),
+        ],
+        IconId::VolumeLow => &[P(SPEAKER_XY), A(142, 120, 32, -40, 40, 17)],
+        IconId::VolumeMed => &[
+            P(SPEAKER_XY),
+            A(142, 120, 32, -42, 42, 16),
+            A(142, 120, 60, -48, 48, 16),
+        ],
+        IconId::VolumeHigh => &[
+            P(SPEAKER_XY),
+            A(140, 120, 28, -40, 40, 15),
+            A(140, 120, 54, -46, 46, 15),
+            A(140, 120, 80, -52, 52, 15),
+        ],
+        IconId::Star => &[Ps(STAR_XY, 17)],
+        IconId::StarFilled => &[P(STAR_XY)],
+        IconId::Download => &[
+            L(120, 32, 120, 158, 19),
+            Pl(&[72, 114, 120, 162, 168, 114], 19),
+            L(42, 202, 198, 202, 19),
+        ],
+        IconId::Bookmark => &[Ps(BOOKMARK_XY, 18)],
     }
 }
 
-/// Rasterizes `icon` at `size_px` (clamped to `12..=48`) into a `size * size`
+/// Rasterizes `icon` at `size_px` (clamped to `12..=96`) into a `size * size`
 /// anti-aliased alpha-coverage bitmap (`0..=255`).
 pub fn rasterize_icon(icon: IconId, size_px: u32) -> (u32, Vec<u8>) {
     let sz = size_px.clamp(MIN_ICON_SIZE_PX, MAX_ICON_SIZE_PX);

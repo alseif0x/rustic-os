@@ -1,13 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Pure `#![no_std]` `#![forbid(unsafe_code)]` TrueType / OpenType (`SFNT`) vector
-//! font parser and supersampled anti-aliased scanline rasterizer.
+//! font parser and analytic area-coverage anti-aliased scanline rasterizer.
 //!
 //! Parses standard SFNT tables (`head`, `maxp`, `hhea`, `hmtx`, `cmap` format 4,
 //! `loca` short/long, `glyf` simple + recursive composite outlines with quadratic
-//! Bézier curves, and optional `kern` format 0 pair kerning), flattens contours
-//! into line segments, and computes 4×4 supersampled non-zero-winding alpha
-//! coverage bitmaps at arbitrary pixel sizes with automatic fallback to the
-//! built-in multi-script Unicode rasterizer for uncovered codepoints.
+//! Bézier curves, and optional `kern` format 0 pair kerning), and delegates outline
+//! flattening and exact non-zero-winding trapezoidal coverage rasterization to
+//! [`crate::ttf_raster`] with automatic fallback to the built-in multi-script
+//! Unicode rasterizer for uncovered codepoints.
 
 use alloc::vec;
 use alloc::vec::Vec;
@@ -15,6 +15,10 @@ use alloc::vec::Vec;
 use crate::color::Color;
 use crate::font::{GLYPH_HEIGHT, draw_text_aa};
 use crate::surface::{Rect, Surface};
+pub(crate) use crate::ttf_raster::blit_alpha_glyph;
+
+pub(crate) const MIN_PX_SIZE: u32 = 6;
+pub(crate) const MAX_PX_SIZE: u32 = 144;
 
 const SFNT_SCALER_TRUETYPE: u32 = 0x0001_0000;
 const SFNT_SCALER_TRUE: u32 = 0x7472_7565; // 'true'
@@ -22,8 +26,6 @@ const MAX_GLYPHS: usize = 65_535;
 const MAX_CONTOURS: usize = 128;
 const MAX_POINTS: usize = 2048;
 const MAX_COMPOSITE_DEPTH: u8 = 4;
-const BEZIER_STEPS: i32 = 6;
-const SUBSAMPLES: i32 = 4;
 
 const COMP_ARG_1_AND_2_ARE_WORDS: u16 = 0x0001;
 const COMP_ARGS_ARE_XY_VALUES: u16 = 0x0002;
@@ -77,18 +79,10 @@ pub struct RasterizedGlyph {
 }
 
 #[derive(Clone, Copy, Debug)]
-struct OutlinePoint {
-    x: i32,
-    y: i32,
-    on_curve: bool,
-}
-
-#[derive(Clone, Copy, Debug)]
-struct Edge {
-    x0: i32,
-    y0: i32,
-    x1: i32,
-    y1: i32,
+pub(crate) struct OutlinePoint {
+    pub(crate) x: i32,
+    pub(crate) y: i32,
+    pub(crate) on_curve: bool,
 }
 
 impl<'a> TtfFont<'a> {
@@ -249,9 +243,20 @@ impl<'a> TtfFont<'a> {
         scale_unit_round(i32::from(k), px_size, self.units_per_em)
     }
 
+    /// Returns horizontal kerning in `26.6` (`Q6`) fixed-point pixels for `(left_gid, right_gid)`
+    /// at `px_size`.
+    pub fn scaled_kerning_q6(&self, left_gid: u16, right_gid: u16, px_size: u32) -> i32 {
+        let k = self.kerning(left_gid, right_gid);
+        if k == 0 {
+            return 0;
+        }
+        let px_size = px_size.clamp(MIN_PX_SIZE, MAX_PX_SIZE);
+        scale_unit_q6_round(i32::from(k), px_size, self.units_per_em)
+    }
+
     /// Returns rounded horizontal advance width in pixels for `gid` at `px_size`.
     pub fn advance_px(&self, gid: u16, px_size: u32) -> i32 {
-        let px_size = px_size.clamp(6, 96);
+        let px_size = px_size.clamp(MIN_PX_SIZE, MAX_PX_SIZE);
         scale_unit_round(
             i32::from(self.advance_width(gid)),
             px_size,
@@ -260,9 +265,20 @@ impl<'a> TtfFont<'a> {
         .max(1)
     }
 
+    /// Returns unrounded horizontal advance width in `26.6` (`Q6`) fixed-point pixels for `gid`
+    /// at `px_size`.
+    pub fn advance_q6(&self, gid: u16, px_size: u32) -> i32 {
+        let px_size = px_size.clamp(MIN_PX_SIZE, MAX_PX_SIZE);
+        let adv = i32::from(self.advance_width(gid));
+        if adv == 0 {
+            return 0;
+        }
+        scale_unit_q6_round(adv, px_size, self.units_per_em).max(1)
+    }
+
     /// Measures `(width, height)` in pixels for single-line UTF-8 `text` at `px_size`.
     pub fn measure_text(&self, px_size: u32, text: &str) -> (u32, u32) {
-        let px_size = px_size.clamp(6, 96);
+        let px_size = px_size.clamp(MIN_PX_SIZE, MAX_PX_SIZE);
         let mut pen_x = 0i32;
         let mut prev_gid: Option<u16> = None;
         for ch in text.chars() {
@@ -494,130 +510,20 @@ impl<'a> TtfFont<'a> {
         Some(())
     }
 
-    /// Rasterizes glyph `gid` at `px_size` using 4×4 supersampled non-zero-winding scanline
-    /// coverage, supporting both simple and recursive composite (`glyf`) outlines.
+    /// Rasterizes glyph `gid` at `px_size` using scanline analytic trapezoidal area coverage
+    /// with exact non-zero winding, supporting both simple and recursive composite (`glyf`)
+    /// outlines.
     pub fn rasterize(&self, gid: u16, px_size: u32) -> Option<RasterizedGlyph> {
-        let px_size = px_size.clamp(6, 96);
+        let px_size = px_size.clamp(MIN_PX_SIZE, MAX_PX_SIZE);
         let advance = self.advance_px(gid, px_size);
         let mut contours = Vec::new();
         self.collect_glyph_contours(gid, 0, &mut contours)?;
-        if contours.is_empty() {
-            return Some(RasterizedGlyph {
-                width: 0,
-                height: 0,
-                bearing_x: 0,
-                bearing_y: 0,
-                advance,
-                alpha: Vec::new(),
-            });
-        }
-
-        let mut x_min = i32::MAX;
-        let mut y_min = i32::MAX;
-        let mut x_max = i32::MIN;
-        let mut y_max = i32::MIN;
-        for contour in &contours {
-            for pt in contour {
-                x_min = x_min.min(pt.x);
-                y_min = y_min.min(pt.y);
-                x_max = x_max.max(pt.x);
-                y_max = y_max.max(pt.y);
-            }
-        }
-        if x_min > x_max || y_min > y_max {
-            return Some(RasterizedGlyph {
-                width: 0,
-                height: 0,
-                bearing_x: 0,
-                bearing_y: 0,
-                advance,
-                alpha: Vec::new(),
-            });
-        }
-
-        let mut edges = Vec::new();
-        for contour in &contours {
-            flatten_contour(contour, &mut edges, px_size, self.units_per_em);
-        }
-
-        let px_x0 = scale_unit_floor(x_min, px_size, self.units_per_em);
-        let px_x1 = scale_unit_ceil(x_max, px_size, self.units_per_em);
-        let px_y0 = scale_unit_floor(y_min, px_size, self.units_per_em);
-        let px_y1 = scale_unit_ceil(y_max, px_size, self.units_per_em);
-        let width = (px_x1 - px_x0).clamp(1, 128) as u32;
-        let height = (px_y1 - px_y0).clamp(1, 128) as u32;
-        let mut alpha = vec![0u8; (width * height) as usize];
-
-        let mut crossings: Vec<(i32, i8)> = Vec::new();
-        for py in 0..height {
-            // Glyph Y increases upward; surface Y increases downward from `px_y1`.
-            let top_y_sub = (px_y1 - py as i32) * SUBSAMPLES;
-            for sy in 0..SUBSAMPLES {
-                let sample_y = top_y_sub - sy - 1;
-                crossings.clear();
-                for e in &edges {
-                    let (y_lo, y_hi, dir) = if e.y0 < e.y1 {
-                        (e.y0, e.y1, 1i8)
-                    } else {
-                        (e.y1, e.y0, -1i8)
-                    };
-                    if sample_y < y_lo || sample_y >= y_hi {
-                        continue;
-                    }
-                    let dy = i64::from(e.y1 - e.y0);
-                    let dx = i64::from(e.x1 - e.x0);
-                    let num = i64::from(sample_y - e.y0) * dx;
-                    let ix = e.x0 + (num / dy) as i32;
-                    crossings.push((ix, dir));
-                }
-                crossings.sort_unstable_by_key(|&(ix, _)| ix);
-
-                // Non-zero winding fill rule (official TrueType winding rule, cleanly handles
-                // both counter-clockwise holes and overlapping composite glyph strokes).
-                let mut winding: i32 = 0;
-                let mut span_start: Option<i32> = None;
-                for &(ix, dir) in &crossings {
-                    let prev_nonzero = winding != 0;
-                    winding += i32::from(dir);
-                    let now_nonzero = winding != 0;
-                    if !prev_nonzero && now_nonzero {
-                        span_start = Some(ix);
-                    } else if prev_nonzero
-                        && !now_nonzero
-                        && let Some(span_x0) = span_start.take()
-                    {
-                        let span_x1 = ix;
-                        if span_x1 <= span_x0 {
-                            continue;
-                        }
-                        let col_start = ((span_x0.div_euclid(SUBSAMPLES)) - px_x0)
-                            .clamp(0, width as i32) as u32;
-                        let col_end = (((span_x1 + SUBSAMPLES - 1).div_euclid(SUBSAMPLES)) - px_x0)
-                            .clamp(0, width as i32) as u32;
-                        for px in col_start..col_end {
-                            let base_x_sub = (px_x0 + px as i32) * SUBSAMPLES;
-                            let hi = (base_x_sub + SUBSAMPLES).min(span_x1);
-                            let lo = base_x_sub.max(span_x0);
-                            if hi > lo {
-                                let hits = (hi - lo) as u16;
-                                let slot = (py * width + px) as usize;
-                                let add = hits * 16;
-                                alpha[slot] = (u16::from(alpha[slot]) + add).min(255) as u8;
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        Some(RasterizedGlyph {
-            width,
-            height,
-            bearing_x: px_x0,
-            bearing_y: px_y1,
+        Some(crate::ttf_raster::rasterize_contours(
+            &contours,
+            px_size,
+            self.units_per_em,
             advance,
-            alpha,
-        })
+        ))
     }
 }
 
@@ -665,37 +571,6 @@ pub fn draw_ttf_text(
         drawn += 1;
     }
     drawn
-}
-
-/// Alpha-blends a pre-rasterized [`RasterizedGlyph`] onto `surface` at `(pen_x, baseline_y)`.
-pub(crate) fn blit_alpha_glyph(
-    surface: &mut Surface,
-    pen_x: i32,
-    baseline_y: i32,
-    glyph: &RasterizedGlyph,
-    color: Color,
-    clip: Option<Rect>,
-) {
-    if glyph.width == 0 || glyph.height == 0 || glyph.alpha.is_empty() {
-        return;
-    }
-    let gx0 = pen_x.saturating_add(glyph.bearing_x);
-    let gy0 = baseline_y.saturating_sub(glyph.bearing_y);
-    for row in 0..glyph.height {
-        let py = gy0.saturating_add(row as i32);
-        for col in 0..glyph.width {
-            let a = glyph.alpha[(row * glyph.width + col) as usize];
-            if a == 0 {
-                continue;
-            }
-            let px = gx0.saturating_add(col as i32);
-            if clip.is_some_and(|c| !c.contains_point(px, py)) {
-                continue;
-            }
-            let scaled_alpha = ((u16::from(color.a) * u16::from(a)) / 255) as u8;
-            surface.set_pixel(px, py, Color::rgba(color.r, color.g, color.b, scaled_alpha));
-        }
-    }
 }
 
 /// Builds a compact, standards-compliant SFNT TrueType font binary containing real
@@ -1128,83 +1003,6 @@ fn parse_simple_glyph(
     Some(contours)
 }
 
-fn flatten_contour(
-    contour: &[OutlinePoint],
-    edges: &mut Vec<Edge>,
-    px_size: u32,
-    units_per_em: u16,
-) {
-    if contour.len() < 2 {
-        return;
-    }
-    let scale = |v: i32| -> i32 {
-        ((i64::from(v) * i64::from(px_size) * i64::from(SUBSAMPLES)) / i64::from(units_per_em))
-            as i32
-    };
-
-    // Expand implicit on-curve midpoints between consecutive off-curve points.
-    let mut expanded: Vec<OutlinePoint> = Vec::with_capacity(contour.len() * 2);
-    let n = contour.len();
-    for i in 0..n {
-        let a = contour[i];
-        let b = contour[(i + 1) % n];
-        expanded.push(OutlinePoint {
-            x: scale(a.x),
-            y: scale(a.y),
-            on_curve: a.on_curve,
-        });
-        if !a.on_curve && !b.on_curve {
-            expanded.push(OutlinePoint {
-                x: scale((a.x + b.x) / 2),
-                y: scale((a.y + b.y) / 2),
-                on_curve: true,
-            });
-        }
-    }
-    let Some(first_on) = expanded.iter().position(|p| p.on_curve) else {
-        return;
-    };
-    let m = expanded.len();
-    let mut i = 0usize;
-    let mut cur = expanded[first_on];
-    while i < m {
-        let next = expanded[(first_on + i + 1) % m];
-        if next.on_curve {
-            push_edge(edges, cur.x, cur.y, next.x, next.y);
-            cur = next;
-            i += 1;
-        } else {
-            let end_pt = expanded[(first_on + i + 2) % m];
-            let mut px = cur.x;
-            let mut py = cur.y;
-            for step in 1..=BEZIER_STEPS {
-                let t = i64::from(step);
-                let inv = i64::from(BEZIER_STEPS - step);
-                let denom = i64::from(BEZIER_STEPS * BEZIER_STEPS);
-                let qx = ((inv * inv * i64::from(cur.x)
-                    + 2 * inv * t * i64::from(next.x)
-                    + t * t * i64::from(end_pt.x))
-                    / denom) as i32;
-                let qy = ((inv * inv * i64::from(cur.y)
-                    + 2 * inv * t * i64::from(next.y)
-                    + t * t * i64::from(end_pt.y))
-                    / denom) as i32;
-                push_edge(edges, px, py, qx, qy);
-                px = qx;
-                py = qy;
-            }
-            cur = end_pt;
-            i += 2;
-        }
-    }
-}
-
-fn push_edge(edges: &mut Vec<Edge>, x0: i32, y0: i32, x1: i32, y1: i32) {
-    if y0 != y1 {
-        edges.push(Edge { x0, y0, x1, y1 });
-    }
-}
-
 fn find_cmap_format4(data: &[u8], cmap: TableRange) -> Result<TableRange, TtfError> {
     let num_sub = usize::from(read_u16(data, cmap.offset + 2)?);
     if cmap.length < 4 + num_sub * 8 {
@@ -1286,19 +1084,13 @@ fn scale_unit_round(value: i32, px_size: u32, units_per_em: u16) -> i32 {
     }
 }
 
-fn scale_unit_floor(value: i32, px_size: u32, units_per_em: u16) -> i32 {
-    let num = i64::from(value) * i64::from(px_size);
-    let den = i64::from(units_per_em);
-    num.div_euclid(den) as i32
-}
-
-fn scale_unit_ceil(value: i32, px_size: u32, units_per_em: u16) -> i32 {
-    let num = i64::from(value) * i64::from(px_size);
+fn scale_unit_q6_round(value: i32, px_size: u32, units_per_em: u16) -> i32 {
+    let num = i64::from(value) * i64::from(px_size) * 64;
     let den = i64::from(units_per_em);
     if num >= 0 {
-        ((num + den - 1) / den) as i32
+        ((num + den / 2) / den) as i32
     } else {
-        (num / den) as i32
+        ((num - den / 2) / den) as i32
     }
 }
 

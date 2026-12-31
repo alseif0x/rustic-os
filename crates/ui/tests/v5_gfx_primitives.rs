@@ -501,3 +501,66 @@ fn drop_shadow_skips_occluded_interior_and_scales_by_elevation() {
     assert_eq!(clipped.get_pixel(120, win_rect.bottom() + 4), Some(bg));
     assert!(clipped.get_pixel(80, win_rect.bottom() + 4).unwrap().r < bg.r - 30);
 }
+
+#[test]
+fn dual_layer_scaled_shadow_2x_hidpi_and_128px_corner_radius() {
+    let bg = Color::rgb(230, 232, 236);
+    let win_rect = Rect::new(100, 90, 140, 100);
+
+    // Corner radius cache supports up to 128px for 2x HiDPI rounded pills/cards.
+    let big_r = ShadowCache::new(128, ShadowElevation::Floating);
+    assert_eq!(big_r.corner_radius(), 128);
+    assert_eq!(
+        ShadowCache::new(200, ShadowElevation::Floating).corner_radius(),
+        128
+    );
+
+    // `new_scaled` clamps 0 -> 1 and scales blur, offset, and spread by 2x at display_scale == 2.
+    assert_eq!(
+        ShadowCache::new_scaled(12, ShadowElevation::Window, 0).display_scale(),
+        1
+    );
+    let s1 = ShadowCache::new_scaled(12, ShadowElevation::ActiveWindow, 1);
+    let s2 = ShadowCache::new_scaled(24, ShadowElevation::ActiveWindow, 2);
+    assert_eq!(s1.display_scale(), 1);
+    assert_eq!(s2.display_scale(), 2);
+    assert!(s2.quad_size() > s1.quad_size());
+
+    // Scaled 2x shadow stays strictly inside `expand_bounds_scaled(rect, 2)` and skips interior.
+    let bounds_2x = ShadowElevation::ActiveWindow.expand_bounds_scaled(win_rect, 2);
+    let bounds_1x = ShadowElevation::ActiveWindow.expand_bounds(win_rect);
+    assert!(bounds_2x.w > bounds_1x.w && bounds_2x.h > bounds_1x.h);
+
+    let mut surf = Surface::new(360, 320, bg);
+    let sentinel = Color::rgb(175, 185, 198);
+    surf.fill_rect(win_rect, sentinel);
+    let sb = surf.bounds();
+    s2.draw(&mut surf, win_rect, sb);
+
+    for y in 0..320i32 {
+        for x in 0..360i32 {
+            let px = surf.get_pixel(x, y).unwrap();
+            if !bounds_2x.contains_point(x, y) {
+                assert_eq!(
+                    px, bg,
+                    "2x scaled shadow leaked outside expand_bounds_scaled at ({x}, {y})"
+                );
+            }
+        }
+    }
+    for y in (win_rect.y + 24)..(win_rect.bottom() - 24) {
+        for x in win_rect.x..win_rect.right() {
+            assert_eq!(
+                surf.get_pixel(x, y),
+                Some(sentinel),
+                "2x shadow must skip occluded interior at ({x}, {y})"
+            );
+        }
+    }
+
+    // Immediate contact zone directly under bottom edge is darker than mid-skirt and far-skirt.
+    let contact = surf.get_pixel(170, win_rect.bottom() + 2).unwrap();
+    let mid = surf.get_pixel(170, win_rect.bottom() + 22).unwrap();
+    let far = surf.get_pixel(170, win_rect.bottom() + 56).unwrap();
+    assert!(contact.r < mid.r && mid.r < far.r && far.r < bg.r);
+}
