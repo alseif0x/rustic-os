@@ -22,6 +22,7 @@ mod local_ai_ops;
 mod net_autoconfig;
 mod net_ops;
 mod net_policy;
+mod net_stream_ntp;
 mod ota_async;
 mod ota_ops;
 mod pkg_ops;

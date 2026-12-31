@@ -319,6 +319,13 @@ pub trait NetBackend {
             "https_stream_unsupported",
         ))
     }
+    fn https_stream_poll_bounded(
+        &mut self,
+        stream_id: u64,
+        _max_bytes: usize,
+    ) -> Result<HttpsStreamChunkResult, NetCallError> {
+        self.https_stream_poll(stream_id)
+    }
     fn tcp_listen(&mut self, _port: u16) -> Result<(), NetCallError> {
         Err(NetCallError::new(
             RBusError::Unsupported,
@@ -1289,12 +1296,21 @@ mod guest {
             &mut self,
             stream_id: u64,
         ) -> Result<HttpsStreamChunkResult, NetCallError> {
+            self.https_stream_poll_bounded(stream_id, OUT_CAP)
+        }
+
+        fn https_stream_poll_bounded(
+            &mut self,
+            stream_id: u64,
+            max_bytes: usize,
+        ) -> Result<HttpsStreamChunkResult, NetCallError> {
+            let cap = max_bytes.min(OUT_CAP);
             let reply = self.rpc(
                 [
                     NET_OP_HTTPS_STREAM_POLL,
                     stream_id,
                     OUT_OFF as u64,
-                    OUT_CAP as u64,
+                    cap as u64,
                     0,
                     0,
                     0,
@@ -1307,6 +1323,9 @@ mod guest {
             }
             let n = usize::try_from(reply[1])
                 .map_err(|_| NetCallError::new(RBusError::TooLarge, "bounds"))?;
+            if n > cap {
+                return Err(NetCallError::new(RBusError::TooLarge, "bounds"));
+            }
             let data = if n > 0 { self.read_out(n)? } else { Vec::new() };
             let status = u16::try_from(reply[3])
                 .map_err(|_| NetCallError::new(RBusError::Io, "http_error"))?;

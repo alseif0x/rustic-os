@@ -30,6 +30,12 @@ pub(super) const CONNECT_ATTEMPT_TIMEOUT_TICKS: u64 = 4_500;
 /// IPC chatter (100 Hz kernel ticks -> 10 s).
 pub(super) const CONNECTED_CHECK_INTERVAL_TICKS: u64 = 1_000;
 
+/// Retry delay after a failed post-Wi-Fi NTP sync attempt (100 Hz kernel ticks -> 30 s).
+pub(super) const NTP_RETRY_DELAY_TICKS: u64 = 3_000;
+
+/// Maximum automatic NTP sync attempts per supervisor boot so offline LANs are never spammed.
+pub(super) const MAX_NTP_ATTEMPTS: u32 = 2;
+
 /// Maximum consecutive failed auto-connect attempts before pausing in `Exhausted`.
 pub(super) const MAX_ATTEMPTS: u32 = 5;
 
@@ -54,6 +60,7 @@ pub(super) enum WifiAutoconnectAction {
     QueryStatus,
     StartConnect(String),
     PollConnect,
+    SyncNtp,
 }
 
 /// Parsed subset of the `net.wifi_status` `Value::Map` contract used by auto-connect.
@@ -91,6 +98,9 @@ pub(super) struct WifiAutoconnectState {
     target_ssid: String,
     last_seen_ssid: String,
     has_seen_status: bool,
+    ntp_synced: bool,
+    ntp_attempts: u32,
+    ntp_next_tick: u64,
 }
 
 impl Default for WifiAutoconnectState {
@@ -111,6 +121,9 @@ impl WifiAutoconnectState {
             target_ssid: String::new(),
             last_seen_ssid: String::new(),
             has_seen_status: false,
+            ntp_synced: false,
+            ntp_attempts: 0,
+            ntp_next_tick: 0,
         }
     }
 
@@ -149,8 +162,22 @@ impl WifiAutoconnectState {
                 self.next_poll_tick = now_tick.saturating_add(CONNECT_POLL_INTERVAL_TICKS);
                 WifiAutoconnectAction::PollConnect
             }
+            WifiAutoconnectPhase::Connected => {
+                if !self.ntp_synced
+                    && self.ntp_attempts < MAX_NTP_ATTEMPTS
+                    && now_tick >= self.ntp_next_tick
+                {
+                    // Provisional advance prevents spin loops if an RPC path skips `on_ntp_result`.
+                    self.ntp_next_tick = now_tick.saturating_add(NTP_RETRY_DELAY_TICKS);
+                    return WifiAutoconnectAction::SyncNtp;
+                }
+                if now_tick < self.next_poll_tick {
+                    return WifiAutoconnectAction::None;
+                }
+                self.next_poll_tick = now_tick.saturating_add(STATUS_WAIT_INTERVAL_TICKS);
+                WifiAutoconnectAction::QueryStatus
+            }
             WifiAutoconnectPhase::Waiting
-            | WifiAutoconnectPhase::Connected
             | WifiAutoconnectPhase::Backoff
             | WifiAutoconnectPhase::Exhausted => {
                 if now_tick < self.next_poll_tick {
@@ -332,6 +359,23 @@ impl WifiAutoconnectState {
         }
     }
 
+    /// Records the result of a post-Wi-Fi `net.ntp` synchronization attempt.
+    ///
+    /// On success, marks NTP synced permanently for this boot. On the first failure,
+    /// schedules a single retry after [`NTP_RETRY_DELAY_TICKS`] (30 s); after
+    /// [`MAX_NTP_ATTEMPTS`] failures, stops trying so offline LANs are never spammed.
+    pub(super) fn on_ntp_result(&mut self, now_tick: u64, ok: bool) {
+        self.ntp_attempts = self.ntp_attempts.saturating_add(1);
+        if ok {
+            self.ntp_synced = true;
+            self.ntp_next_tick = 0;
+        } else if self.ntp_attempts < MAX_NTP_ATTEMPTS {
+            self.ntp_next_tick = now_tick.saturating_add(NTP_RETRY_DELAY_TICKS);
+        } else {
+            self.ntp_next_tick = 0;
+        }
+    }
+
     fn enter_connected(&mut self, now_tick: u64) {
         self.phase = WifiAutoconnectPhase::Connected;
         self.attempts = 0;
@@ -443,14 +487,29 @@ pub(super) fn build_wifi_connect_poll_request() -> CallRequest {
     }
 }
 
+/// Builds the RBus `net.ntp` request with no explicit server arguments so
+/// `rbus-broker` auto-resolves a public NTP server on Wi-Fi/LAN.
+pub(super) fn build_net_ntp_request() -> CallRequest {
+    CallRequest {
+        service: String::from("net"),
+        action: String::from("ntp"),
+        resource: String::from("service:net"),
+        args: Vec::new(),
+        expected_version: None,
+        idempotency_key: None,
+        confirmed: false,
+    }
+}
+
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
 mod guest {
     use rustic_sdk::{rbus::Value, runtime};
 
     use super::super::RBusStack;
     use super::{
-        WifiAutoconnectAction, WifiAutoconnectState, build_wifi_connect_poll_request,
-        build_wifi_connect_start_request, build_wifi_status_request, parse_wifi_status,
+        WifiAutoconnectAction, WifiAutoconnectState, build_net_ntp_request,
+        build_wifi_connect_poll_request, build_wifi_connect_start_request,
+        build_wifi_status_request, parse_wifi_status,
     };
 
     /// Advances the background Wi-Fi auto-connect service by at most one non-blocking
@@ -490,6 +549,20 @@ mod guest {
                         state.on_connect_poll_result(runtime::clock(), false, None);
                     }
                 }
+            }
+            WifiAutoconnectAction::SyncNtp => {
+                let req = build_net_ntp_request();
+                let ok = matches!(
+                    rbus.client.call(&req),
+                    Ok(resp)
+                        if resp.status.is_ok()
+                            && resp
+                                .payload
+                                .get("synced")
+                                .and_then(Value::as_bool)
+                                .unwrap_or(true)
+                );
+                state.on_ntp_result(runtime::clock(), ok);
             }
         }
     }
@@ -607,13 +680,16 @@ mod tests {
             assert!(state.is_connecting());
         }
 
-        // Final poll reports "connected" -> resets attempts and relaxes checks to 1,000 ticks.
+        // Final poll reports "connected" -> resets attempts, syncs NTP once, and relaxes checks to 1,000 ticks.
         now += CONNECT_POLL_INTERVAL_TICKS;
         assert_eq!(state.poll_action(now), WifiAutoconnectAction::PollConnect);
         state.on_connect_poll_result(now, true, Some("connected"));
         assert_eq!(state.phase, WifiAutoconnectPhase::Connected);
         assert_eq!(state.attempts, 0);
         assert!(!state.is_connecting());
+
+        assert_eq!(state.poll_action(now), WifiAutoconnectAction::SyncNtp);
+        state.on_ntp_result(now, true);
 
         assert_eq!(
             state.poll_action(now + CONNECTED_CHECK_INTERVAL_TICKS - 1),
@@ -960,6 +1036,8 @@ mod tests {
         state.on_connect_start_result(0, true, Some("connected"));
         assert_eq!(state.phase, WifiAutoconnectPhase::Connected);
         assert!(!state.is_connecting());
+        assert_eq!(state.poll_action(0), WifiAutoconnectAction::SyncNtp);
+        state.on_ntp_result(0, true);
 
         assert_eq!(state.poll_action(999), WifiAutoconnectAction::None);
         assert_eq!(state.poll_action(1_000), WifiAutoconnectAction::QueryStatus);
@@ -981,6 +1059,8 @@ mod tests {
             WifiAutoconnectAction::None
         );
         assert_eq!(manual_disc.phase, WifiAutoconnectPhase::Connected);
+        assert_eq!(manual_disc.poll_action(0), WifiAutoconnectAction::SyncNtp);
+        manual_disc.on_ntp_result(0, true);
 
         assert_eq!(
             manual_disc.poll_action(1_000),
@@ -1062,11 +1142,137 @@ mod tests {
         assert_eq!(poll_req.resource, "service:net");
         assert!(poll_req.args.is_empty());
 
+        let ntp_req = build_net_ntp_request();
+        assert_eq!(ntp_req.service, "net");
+        assert_eq!(ntp_req.action, "ntp");
+        assert_eq!(ntp_req.resource, "service:net");
+        assert!(ntp_req.args.is_empty());
+
         // Transient status RPC failure reschedules cleanly without spinning.
         let mut state = WifiAutoconnectState::new();
         assert_eq!(state.poll_action(20), WifiAutoconnectAction::QueryStatus);
         state.on_status_error(20);
         assert_eq!(state.poll_action(169), WifiAutoconnectAction::None);
         assert_eq!(state.poll_action(170), WifiAutoconnectAction::QueryStatus);
+    }
+
+    #[test]
+    fn post_wifi_ntp_syncs_once_retries_once_after_30s_and_stops_on_success_or_two_failures() {
+        // Case 1: Immediate success after transitioning into Connected -> never fires again.
+        let mut ok_state = WifiAutoconnectState::new();
+        assert_eq!(
+            ok_state.poll_action(100),
+            WifiAutoconnectAction::QueryStatus
+        );
+        assert_eq!(
+            ok_state.on_status(100, &status(true, true, "HomeNet", "connected", false)),
+            WifiAutoconnectAction::None
+        );
+        assert_eq!(ok_state.phase, WifiAutoconnectPhase::Connected);
+        assert_eq!(ok_state.poll_action(120), WifiAutoconnectAction::SyncNtp);
+        ok_state.on_ntp_result(125, true);
+        assert!(ok_state.ntp_synced);
+        assert_eq!(ok_state.ntp_attempts, 1);
+
+        // Repeated status polls and even future ticks never trigger SyncNtp again.
+        assert_eq!(ok_state.poll_action(1_099), WifiAutoconnectAction::None);
+        assert_eq!(
+            ok_state.poll_action(1_100),
+            WifiAutoconnectAction::QueryStatus
+        );
+        assert_eq!(
+            ok_state.on_status(1_100, &status(true, true, "HomeNet", "connected", false)),
+            WifiAutoconnectAction::None
+        );
+        assert_eq!(
+            ok_state.poll_action(10_000),
+            WifiAutoconnectAction::QueryStatus
+        );
+        assert_eq!(
+            ok_state.on_status(10_000, &status(true, true, "HomeNet", "connected", false)),
+            WifiAutoconnectAction::None
+        );
+        assert_eq!(ok_state.poll_action(10_500), WifiAutoconnectAction::None);
+
+        // Case 2: First attempt fails -> waits 3,000 ticks (30s), retries once, succeeds and stops.
+        let mut retry_ok = WifiAutoconnectState::new();
+        assert_eq!(
+            retry_ok.poll_action(500),
+            WifiAutoconnectAction::QueryStatus
+        );
+        assert_eq!(
+            retry_ok.on_status(500, &status(true, false, "HomeNet", "idle", false)),
+            WifiAutoconnectAction::StartConnect(String::from("HomeNet"))
+        );
+        retry_ok.on_connect_start_result(500, true, Some("connected"));
+        assert_eq!(retry_ok.poll_action(510), WifiAutoconnectAction::SyncNtp);
+        retry_ok.on_ntp_result(520, false);
+        assert!(!retry_ok.ntp_synced);
+        assert_eq!(retry_ok.ntp_attempts, 1);
+
+        // Status checks at +1,000 / +2,000 / +3,000 ticks run normally without triggering NTP early.
+        for t in [1_500u64, 2_500, 3_500] {
+            assert_eq!(retry_ok.poll_action(t), WifiAutoconnectAction::QueryStatus);
+            assert_eq!(
+                retry_ok.on_status(t, &status(true, true, "HomeNet", "connected", false)),
+                WifiAutoconnectAction::None
+            );
+        }
+        assert_eq!(
+            retry_ok.poll_action(520 + NTP_RETRY_DELAY_TICKS - 1),
+            WifiAutoconnectAction::None
+        );
+        assert_eq!(
+            retry_ok.poll_action(520 + NTP_RETRY_DELAY_TICKS),
+            WifiAutoconnectAction::SyncNtp
+        );
+        retry_ok.on_ntp_result(520 + NTP_RETRY_DELAY_TICKS + 5, true);
+        assert!(retry_ok.ntp_synced);
+        assert_eq!(retry_ok.ntp_attempts, 2);
+        assert_eq!(
+            retry_ok.poll_action(520 + NTP_RETRY_DELAY_TICKS + 100),
+            WifiAutoconnectAction::None
+        );
+
+        // Case 3: Offline LAN -> both attempts fail -> permanently stops without spamming.
+        let mut offline = WifiAutoconnectState::new();
+        assert_eq!(offline.poll_action(0), WifiAutoconnectAction::QueryStatus);
+        assert_eq!(
+            offline.on_status(0, &status(true, true, "LanOnly", "connected", false)),
+            WifiAutoconnectAction::None
+        );
+        assert_eq!(offline.poll_action(10), WifiAutoconnectAction::SyncNtp);
+        offline.on_ntp_result(10, false);
+        assert_eq!(offline.ntp_attempts, 1);
+
+        assert_eq!(
+            offline.poll_action(10 + NTP_RETRY_DELAY_TICKS - 1),
+            WifiAutoconnectAction::QueryStatus
+        );
+        assert_eq!(
+            offline.on_status(
+                10 + NTP_RETRY_DELAY_TICKS - 1,
+                &status(true, true, "LanOnly", "connected", false)
+            ),
+            WifiAutoconnectAction::None
+        );
+        assert_eq!(
+            offline.poll_action(10 + NTP_RETRY_DELAY_TICKS),
+            WifiAutoconnectAction::SyncNtp
+        );
+        offline.on_ntp_result(10 + NTP_RETRY_DELAY_TICKS, false);
+        assert!(!offline.ntp_synced);
+        assert_eq!(offline.ntp_attempts, MAX_NTP_ATTEMPTS);
+
+        // Even 100,000 ticks later, only normal status queries occur; SyncNtp never fires again.
+        assert_eq!(
+            offline.poll_action(100_000),
+            WifiAutoconnectAction::QueryStatus
+        );
+        assert_eq!(
+            offline.on_status(100_000, &status(true, true, "LanOnly", "connected", false)),
+            WifiAutoconnectAction::None
+        );
+        assert_eq!(offline.poll_action(100_500), WifiAutoconnectAction::None);
     }
 }

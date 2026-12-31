@@ -1121,3 +1121,6 @@ fn https_stream_preserves_post_on_307_and_handles_http2_redirects() {
         Err(STATUS_REDIRECT_BLOCKED)
     );
 }
+
+#[path = "sse_stream_ack_tests.rs"]
+mod ack_tests;

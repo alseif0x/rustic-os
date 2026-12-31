@@ -36,7 +36,7 @@ pub(crate) const STREAM_START_SLICE_TICKS: u64 = 20;
 pub(crate) const STREAM_POLL_SLICE_TICKS: u64 = 20;
 /// Idle pause tolerance while awaiting response headers or streaming body bytes (120 s at 100 Hz).
 pub(crate) const STREAM_IDLE_TIMEOUT_TICKS: u64 = 12_000;
-const MAX_SLICE_ITERS: usize = 32;
+const MAX_SLICE_ITERS: usize = 128;
 const MAX_H1_HEADER_BYTES: usize = 16_384;
 const ALPN_H2_H1: &[&[u8]] = &[b"h2", b"http/1.1"];
 
@@ -314,7 +314,11 @@ impl<N: NicTransport, R: RngTransport, C: ClockSource> NetService<N, R, C> {
             .iter()
             .any(|(k, _)| k.eq_ignore_ascii_case("accept"))
         {
-            hdr_refs.push(("Accept", "text/event-stream"));
+            let default_accept = match redirect.method {
+                HttpMethod::Post => "text/event-stream",
+                HttpMethod::Get => "*/*",
+            };
+            hdr_refs.push(("Accept", default_accept));
         }
         self.build_http_request(
             redirect.method,
@@ -638,12 +642,13 @@ impl<N: NicTransport, R: RngTransport, C: ClockSource> NetService<N, R, C> {
                     return Ok(());
                 }
                 StepOutcome::Progressed => {
+                    // Emit queued TCP ACKs, window updates, and HTTP/2 WINDOW_UPDATE frames
+                    // immediately so back-to-back RX bursts never wait for `slice_deadline`.
+                    self.flush_tx()?;
                     if stop_on_headers && entry.is_headers_ready() {
-                        self.flush_tx()?;
                         return Ok(());
                     }
                     if self.clock.now_ticks() >= slice_deadline {
-                        self.flush_tx()?;
                         return Ok(());
                     }
                     continue;
@@ -658,6 +663,9 @@ impl<N: NicTransport, R: RngTransport, C: ClockSource> NetService<N, R, C> {
             }
             let remaining = slice_deadline.saturating_sub(before_wait);
             let wait = remaining.min(POLL_STEP_TICKS);
+            // Transmit any queued TCP ACKs, window updates, and HTTP/2 WINDOW_UPDATE
+            // frames before sleeping in `pump(wait)`.
+            self.flush_tx()?;
             self.pump(wait)?;
 
             let after_wait = self.clock.now_ticks();
@@ -667,8 +675,8 @@ impl<N: NicTransport, R: RngTransport, C: ClockSource> NetService<N, R, C> {
                 // then exit the slice cleanly without spinning.
                 match self.step_stream_once(entry, max_bytes, stop_on_headers)? {
                     StepOutcome::Progressed => {
+                        self.flush_tx()?;
                         if stop_on_headers && entry.is_headers_ready() {
-                            self.flush_tx()?;
                             return Ok(());
                         }
                     }

@@ -36,6 +36,9 @@ struct MockTabBus {
     next_js_job_id: u64,
     shell_config: Option<Value>,
     ticks: u64,
+    too_large_paths: Vec<String>,
+    stream_chunks: VecDeque<(u64, bool, String, bool)>,
+    stream_starts: Vec<(String, String, u64, String, Option<String>)>,
 }
 
 impl MockTabBus {
@@ -63,6 +66,9 @@ impl MockTabBus {
             next_js_job_id: 1,
             shell_config: None,
             ticks: 100,
+            too_large_paths: Vec::new(),
+            stream_chunks: VecDeque::new(),
+            stream_starts: Vec::new(),
         }
     }
 
@@ -213,6 +219,17 @@ impl TabBus for MockTabBus {
                     });
                 }
                 self.get_paths.push(String::from(path));
+                if self.too_large_paths.iter().any(|p| p == path) {
+                    return Ok(CallResponse {
+                        status: Err(RBusError::TooLarge),
+                        new_version: None,
+                        payload: Value::Map(vec![(
+                            String::from("error"),
+                            Value::Str(String::from("payload_too_large")),
+                        )]),
+                        audit_seq: 2,
+                    });
+                }
                 if let Some(body) = self.pages.get(path).cloned() {
                     Ok(CallResponse {
                         status: Ok(()),
@@ -234,6 +251,50 @@ impl TabBus for MockTabBus {
                         audit_seq: 2,
                     })
                 }
+            }
+            ("net", "https_stream_start") => {
+                self.stream_starts.push((
+                    String::from(req.arg("method").and_then(Value::as_str).unwrap_or("")),
+                    String::from(req.arg("host").and_then(Value::as_str).unwrap_or("")),
+                    req.arg("port").and_then(Value::as_u64).unwrap_or(0),
+                    String::from(req.arg("path").and_then(Value::as_str).unwrap_or("")),
+                    req.arg("ip").and_then(Value::as_str).map(String::from),
+                ));
+                Ok(CallResponse {
+                    status: Ok(()),
+                    new_version: None,
+                    payload: Value::Map(vec![
+                        (String::from("stream_id"), Value::U64(77)),
+                        (String::from("status"), Value::U64(0)),
+                        (String::from("headers_ready"), Value::Bool(false)),
+                        (String::from("proto"), Value::Str(String::from("pending"))),
+                    ]),
+                    audit_seq: 2,
+                })
+            }
+            ("net", "https_stream_poll") => {
+                assert_eq!(req.arg("stream_id").and_then(Value::as_u64), Some(77));
+                let (status, ready, chunk, done) =
+                    self.stream_chunks
+                        .pop_front()
+                        .unwrap_or((200, true, String::new(), true));
+                let n = chunk.len() as u64;
+                Ok(CallResponse {
+                    status: Ok(()),
+                    new_version: None,
+                    payload: Value::Map(vec![
+                        (String::from("status"), Value::U64(status)),
+                        (String::from("headers_ready"), Value::Bool(ready)),
+                        (
+                            String::from("proto"),
+                            Value::Str(String::from(if ready { "h2" } else { "pending" })),
+                        ),
+                        (String::from("bytes"), Value::U64(n)),
+                        (String::from("chunk"), Value::Str(chunk)),
+                        (String::from("done"), Value::Bool(done)),
+                    ]),
+                    audit_seq: 2,
+                })
             }
             ("net", "https_post") => {
                 let path = req.arg("path").and_then(Value::as_str).unwrap_or("/");
@@ -1379,4 +1440,47 @@ fn m93_browser_chrome_adapts_to_dark_light_accent_and_emits_v5_vectors() {
         c.get("kind").and_then(Value::as_str) == Some("rounded_rect")
             && c.get("color").and_then(Value::as_u64) == Some(u64::from(light_pal.accent))
     }));
+}
+
+#[test]
+fn https_get_too_large_streams_multi_chunk_html_over_256_kib_and_renders() {
+    let mut bus = MockTabBus::new();
+    bus.too_large_paths.push(String::from("/large"));
+    let pad_a = "a".repeat(100_000);
+    let pad_b = "b".repeat(100_000);
+    let pad_c = "c".repeat(80_000);
+    let c1 = format!(
+        "<html><head><title>Large Streamed Page</title></head><body><h1>Streamed Hero</h1><!-- {pad_a}"
+    );
+    let c3 = format!("{pad_c} --><p id=\"tail\">Stream Tail Verified</p></body></html>");
+    let total_len = c1.len() + pad_b.len() + c3.len();
+    assert!(total_len > 256 * 1024);
+    bus.stream_chunks
+        .push_back((0, false, String::new(), false));
+    bus.stream_chunks.push_back((200, true, c1, false));
+    bus.stream_chunks.push_back((200, true, pad_b, false));
+    bus.stream_chunks.push_back((200, true, c3, true));
+
+    let cfg = TabConfig::parse("url=https://fixture.rustic.test:8443/large ip=10.0.2.2 mode=once")
+        .unwrap();
+    let report = execute(&cfg, &mut bus).unwrap();
+    assert_eq!(report.window_id, 1);
+    assert_eq!(bus.opened_windows, vec!["Large Streamed Page"]);
+    assert_eq!(
+        bus.stream_starts,
+        vec![(
+            String::from("GET"),
+            String::from("fixture.rustic.test"),
+            8443,
+            String::from("/large"),
+            Some(String::from("10.0.2.2")),
+        )]
+    );
+    assert!(bus.find_node("heading", "Streamed Hero").is_some());
+    assert_eq!(
+        bus.find_node("paragraph", "tail")
+            .and_then(|n| n.get("text"))
+            .and_then(Value::as_str),
+        Some("Stream Tail Verified")
+    );
 }

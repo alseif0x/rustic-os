@@ -8,6 +8,10 @@
 //! when `enabled=true`, and handles graceful stop + forced cleanup so `reclaimed=1` holds.
 #![forbid(unsafe_code)]
 
+use alloc::{string::String, vec, vec::Vec};
+
+use rustic_sdk::rbus::{ActionMask, ConfirmationPolicy, ResourceScope};
+
 const DEFAULT_SSH_PORT: u16 = 22;
 
 /// Exponential backoff delays (in 100 Hz kernel ticks) on consecutive unexpected exits:
@@ -186,15 +190,83 @@ pub(crate) fn decide_watchdog_restart(
     WatchdogDecision::Restart { port }
 }
 
+/// Explicit least-privilege `ADR-0002` capability grants issued to `/bin/sshd.elf`.
+pub(crate) fn ssh_daemon_grants() -> Vec<(ResourceScope, ActionMask, ConfirmationPolicy)> {
+    vec![
+        (
+            ResourceScope::Service(String::from("net_listen")),
+            ActionMask::READ | ActionMask::WRITE,
+            ConfirmationPolicy::None,
+        ),
+        (
+            ResourceScope::Service(String::from("ssh")),
+            ActionMask::READ | ActionMask::WRITE,
+            ConfirmationPolicy::None,
+        ),
+        (
+            ResourceScope::Service(String::from("sys")),
+            ActionMask::READ | ActionMask::ADMIN,
+            ConfirmationPolicy::None,
+        ),
+        (
+            ResourceScope::Service(String::from("net")),
+            ActionMask::READ | ActionMask::WRITE | ActionMask::ADMIN,
+            ConfirmationPolicy::None,
+        ),
+        (
+            ResourceScope::Service(String::from("pkg")),
+            ActionMask::READ | ActionMask::ADMIN | ActionMask::ROLLBACK,
+            ConfirmationPolicy::None,
+        ),
+        (
+            ResourceScope::Service(String::from("ai")),
+            ActionMask::READ,
+            ConfirmationPolicy::None,
+        ),
+        (
+            ResourceScope::Service(String::from("ui")),
+            ActionMask::READ,
+            ConfirmationPolicy::None,
+        ),
+        (
+            ResourceScope::Service(String::from("audit")),
+            ActionMask::READ | ActionMask::AUDIT_READ,
+            ConfirmationPolicy::None,
+        ),
+        (
+            ResourceScope::Service(String::from("session")),
+            ActionMask::READ | ActionMask::WRITE,
+            ConfirmationPolicy::None,
+        ),
+        (
+            ResourceScope::Workspace(String::from("/")),
+            ActionMask::READ,
+            ConfirmationPolicy::None,
+        ),
+        (
+            ResourceScope::Workspace(String::from("/work")),
+            ActionMask::READ | ActionMask::WRITE | ActionMask::CREATE | ActionMask::DELETE,
+            ConfirmationPolicy::None,
+        ),
+        (
+            ResourceScope::Workspace(String::from("/tmp")),
+            ActionMask::READ | ActionMask::WRITE | ActionMask::CREATE | ActionMask::DELETE,
+            ConfirmationPolicy::None,
+        ),
+        (
+            ResourceScope::Workspace(String::from("/etc/ssh")),
+            ActionMask::READ | ActionMask::WRITE | ActionMask::CREATE,
+            ConfirmationPolicy::None,
+        ),
+    ]
+}
+
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
 mod guest {
     use alloc::{format, string::String, vec, vec::Vec};
 
     use rustic_sdk::{
-        rbus::{
-            ActionMask, CallRequest, ConfirmationPolicy, DEFAULT_BOOT_GEN, ResourceScope,
-            SubjectId, Value,
-        },
+        rbus::{CallRequest, DEFAULT_BOOT_GEN, SubjectId, Value},
         runtime,
     };
 
@@ -204,78 +276,12 @@ mod guest {
     };
     use super::{
         DEFAULT_SSH_PORT, SshControlDirective, SshDaemonState, WatchdogDecision,
-        decide_watchdog_restart, parse_ssh_control_action,
+        decide_watchdog_restart, parse_ssh_control_action, ssh_daemon_grants,
     };
 
     const SSHD_ELF_PATH: &str = "/bin/sshd.elf";
     const SSH_POLL_MIN_TICKS: u64 = 4;
     const SSH_STOP_GRACE_TICKS: u64 = 60;
-
-    /// Explicit least-privilege `ADR-0002` capability grants issued to `/bin/sshd.elf`.
-    fn ssh_daemon_grants() -> Vec<(ResourceScope, ActionMask, ConfirmationPolicy)> {
-        vec![
-            (
-                ResourceScope::Service(String::from("net_listen")),
-                ActionMask::READ | ActionMask::WRITE,
-                ConfirmationPolicy::None,
-            ),
-            (
-                ResourceScope::Service(String::from("ssh")),
-                ActionMask::READ | ActionMask::WRITE,
-                ConfirmationPolicy::None,
-            ),
-            (
-                ResourceScope::Service(String::from("sys")),
-                ActionMask::READ | ActionMask::ADMIN,
-                ConfirmationPolicy::None,
-            ),
-            (
-                ResourceScope::Service(String::from("net")),
-                ActionMask::READ | ActionMask::WRITE | ActionMask::ADMIN,
-                ConfirmationPolicy::None,
-            ),
-            (
-                ResourceScope::Service(String::from("pkg")),
-                ActionMask::READ | ActionMask::ADMIN | ActionMask::ROLLBACK,
-                ConfirmationPolicy::None,
-            ),
-            (
-                ResourceScope::Service(String::from("ai")),
-                ActionMask::READ,
-                ConfirmationPolicy::None,
-            ),
-            (
-                ResourceScope::Service(String::from("audit")),
-                ActionMask::READ | ActionMask::AUDIT_READ,
-                ConfirmationPolicy::None,
-            ),
-            (
-                ResourceScope::Service(String::from("session")),
-                ActionMask::READ | ActionMask::WRITE,
-                ConfirmationPolicy::None,
-            ),
-            (
-                ResourceScope::Workspace(String::from("/")),
-                ActionMask::READ,
-                ConfirmationPolicy::None,
-            ),
-            (
-                ResourceScope::Workspace(String::from("/work")),
-                ActionMask::READ | ActionMask::WRITE | ActionMask::CREATE | ActionMask::DELETE,
-                ConfirmationPolicy::None,
-            ),
-            (
-                ResourceScope::Workspace(String::from("/tmp")),
-                ActionMask::READ | ActionMask::WRITE | ActionMask::CREATE | ActionMask::DELETE,
-                ConfirmationPolicy::None,
-            ),
-            (
-                ResourceScope::Workspace(String::from("/etc/ssh")),
-                ActionMask::READ | ActionMask::WRITE | ActionMask::CREATE,
-                ConfirmationPolicy::None,
-            ),
-        ]
-    }
 
     fn publish_ssh_runtime(rbus: &mut RBusStack, running: bool, pid: u64, port: u16) {
         let mut args = vec![
@@ -800,5 +806,15 @@ mod tests {
             SshControlDirective::Start(2222)
         );
         assert_eq!(parse_ssh_control_action("stop"), SshControlDirective::Stop);
+    }
+
+    #[test]
+    fn ssh_daemon_grants_include_read_only_ui_service() {
+        let grants = ssh_daemon_grants();
+        assert!(grants.iter().any(|(scope, mask, confirm)| {
+            *scope == ResourceScope::Service(String::from("ui"))
+                && *mask == ActionMask::READ
+                && *confirm == ConfirmationPolicy::None
+        }));
     }
 }

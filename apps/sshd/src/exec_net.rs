@@ -10,16 +10,21 @@ use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 
-use rustic_sdk::rbus::Value;
+use rustic_sdk::rbus::{RBusError, Value};
 
 use crate::daemon::SshBus;
-use crate::exec::{ExecOutput, b_flag, err_out, kv, ok_out, rbus_call, s_or, u_or};
+use crate::exec::{
+    ExecOutput, b_flag, err_out, kv, ok_out, rbus_call, rbus_call_typed, s_or, u_or,
+};
 
 const DEFAULT_WIFI_LOG_LINES: usize = 40;
 const MAX_WIFI_LOG_LINES: usize = 500;
 const DEFAULT_PING_COUNT: usize = 4;
 const MAX_PING_COUNT: usize = 8;
 const MAX_HTTPS_PREVIEW_BYTES: usize = 512;
+const MAX_HTTPS_STREAM_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_HTTPS_STREAM_POLLS: usize = 256;
+const MAX_BT_SCAN_POLLS: usize = 120;
 
 /// Parsed target tuple for `https <url>`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -131,6 +136,36 @@ fn format_safe_preview(bytes: &[u8], max_bytes: usize) -> (String, bool) {
     (out, truncated)
 }
 
+fn is_ipv4_literal(raw: &str) -> bool {
+    let mut count = 0usize;
+    for part in raw.split('.') {
+        if part.is_empty() || part.parse::<u8>().is_err() {
+            return false;
+        }
+        count += 1;
+    }
+    count == 4
+}
+
+fn format_signed_or_str(v: &Value, key: &str, fallback: &str) -> String {
+    match v.get(key) {
+        Some(Value::Str(s)) if !s.trim().is_empty() => String::from(s.trim()),
+        Some(Value::U64(n)) => format!("{n}"),
+        _ => String::from(fallback),
+    }
+}
+
+fn format_bt_rssi(dev: &Value) -> String {
+    for key in ["rssi_dbm", "rssi"] {
+        match dev.get(key) {
+            Some(Value::Str(s)) if !s.trim().is_empty() => return String::from(s.trim()),
+            Some(Value::U64(n)) => return format!("{n}"),
+            _ => {}
+        }
+    }
+    String::from("0")
+}
+
 pub(crate) fn cmd_net(args: &[String], bus: &mut impl SshBus) -> ExecOutput {
     let sub = args.first().map(String::as_str).unwrap_or("info");
     match sub {
@@ -175,7 +210,44 @@ pub(crate) fn cmd_net(args: &[String], bus: &mut impl SshBus) -> ExecOutput {
                 Err(err) => err_out(format!("net rules: {err}\n"), 1),
             }
         }
-        _ => err_out(String::from("usage: net [info|rules]\n"), 2),
+        "ntp" if args.len() <= 2 => {
+            let req_args = match args.get(1) {
+                None => Vec::new(),
+                Some(raw) => {
+                    let target = raw.trim();
+                    if target.is_empty()
+                        || target.len() > 253
+                        || target.bytes().any(|b| b <= 0x20 || b == 0x7f)
+                    {
+                        return err_out(
+                            String::from("usage: net ntp [server_ip|server_host]\n"),
+                            2,
+                        );
+                    }
+                    let key = if is_ipv4_literal(target) {
+                        "server_ip"
+                    } else {
+                        "server_host"
+                    };
+                    vec![kv(key, Value::Str(String::from(target)))]
+                }
+            };
+            match rbus_call(bus, "net", "ntp", "service:net", req_args) {
+                Ok(p) => {
+                    let offset = format_signed_or_str(&p, "ntp_offset_secs", "0");
+                    let fallback_srv = args.get(1).map(String::as_str).unwrap_or("auto");
+                    let server = s_or(&p, "server_ip", fallback_srv);
+                    ok_out(format!(
+                        "ntp synced={} unix_secs={} offset_secs={offset} stratum={} server={server}\n",
+                        b_flag(&p, "synced"),
+                        u_or(&p, "unix_secs"),
+                        u_or(&p, "stratum"),
+                    ))
+                }
+                Err(err) => err_out(format!("net ntp: {err}\n"), 1),
+            }
+        }
+        _ => err_out(String::from("usage: net [info|rules|ntp [server]]\n"), 2),
     }
 }
 
@@ -256,24 +328,115 @@ pub(crate) fn cmd_wifi(args: &[String], bus: &mut impl SshBus) -> ExecOutput {
     }
 }
 
+fn format_bt_scan_devices(p: &Value) -> ExecOutput {
+    let items = match p.get("devices") {
+        Some(Value::List(list)) => list.as_slice(),
+        _ => &[],
+    };
+    let count = p
+        .get("count")
+        .and_then(Value::as_u64)
+        .unwrap_or(items.len() as u64);
+    let mut out = format!("bt scan count={count}\n");
+    if items.is_empty() {
+        out.push_str("  (no Bluetooth devices found)\n");
+    } else {
+        for d in items {
+            let rssi = format_bt_rssi(d);
+            out.push_str(&format!(
+                "  {} name={} rssi={rssi}dBm paired={}\n",
+                s_or(d, "addr", "00:00:00:00:00:00"),
+                s_or(d, "name", "unknown"),
+                b_flag(d, "paired"),
+            ));
+        }
+    }
+    ok_out(out)
+}
+
+fn run_bt_scan_fallback(bus: &mut impl SshBus) -> ExecOutput {
+    let args = vec![kv("cached", Value::Bool(false))];
+    match rbus_call(bus, "net", "bt_scan", "service:net", args) {
+        Ok(p) => format_bt_scan_devices(&p),
+        Err(err) => err_out(format!("bt scan: {err}\n"), 1),
+    }
+}
+
+fn cmd_bt_scan(bus: &mut impl SshBus) -> ExecOutput {
+    let mut payload = match rbus_call_typed(bus, "net", "bt_scan_start", "service:net", Vec::new())
+    {
+        Ok(p) => p,
+        Err((RBusError::NotFound | RBusError::Unsupported, _)) => {
+            return run_bt_scan_fallback(bus);
+        }
+        Err((_, msg)) => return err_out(format!("bt scan: {msg}\n"), 1),
+    };
+
+    let mut done = payload
+        .get("done")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let running = payload
+        .get("running")
+        .and_then(Value::as_bool)
+        .unwrap_or(!done);
+    if !done && running {
+        for _ in 0..MAX_BT_SCAN_POLLS {
+            bus.sleep_tick();
+            match rbus_call_typed(bus, "net", "bt_scan_poll", "service:net", Vec::new()) {
+                Ok(p) => {
+                    let poll_done = p.get("done").and_then(Value::as_bool).unwrap_or(false);
+                    let poll_running = p
+                        .get("running")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(!poll_done);
+                    payload = p;
+                    if poll_done || !poll_running {
+                        done = true;
+                        break;
+                    }
+                }
+                Err((RBusError::NotFound | RBusError::Unsupported, _)) => {
+                    return run_bt_scan_fallback(bus);
+                }
+                Err((_, msg)) => return err_out(format!("bt scan: {msg}\n"), 1),
+            }
+        }
+    } else {
+        done = true;
+    }
+
+    let err_detail = s_or(&payload, "error", "");
+    if !err_detail.is_empty() {
+        return err_out(format!("bt scan: {err_detail}\n"), 1);
+    }
+    if !done {
+        return err_out(String::from("bt scan: timed out\n"), 1);
+    }
+    format_bt_scan_devices(&payload)
+}
+
 pub(crate) fn cmd_bt(args: &[String], bus: &mut impl SshBus) -> ExecOutput {
     let sub = args.first().map(String::as_str).unwrap_or("status");
-    if sub != "status" || args.len() > 1 {
-        return err_out(String::from("usage: bt [status]\n"), 2);
-    }
-    // Bluetooth HCI is served by `net.bt_status` on `service:net` in `rbus-broker`.
-    match rbus_call(bus, "net", "bt_status", "service:net", Vec::new()) {
-        Ok(p) => ok_out(format!(
-            "bt={} backend={} addr={} audio={} paired={} name={} devices={}\n",
-            b_flag(&p, "enabled"),
-            s_or(&p, "backend", "hci-standby"),
-            s_or(&p, "controller_addr", "00:00:00:00:00:00"),
-            s_or(&p, "audio_profile", "standby"),
-            s_or(&p, "paired_addr", "none"),
-            s_or(&p, "paired_name", "none"),
-            u_or(&p, "devices_count"),
-        )),
-        Err(err) => err_out(format!("bt: {err}\n"), 1),
+    match sub {
+        "status" if args.len() <= 1 => {
+            // Bluetooth HCI is served by `net.bt_status` on `service:net` in `rbus-broker`.
+            match rbus_call(bus, "net", "bt_status", "service:net", Vec::new()) {
+                Ok(p) => ok_out(format!(
+                    "bt={} backend={} addr={} audio={} paired={} name={} devices={}\n",
+                    b_flag(&p, "enabled"),
+                    s_or(&p, "backend", "hci-standby"),
+                    s_or(&p, "controller_addr", "00:00:00:00:00:00"),
+                    s_or(&p, "audio_profile", "standby"),
+                    s_or(&p, "paired_addr", "none"),
+                    s_or(&p, "paired_name", "none"),
+                    u_or(&p, "devices_count"),
+                )),
+                Err(err) => err_out(format!("bt: {err}\n"), 1),
+            }
+        }
+        "scan" if args.len() == 1 => cmd_bt_scan(bus),
+        _ => err_out(String::from("usage: bt [status|scan]\n"), 2),
     }
 }
 
@@ -335,6 +498,96 @@ pub(crate) fn cmd_ping(args: &[String], bus: &mut impl SshBus) -> ExecOutput {
     }
 }
 
+fn cmd_https_stream(parsed: &ParsedHttpsUrl, bus: &mut impl SshBus) -> ExecOutput {
+    let start_args = vec![
+        kv("method", Value::Str(String::from("GET"))),
+        kv("host", Value::Str(parsed.host.clone())),
+        kv("port", Value::U64(u64::from(parsed.port))),
+        kv("path", Value::Str(parsed.path.clone())),
+    ];
+    let start = match rbus_call(bus, "net", "https_stream_start", "service:net", start_args) {
+        Ok(p) => p,
+        Err(err) => return err_out(format!("https: {err}\n"), 1),
+    };
+    let stream_id = u_or(&start, "stream_id");
+    if stream_id == 0 {
+        return err_out(String::from("https: missing stream_id\n"), 1);
+    }
+    let mut status = u_or(&start, "status");
+    let mut proto = String::from(s_or(&start, "proto", ""));
+    let mut total_bytes = 0u64;
+    let mut preview_buf: Vec<u8> = Vec::new();
+    let mut done = false;
+    let mut capped = false;
+
+    for _ in 0..MAX_HTTPS_STREAM_POLLS {
+        let poll_args = vec![kv("stream_id", Value::U64(stream_id))];
+        let p = match rbus_call(bus, "net", "https_stream_poll", "service:net", poll_args) {
+            Ok(p) => p,
+            Err(err) => return err_out(format!("https: {err}\n"), 1),
+        };
+        let poll_status = u_or(&p, "status");
+        if poll_status != 0 {
+            status = poll_status;
+        }
+        let poll_proto = s_or(&p, "proto", "");
+        if !poll_proto.is_empty() && poll_proto != "pending" {
+            proto.clear();
+            proto.push_str(poll_proto);
+        }
+        let chunk_bytes: &[u8] = match p.get("chunk") {
+            Some(Value::Str(s)) => s.as_bytes(),
+            Some(Value::Bytes(b)) => b.as_slice(),
+            _ => b"",
+        };
+        if preview_buf.len() < MAX_HTTPS_PREVIEW_BYTES && !chunk_bytes.is_empty() {
+            let take = (MAX_HTTPS_PREVIEW_BYTES - preview_buf.len()).min(chunk_bytes.len());
+            preview_buf.extend_from_slice(&chunk_bytes[..take]);
+        }
+        let chunk_len = p
+            .get("bytes")
+            .and_then(Value::as_u64)
+            .filter(|&n| n > 0 || chunk_bytes.is_empty())
+            .unwrap_or(chunk_bytes.len() as u64);
+        total_bytes = total_bytes.saturating_add(chunk_len);
+
+        if p.get("done").and_then(Value::as_bool).unwrap_or(false) {
+            done = true;
+            break;
+        }
+        if total_bytes >= MAX_HTTPS_STREAM_BYTES {
+            capped = true;
+            break;
+        }
+        if chunk_len == 0 {
+            bus.sleep_tick();
+        }
+    }
+
+    if !done && !capped && status == 0 && total_bytes == 0 {
+        return err_out(String::from("https: stream timed out\n"), 1);
+    }
+
+    let proto_label = if proto.is_empty() || proto == "pending" {
+        "http/1.1"
+    } else {
+        proto.as_str()
+    };
+    let (preview, _) = format_safe_preview(&preview_buf, MAX_HTTPS_PREVIEW_BYTES);
+    let mut out =
+        format!("https status={status} proto={proto_label} transport=stream bytes={total_bytes}\n");
+    if !preview.is_empty() {
+        out.push_str(&preview);
+        if !preview.ends_with('\n') {
+            out.push('\n');
+        }
+    }
+    if total_bytes > MAX_HTTPS_PREVIEW_BYTES as u64 {
+        out.push_str("... (truncated to 512 bytes)\n");
+    }
+    ok_out(out)
+}
+
 pub(crate) fn cmd_https(args: &[String], bus: &mut impl SshBus) -> ExecOutput {
     let [raw_url] = args else {
         return err_out(String::from("usage: https <url>\n"), 2);
@@ -348,7 +601,7 @@ pub(crate) fn cmd_https(args: &[String], bus: &mut impl SshBus) -> ExecOutput {
         kv("port", Value::U64(u64::from(parsed.port))),
         kv("path", Value::Str(parsed.path.clone())),
     ];
-    match rbus_call(bus, "net", "https_get", "service:net", req_args) {
+    match rbus_call_typed(bus, "net", "https_get", "service:net", req_args) {
         Ok(p) => {
             let status = u_or(&p, "status");
             let proto = s_or(&p, "proto", "http/1.1");
@@ -381,7 +634,8 @@ pub(crate) fn cmd_https(args: &[String], bus: &mut impl SshBus) -> ExecOutput {
             }
             ok_out(out)
         }
-        Err(err) => err_out(format!("https: {err}\n"), 1),
+        Err((RBusError::TooLarge, _)) => cmd_https_stream(&parsed, bus),
+        Err((_, err)) => err_out(format!("https: {err}\n"), 1),
     }
 }
 
@@ -480,12 +734,20 @@ pub(crate) fn cmd_ps(args: &[String], bus: &mut impl SshBus) -> ExecOutput {
 mod tests {
     use super::*;
     use crate::exec::{ExecContext, execute_command_line};
+    use alloc::collections::VecDeque;
     use rustic_sdk::rbus::{CallRequest, CallResponse, RBusError};
 
     struct MockNetDiagBus {
         ping_calls: usize,
         fail_ping: bool,
         last_https: Option<(String, u64, String)>,
+        last_stream_start: Option<(String, String, u64, String)>,
+        stream_polls: VecDeque<Value>,
+        last_ntp_args: Vec<(String, String)>,
+        bt_async_unsupported: bool,
+        bt_scan_polls: VecDeque<Value>,
+        bt_fallback_calls: usize,
+        sleeps: usize,
         last_wifi_scan_cached: Option<bool>,
     }
 
@@ -495,6 +757,13 @@ mod tests {
                 ping_calls: 0,
                 fail_ping: false,
                 last_https: None,
+                last_stream_start: None,
+                stream_polls: VecDeque::new(),
+                last_ntp_args: Vec::new(),
+                bt_async_unsupported: false,
+                bt_scan_polls: VecDeque::new(),
+                bt_fallback_calls: 0,
+                sleeps: 0,
                 last_wifi_scan_cached: None,
             }
         }
@@ -595,6 +864,9 @@ mod tests {
                     let port = req.arg("port").and_then(Value::as_u64).unwrap_or(0);
                     let path = String::from(req.arg("path").and_then(Value::as_str).unwrap_or(""));
                     self.last_https = Some((host, port, path.clone()));
+                    if path == "/stream" {
+                        return err(RBusError::TooLarge, "body_too_large");
+                    }
                     let body = if path == "/big" {
                         format!("HEAD\x01{}", "A".repeat(600))
                     } else {
@@ -605,6 +877,89 @@ mod tests {
                         kv("proto", Value::Str(String::from("http/1.1"))),
                         kv("transport", Value::Str(String::from("ipv4"))),
                         kv("body", Value::Str(body)),
+                    ]))
+                }
+                ("net", "https_stream_start") => {
+                    self.last_stream_start = Some((
+                        String::from(req.arg("method").and_then(Value::as_str).unwrap_or("")),
+                        String::from(req.arg("host").and_then(Value::as_str).unwrap_or("")),
+                        req.arg("port").and_then(Value::as_u64).unwrap_or(0),
+                        String::from(req.arg("path").and_then(Value::as_str).unwrap_or("")),
+                    ));
+                    ok(Value::Map(vec![
+                        kv("stream_id", Value::U64(42)),
+                        kv("status", Value::U64(0)),
+                        kv("headers_ready", Value::Bool(false)),
+                        kv("proto", Value::Str(String::from("pending"))),
+                    ]))
+                }
+                ("net", "https_stream_poll") => {
+                    assert_eq!(req.arg("stream_id").and_then(Value::as_u64), Some(42));
+                    let payload = self.stream_polls.pop_front().unwrap_or_else(|| {
+                        Value::Map(vec![
+                            kv("status", Value::U64(200)),
+                            kv("headers_ready", Value::Bool(true)),
+                            kv("proto", Value::Str(String::from("h2"))),
+                            kv("bytes", Value::U64(0)),
+                            kv("chunk", Value::Str(String::new())),
+                            kv("done", Value::Bool(true)),
+                        ])
+                    });
+                    ok(payload)
+                }
+                ("net", "ntp") => {
+                    self.last_ntp_args = req
+                        .args
+                        .iter()
+                        .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), String::from(s))))
+                        .collect();
+                    let srv = req
+                        .arg("server_ip")
+                        .and_then(Value::as_str)
+                        .unwrap_or("162.159.200.1");
+                    ok(Value::Map(vec![
+                        kv("synced", Value::Bool(true)),
+                        kv("unix_secs", Value::U64(1_798_723_200)),
+                        kv("ntp_offset_secs", Value::Str(String::from("-2"))),
+                        kv("stratum", Value::U64(3)),
+                        kv("server_ip", Value::Str(String::from(srv))),
+                    ]))
+                }
+                ("net", "bt_scan_start") => {
+                    if self.bt_async_unsupported {
+                        return err(RBusError::Unsupported, "bt_scan_async_unsupported");
+                    }
+                    ok(Value::Map(vec![
+                        kv("running", Value::Bool(true)),
+                        kv("done", Value::Bool(false)),
+                        kv("error", Value::Str(String::new())),
+                        kv("devices", Value::List(Vec::new())),
+                    ]))
+                }
+                ("net", "bt_scan_poll") => {
+                    let payload = self.bt_scan_polls.pop_front().unwrap_or_else(|| {
+                        Value::Map(vec![
+                            kv("running", Value::Bool(false)),
+                            kv("done", Value::Bool(true)),
+                            kv("error", Value::Str(String::new())),
+                            kv("devices", Value::List(Vec::new())),
+                        ])
+                    });
+                    ok(payload)
+                }
+                ("net", "bt_scan") => {
+                    self.bt_fallback_calls += 1;
+                    ok(Value::Map(vec![
+                        kv("count", Value::U64(1)),
+                        kv(
+                            "devices",
+                            Value::List(vec![Value::Map(vec![
+                                kv("addr", Value::Str(String::from("AA:BB:CC:DD:EE:FF"))),
+                                kv("name", Value::Str(String::from("LegacyHeadset"))),
+                                kv("rssi_dbm", Value::Str(String::from("-61"))),
+                                kv("paired", Value::Bool(true)),
+                            ])]),
+                        ),
                     ]))
                 }
                 ("sys", "telemetry") => ok(Value::Map(vec![
@@ -660,7 +1015,9 @@ mod tests {
             12
         }
 
-        fn sleep_tick(&mut self) {}
+        fn sleep_tick(&mut self) {
+            self.sleeps += 1;
+        }
     }
 
     #[test]
@@ -780,12 +1137,178 @@ mod tests {
         assert_eq!(help.exit_code, 0);
         for needle in [
             "wifi [status|scan|log",
-            "net [info|rules]",
+            "net [info|rules|ntp]",
+            "bt [status|scan]",
+            "ui [info|windows]",
             "ping ",
             "https ",
             "ps ",
         ] {
             assert!(help.stdout.contains(needle), "help missing {needle}");
         }
+    }
+
+    #[test]
+    fn https_too_large_streams_chunks_counts_exact_bytes_and_previews_first_512() {
+        let mut bus = MockNetDiagBus::new();
+        let mut ctx = ExecContext::new("joe");
+
+        let chunk1 = format!("<!doctype html>{}", "X".repeat(300));
+        let chunk2 = "Y".repeat(400);
+        let chunk3 = "Z".repeat(300_000);
+        let total = (chunk1.len() + chunk2.len() + chunk3.len()) as u64;
+
+        bus.stream_polls.push_back(Value::Map(vec![
+            kv("status", Value::U64(0)),
+            kv("headers_ready", Value::Bool(false)),
+            kv("proto", Value::Str(String::from("pending"))),
+            kv("bytes", Value::U64(0)),
+            kv("chunk", Value::Str(String::new())),
+            kv("done", Value::Bool(false)),
+        ]));
+        bus.stream_polls.push_back(Value::Map(vec![
+            kv("status", Value::U64(200)),
+            kv("headers_ready", Value::Bool(true)),
+            kv("proto", Value::Str(String::from("h2"))),
+            kv("bytes", Value::U64(chunk1.len() as u64)),
+            kv("chunk", Value::Str(chunk1)),
+            kv("done", Value::Bool(false)),
+        ]));
+        bus.stream_polls.push_back(Value::Map(vec![
+            kv("status", Value::U64(200)),
+            kv("headers_ready", Value::Bool(true)),
+            kv("proto", Value::Str(String::from("h2"))),
+            kv("bytes", Value::U64(chunk2.len() as u64)),
+            kv("chunk", Value::Str(chunk2)),
+            kv("done", Value::Bool(false)),
+        ]));
+        bus.stream_polls.push_back(Value::Map(vec![
+            kv("status", Value::U64(200)),
+            kv("headers_ready", Value::Bool(true)),
+            kv("proto", Value::Str(String::from("h2"))),
+            kv("bytes", Value::U64(chunk3.len() as u64)),
+            kv("chunk", Value::Str(chunk3)),
+            kv("done", Value::Bool(true)),
+        ]));
+
+        let out = execute_command_line("https https://github.com/stream", &mut ctx, &mut bus);
+        assert_eq!(out.exit_code, 0);
+        assert_eq!(
+            bus.last_stream_start,
+            Some((
+                String::from("GET"),
+                String::from("github.com"),
+                443,
+                String::from("/stream"),
+            ))
+        );
+        assert!(
+            out.stdout.starts_with(&format!(
+                "https status=200 proto=h2 transport=stream bytes={total}\n"
+            )),
+            "stdout={}",
+            out.stdout
+        );
+        assert!(out.stdout.contains("<!doctype html>XXX"));
+        assert!(out.stdout.contains("YYY"));
+        assert!(
+            !out.stdout.contains('Z'),
+            "preview must stay capped at 512B"
+        );
+        assert!(out.stdout.contains("truncated to 512 bytes"));
+        assert_eq!(bus.sleeps, 1);
+    }
+
+    #[test]
+    fn net_ntp_and_bt_scan_drive_contracts_and_fallback_cleanly() {
+        let mut bus = MockNetDiagBus::new();
+        let mut ctx = ExecContext::new("joe");
+
+        // 1. `net ntp` with no args (auto), explicit IPv4 (`server_ip`), and hostname (`server_host`).
+        let ntp_auto = execute_command_line("net ntp", &mut ctx, &mut bus);
+        assert_eq!(ntp_auto.exit_code, 0);
+        assert!(bus.last_ntp_args.is_empty());
+        assert_eq!(
+            ntp_auto.stdout,
+            "ntp synced=1 unix_secs=1798723200 offset_secs=-2 stratum=3 server=162.159.200.1\n"
+        );
+
+        let ntp_ip = execute_command_line("net ntp 192.168.1.1", &mut ctx, &mut bus);
+        assert_eq!(ntp_ip.exit_code, 0);
+        assert_eq!(
+            bus.last_ntp_args,
+            vec![(String::from("server_ip"), String::from("192.168.1.1"))]
+        );
+        assert!(ntp_ip.stdout.contains("server=192.168.1.1"));
+
+        let ntp_host = execute_command_line("net ntp time.cloudflare.com", &mut ctx, &mut bus);
+        assert_eq!(ntp_host.exit_code, 0);
+        assert_eq!(
+            bus.last_ntp_args,
+            vec![(
+                String::from("server_host"),
+                String::from("time.cloudflare.com")
+            )]
+        );
+        assert_eq!(
+            execute_command_line("net ntp a b", &mut ctx, &mut bus).exit_code,
+            2
+        );
+
+        // 2. `bt scan` via async `bt_scan_start` + `bt_scan_poll` with `sleep_tick()`.
+        bus.bt_scan_polls.push_back(Value::Map(vec![
+            kv("running", Value::Bool(true)),
+            kv("done", Value::Bool(false)),
+            kv("error", Value::Str(String::new())),
+            kv("devices", Value::List(Vec::new())),
+        ]));
+        bus.bt_scan_polls.push_back(Value::Map(vec![
+            kv("running", Value::Bool(false)),
+            kv("done", Value::Bool(true)),
+            kv("error", Value::Str(String::new())),
+            kv("count", Value::U64(2)),
+            kv(
+                "devices",
+                Value::List(vec![
+                    Value::Map(vec![
+                        kv("addr", Value::Str(String::from("11:22:33:44:55:66"))),
+                        kv("name", Value::Str(String::from("RusticPods"))),
+                        kv("rssi", Value::Str(String::from("-48"))),
+                        kv("paired", Value::Bool(true)),
+                    ]),
+                    Value::Map(vec![
+                        kv("addr", Value::Str(String::from("77:88:99:AA:BB:CC"))),
+                        kv("name", Value::Str(String::from("Keychron"))),
+                        kv("rssi_dbm", Value::Str(String::from("-70"))),
+                        kv("paired", Value::Bool(false)),
+                    ]),
+                ]),
+            ),
+        ]));
+        let bt_async = execute_command_line("bt scan", &mut ctx, &mut bus);
+        assert_eq!(bt_async.exit_code, 0);
+        assert_eq!(bus.sleeps, 2);
+        assert!(bt_async.stdout.contains("bt scan count=2"));
+        assert!(
+            bt_async
+                .stdout
+                .contains("11:22:33:44:55:66 name=RusticPods rssi=-48dBm paired=1")
+        );
+        assert!(
+            bt_async
+                .stdout
+                .contains("77:88:99:AA:BB:CC name=Keychron rssi=-70dBm paired=0")
+        );
+
+        // 3. `bt scan` falls back cleanly to `net.bt_scan` if async start is unsupported.
+        bus.bt_async_unsupported = true;
+        let bt_fb = execute_command_line("bt scan", &mut ctx, &mut bus);
+        assert_eq!(bt_fb.exit_code, 0);
+        assert_eq!(bus.bt_fallback_calls, 1);
+        assert!(
+            bt_fb
+                .stdout
+                .contains("AA:BB:CC:DD:EE:FF name=LegacyHeadset rssi=-61dBm paired=1")
+        );
     }
 }

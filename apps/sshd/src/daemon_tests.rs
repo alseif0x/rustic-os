@@ -207,6 +207,50 @@ impl SshBus for MockDaemonBus {
                 kv("vm_running", Value::Bool(true)),
                 kv("guest_log", Value::Str(String::from("line1\nBT-OK\n"))),
             ])),
+            ("net", "ntp") => ok(Value::Map(vec![
+                kv("synced", Value::Bool(true)),
+                kv("unix_secs", Value::U64(1_798_723_200)),
+                kv("ntp_offset_secs", Value::Str(String::from("0"))),
+                kv("stratum", Value::U64(2)),
+                kv("server_ip", Value::Str(String::from("162.159.200.1"))),
+            ])),
+            ("net", "bt_scan_start") => ok(Value::Map(vec![
+                kv("running", Value::Bool(false)),
+                kv("done", Value::Bool(true)),
+                kv("error", Value::Str(String::new())),
+                kv("count", Value::U64(1)),
+                kv(
+                    "devices",
+                    Value::List(vec![Value::Map(vec![
+                        kv("addr", Value::Str(String::from("11:22:33:44:55:66"))),
+                        kv("name", Value::Str(String::from("Earbuds"))),
+                        kv("rssi_dbm", Value::Str(String::from("-52"))),
+                        kv("paired", Value::Bool(true)),
+                    ])]),
+                ),
+            ])),
+            ("ui", "info") => ok(Value::Map(vec![
+                kv("width", Value::U64(1280)),
+                kv("height", Value::U64(800)),
+                kv("scale_pct", Value::U64(100)),
+                kv("theme", Value::Str(String::from("dark"))),
+                kv("fps", Value::U64(60)),
+                kv("windows", Value::U64(1)),
+            ])),
+            ("ui", "windows") => ok(Value::Map(vec![kv(
+                "windows",
+                Value::List(vec![Value::Map(vec![
+                    kv("id", Value::U64(7)),
+                    kv("title", Value::Str(String::from("Browser"))),
+                    kv("x", Value::U64(20)),
+                    kv("y", Value::U64(36)),
+                    kv("w", Value::U64(900)),
+                    kv("h", Value::U64(600)),
+                    kv("focused", Value::Bool(true)),
+                    kv("minimized", Value::Bool(false)),
+                    kv("maximized", Value::Bool(false)),
+                ])]),
+            )])),
             ("net", "list_egress") => ok(Value::Map(vec![
                 kv("profile", Value::Str(String::from("public_web"))),
                 kv("count", Value::U64(1)),
@@ -729,7 +773,8 @@ fn daemon_exec_runs_remote_net_wifi_and_ps_diagnostics_over_ssh() {
     exec_req.write_u32(0);
     exec_req.write_str("exec");
     exec_req.write_bool(true);
-    exec_req.write_str("wifi log 1 && net rules && ps");
+    exec_req
+        .write_str("wifi log 1 && net rules && net ntp && bt scan && ui info && ui windows && ps");
 
     let mut batch = client.send_pkt(pw.as_slice());
     batch.extend_from_slice(&client.send_pkt(open.as_slice()));
@@ -754,6 +799,12 @@ fn daemon_exec_runs_remote_net_wifi_and_ps_diagnostics_over_ssh() {
     let stdout = core::str::from_utf8(dr.read_string().unwrap()).unwrap();
     assert!(stdout.contains("BT-OK"));
     assert!(stdout.contains("https *:443"));
+    assert!(stdout.contains("ntp synced=1 unix_secs=1798723200"));
+    assert!(stdout.contains("11:22:33:44:55:66 name=Earbuds rssi=-52dBm paired=1"));
+    assert!(stdout.contains("ui width=1280 height=800 scale_pct=100 theme=dark fps=60 windows=1"));
+    assert!(
+        stdout.contains("win=7 rect=20,36,900,600 focused=1 minimized=0 maximized=0 title=Browser")
+    );
     assert!(stdout.contains("cpu=5% cores=4"));
     assert!(stdout.contains("supervisor"));
     daemon.shutdown(&mut bus);

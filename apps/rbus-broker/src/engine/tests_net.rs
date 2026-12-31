@@ -1423,3 +1423,6 @@ fn m44_tar_gz_roundtrip_scope_denial_and_screenshot_save() {
         b"\x89PNG\r\n\x1a\nmock-png"
     );
 }
+
+#[path = "tests_net_stream_ntp.rs"]
+mod stream_ntp;

@@ -661,6 +661,12 @@ pub fn default_schema_registry() -> SchemaRegistry {
                     "Optional NTP server IPv4 address (defaults to configured ntp_server or gateway)",
                 ),
                 param(
+                    "server_host",
+                    ParamType::Str,
+                    false,
+                    "Optional NTP server hostname resolved via DNS (e.g. time.cloudflare.com)",
+                ),
+                param(
                     "server_port",
                     ParamType::U64,
                     false,
@@ -863,7 +869,7 @@ pub fn default_schema_registry() -> SchemaRegistry {
         ActionDesc {
             name: String::from("https_stream_start"),
             description: String::from(
-                "Open a capability-scoped incremental TLS 1.3 HTTP/2 or chunked HTTP/1.1 streaming HTTPS POST",
+                "Open a capability-scoped incremental TLS 1.3 HTTP/2 or chunked HTTP/1.1 streaming HTTPS POST or GET",
             ),
             required_action: ActionMask::WRITE,
             params: vec![
@@ -874,6 +880,12 @@ pub fn default_schema_registry() -> SchemaRegistry {
                     ParamType::Str,
                     true,
                     "Request path (e.g. /v1/chat/completions)",
+                ),
+                param(
+                    "method",
+                    ParamType::Str,
+                    false,
+                    "Optional HTTP method ('POST' default or 'GET')",
                 ),
                 param(
                     "body",
