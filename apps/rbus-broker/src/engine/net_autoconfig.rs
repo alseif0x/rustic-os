@@ -284,28 +284,48 @@ impl<F: BrokerFs> BrokerEngine<F> {
         let cfg = encode_wifi_cfg(&current, &self.wifi.saved_profiles);
         let _ = self.fs.write_file(WIFI_CFG_PATH, cfg.as_bytes(), false);
 
-        if save_profile
-            && !passphrase.is_empty()
-            && valid_secret_value(passphrase)
-            && self.ensure_keyring_unlocked().is_ok()
-            && let Ok(mut map) = self.load_scoped_keyring_entries(None)
-        {
-            let entry_key = (String::from("wifi"), wifi_keyring_key(ssid));
-            if map.contains_key(&entry_key) || map.len() < MAX_KEYRING_SECRETS {
-                map.insert(entry_key, KeyringEntry::plain(String::from(passphrase)));
-                let _ = self.save_scoped_keyring_entries(None, &map);
+        if save_profile && !passphrase.is_empty() && valid_secret_value(passphrase) {
+            if self.ensure_keyring_unlocked().is_ok()
+                && let Ok(mut map) = self.load_scoped_keyring_entries(None)
+            {
+                let entry_key = (String::from("wifi"), wifi_keyring_key(ssid));
+                if map.contains_key(&entry_key) || map.len() < MAX_KEYRING_SECRETS {
+                    map.insert(entry_key, KeyringEntry::plain(String::from(passphrase)));
+                    let _ = self.save_scoped_keyring_entries(None, &map);
+                }
+            }
+            if auto_connect {
+                let _ = self.save_system_wifi_passphrase(ssid, passphrase);
             }
         }
     }
 
-    /// Looks up a previously saved Wi-Fi passphrase from the unlocked `/vault` keyring.
+    /// Looks up a previously saved Wi-Fi passphrase from the unlocked `/vault` keyring
+    /// (auto-mirroring `auto_connect` entries into `/var/wifi-system.rfsenc` if missing),
+    /// falling back to `/var/wifi-system.rfsenc` when `/vault` is locked or absent.
     pub(super) fn lookup_saved_wifi_passphrase(&mut self, ssid: &str) -> Option<String> {
-        if self.ensure_keyring_unlocked().is_err() {
-            return None;
+        if self.ensure_keyring_unlocked().is_ok()
+            && let Ok(map) = self.load_scoped_keyring_entries(None)
+        {
+            let key = (String::from("wifi"), wifi_keyring_key(ssid));
+            if let Some(entry) = map.get(&key) {
+                let passphrase = entry.value.clone();
+                let is_auto_connect = self
+                    .wifi
+                    .saved_profiles
+                    .iter()
+                    .any(|p| p.ssid == ssid && p.auto_connect);
+                if is_auto_connect
+                    && !passphrase.is_empty()
+                    && valid_secret_value(&passphrase)
+                    && !self.has_system_wifi_passphrase(ssid)
+                {
+                    let _ = self.save_system_wifi_passphrase(ssid, &passphrase);
+                }
+                return Some(passphrase);
+            }
         }
-        let map = self.load_scoped_keyring_entries(None).ok()?;
-        let key = (String::from("wifi"), wifi_keyring_key(ssid));
-        map.get(&key).map(|entry| entry.value.clone())
+        self.lookup_system_wifi_passphrase(ssid)
     }
 
     /// Configures firewall egress rules after acquiring an IP lease:

@@ -24,6 +24,7 @@ mod runs;
 mod ssh_ctl;
 mod telemetry;
 mod watchdog;
+mod wifi_autoconnect;
 
 use desktop::{
     poll_and_launch_gui_app, poll_and_spawn_js_workers, poll_sys_control,
@@ -1191,6 +1192,7 @@ fn serve(
     ssh_state: &mut SshDaemonState,
     run_state: &mut RunSupervisorState,
 ) -> ShutdownAction {
+    let mut wifi_autoconnect = wifi_autoconnect::WifiAutoconnectState::new();
     loop {
         match channel.receive() {
             Ok(message) => {
@@ -1326,6 +1328,9 @@ fn serve(
                     }
                     publish_power_telemetry(rbus_stack, desktop_session, false);
                     poll_agent_runs(me, vfs_stack, rbus_stack, pending_rbus, run_state);
+                    if net.is_some() {
+                        wifi_autoconnect::poll_wifi_autoconnect(rbus_stack, &mut wifi_autoconnect);
+                    }
                     if services.compositor_pid != 0 {
                         update_taskbar_status(rbus_stack, desktop_session, false);
                         publish_live_telemetry(rbus_stack, jobs, desktop_session, false);
@@ -1343,7 +1348,7 @@ fn serve(
                 }
                 let wait_ticks = if run_state.has_active() {
                     5
-                } else if gui_input_live {
+                } else if gui_input_live || wifi_autoconnect.is_connecting() {
                     10
                 } else {
                     20

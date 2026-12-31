@@ -41,3 +41,6 @@ mod ssh_ctl;
 #[cfg(test)]
 #[path = "services/watchdog.rs"]
 mod watchdog;
+#[cfg(test)]
+#[path = "services/wifi_autoconnect.rs"]
+mod wifi_autoconnect;

@@ -363,7 +363,7 @@ fn net_wifi_driver_domain_status_scan_connect_disconnect_and_validation() {
     assert!(saved.contains("security=WPA3-SAE"));
     assert!(!saved.contains(secret));
 
-    // 6. Disconnect clears active association.
+    // 6. Disconnect clears active association, marks user_disconnected=true, and suppresses autoconnect_ssid.
     let disc = engine.handle_call(
         ADMIN,
         &CallRequest {
@@ -381,6 +381,44 @@ fn net_wifi_driver_domain_status_scan_connect_disconnect_and_validation() {
     assert_eq!(
         disc.payload.get("connected").and_then(Value::as_bool),
         Some(false)
+    );
+    let st_after_disc = net_call(&mut engine, ADMIN, "wifi_status", Vec::new(), 18);
+    assert_eq!(
+        st_after_disc.payload.get("user_disconnected"),
+        Some(&Value::Bool(true))
+    );
+    assert_eq!(
+        st_after_disc
+            .payload
+            .get("autoconnect_ssid")
+            .and_then(Value::as_str),
+        Some("")
+    );
+    assert_eq!(
+        st_after_disc
+            .payload
+            .get("connect_stage")
+            .and_then(Value::as_str),
+        Some("idle")
+    );
+
+    // 7. Explicit reconnect resets user_disconnected=false and succeeds without passphrase via system store.
+    let recon = net_call(
+        &mut engine,
+        ADMIN,
+        "wifi_connect",
+        vec![(
+            String::from("ssid"),
+            Value::Str(String::from("RusticLab-5G")),
+        )],
+        19,
+    );
+    assert_eq!(recon.status, Ok(()));
+    assert_eq!(recon.payload.get("connected"), Some(&Value::Bool(true)));
+    let st_recon = net_call(&mut engine, ADMIN, "wifi_status", Vec::new(), 20);
+    assert_eq!(
+        st_recon.payload.get("user_disconnected"),
+        Some(&Value::Bool(false))
     );
 }
 

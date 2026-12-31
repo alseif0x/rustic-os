@@ -626,14 +626,22 @@ fn record_is_secret_bearing(rec: &ApprovalRecord) -> bool {
         return true;
     }
     if let Ok(norm) = normalize_workspace_path(&rec.exact.resource)
-        && (norm == "/vault" || norm.starts_with("/vault/") || norm == "/etc/shadow")
+        && (norm == "/vault"
+            || norm.starts_with("/vault/")
+            || norm == "/etc/shadow"
+            || norm == "/var/wifi-system.rfsenc"
+            || norm == "/var/wifi-system.key")
     {
         return true;
     }
     if let Some(ref req) = rec.stored_request
         && let Some(path) = req.arg("path").and_then(Value::as_str)
         && let Ok(norm) = normalize_workspace_path(path)
-        && (norm == "/vault" || norm.starts_with("/vault/") || norm == "/etc/shadow")
+        && (norm == "/vault"
+            || norm.starts_with("/vault/")
+            || norm == "/etc/shadow"
+            || norm == "/var/wifi-system.rfsenc"
+            || norm == "/var/wifi-system.key")
     {
         return true;
     }

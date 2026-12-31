@@ -685,3 +685,214 @@ fn dhcp_failure_does_not_persist_mode_dhcp_and_remove_egress_works() {
             .contains(&String::from("https:443 *"))
     );
 }
+
+#[test]
+fn pre_login_wifi_autoconnect_uses_system_store_while_vault_locked_and_respects_user_disconnect() {
+    use super::wifi_system_store::{WIFI_SYSTEM_KEY_PATH, WIFI_SYSTEM_STORE_PATH};
+
+    let mut fs = MockFs::new();
+    let _ = fs.mkdir("/etc");
+    let _ = fs.mkdir("/etc/net");
+    let _ = fs.mkdir("/etc/ssl");
+    let _ = fs.write_file(
+        "/etc/net/config.cfg",
+        b"mode=static\nprofile=offline\n",
+        false,
+    );
+    let _ = fs.write_file(
+        "/etc/ssl/ca-bundle.pem",
+        b"-----BEGIN CERTIFICATE-----\nTEST\n",
+        false,
+    );
+    // Unlock vault for initial user connection, save profile, then lock vault to simulate reboot.
+    fs.vault_unlock("user-vault-pw").unwrap();
+
+    let secret = "HemmetPreLoginKey!";
+    let mut engine = BrokerEngine::new(fs);
+    engine.tpm.pcr0_hw = true;
+    engine.tpm.pcr0_hex =
+        String::from("1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef");
+
+    let vm_state = Rc::new(RefCell::new(AsyncVmShared {
+        scan_rows: String::from("HEMMET_AJ|aa:bb:cc:dd:ee:01|36|-50|WPA3-SAE"),
+        connect_polls_left: 0,
+        ..AsyncVmShared::default()
+    }));
+    let net_state = Rc::new(RefCell::new(AsyncNetShared {
+        info: NetInfo {
+            mac: [0x52, 0x54, 0, 1, 2, 5],
+            ip: [0, 0, 0, 0],
+            netmask: [255, 255, 255, 0],
+            gateway: [0, 0, 0, 0],
+            dns_server: [0, 0, 0, 0],
+            rules: 0,
+            anchors: 0,
+            dhcp_acquired: false,
+        },
+        rules: Vec::new(),
+        dhcp_polls_left: 0,
+        dhcp_fail: false,
+        lease_ip: [192, 168, 1, 88],
+        lease_gw: [192, 168, 1, 1],
+        lease_dns: [192, 168, 1, 1],
+        trust_epochs: Vec::new(),
+    }));
+    engine.attach_driver_vm(Box::new(AsyncMockVm(Rc::clone(&vm_state))));
+    engine.attach_net(Box::new(AsyncMockNet(Rc::clone(&net_state))));
+
+    // Initial connect while unlocked writes /etc/net/wifi.cfg (no plaintext) + /var/wifi-system.rfsenc.
+    let _ = call_net(&mut engine, "wifi_scan", Vec::new(), 1);
+    let c0 = call_net(
+        &mut engine,
+        "wifi_connect_start",
+        vec![
+            (String::from("ssid"), Value::Str(String::from("HEMMET_AJ"))),
+            (String::from("passphrase"), Value::Str(String::from(secret))),
+        ],
+        2,
+    );
+    assert_eq!(c0.status, Ok(()));
+    for tick in 3..=6 {
+        let _ = call_net(&mut engine, "wifi_connect_poll", Vec::new(), tick);
+    }
+    assert_eq!(
+        call_net(&mut engine, "wifi_connect_poll", Vec::new(), 7)
+            .payload
+            .get("stage")
+            .and_then(Value::as_str),
+        Some("connected")
+    );
+    assert!(engine.fs.read_file(WIFI_SYSTEM_STORE_PATH).is_ok());
+    assert!(engine.fs.read_file(WIFI_SYSTEM_KEY_PATH).is_ok());
+
+    let wifi_cfg = String::from_utf8(engine.fs.read_file("/etc/net/wifi.cfg").unwrap()).unwrap();
+    assert!(wifi_cfg.contains("ssid=HEMMET_AJ"), "{wifi_cfg}");
+    assert!(!wifi_cfg.contains(secret));
+
+    // Simulate clean reboot BEFORE user login: fresh BrokerEngine on same persisted fs, /vault LOCKED!
+    let mut rebooted_fs = engine.fs.clone();
+    rebooted_fs.vault_lock().unwrap();
+    let mut prelogin = BrokerEngine::new(rebooted_fs);
+    prelogin.session_locked = true;
+    prelogin.tpm.pcr0_hw = true;
+    prelogin.tpm.pcr0_hex =
+        String::from("1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef");
+
+    let vm2_state = Rc::new(RefCell::new(AsyncVmShared {
+        scan_rows: String::from("HEMMET_AJ|aa:bb:cc:dd:ee:01|36|-50|WPA3-SAE"),
+        connect_polls_left: 0,
+        ..AsyncVmShared::default()
+    }));
+    prelogin.attach_driver_vm(Box::new(AsyncMockVm(Rc::clone(&vm2_state))));
+    prelogin.attach_net(Box::new(AsyncMockNet(Rc::clone(&net_state))));
+
+    // 1. Pre-login net.wifi_status advertises autoconnect_ssid="HEMMET_AJ" with /vault locked!
+    let st_boot = call_net(&mut prelogin, "wifi_status", Vec::new(), 10);
+    assert_eq!(st_boot.status, Ok(()));
+    assert_eq!(st_boot.payload.get("connected"), Some(&Value::Bool(false)));
+    assert_eq!(
+        st_boot
+            .payload
+            .get("autoconnect_ssid")
+            .and_then(Value::as_str),
+        Some("HEMMET_AJ")
+    );
+    assert_eq!(
+        st_boot.payload.get("connect_stage").and_then(Value::as_str),
+        Some("idle")
+    );
+    assert_eq!(
+        st_boot.payload.get("user_disconnected"),
+        Some(&Value::Bool(false))
+    );
+
+    // 2. Pre-login wifi_connect_start WITHOUT passphrase succeeds while /vault is LOCKED!
+    let start = call_net(
+        &mut prelogin,
+        "wifi_connect_start",
+        vec![(String::from("ssid"), Value::Str(String::from("HEMMET_AJ")))],
+        11,
+    );
+    assert_eq!(start.status, Ok(()));
+    assert_eq!(vm2_state.borrow().last_connect_pass, secret);
+    let st_connecting = call_net(&mut prelogin, "wifi_status", Vec::new(), 12);
+    assert_eq!(
+        st_connecting
+            .payload
+            .get("connect_stage")
+            .and_then(Value::as_str),
+        Some("authenticating")
+    );
+
+    // Finish async FSM to connected -> autoconnect_ssid becomes empty while connected.
+    for tick in 13..=17 {
+        let _ = call_net(&mut prelogin, "wifi_connect_poll", Vec::new(), tick);
+    }
+    let st_conn = call_net(&mut prelogin, "wifi_status", Vec::new(), 18);
+    assert_eq!(st_conn.payload.get("connected"), Some(&Value::Bool(true)));
+    assert_eq!(
+        st_conn
+            .payload
+            .get("autoconnect_ssid")
+            .and_then(Value::as_str),
+        Some("")
+    );
+    assert_eq!(
+        st_conn.payload.get("connect_stage").and_then(Value::as_str),
+        Some("connected")
+    );
+
+    // 3. Explicit wifi_disconnect sets user_disconnected=true and suppresses autoconnect_ssid.
+    let disc = call_net(&mut prelogin, "wifi_disconnect", Vec::new(), 19);
+    assert_eq!(disc.status, Ok(()));
+    let st_disc = call_net(&mut prelogin, "wifi_status", Vec::new(), 20);
+    assert_eq!(st_disc.payload.get("connected"), Some(&Value::Bool(false)));
+    assert_eq!(
+        st_disc.payload.get("user_disconnected"),
+        Some(&Value::Bool(true))
+    );
+    assert_eq!(
+        st_disc
+            .payload
+            .get("autoconnect_ssid")
+            .and_then(Value::as_str),
+        Some("")
+    );
+
+    // 4. Explicit wifi_connect_start resets user_disconnected=false; wifi_connect_cancel sets it true again.
+    let recon = call_net(
+        &mut prelogin,
+        "wifi_connect_start",
+        vec![(String::from("ssid"), Value::Str(String::from("HEMMET_AJ")))],
+        21,
+    );
+    assert_eq!(recon.status, Ok(()));
+    let st_recon = call_net(&mut prelogin, "wifi_status", Vec::new(), 22);
+    assert_eq!(
+        st_recon.payload.get("user_disconnected"),
+        Some(&Value::Bool(false))
+    );
+
+    let cancel = call_net(&mut prelogin, "wifi_connect_cancel", Vec::new(), 23);
+    assert_eq!(cancel.status, Ok(()));
+    let st_cancel = call_net(&mut prelogin, "wifi_status", Vec::new(), 24);
+    assert_eq!(
+        st_cancel.payload.get("user_disconnected"),
+        Some(&Value::Bool(true))
+    );
+    assert_eq!(
+        st_cancel
+            .payload
+            .get("autoconnect_ssid")
+            .and_then(Value::as_str),
+        Some("")
+    );
+
+    // Verify zero plaintext secrets leaked into /etc/net/wifi.cfg or /var/audit.log.
+    let cfg_final = String::from_utf8(prelogin.fs.read_file("/etc/net/wifi.cfg").unwrap()).unwrap();
+    assert!(!cfg_final.contains(secret));
+    if let Ok(audit_raw) = prelogin.fs.read_file("/var/audit.log") {
+        let audit_txt = String::from_utf8_lossy(&audit_raw);
+        assert!(!audit_txt.contains(secret));
+    }
+}

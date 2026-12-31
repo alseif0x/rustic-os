@@ -35,6 +35,7 @@ mod ui_surface_ops;
 mod vfs_ops;
 mod wifi_async;
 mod wifi_ops;
+pub(crate) mod wifi_system_store;
 
 #[cfg(test)]
 pub(crate) mod mock_fs;

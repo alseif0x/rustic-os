@@ -523,6 +523,7 @@ impl<F: BrokerFs> BrokerEngine<F> {
             }
         }
 
+        self.wifi.user_disconnected = false;
         self.wifi_async.connect.clear_secret();
         self.wifi_async.connect = WifiConnectJob {
             job_id,
@@ -734,6 +735,7 @@ impl<F: BrokerFs> BrokerEngine<F> {
             self.wifi.rssi_dbm = 0;
             self.wifi.security = String::from("none");
         }
+        self.wifi.user_disconnected = true;
         self.wifi_async.connect.clear_secret();
         self.wifi_async.connect = WifiConnectJob::default();
         let payload = Value::Map(vec![

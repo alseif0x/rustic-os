@@ -62,6 +62,7 @@ pub(crate) struct WifiDomainState {
     pub saved_ssids: Vec<String>,
     pub saved_profiles: Vec<SavedWifiProfile>,
     pub saved_profiles_loaded: bool,
+    pub user_disconnected: bool,
 }
 
 impl WifiDomainState {
@@ -541,11 +542,43 @@ impl<F: BrokerFs> BrokerEngine<F> {
         if let Some(addr_opt) = bt_ready_addr {
             self.mark_bt_driver_vm_ready(addr_opt.as_deref());
         }
-        Ok((
-            None,
-            self.wifi.status_payload(),
-            String::from("service:net"),
-        ))
+        let autoconnect_ssid = self.compute_autoconnect_ssid();
+        let connect_stage = String::from(self.wifi_async.connect.stage.as_str());
+        let mut payload = self.wifi.status_payload();
+        if let Value::Map(ref mut entries) = payload {
+            entries.push((
+                String::from("autoconnect_ssid"),
+                Value::Str(autoconnect_ssid),
+            ));
+            entries.push((String::from("connect_stage"), Value::Str(connect_stage)));
+            entries.push((
+                String::from("user_disconnected"),
+                Value::Bool(self.wifi.user_disconnected),
+            ));
+        }
+        Ok((None, payload, String::from("service:net")))
+    }
+
+    fn compute_autoconnect_ssid(&mut self) -> String {
+        if self.wifi.user_disconnected || self.wifi.connected {
+            return String::new();
+        }
+        let candidates: Vec<(String, bool)> = self
+            .wifi
+            .saved_profiles
+            .iter()
+            .filter(|p| p.auto_connect)
+            .map(|p| (p.ssid.clone(), p.security.eq_ignore_ascii_case("Open")))
+            .collect();
+        for (ssid, is_open) in candidates {
+            if is_open
+                || self.has_system_wifi_passphrase(&ssid)
+                || self.lookup_saved_wifi_passphrase(&ssid).is_some()
+            {
+                return ssid;
+            }
+        }
+        String::new()
     }
 
     pub(super) fn exec_net_wifi_scan(
@@ -667,6 +700,7 @@ impl<F: BrokerFs> BrokerEngine<F> {
         }
 
         self.wifi.connected = true;
+        self.wifi.user_disconnected = false;
         self.wifi.ssid = ssid.clone();
         self.wifi.bssid = bssid;
         self.wifi.channel = channel;
@@ -690,6 +724,7 @@ impl<F: BrokerFs> BrokerEngine<F> {
             self.driver_vm_telemetry_backoff.record_success();
         }
         self.wifi.connected = false;
+        self.wifi.user_disconnected = true;
         self.wifi.ssid.clear();
         self.wifi.bssid.clear();
         self.wifi.channel = 0;
