@@ -9,8 +9,8 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use crate::input::{
-    KEY_LEFTALT, KEY_LEFTCTRL, KEY_LEFTMETA, KEY_LEFTSHIFT, KEY_RIGHTALT, KEY_RIGHTCTRL,
-    KEY_RIGHTMETA, KEY_RIGHTSHIFT, KeyKind, translate_key,
+    KEY_CAPSLOCK, KEY_F4, KEY_F10, KEY_F11, KEY_LEFTALT, KEY_LEFTCTRL, KEY_LEFTMETA, KEY_LEFTSHIFT,
+    KEY_RIGHTALT, KEY_RIGHTCTRL, KEY_RIGHTMETA, KEY_RIGHTSHIFT, KeyKind, translate_key,
 };
 use crate::semantic::{Role, SemanticNode, WindowId};
 
@@ -55,6 +55,13 @@ impl Desktop {
                 self.modifiers.altgr = pressed;
                 return;
             }
+            KEY_CAPSLOCK => {
+                if pressed {
+                    self.super_tap_clean = false;
+                    self.modifiers.caps_lock = !self.modifiers.caps_lock;
+                }
+                return;
+            }
             KEY_LEFTMETA | KEY_RIGHTMETA => {
                 if pressed && !self.modifiers.meta {
                     self.super_tap_clean = true;
@@ -76,13 +83,48 @@ impl Desktop {
         if !pressed {
             return;
         }
+        // Standard OS function-key shortcuts (handled directly on evdev keycode across all keymaps).
+        if code == KEY_F4 && self.modifiers.alt && !self.modifiers.ctrl && !self.modifiers.meta {
+            if let Some(win_id) = self.active_window_id()
+                && self.close_window(win_id).is_ok()
+            {
+                outcomes.push(DesktopOutcome::Action(ActionEvent {
+                    window_id: win_id,
+                    node_id: 0,
+                    action: String::from("close"),
+                    arg: String::new(),
+                }));
+                outcomes.push(DesktopOutcome::WindowClosed(win_id));
+            }
+            return;
+        }
+        if code == KEY_F10 && self.modifiers.alt && !self.modifiers.ctrl && !self.modifiers.meta {
+            if let Some(win_id) = self.active_window_id()
+                && let Ok(bounds) = self.toggle_maximize_window(win_id)
+            {
+                self.emit_window_resize_outcomes(win_id, bounds, outcomes);
+            }
+            return;
+        }
+        if code == KEY_F11 && !self.modifiers.ctrl && !self.modifiers.alt && !self.modifiers.meta {
+            if let Some(win_id) = self.active_window_id()
+                && let Ok(bounds) = self.toggle_fullscreen_window(win_id)
+            {
+                self.emit_window_resize_outcomes(win_id, bounds, outcomes);
+            }
+            return;
+        }
         let Some(kind) = translate_key(self.keymap, code, self.modifiers, &mut self.dead_key)
         else {
             return;
         };
         if kind == KeyKind::Escape {
             if let Some(menu) = self.context_menu.take() {
-                self.mark_clamped_dirty(menu.rect);
+                self.hovered_context_item = None;
+                self.mark_shadowed_dirty(menu.rect, crate::shadow::ShadowElevation::Floating);
+                return;
+            }
+            if self.dismiss_window_menu() {
                 return;
             }
             if self.dismiss_tray_popup() {
@@ -130,9 +172,38 @@ impl Desktop {
             outcomes.push(DesktopOutcome::LaunchRequested(String::from("lock")));
             return;
         }
-        if kind == KeyKind::Char(' ') && self.modifiers.alt && !self.modifiers.ctrl {
-            outcomes.push(DesktopOutcome::LaunchRequested(String::from("launcher")));
+        if kind == KeyKind::Char(' ')
+            && (self.modifiers.alt || self.modifiers.meta)
+            && !self.modifiers.ctrl
+        {
+            self.trigger_pinned_app(0, "launcher", true, outcomes);
             return;
+        }
+        if self.modifiers.meta && !self.modifiers.ctrl && !self.modifiers.alt {
+            match kind {
+                KeyKind::Char('d' | 'D') => {
+                    let minimized = self.toggle_show_desktop();
+                    if !minimized && let Some(aid) = self.active_window_id() {
+                        outcomes.push(DesktopOutcome::WindowActivated(aid));
+                    }
+                    return;
+                }
+                KeyKind::Char('m' | 'M') => {
+                    if let Some(win_id) = self.active_window_id()
+                        && let Ok(bounds) = self.toggle_maximize_window(win_id)
+                    {
+                        self.emit_window_resize_outcomes(win_id, bounds, outcomes);
+                    }
+                    return;
+                }
+                KeyKind::Char('h' | 'H') => {
+                    if let Some(win_id) = self.active_window_id() {
+                        let _ = self.minimize_window(win_id);
+                    }
+                    return;
+                }
+                _ => {}
+            }
         }
         // Ctrl+Alt+1..4 switches virtual desktop; Ctrl+Alt+Shift+1..4 moves active window.
         if self.modifiers.ctrl && self.modifiers.alt {
@@ -174,18 +245,7 @@ impl Desktop {
             if let Some(win_id) = self.active_window_id()
                 && let Ok(new_bounds) = self.snap_window(win_id, snap)
             {
-                let client = WindowChrome::client_rect(new_bounds);
-                outcomes.push(DesktopOutcome::WindowResized {
-                    id: win_id,
-                    w: new_bounds.w,
-                    h: new_bounds.h,
-                });
-                outcomes.push(DesktopOutcome::Action(ActionEvent {
-                    window_id: win_id,
-                    node_id: 0,
-                    action: String::from("resize"),
-                    arg: format!("{}x{}", client.w, client.h),
-                }));
+                self.emit_window_resize_outcomes(win_id, new_bounds, outcomes);
             }
             return;
         }
@@ -243,10 +303,19 @@ impl Desktop {
                 }
             }
             KeyKind::Backspace => {
-                if let Some(ev) = self.edit_focused_text_input(
+                if let Some(ev) = self.edit_focused_text_input_caret(
                     win_id,
-                    |v| {
-                        v.pop();
+                    |v, caret, select_all| {
+                        if *select_all {
+                            v.clear();
+                            *caret = 0;
+                            *select_all = false;
+                        } else if *caret > 0 {
+                            let start = char_to_byte_idx(v, *caret - 1);
+                            let end = char_to_byte_idx(v, *caret);
+                            v.replace_range(start..end, "");
+                            *caret -= 1;
+                        }
                     },
                     "key",
                     String::from("Backspace"),
@@ -273,9 +342,11 @@ impl Desktop {
                     .window(win_id)
                     .and_then(|w| w.tree.focused_node())
                     .unwrap_or(0);
-                let copied = self
-                    .window(win_id)
-                    .and_then(|w| w.tree.get(focused))
+                let focused_node = self.window(win_id).and_then(|w| w.tree.get(focused));
+                if focused_node.is_some_and(crate::a11y_boot::is_private_semantic_node) {
+                    return;
+                }
+                let copied = focused_node
                     .filter(|n| n.role == Role::TextInput)
                     .map(|n| n.value.clone());
                 if let Some(text) = copied {
@@ -291,9 +362,18 @@ impl Desktop {
             KeyKind::Char(ch) if self.modifiers.ctrl && matches!(ch, 'v' | 'V') => {
                 let clip_text = self.clipboard.clone();
                 let fallback = clip_text.clone();
-                if let Some(ev) = self.edit_focused_text_input(
+                if let Some(ev) = self.edit_focused_text_input_caret(
                     win_id,
-                    |v| v.push_str(&clip_text),
+                    |v, caret, select_all| {
+                        if *select_all {
+                            v.clear();
+                            *caret = 0;
+                            *select_all = false;
+                        }
+                        let byte_idx = char_to_byte_idx(v, *caret);
+                        v.insert_str(byte_idx, &clip_text);
+                        *caret += clip_text.chars().count();
+                    },
                     "clipboard_paste",
                     fallback,
                 ) {
@@ -301,12 +381,21 @@ impl Desktop {
                 }
             }
             KeyKind::Char(ch) if self.modifiers.ctrl && matches!(ch, 'x' | 'X') => {
+                let is_private = self
+                    .window(win_id)
+                    .and_then(|w| w.tree.focused_node().and_then(|id| w.tree.get(id)))
+                    .is_some_and(crate::a11y_boot::is_private_semantic_node);
+                if is_private {
+                    return;
+                }
                 let mut cut_text: Option<String> = None;
-                let ev = self.edit_focused_text_input(
+                let ev = self.edit_focused_text_input_caret(
                     win_id,
-                    |v| {
+                    |v, caret, select_all| {
                         cut_text = Some(v.clone());
                         v.clear();
+                        *caret = 0;
+                        *select_all = false;
                     },
                     "clipboard_cut",
                     String::new(),
@@ -331,6 +420,18 @@ impl Desktop {
                     .window(win_id)
                     .and_then(|w| w.tree.focused_node())
                     .unwrap_or(0);
+                if ch.eq_ignore_ascii_case(&'a')
+                    && let Some(len) = self
+                        .window(win_id)
+                        .and_then(|w| w.tree.get(focused))
+                        .filter(|n| n.role == Role::TextInput)
+                        .map(|n| n.value.chars().count())
+                {
+                    self.text_caret = Some((win_id, focused, len));
+                    self.text_select_all = true;
+                    self.caret_blink_epoch_ms = self.clock_ms;
+                    self.mark_node_dirty(win_id, focused);
+                }
                 let shortcut = match ch.to_ascii_lowercase() {
                     'a' => "ctrl+a",
                     's' => "ctrl+s",
@@ -355,9 +456,60 @@ impl Desktop {
             KeyKind::Char(ch) => {
                 let mut s = String::new();
                 s.push(ch);
-                if let Some(ev) = self.edit_focused_text_input(win_id, |v| v.push(ch), "key", s) {
+                if let Some(ev) = self.edit_focused_text_input_caret(
+                    win_id,
+                    |v, caret, select_all| {
+                        if *select_all {
+                            v.clear();
+                            *caret = 0;
+                            *select_all = false;
+                        }
+                        let byte_idx = char_to_byte_idx(v, *caret);
+                        v.insert(byte_idx, ch);
+                        *caret += 1;
+                    },
+                    "key",
+                    s,
+                ) {
                     outcomes.push(DesktopOutcome::Action(ev));
                 }
+            }
+            KeyKind::Delete
+                if !self.modifiers.ctrl
+                    && !self.modifiers.alt
+                    && !self.modifiers.meta
+                    && self.focused_is_text_input(win_id) =>
+            {
+                if let Some(ev) = self.edit_focused_text_input_caret(
+                    win_id,
+                    |v, caret, select_all| {
+                        if *select_all {
+                            v.clear();
+                            *caret = 0;
+                            *select_all = false;
+                        } else {
+                            let len = v.chars().count();
+                            if *caret < len {
+                                let start = char_to_byte_idx(v, *caret);
+                                let end = char_to_byte_idx(v, *caret + 1);
+                                v.replace_range(start..end, "");
+                            }
+                        }
+                    },
+                    "key",
+                    String::from("Delete"),
+                ) {
+                    outcomes.push(DesktopOutcome::Action(ev));
+                }
+            }
+            KeyKind::Left | KeyKind::Right | KeyKind::Home | KeyKind::End
+                if !self.modifiers.ctrl
+                    && !self.modifiers.alt
+                    && !self.modifiers.meta
+                    && !self.modifiers.shift
+                    && self.focused_is_text_input(win_id) =>
+            {
+                self.move_text_input_caret(win_id, kind);
             }
             KeyKind::Escape
             | KeyKind::Delete
@@ -438,22 +590,100 @@ impl Desktop {
         })
     }
 
-    fn edit_focused_text_input<F: FnOnce(&mut String)>(
+    /// True when the focused node is an enabled `Role::TextInput`.
+    fn focused_is_text_input(&self, win_id: WindowId) -> bool {
+        self.window(win_id)
+            .and_then(|w| w.tree.focused_node().and_then(|id| w.tree.get(id)))
+            .is_some_and(|n| n.role == Role::TextInput && !n.is_disabled())
+    }
+
+    /// Resets `self.text_caret` to the end of `node_id` if it is a `Role::TextInput`, or clears it.
+    pub(super) fn sync_caret_to_end(&mut self, win_id: WindowId, node_id: crate::semantic::NodeId) {
+        let len = self
+            .window(win_id)
+            .and_then(|w| w.tree.get(node_id))
+            .filter(|n| n.role == Role::TextInput && !n.is_disabled())
+            .map(|n| n.value.chars().count());
+        if let Some(end) = len {
+            self.text_caret = Some((win_id, node_id, end));
+            self.text_select_all = false;
+            self.caret_blink_epoch_ms = self.clock_ms;
+        } else {
+            self.text_caret = None;
+            self.text_select_all = false;
+        }
+    }
+
+    fn move_text_input_caret(&mut self, win_id: WindowId, kind: KeyKind) {
+        let Some((node_id, len)) = self.window(win_id).and_then(|w| {
+            let fid = w.tree.focused_node()?;
+            w.tree
+                .get(fid)
+                .filter(|n| n.role == Role::TextInput && !n.is_disabled())
+                .map(|n| (fid, n.value.chars().count()))
+        }) else {
+            return;
+        };
+        let cur = match self.text_caret {
+            Some((cw, cn, pos)) if cw == win_id && cn == node_id => pos.min(len),
+            _ => len,
+        };
+        let next = match kind {
+            KeyKind::Left => {
+                if self.text_select_all {
+                    0
+                } else {
+                    cur.saturating_sub(1)
+                }
+            }
+            KeyKind::Right => {
+                if self.text_select_all {
+                    len
+                } else {
+                    cur.saturating_add(1).min(len)
+                }
+            }
+            KeyKind::Home => 0,
+            KeyKind::End => len,
+            _ => cur,
+        };
+        self.text_caret = Some((win_id, node_id, next));
+        self.text_select_all = false;
+        self.caret_blink_epoch_ms = self.clock_ms;
+        self.mark_node_dirty(win_id, node_id);
+    }
+
+    fn edit_focused_text_input_caret<F: FnOnce(&mut String, &mut usize, &mut bool)>(
         &mut self,
         win_id: WindowId,
         mutate: F,
         fallback_action: &'static str,
         fallback_arg: String,
     ) -> Option<ActionEvent> {
+        let mut dirty_node = None;
         let mut dirty_bounds = None;
+        let mut next_caret = self.text_caret;
+        let mut select_all = self.text_select_all;
         let ev = if let Some(win) = self.windows.iter_mut().find(|w| w.id == win_id) {
             let focused = win.tree.focused_node();
             if let Some(node_id) = focused
                 && let Some(node) = win.tree.get_mut(node_id)
                 && node.role == Role::TextInput
+                && !node.is_disabled()
             {
-                mutate(&mut node.value);
+                let cur_len = node.value.chars().count();
+                let mut caret = match next_caret {
+                    Some((cw, cn, pos)) if cw == win_id && cn == node_id => pos.min(cur_len),
+                    _ => {
+                        select_all = false;
+                        cur_len
+                    }
+                };
+                mutate(&mut node.value, &mut caret, &mut select_all);
+                let new_len = node.value.chars().count();
+                next_caret = Some((win_id, node_id, caret.min(new_len)));
                 let new_val = node.value.clone();
+                dirty_node = Some((win_id, node_id));
                 dirty_bounds = Some(win.bounds);
                 Some(ActionEvent {
                     window_id: win_id,
@@ -472,9 +702,20 @@ impl Desktop {
         } else {
             None
         };
-        if let Some(bounds) = dirty_bounds {
-            self.mark_clamped_dirty(bounds);
+        if let Some((dw, dn)) = dirty_node {
+            self.text_caret = next_caret;
+            self.text_select_all = select_all;
+            self.caret_blink_epoch_ms = self.clock_ms;
+            if let Some(bounds) = self.node_desktop_bounds(dw, dn).or(dirty_bounds) {
+                self.mark_clamped_dirty(bounds);
+            }
         }
         ev
     }
+}
+
+fn char_to_byte_idx(s: &str, char_idx: usize) -> usize {
+    s.char_indices()
+        .nth(char_idx)
+        .map_or(s.len(), |(byte_idx, _)| byte_idx)
 }

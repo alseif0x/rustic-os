@@ -197,6 +197,222 @@ class OtaServerTests(unittest.TestCase):
                 self.assertIn("pkg check-update https://ota.rustic.local:", help_text)
                 self.assertIn("pkg sys-upgrade https://ota.rustic.local:", help_text)
 
+    def test_init_ota_keys_persists_reuses_and_force_rotates(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="rustic-ota-keys-") as tmp:
+            keys_dir = Path(tmp) / "ota-keys"
+            first = ota_server.init_ota_keys(
+                keys_dir,
+                bind_ip="192.168.1.99",
+                extra_ips=("10.10.0.5",),
+            )
+            self.assertFalse(first["reused"])
+            self.assertTrue(first["seed_path"].is_file())
+            self.assertTrue(first["pubkey_path"].is_file())
+            self.assertTrue(first["ca_pem"].is_file())
+            self.assertTrue(first["ca_der"].is_file())
+            self.assertTrue(first["cert_pem"].is_file())
+            self.assertTrue(first["key_pem"].is_file())
+            first_pub = first["pubkey_path"].read_bytes()
+            first_ca = first["ca_der"].read_bytes()
+            self.assertEqual(len(first_pub), 32)
+            self.assertEqual(os.stat(first["seed_path"]).st_mode & 0o777, 0o600)
+            self.assertEqual(os.stat(first["key_pem"]).st_mode & 0o777, 0o600)
+            ca_pem_text = first["ca_pem"].read_text(encoding="utf-8")
+            self.assertIn("-----BEGIN CERTIFICATE-----", ca_pem_text)
+            self.assertNotIn("PRIVATE KEY", ca_pem_text)
+
+            # Second call without --force must reuse exact Ed25519 keypair and TLS cert.
+            second = ota_server.init_ota_keys(keys_dir, bind_ip="192.168.1.99")
+            self.assertTrue(second["reused"])
+            self.assertEqual(first_pub, second["pubkey_path"].read_bytes())
+            self.assertEqual(first_ca, second["ca_der"].read_bytes())
+
+            # Calling with --force must generate a brand-new Ed25519 keypair.
+            rotated = ota_server.init_ota_keys(keys_dir, bind_ip="192.168.1.99", force=True)
+            self.assertFalse(rotated["reused"])
+            self.assertNotEqual(first_pub, rotated["pubkey_path"].read_bytes())
+            self.assertNotEqual(first_ca, rotated["ca_der"].read_bytes())
+
+    def test_build_release_repo_multi_package_and_github_prefix(self) -> None:
+        import json
+
+        with tempfile.TemporaryDirectory(prefix="rustic-ota-release-") as tmp:
+            tmp_root = Path(tmp)
+            keys_dir = tmp_root / "ota-keys"
+            dd_dir = tmp_root / "driver-domain"
+            dd_dir.mkdir()
+
+            fake_kernel = tmp_root / "rustic-os"
+            fake_kernel.write_bytes(
+                b"\x7fELF\x02\x01\x01\x00" + bytes(8) + b"\x02\x00\x3e\x00" + b"K" * 2048
+            )
+            fake_store = tmp_root / "store.elf"
+            fake_store.write_bytes(b"\x7fELF\x02\x01\x01\x00" + b"S" * 512)
+            fake_ld = tmp_root / "ld-rustic.so"
+            fake_ld.write_bytes(b"\x7fELF\x02\x01\x01\x00" + b"L" * 256)
+
+            (dd_dir / "initramfs.cpio.gz").write_bytes(b"\x1f\x8b" + b"I" * 1024)
+            (dd_dir / "manifest.json").write_text('{"kernel":"7.0.0"}\n', encoding="utf-8")
+            (dd_dir / "driver-domain.rpkg").write_bytes(b"DD-META\n")
+            (dd_dir / "bzImage").write_bytes(b"MZ" + b"Z" * 1024)
+
+            repo_dir = tmp_root / "gh-release"
+            res = ota_server.build_release_repo(
+                repo_dir,
+                "4.2.0",
+                keys_dir=keys_dir,
+                kernel=fake_kernel,
+                bins=[("/bin/store.elf", fake_store), ("/lib/ld-rustic.so", fake_ld)],
+                include_drivers=True,
+                include_driver_kernel=True,
+                driver_domain_dir=dd_dir,
+                github_release=True,
+            )
+
+            self.assertEqual(res["url_prefix"], ota_server.GITHUB_RELEASE_URL_PREFIX)
+            self.assertEqual(
+                set(res["packages"].keys()),
+                {"sys-update", "driver-domain", "driver-domain-kernel"},
+            )
+            self.assertTrue((repo_dir / "sys-update.rpkg").is_file())
+            self.assertTrue((repo_dir / "driver-domain.rpkg").is_file())
+            self.assertTrue((repo_dir / "driver-domain-kernel.rpkg").is_file())
+            self.assertTrue((repo_dir / "index.sig").is_file())
+            self.assertTrue((repo_dir / "catalog.json").is_file())
+            self.assertTrue((repo_dir / "ota-trusted.pub").is_file())
+            self.assertFalse((repo_dir / "ota-signing.key").exists())
+
+            index_text = (repo_dir / "index.sig").read_text(encoding="utf-8")
+            self.assertIn("RUSTREPO1", index_text)
+            self.assertIn(
+                f"entry=sys-update|4.2.0|{ota_server.GITHUB_RELEASE_URL_PREFIX}/sys-update.rpkg|",
+                index_text,
+            )
+            self.assertIn(
+                f"entry=driver-domain|4.2.0|{ota_server.GITHUB_RELEASE_URL_PREFIX}/driver-domain.rpkg|",
+                index_text,
+            )
+            self.assertIn(
+                f"entry=driver-domain-kernel|4.2.0|{ota_server.GITHUB_RELEASE_URL_PREFIX}/driver-domain-kernel.rpkg|",
+                index_text,
+            )
+
+            sys_files = {f["path"] for f in res["packages"]["sys-update"]["rpkg_info"]["files"]}
+            self.assertIn("/boot/kernel.elf", sys_files)
+            self.assertIn("/bin/store.elf", sys_files)
+            self.assertIn("/lib/ld-rustic.so", sys_files)
+            self.assertIn("/etc/sys/edition.conf", sys_files)
+            self.assertIn("/etc/rustic-version", sys_files)
+
+            dd_files = {f["path"] for f in res["packages"]["driver-domain"]["rpkg_info"]["files"]}
+            self.assertEqual(
+                dd_files,
+                {"/var/pkg/initramfs.cpio.gz", "/var/pkg/manifest.json", "/var/pkg/driver-domain.rpkg"},
+            )
+            dk_files = {
+                f["path"] for f in res["packages"]["driver-domain-kernel"]["rpkg_info"]["files"]
+            }
+            self.assertEqual(dk_files, {"/var/pkg/bzImage"})
+
+            catalog = json.loads((repo_dir / "catalog.json").read_text(encoding="utf-8"))
+            self.assertEqual(len(catalog["packages"]), 3)
+
+    def test_push_ota_arg_parsing_and_dry_run_plan(self) -> None:
+        import push_ota
+
+        parser = push_ota.build_parser()
+        parsed = parser.parse_args(
+            [
+                "--target",
+                "192.168.1.36",
+                "--port",
+                "2222",
+                "--user",
+                "joe",
+                "--password",
+                "secret",
+                "--ota-port",
+                "8443",
+                "--include-drivers",
+                "--include-driver-kernel",
+                "--reboot",
+                "--dry-run",
+            ]
+        )
+        self.assertEqual(parsed.target, "192.168.1.36")
+        self.assertEqual(parsed.port, 2222)
+        self.assertEqual(parsed.user, "joe")
+        self.assertTrue(parsed.include_drivers)
+        self.assertTrue(parsed.include_driver_kernel)
+        self.assertTrue(parsed.reboot)
+        self.assertTrue(parsed.dry_run)
+
+        plan_custom_port = push_ota.build_push_plan(
+            serve_ip="192.168.1.10",
+            ota_port=9443,
+            include_drivers=True,
+            reboot=True,
+        )
+        self.assertEqual(
+            plan_custom_port["pre_reboot"],
+            [
+                "ota upgrade https://ota.rustic.local:9443/repo/index.sig ip=192.168.1.10",
+                "ota upgrade https://ota.rustic.local:9443/repo/index.sig ip=192.168.1.10 pkg=driver-domain",
+                "reboot",
+            ],
+        )
+        self.assertEqual(plan_custom_port["post_reboot"], ["ota status", "ota confirm"])
+
+        with tempfile.TemporaryDirectory(prefix="rustic-push-dry-") as tmp:
+            tmp_root = Path(tmp)
+            fake_kernel = tmp_root / "rustic-os"
+            fake_kernel.write_bytes(
+                b"\x7fELF\x02\x01\x01\x00" + bytes(8) + b"\x02\x00\x3e\x00" + b"K" * 1024
+            )
+            fake_bin = tmp_root / "store.elf"
+            fake_bin.write_bytes(b"\x7fELF\x02\x01\x01\x00" + b"B" * 256)
+            dd_dir = tmp_root / "dd"
+            dd_dir.mkdir()
+            (dd_dir / "initramfs.cpio.gz").write_bytes(b"\x1f\x8b" + b"D" * 512)
+            out_dir = tmp_root / "out-repo"
+
+            args = parser.parse_args(
+                [
+                    "--target",
+                    "192.168.1.36",
+                    "--keys-dir",
+                    str(tmp_root / "keys"),
+                    "--out-dir",
+                    str(out_dir),
+                    "--kernel",
+                    str(fake_kernel),
+                    "--bin",
+                    f"store.elf={fake_bin}",
+                    "--driver-domain-dir",
+                    str(dd_dir),
+                    "--lan-ip",
+                    "192.168.1.20",
+                    "--include-drivers",
+                    "--reboot",
+                    "--dry-run",
+                ]
+            )
+            res = push_ota.push_ota(args)
+            self.assertTrue(res["dry_run"])
+            self.assertTrue(res["version"].startswith("5.3.0+"))
+            self.assertTrue((out_dir / "sys-update.rpkg").is_file())
+            self.assertTrue((out_dir / "driver-domain.rpkg").is_file())
+            self.assertTrue((out_dir / "index.sig").is_file())
+            self.assertEqual(
+                res["plan"]["pre_reboot"],
+                [
+                    "ota upgrade lan ip=192.168.1.20",
+                    "ota upgrade lan ip=192.168.1.20 pkg=driver-domain",
+                    "reboot",
+                ],
+            )
+            self.assertEqual(res["plan"]["post_reboot"], ["ota status", "ota confirm"])
+
 
 if __name__ == "__main__":
     unittest.main()

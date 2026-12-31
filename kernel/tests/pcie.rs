@@ -261,6 +261,8 @@ fn walks_virtio_msix_and_msi_capabilities() {
         },
         vendor_id: 0x1af4,
         device_id: 0x1042,
+        subsys_vendor_id: 0x1af4,
+        subsys_device_id: 0x0002,
         class: 0x01,
         subclass: 0x00,
         prog_if: 0x00,

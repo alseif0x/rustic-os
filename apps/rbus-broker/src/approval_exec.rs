@@ -60,7 +60,11 @@ fn is_secret_bearing_call(req: &CallRequest, raw_path: &str) -> bool {
         return true;
     }
     if let Ok(norm) = normalize_workspace_path(raw_path)
-        && (norm == "/vault" || norm.starts_with("/vault/") || norm == "/etc/shadow")
+        && (norm == "/vault"
+            || norm.starts_with("/vault/")
+            || norm == "/etc/shadow"
+            || norm == "/var/wifi-system.rfsenc"
+            || norm == "/var/wifi-system.key")
     {
         return true;
     }

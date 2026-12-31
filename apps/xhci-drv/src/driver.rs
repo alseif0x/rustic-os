@@ -33,6 +33,7 @@ use crate::{
         xecp_initial_offset, xecp_step,
     },
     scratchpad::{MAX_SCRATCHPAD_PAGES, scratchpad_chunks, scratchpad_count},
+    slot_pool::{SlotPool, TRB_TYPE_PORT_STATUS_CHANGE, is_halted_transfer_error},
     uac::parse_uac1_config,
     uac_io::UacAudioDevice,
     usb_net::{decode_usb_mac_string, parse_usb_net_config_with_ids},
@@ -119,6 +120,7 @@ enum HidDeviceState {
 }
 
 struct HidEndpoint {
+    port_id: u8,
     slot_id: u8,
     dci: u8,
     kind: HidKind,
@@ -126,6 +128,8 @@ struct HidEndpoint {
     report_offset: usize,
     int_ring: ProducerRing,
     state: HidDeviceState,
+    needs_reset: bool,
+    reset_failures: u8,
 }
 
 pub struct XhciDriver {
@@ -146,7 +150,8 @@ pub struct XhciDriver {
     pub(crate) cmd_ring: ProducerRing,
     ev_deq: usize,
     ev_cycle: bool,
-    next_slot_idx: usize,
+    in_command: bool,
+    slot_pool: SlotPool,
     devices: Vec<HidEndpoint>,
     queue: VecDeque<VirtioInputEvent>,
     pub(crate) msc_dev: Option<MscDevice>,
@@ -389,7 +394,8 @@ impl XhciDriver {
             cmd_ring: ProducerRing::new(CMD_RING_OFFSET),
             ev_deq: 0,
             ev_cycle: true,
-            next_slot_idx: 0,
+            in_command: false,
+            slot_pool: SlotPool::new(),
             devices: Vec::with_capacity(MAX_HID_DEVICES),
             queue: VecDeque::with_capacity(MAX_EVENT_QUEUE),
             msc_dev: None,
@@ -410,7 +416,7 @@ impl XhciDriver {
     fn probe_all_ports(&mut self, deadline: u64) -> DriverError {
         let mut first_err = DriverError::NotFound;
         for port_id in 1..=self.max_ports {
-            if self.next_slot_idx >= MAX_HID_DEVICES || sdk_runtime::clock() >= deadline {
+            if !self.slot_pool.has_free() || sdk_runtime::clock() >= deadline {
                 break;
             }
             match self.probe_port(port_id) {
@@ -465,11 +471,16 @@ impl XhciDriver {
     /// Probes one port. On failure its device slot is returned to the controller, so
     /// unsupported devices (webcams, Bluetooth) cannot use up the few enabled slots.
     fn probe_port(&mut self, port_id: u8) -> Result<(), DriverError> {
-        let slot_idx = self.next_slot_idx;
+        let Some(slot_idx) = self.slot_pool.alloc_index() else {
+            return Err(DriverError::Hardware(17));
+        };
         self.pending_slot = None;
-        let result = self.probe_port_device(port_id);
+        let result = self.probe_port_device(port_id, slot_idx);
         let slot = self.pending_slot.take();
         let Err(err) = result else {
+            if let Some(slot_id) = slot {
+                self.slot_pool.occupy(slot_idx, port_id, slot_id);
+            }
             self.port_failures.clear(port_id);
             return Ok(());
         };
@@ -477,19 +488,21 @@ impl XhciDriver {
             self.port_failures
                 .record(port_id, err == UNSUPPORTED_DEVICE);
         }
-        if let Some(slot_id) = slot
-            && self
+        if let Some(slot_id) = slot {
+            if self
                 .run_command(Trb::disable_slot(slot_id, self.cmd_ring.cycle))
                 .is_ok()
-        {
-            // Only now is the controller done with the slot's memory.
-            let _ = self.dma.write64(DCBAA_OFFSET + usize::from(slot_id) * 8, 0);
-            self.next_slot_idx = slot_idx;
+            {
+                // Only now is the controller done with the slot's memory.
+                let _ = self.dma.write64(DCBAA_OFFSET + usize::from(slot_id) * 8, 0);
+            } else {
+                self.slot_pool.mark_leaked(slot_idx, slot_id);
+            }
         }
         result
     }
 
-    fn probe_port_device(&mut self, port_id: u8) -> Result<(), DriverError> {
+    fn probe_port_device(&mut self, port_id: u8, dev_idx: usize) -> Result<(), DriverError> {
         let portsc_off = self.op_base + OP_PORTSC_BASE + usize::from(port_id - 1) * OP_PORT_STRIDE;
         let bar0 = self.bar0.as_ref().ok_or(DriverError::Hardware(12))?;
         let portsc = bar0
@@ -541,7 +554,6 @@ impl XhciDriver {
         }
         self.pending_slot = Some(slot_id);
 
-        let dev_idx = self.next_slot_idx;
         let slot_base = dev_slot_base(dev_idx).ok_or(DriverError::Hardware(17))?;
         let out_ctx_off = slot_base + DEV_OUT_CTX_REL;
         let ep0_ring_off = slot_base + DEV_EP0_RING_REL;
@@ -640,7 +652,6 @@ impl XhciDriver {
             Some(cfg) => cfg,
             None => {
                 if let Some(msc_cfg) = parse_msc_bot_config(&cfg_bytes) {
-                    self.next_slot_idx += 1;
                     return self.probe_msc_bot(
                         slot_id,
                         port_id,
@@ -650,7 +661,6 @@ impl XhciDriver {
                     );
                 }
                 if let Some(uac_cfg) = parse_uac1_config(&cfg_bytes) {
-                    self.next_slot_idx += 1;
                     return self.init_uac1(slot_id, port_id, speed, out_ctx_off, ep0_ring, uac_cfg);
                 }
                 let mut net_cfg = parse_usb_net_config_with_ids(&cfg_bytes, id_vendor, id_product);
@@ -672,7 +682,6 @@ impl XhciDriver {
                     }
                 }
                 if let Some(usb_net) = net_cfg {
-                    self.next_slot_idx += 1;
                     let mut mac = [0u8; 6];
                     if usb_net.mac_string_index != 0 {
                         for off in (0..64).step_by(8) {
@@ -716,8 +725,8 @@ impl XhciDriver {
                     return Ok(());
                 }
                 if let Some(hid_rep) = parse_hid_report_config(&cfg_bytes) {
-                    self.next_slot_idx += 1;
                     return self.probe_hid_report_device(
+                        port_id,
                         slot_id,
                         speed,
                         out_ctx_off,
@@ -730,7 +739,6 @@ impl XhciDriver {
                 return Err(UNSUPPORTED_DEVICE);
             }
         };
-        self.next_slot_idx += 1;
 
         // 4. SET_CONFIGURATION, SET_PROTOCOL(0 = Boot), SET_IDLE(0).
         let set_cfg = [
@@ -830,6 +838,7 @@ impl XhciDriver {
         };
 
         let mut ep = HidEndpoint {
+            port_id,
             slot_id,
             dci,
             kind: hid_cfg.kind,
@@ -837,6 +846,8 @@ impl XhciDriver {
             report_offset: report_off,
             int_ring: ProducerRing::new(int_ring_off),
             state,
+            needs_reset: false,
+            reset_failures: 0,
         };
         self.arm_interrupt_in(&mut ep)?;
         self.devices.push(ep);
@@ -846,6 +857,7 @@ impl XhciDriver {
     #[allow(clippy::too_many_arguments)]
     fn probe_hid_report_device(
         &mut self,
+        port_id: u8,
         slot_id: u8,
         speed: u8,
         out_ctx_off: usize,
@@ -943,6 +955,7 @@ impl XhciDriver {
             .map_err(|_| DriverError::Hardware(24))?;
 
         let mut ep = HidEndpoint {
+            port_id,
             slot_id,
             dci,
             kind,
@@ -950,6 +963,8 @@ impl XhciDriver {
             report_offset: report_off,
             int_ring: ProducerRing::new(int_ring_off),
             state: HidDeviceState::Report(Box::new(HidReportTranslator::new(layout))),
+            needs_reset: false,
+            reset_failures: 0,
         };
         self.arm_interrupt_in(&mut ep)?;
         self.devices.push(ep);
@@ -977,7 +992,7 @@ impl XhciDriver {
             }
             if connected
                 && !was_probed
-                && self.next_slot_idx < MAX_HID_DEVICES
+                && self.slot_pool.has_free()
                 && self.port_failures.may_probe(port_id)
             {
                 if self.probe_port(port_id).is_ok() {
@@ -988,6 +1003,7 @@ impl XhciDriver {
                     let _ = bar0.write32(portsc_off, (portsc & PORTSC_PP) | PORTSC_CSC);
                 }
                 self.probed_ports &= !bit;
+                self.devices.retain(|d| d.port_id != port_id);
                 if self.msc_dev.as_ref().is_some_and(|m| m.port_id == port_id) {
                     self.msc_dev = None;
                     self.msc_count = self.msc_count.saturating_sub(1);
@@ -1005,6 +1021,19 @@ impl XhciDriver {
                 }
                 if self.uac_dev.as_ref().is_some_and(|a| a.port_id == port_id) {
                     self.uac_dev = None;
+                }
+                for (dma_idx, slot_id) in
+                    self.slot_pool.slots_for_port(port_id).into_iter().flatten()
+                {
+                    if self
+                        .run_command(Trb::disable_slot(slot_id, self.cmd_ring.cycle))
+                        .is_ok()
+                    {
+                        let _ = self.dma.write64(DCBAA_OFFSET + usize::from(slot_id) * 8, 0);
+                        self.slot_pool.release_index(dma_idx);
+                    } else {
+                        self.slot_pool.mark_leaked(dma_idx, slot_id);
+                    }
                 }
             }
         }
@@ -1041,7 +1070,12 @@ impl XhciDriver {
         bar0.write32(self.db_base, 0)
             .map_err(|_| DriverError::Hardware(27))?;
 
-        self.wait_for_event(|ev| ev.trb_type() == TRB_TYPE_CMD_COMPLETION && ev.param == cmd_phys)
+        let prev_in_cmd = self.in_command;
+        self.in_command = true;
+        let res = self
+            .wait_for_event(|ev| ev.trb_type() == TRB_TYPE_CMD_COMPLETION && ev.param == cmd_phys);
+        self.in_command = prev_in_cmd;
+        res
     }
 
     pub(crate) fn control_transfer(
@@ -1137,6 +1171,7 @@ impl XhciDriver {
         };
 
         if cc == CC_SUCCESS || cc == CC_SHORT_PACKET {
+            self.devices[dev_pos].reset_failures = 0;
             let report_offset = self.devices[dev_pos].report_offset;
             let report_len = (self.devices[dev_pos].report_len as usize).min(64);
             let mut report = [0u8; 64];
@@ -1174,18 +1209,74 @@ impl XhciDriver {
                     self.queue.push_back(item);
                 }
             }
-        }
-
-        // Re-arm the Interrupt IN Normal TRB immediately.
-        let buf_phys = self.dma.phys() + self.devices[dev_pos].report_offset as u64;
-        let report_len = self.devices[dev_pos].report_len;
-        let cycle = self.devices[dev_pos].int_ring.cycle;
-        let trb = Trb::normal_in(buf_phys, report_len, cycle);
-        if self.devices[dev_pos].int_ring.push(&self.dma, trb).is_ok() {
-            fence(Ordering::SeqCst);
-            if let Some(bar0) = self.bar0.as_ref() {
-                let _ = bar0.write32(self.db_base + usize::from(slot_id) * 4, u32::from(dci));
+            // Re-arm the Interrupt IN Normal TRB immediately on healthy completion.
+            let buf_phys = self.dma.phys() + self.devices[dev_pos].report_offset as u64;
+            let report_len = self.devices[dev_pos].report_len;
+            let cycle = self.devices[dev_pos].int_ring.cycle;
+            let trb = Trb::normal_in(buf_phys, report_len, cycle);
+            if self.devices[dev_pos].int_ring.push(&self.dma, trb).is_ok() {
+                fence(Ordering::SeqCst);
+                if let Some(bar0) = self.bar0.as_ref() {
+                    let _ = bar0.write32(self.db_base + usize::from(slot_id) * 4, u32::from(dci));
+                }
             }
+        } else if is_halted_transfer_error(cc) {
+            // Defer RESET_ENDPOINT + SET_TR_DEQUEUE to top-level `poll_all()` so we never
+            // re-enter `run_command` from inside `wait_for_event`.
+            self.devices[dev_pos].needs_reset = true;
+        }
+    }
+
+    fn recover_halted_hid_endpoints(&mut self) {
+        if self.in_command {
+            return;
+        }
+        let mut idx = 0usize;
+        while idx < self.devices.len() {
+            if !self.devices[idx].needs_reset || self.devices[idx].reset_failures >= 5 {
+                idx += 1;
+                continue;
+            }
+            self.devices[idx].needs_reset = false;
+            let port_id = self.devices[idx].port_id;
+            if port_id > 0 && !self.port_connected(usize::from(port_id - 1)) {
+                idx += 1;
+                continue;
+            }
+            let slot_id = self.devices[idx].slot_id;
+            let dci = self.devices[idx].dci;
+            let deq_phys = self.devices[idx].int_ring.current_phys(&self.dma);
+            let dcs = self.devices[idx].int_ring.cycle;
+            let recovered = self
+                .run_command(Trb::reset_endpoint(slot_id, dci, self.cmd_ring.cycle))
+                .is_ok()
+                && self
+                    .run_command(Trb::set_tr_dequeue(
+                        deq_phys,
+                        slot_id,
+                        dci,
+                        dcs,
+                        self.cmd_ring.cycle,
+                    ))
+                    .is_ok();
+            if recovered {
+                self.devices[idx].reset_failures = 0;
+                let buf_phys = self.dma.phys() + self.devices[idx].report_offset as u64;
+                let report_len = self.devices[idx].report_len;
+                let cycle = self.devices[idx].int_ring.cycle;
+                let trb = Trb::normal_in(buf_phys, report_len, cycle);
+                if self.devices[idx].int_ring.push(&self.dma, trb).is_ok() {
+                    fence(Ordering::SeqCst);
+                    if let Some(bar0) = self.bar0.as_ref() {
+                        let _ =
+                            bar0.write32(self.db_base + usize::from(slot_id) * 4, u32::from(dci));
+                    }
+                }
+            } else {
+                self.devices[idx].reset_failures =
+                    self.devices[idx].reset_failures.saturating_add(1);
+            }
+            idx += 1;
         }
     }
 
@@ -1209,12 +1300,21 @@ impl XhciDriver {
     }
 
     pub fn poll_all(&mut self) {
+        let mut port_changed = false;
         for _ in 0..64 {
             let Ok(Some(ev)) = self.pop_event() else {
                 break;
             };
-            self.handle_hid_event(ev);
+            if ev.trb_type() == TRB_TYPE_PORT_STATUS_CHANGE {
+                port_changed = true;
+            } else {
+                self.handle_hid_event(ev);
+            }
         }
+        if port_changed {
+            self.poll_hotplug();
+        }
+        self.recover_halted_hid_endpoints();
     }
 
     pub fn device_count(&self) -> u64 {

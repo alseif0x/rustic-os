@@ -249,29 +249,15 @@ impl InputIpcCore {
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
 mod guest {
     use super::*;
+    use crate::ipc_reply::{OutboundReplyQueue, ReplyDelivery, try_send_endpoint};
     use crate::vmm::guest_hw::HardwareIrqForwarder;
     use alloc::vec::Vec;
     use rustic_sdk::{
         Error,
         abi::{ipc as ipc_abi, runtime as rt_abi},
-        ipc::{Endpoint, Message},
+        ipc::Endpoint,
         runtime as sdk_runtime, time,
     };
-
-    fn send_reply(endpoint: &Endpoint, corr: u64, words: [u64; 8]) -> Result<(), Error> {
-        let encoded = rt_abi::encode(words);
-        let msg = Message::new(corr, &encoded)?;
-        for _ in 0..8 {
-            match endpoint.send(&msg) {
-                Ok(()) => return Ok(()),
-                Err(Error::Ipc(ipc_abi::Error::WouldBlock)) => {
-                    sdk_runtime::wait_set(&[endpoint.token()], 1).map_err(|_| Error::Protocol)?;
-                }
-                Err(err) => return Err(err),
-            }
-        }
-        Err(Error::Ipc(ipc_abi::Error::WouldBlock))
-    }
 
     /// Result of polling `input_ep` during one iteration of the persistent VMM loop.
     #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -284,6 +270,7 @@ mod guest {
     pub struct GuestInputIpcServer {
         endpoint: Option<Endpoint>,
         core: InputIpcCore,
+        outbound: OutboundReplyQueue,
     }
 
     impl GuestInputIpcServer {
@@ -291,6 +278,7 @@ mod guest {
             Self {
                 endpoint,
                 core: InputIpcCore::new(),
+                outbound: OutboundReplyQueue::new(),
             }
         }
 
@@ -303,6 +291,36 @@ mod guest {
             self.endpoint.as_ref().map(Endpoint::token)
         }
 
+        pub fn pending_remaining_ticks(&self) -> Option<u64> {
+            self.outbound.pending_remaining_ticks()
+        }
+
+        fn flush_outbound(&mut self, now_tick: u64) {
+            let closed = if let Some(ep) = self.endpoint.as_ref() {
+                self.outbound
+                    .flush(now_tick, |c, w| try_send_endpoint(ep, c, w))
+                    == ReplyDelivery::PeerClosed
+            } else {
+                false
+            };
+            if closed {
+                self.close();
+            }
+        }
+
+        fn deliver_reply(&mut self, corr: u64, words: [u64; 8], now_tick: u64) {
+            let closed = if let Some(ep) = self.endpoint.as_ref() {
+                self.outbound
+                    .send_or_queue(corr, words, now_tick, |c, w| try_send_endpoint(ep, c, w))
+                    == ReplyDelivery::PeerClosed
+            } else {
+                false
+            };
+            if closed {
+                self.close();
+            }
+        }
+
         pub(crate) fn poll_requests(
             &mut self,
             rt: &mut DriverDomainRuntime,
@@ -310,6 +328,7 @@ mod guest {
             runner: &mut impl VcpuRunner,
             forwarder: &mut HardwareIrqForwarder<'_>,
         ) -> InputPollResult {
+            self.flush_outbound(sdk_runtime::clock());
             let mut result = InputPollResult::default();
             let mut wait_tokens = Vec::with_capacity(4);
             let mut last_ns = time::monotonic_ns();
@@ -330,11 +349,11 @@ mod guest {
                 };
                 let corr = msg.correlation();
                 let Ok(words) = rt_abi::decode(msg.payload()) else {
-                    if let Some(ep) = self.endpoint.as_ref()
-                        && send_reply(ep, corr, status_reply(INPUT_STATUS_INVALID)).is_err()
-                    {
-                        self.close();
-                    }
+                    self.deliver_reply(
+                        corr,
+                        status_reply(INPUT_STATUS_INVALID),
+                        sdk_runtime::clock(),
+                    );
                     continue;
                 };
 
@@ -373,11 +392,7 @@ mod guest {
                 if out.vm_stopped {
                     result.vm_stopped = true;
                 }
-                if let Some(ep) = self.endpoint.as_ref()
-                    && send_reply(ep, corr, out.words).is_err()
-                {
-                    self.close();
-                }
+                self.deliver_reply(corr, out.words, sdk_runtime::clock());
                 if result.vm_stopped {
                     break;
                 }
@@ -386,6 +401,7 @@ mod guest {
         }
 
         pub fn close(&mut self) {
+            self.outbound.clear();
             if let Some(ep) = self.endpoint.take() {
                 let _ = ep.close();
             }

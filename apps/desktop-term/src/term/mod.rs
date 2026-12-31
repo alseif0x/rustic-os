@@ -2,9 +2,16 @@
 //! Pure `#![no_std]` interactive graphical terminal state machine, Ring-3 PTY bridge,
 //! ANSI/VT100 command dispatcher, and hardware keyboard event loop.
 
+mod commands;
+mod fs_cmds;
+mod net_cmds;
 mod scene;
+pub mod selection;
+mod sys_cmds;
 #[cfg(test)]
 mod tests;
+
+use selection::{TermContextMenu, TermSelection};
 
 use alloc::format;
 use alloc::string::String;
@@ -29,14 +36,14 @@ pub const DEFAULT_WIN_H: u64 = 440;
 /// `0` means interactive unlimited mode until `exit` or window `[X]` close.
 pub const DEFAULT_MAX_EVENTS: usize = 0;
 
-/// Terminal surface palette (Aurora Forge Dark defaults, ARGB8888).
-pub const BG_COLOR: u32 = 0xFF14_161A;
-pub const HEADER_BG_COLOR: u32 = 0xFF22_252A;
-pub const DIVIDER_COLOR: u32 = 0xFF30_343A;
-pub const HEADER_TEXT_COLOR: u32 = 0xFFB4_BAC3;
-pub const OUTPUT_TEXT_COLOR: u32 = 0xFFD8_DBE0;
+/// Terminal surface palette (Obsidian Slate Terminal defaults, ARGB8888).
+pub const BG_COLOR: u32 = 0xFF0C_1018;
+pub const HEADER_BG_COLOR: u32 = 0xFF17_1C28;
+pub const DIVIDER_COLOR: u32 = 0xFF26_3042;
+pub const HEADER_TEXT_COLOR: u32 = 0xFFB8_C2D1;
+pub const OUTPUT_TEXT_COLOR: u32 = 0xFFE8_EEF8;
 pub const PROMPT_TEXT_COLOR: u32 = 0xFF5A_93E3;
-pub const INPUT_TEXT_COLOR: u32 = 0xFFF8_FAFC;
+pub const INPUT_TEXT_COLOR: u32 = 0xFFF1_F5F9;
 pub const CURSOR_COLOR: u32 = 0xFF5A_93E3;
 
 /// Top header banner displayed inside the terminal surface.
@@ -49,11 +56,11 @@ pub const CHAR_WIDTH: u32 = 8;
 /// Maximum visible output lines rendered simultaneously.
 pub const MAX_VISIBLE_LINES: usize = 40;
 /// Maximum scrollback output lines retained in memory.
-pub const MAX_HISTORY_LINES: usize = 64;
+pub const MAX_HISTORY_LINES: usize = 256;
 /// Maximum command-history entries retained for Up/Down navigation.
-pub const MAX_CMD_HISTORY: usize = 32;
+pub const MAX_CMD_HISTORY: usize = 64;
 /// Maximum input buffer length in Unicode scalar values.
-pub const MAX_INPUT_CHARS: usize = 72;
+pub const MAX_INPUT_CHARS: usize = 256;
 /// Semantic node identifier reserved for the live prompt paragraph.
 pub const PROMPT_NODE_ID: u64 = 100;
 
@@ -61,8 +68,8 @@ const MIN_WIN_DIM: u64 = 48;
 pub(super) const SHELL_TOP_Y: u32 = 8;
 pub(super) const PTY_STRIP_HEIGHT: u32 = 22;
 pub(super) const PTY_TOP_Y: u32 = 30;
-const MAX_LS_ENTRIES: usize = 32;
-const MAX_CAT_LINES: usize = 32;
+pub(super) const MAX_LS_ENTRIES: usize = 64;
+pub(super) const MAX_CAT_LINES: usize = 96;
 
 /// Parsed optional `key=value` configuration for `/bin/desktop-term.elf`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -218,22 +225,35 @@ pub(super) struct ActivePty {
     pub program: String,
 }
 
+#[derive(Clone, Debug)]
+pub(super) struct LogicalLine {
+    pub text: String,
+    pub is_ansi: bool,
+}
+
 /// In-memory graphical terminal state (scrollback, VT100/256-color screen, live Ring-3 PTY).
 #[derive(Clone, Debug)]
 pub struct TermState {
     pub(super) title: String,
     pub(super) client_w: u32,
     pub(super) client_h: u32,
+    pub(super) logical_lines: Vec<LogicalLine>,
     pub(super) output_lines: Vec<String>,
     pub(super) raw_ansi_lines: Vec<String>,
     pub(super) scroll_offset: usize,
     pub(super) input_buf: String,
-    cmd_history: Vec<String>,
+    pub(super) cursor_pos: usize,
+    pub(super) cwd: String,
+    pub(super) user_home: String,
+    pub(super) user_name: String,
+    pub(super) cmd_history: Vec<String>,
     history_idx: Option<usize>,
-    commands_run: usize,
+    pub(super) commands_run: usize,
     pub(super) vt: Vt100Screen,
     pub(super) active_pty: Option<ActivePty>,
     pub(super) shell_theme: ShellThemeSnapshot,
+    pub(super) selection: Option<TermSelection>,
+    pub(super) context_menu: Option<TermContextMenu>,
 }
 
 impl TermState {
@@ -241,22 +261,105 @@ impl TermState {
     pub fn new(title: String, client_w: u32, client_h: u32) -> Self {
         let cols = compute_grid_cols(client_w);
         let rows = compute_grid_rows(client_h);
-        let welcome = String::from("Ready. Type 'help', 'ansi' (256/RGB), or 'edit <path>' (PTY).");
-        Self {
+        let welcome = String::from("Ready. Type 'help', 'ping <ip>', 'ip', or 'edit <path>'.");
+        let mut state = Self {
             title,
             client_w,
             client_h,
-            output_lines: vec![welcome.clone()],
-            raw_ansi_lines: vec![welcome],
+            logical_lines: Vec::new(),
+            output_lines: Vec::new(),
+            raw_ansi_lines: Vec::new(),
             scroll_offset: 0,
             input_buf: String::new(),
+            cursor_pos: 0,
+            cwd: String::from("/"),
+            user_home: String::from("/"),
+            user_name: String::from("rustic"),
             cmd_history: Vec::new(),
             history_idx: None,
             commands_run: 0,
             vt: Vt100Screen::new(cols, rows),
             active_pty: None,
             shell_theme: ShellThemeSnapshot::default(),
+            selection: None,
+            context_menu: None,
+        };
+        state.push_line(&welcome);
+        state
+    }
+
+    pub(super) fn sync_session_from_bus(&mut self, bus: &mut impl TermBus) {
+        let req = CallRequest {
+            service: String::from("session"),
+            action: String::from("status"),
+            resource: String::from("service:session"),
+            args: Vec::new(),
+            expected_version: None,
+            idempotency_key: None,
+            confirmed: false,
+        };
+        if let Ok(resp) = bus.call(&req)
+            && resp.status.is_ok()
+        {
+            if let Some(u) = resp.payload.get("user").and_then(Value::as_str)
+                && !u.is_empty()
+            {
+                self.user_name = String::from(u);
+            }
+            if let Some(h) = resp.payload.get("home").and_then(Value::as_str)
+                && h.starts_with('/')
+            {
+                self.user_home = String::from(h);
+                self.cwd = String::from(h);
+            }
         }
+    }
+
+    pub(super) fn set_input_buf(&mut self, next: String) {
+        self.cursor_pos = next.chars().count();
+        self.input_buf = next;
+    }
+
+    fn char_byte_offset(&self, char_idx: usize) -> usize {
+        self.input_buf
+            .char_indices()
+            .nth(char_idx)
+            .map_or(self.input_buf.len(), |(b, _)| b)
+    }
+
+    fn insert_char_at_cursor(&mut self, ch: char) -> bool {
+        let len = self.input_buf.chars().count();
+        if len >= MAX_INPUT_CHARS {
+            return false;
+        }
+        let pos = self.cursor_pos.min(len);
+        let byte_idx = self.char_byte_offset(pos);
+        self.input_buf.insert(byte_idx, ch);
+        self.cursor_pos = pos + 1;
+        true
+    }
+
+    fn backspace_at_cursor(&mut self) -> bool {
+        let len = self.input_buf.chars().count();
+        let pos = self.cursor_pos.min(len);
+        if pos == 0 {
+            return false;
+        }
+        let byte_idx = self.char_byte_offset(pos - 1);
+        self.input_buf.remove(byte_idx);
+        self.cursor_pos = pos - 1;
+        true
+    }
+
+    fn delete_at_cursor(&mut self) -> bool {
+        let len = self.input_buf.chars().count();
+        let pos = self.cursor_pos.min(len);
+        if pos >= len {
+            return false;
+        }
+        let byte_idx = self.char_byte_offset(pos);
+        self.input_buf.remove(byte_idx);
+        true
     }
 
     /// Updates the live Aurora Forge Dark/Light + Accent snapshot.
@@ -302,15 +405,19 @@ impl TermState {
         let prev_len = self.input_buf.len();
         self.scroll_offset = 0;
         for ch in text.chars() {
-            if !ch.is_control() && self.input_buf.len() < 240 {
-                self.input_buf.push(ch);
+            if !ch.is_control() && !self.insert_char_at_cursor(ch) {
+                break;
             }
         }
         self.input_buf.len() != prev_len
     }
 
-    /// Returns text to copy (`input_buf` if non-empty, otherwise the last non-empty output line).
+    /// Returns text to copy (active mouse selection first, else `input_buf` or last output line).
     pub fn copy_text(&self) -> String {
+        let selected = selection::extract_selected_text(self);
+        if !selected.is_empty() {
+            return selected;
+        }
         if !self.input_buf.is_empty() {
             return self.input_buf.clone();
         }
@@ -327,6 +434,7 @@ impl TermState {
         if self.input_buf.is_empty() {
             None
         } else {
+            self.cursor_pos = 0;
             Some(core::mem::take(&mut self.input_buf))
         }
     }
@@ -350,13 +458,31 @@ impl TermState {
         &self.raw_ansi_lines[start..end]
     }
 
-    /// Updates client dimensions after a compositor `"resize"` event and resizes VT100 grid.
+    /// Updates client dimensions after a compositor `"resize"` event, resizes the VT100 grid,
+    /// reflows shell scrollback to the new column width, clamps scroll offset, and clears overlays.
     pub fn resize(&mut self, client_w: u32, client_h: u32) {
+        let old_cols = self.max_cols();
         self.client_w = client_w.max(64);
         self.client_h = client_h.max(64);
         let cols = compute_grid_cols(self.client_w);
         let rows = compute_grid_rows(self.client_h);
         self.vt.resize(cols, rows);
+        self.context_menu = None;
+        self.selection = None;
+        if self.max_cols() != old_cols {
+            self.reflow_output_lines();
+        }
+        let cap = self.max_visible_lines();
+        let max_off = self.output_lines.len().saturating_sub(cap);
+        self.scroll_offset = self.scroll_offset.min(max_off);
+    }
+
+    pub(super) fn clear_scrollback(&mut self) {
+        self.logical_lines.clear();
+        self.output_lines.clear();
+        self.raw_ansi_lines.clear();
+        self.vt.clear_all();
+        self.scroll_offset = 0;
     }
 
     /// Returns the total number of commands executed during this session.
@@ -369,42 +495,75 @@ impl TermState {
         fits.clamp(4, MAX_VISIBLE_LINES)
     }
 
-    fn max_cols(&self) -> usize {
-        ((self.client_w.saturating_sub(16)) / CHAR_WIDTH).max(16) as usize
+    pub(super) fn max_cols(&self) -> usize {
+        // Reserve 8px left margin + 12px right margin (room for sleek 6px scrollbar).
+        ((self.client_w.saturating_sub(20)) / CHAR_WIDTH).max(16) as usize
+    }
+
+    fn push_logical_line(&mut self, text: String, is_ansi: bool) {
+        self.logical_lines.push(LogicalLine { text, is_ansi });
+        if self.logical_lines.len() > MAX_HISTORY_LINES {
+            let excess = self.logical_lines.len() - MAX_HISTORY_LINES;
+            self.logical_lines.drain(0..excess);
+        }
+    }
+
+    fn reflow_output_lines(&mut self) {
+        let max_cols = self.max_cols();
+        let mut new_plain = Vec::with_capacity(self.logical_lines.len());
+        let mut new_ansi = Vec::with_capacity(self.logical_lines.len());
+        for entry in &self.logical_lines {
+            if entry.is_ansi {
+                new_plain.push(strip_ansi(&entry.text));
+                new_ansi.push(entry.text.clone());
+            } else {
+                push_wrapped_plain(&entry.text, max_cols, &mut new_plain, &mut new_ansi);
+            }
+        }
+        if new_plain.len() > MAX_HISTORY_LINES {
+            let excess = new_plain.len() - MAX_HISTORY_LINES;
+            new_plain.drain(0..excess);
+            new_ansi.drain(0..excess);
+        }
+        self.output_lines = new_plain;
+        self.raw_ansi_lines = new_ansi;
     }
 
     /// Appends plain text to scrollback, wrapping long lines cleanly at UTF-8 char boundaries.
     pub fn push_line(&mut self, text: &str) {
         let max_cols = self.max_cols();
         if text.is_empty() {
+            self.push_logical_line(String::new(), false);
             self.push_raw_pair(String::new(), String::new());
             return;
         }
-        let mut chunk = String::new();
-        let mut count = 0usize;
+        let mut logical = String::new();
         let mut pushed_any = false;
         for ch in text.chars() {
             if ch == '\r' {
                 continue;
             }
             if ch == '\n' {
-                let c = core::mem::take(&mut chunk);
-                self.push_raw_pair(c.clone(), c);
-                count = 0;
+                let line = core::mem::take(&mut logical);
+                self.push_logical_line(line.clone(), false);
+                self.append_wrapped_plain(&line, max_cols);
                 pushed_any = true;
                 continue;
             }
-            if count >= max_cols {
-                let c = core::mem::take(&mut chunk);
-                self.push_raw_pair(c.clone(), c);
-                count = 0;
-                pushed_any = true;
-            }
-            chunk.push(ch);
-            count += 1;
+            logical.push(ch);
         }
-        if !chunk.is_empty() || !pushed_any {
-            self.push_raw_pair(chunk.clone(), chunk);
+        if !logical.is_empty() || !pushed_any {
+            self.push_logical_line(logical.clone(), false);
+            self.append_wrapped_plain(&logical, max_cols);
+        }
+    }
+
+    fn append_wrapped_plain(&mut self, line: &str, max_cols: usize) {
+        let mut plain_chunks = Vec::new();
+        let mut ansi_chunks = Vec::new();
+        push_wrapped_plain(line, max_cols, &mut plain_chunks, &mut ansi_chunks);
+        for (plain, styled) in plain_chunks.into_iter().zip(ansi_chunks) {
+            self.push_raw_pair(plain, styled);
         }
     }
 
@@ -412,6 +571,7 @@ impl TermState {
     /// VT100 span rendering and the stripped plain line for accessibility/search.
     pub fn push_ansi_line(&mut self, styled: String) {
         let plain = strip_ansi(&styled);
+        self.push_logical_line(styled.clone(), true);
         self.push_raw_pair(plain, styled);
     }
 
@@ -435,7 +595,57 @@ impl TermState {
         }
         match arg {
             "Backspace" => {
-                if self.input_buf.pop().is_some() {
+                if self.backspace_at_cursor() {
+                    self.history_idx = None;
+                    KeyOutcome::Redraw
+                } else {
+                    KeyOutcome::Unchanged
+                }
+            }
+            "Delete" => {
+                if self.delete_at_cursor() {
+                    self.history_idx = None;
+                    KeyOutcome::Redraw
+                } else {
+                    KeyOutcome::Unchanged
+                }
+            }
+            "Left" => {
+                if self.cursor_pos > 0 {
+                    self.cursor_pos -= 1;
+                    KeyOutcome::Redraw
+                } else {
+                    KeyOutcome::Unchanged
+                }
+            }
+            "Right" => {
+                let len = self.input_buf.chars().count();
+                if self.cursor_pos < len {
+                    self.cursor_pos += 1;
+                    KeyOutcome::Redraw
+                } else {
+                    KeyOutcome::Unchanged
+                }
+            }
+            "Home" => {
+                if self.cursor_pos != 0 {
+                    self.cursor_pos = 0;
+                    KeyOutcome::Redraw
+                } else {
+                    KeyOutcome::Unchanged
+                }
+            }
+            "End" => {
+                let len = self.input_buf.chars().count();
+                if self.cursor_pos != len {
+                    self.cursor_pos = len;
+                    KeyOutcome::Redraw
+                } else {
+                    KeyOutcome::Unchanged
+                }
+            }
+            "Tab" => {
+                if commands::tab_complete(self, bus) {
                     self.history_idx = None;
                     KeyOutcome::Redraw
                 } else {
@@ -444,7 +654,9 @@ impl TermState {
             }
             "Enter" => {
                 let raw_cmd = core::mem::take(&mut self.input_buf);
+                self.cursor_pos = 0;
                 self.history_idx = None;
+                self.scroll_offset = 0;
                 self.push_line(&format!("{PROMPT_PREFIX}{raw_cmd}"));
                 let trimmed = raw_cmd.trim();
                 if !trimmed.is_empty() {
@@ -455,7 +667,7 @@ impl TermState {
                         }
                     }
                     self.commands_run = self.commands_run.saturating_add(1);
-                    if self.run_command(trimmed, bus) {
+                    if commands::run_line(self, trimmed, bus) {
                         return KeyOutcome::Exit;
                     }
                 }
@@ -464,6 +676,7 @@ impl TermState {
             "Escape" => {
                 if !self.input_buf.is_empty() {
                     self.input_buf.clear();
+                    self.cursor_pos = 0;
                     self.history_idx = None;
                     KeyOutcome::Redraw
                 } else {
@@ -480,10 +693,11 @@ impl TermState {
                     Some(i) => i - 1,
                 };
                 self.history_idx = Some(next_idx);
-                self.input_buf = self.cmd_history[next_idx]
+                let next: String = self.cmd_history[next_idx]
                     .chars()
                     .take(MAX_INPUT_CHARS)
                     .collect();
+                self.set_input_buf(next);
                 KeyOutcome::Redraw
             }
             "Down" => {
@@ -493,24 +707,23 @@ impl TermState {
                 if cur_idx + 1 < self.cmd_history.len() {
                     let next_idx = cur_idx + 1;
                     self.history_idx = Some(next_idx);
-                    self.input_buf = self.cmd_history[next_idx]
+                    let next: String = self.cmd_history[next_idx]
                         .chars()
                         .take(MAX_INPUT_CHARS)
                         .collect();
+                    self.set_input_buf(next);
                 } else {
                     self.history_idx = None;
-                    self.input_buf.clear();
+                    self.set_input_buf(String::new());
                 }
                 KeyOutcome::Redraw
             }
-            "Tab" | "Left" | "Right" => KeyOutcome::Unchanged,
             other => {
                 let mut chars = other.chars();
                 if let (Some(ch), None) = (chars.next(), chars.next())
                     && !ch.is_control()
-                    && self.input_buf.chars().count() < MAX_INPUT_CHARS
+                    && self.insert_char_at_cursor(ch)
                 {
-                    self.input_buf.push(ch);
                     self.history_idx = None;
                     return KeyOutcome::Redraw;
                 }
@@ -519,114 +732,12 @@ impl TermState {
         }
     }
 
-    fn run_command(&mut self, line: &str, bus: &mut impl TermBus) -> bool {
-        let (cmd, rest) = split_first_word(line);
-        match cmd {
-            "help" => {
-                self.push_ansi_line(String::from(
-                    "\x1b[1;36mCommands:\x1b[0m help, echo, ls, cat, ansi, edit, ui, windows, cursor, clear, exit",
-                ));
-                self.push_line("  echo <text>   Print text (supports \\x1b ANSI color escapes)");
-                self.push_line(
-                    "  ls [path]     List directory entries with ANSI colors over RBus VFS",
-                );
-                self.push_line("  cat <path>    Read file contents over RBus VFS");
-                self.push_line(
-                    "  ansi          Render 16-color, 256-color & 24-bit TrueColor palette",
-                );
-                self.push_line("  edit <path>   Launch /bin/edit.elf full-screen over Ring-3 PTY");
-                self.push_line("  ui / windows  Show compositor info or open windows");
-                self.push_line("  cursor        Show live mouse cursor and VirtIO input stats");
-                self.push_line("  clear / exit  Clear output or close terminal");
-                false
-            }
-            "echo" => {
-                self.push_line(rest);
-                false
-            }
-            "ansi" => {
-                self.exec_ansi_demo();
-                false
-            }
-            "edit" => {
-                self.exec_pty_edit(rest, bus);
-                false
-            }
-            "ls" => {
-                self.exec_ls(rest, bus);
-                false
-            }
-            "cat" => {
-                self.exec_cat(rest, bus);
-                false
-            }
-            "ui" => {
-                self.exec_ui_info(bus);
-                false
-            }
-            "windows" => {
-                self.exec_ui_windows(bus);
-                false
-            }
-            "cursor" => {
-                self.exec_ui_cursor(bus);
-                false
-            }
-            "clear" => {
-                self.output_lines.clear();
-                self.raw_ansi_lines.clear();
-                self.vt.clear_all();
-                false
-            }
-            "exit" => true,
-            _ => {
-                self.push_ansi_line(format!(
-                    "\x1b[91munknown command:\x1b[0m {cmd} (type 'help')"
-                ));
-                false
-            }
-        }
-    }
-
-    fn exec_ansi_demo(&mut self) {
-        self.push_ansi_line(String::from(
-            "\x1b[1;37m=== RusticOS VT100 / xterm-256 / 24-bit TrueColor Demo ===\x1b[0m",
-        ));
-        self.push_ansi_line(String::from(
-            "16-Color: \x1b[31mRED \x1b[32mGRN \x1b[33mYEL \x1b[34mBLU \x1b[35mMAG \x1b[36mCYN \x1b[97;44m REV-BG \x1b[0m \x1b[4mUNDERLINE\x1b[0m",
-        ));
-        // 256-color palette blocks (12 vivid steps from the 6x6x6 cube)
-        let mut cube = String::from("256-Cube: ");
-        for idx in [196u8, 202, 208, 214, 226, 118, 46, 51, 39, 27, 129, 201] {
-            cube.push_str(&format!("\x1b[48;5;{idx}m   "));
-        }
-        cube.push_str("\x1b[0m");
-        self.push_ansi_line(cube);
-        // 24-bit TrueColor smooth RGB spectrum gradient
-        let mut rgb = String::from("TrueRGB : ");
-        for step in 0..12u8 {
-            let r = 255u8.saturating_sub(step * 20);
-            let g = if step < 6 {
-                step * 42
-            } else {
-                (11 - step) * 42
-            };
-            let b = step * 22;
-            rgb.push_str(&format!("\x1b[48;2;{r};{g};{b}m   "));
-        }
-        rgb.push_str("\x1b[0m");
-        self.push_ansi_line(rgb);
-        self.push_ansi_line(String::from(
-            "\x1b[38;2;56;189;248mVT100 Grid:\x1b[0m alt-screen(?1049h) + DECSTBM scroll + Ring-3 PTY ready",
-        ));
-    }
-
-    fn exec_pty_edit(&mut self, raw_arg: &str, bus: &mut impl TermBus) {
-        let (first, _) = split_first_word(raw_arg);
+    pub(super) fn exec_pty_edit(&mut self, raw_arg: &str, bus: &mut impl TermBus) {
+        let first = raw_arg.trim();
         let path = if first.is_empty() {
             String::from("/work/untitled.txt")
         } else {
-            normalize_guest_path(first)
+            fs_cmds::resolve_path(&self.cwd, first, &self.user_home)
         };
         let cols = compute_grid_cols(self.client_w);
         let rows = compute_grid_rows(self.client_h);
@@ -747,225 +858,6 @@ impl TermState {
         }
     }
 
-    fn exec_ls(&mut self, raw_arg: &str, bus: &mut impl TermBus) {
-        let (first, _) = split_first_word(raw_arg);
-        let path = if first.is_empty() {
-            String::from("/")
-        } else {
-            normalize_guest_path(first)
-        };
-        let req = CallRequest {
-            service: String::from("vfs"),
-            action: String::from("list"),
-            resource: path.clone(),
-            args: vec![(String::from("path"), Value::Str(path.clone()))],
-            expected_version: None,
-            idempotency_key: None,
-            confirmed: false,
-        };
-        let resp = match bus.call(&req) {
-            Ok(resp) => resp,
-            Err(err) => {
-                self.push_line(&format!("ls: {path}: {err}"));
-                return;
-            }
-        };
-        if let Err(err) = resp.status {
-            self.push_line(&format!("ls: {path}: {}", call_error_detail(&resp, err)));
-            return;
-        }
-        let entries = match resp.payload.get("entries") {
-            Some(Value::List(items)) => items.as_slice(),
-            _ => &[],
-        };
-        if entries.is_empty() {
-            self.push_line("(empty)");
-            return;
-        }
-        for item in entries.iter().take(MAX_LS_ENTRIES) {
-            let name = item.get("name").and_then(Value::as_str).unwrap_or("");
-            let kind = item.get("kind").and_then(Value::as_str).unwrap_or("file");
-            let size = item.get("size").and_then(Value::as_u64).unwrap_or(0);
-            if kind == "dir" {
-                self.push_ansi_line(format!("\x1b[1;94m{name}/\x1b[0m"));
-            } else {
-                self.push_ansi_line(format!("\x1b[96m{name}\x1b[0m ({size}B)"));
-            }
-        }
-        if entries.len() > MAX_LS_ENTRIES {
-            self.push_line(&format!("... (+{} more)", entries.len() - MAX_LS_ENTRIES));
-        }
-    }
-
-    fn exec_cat(&mut self, raw_arg: &str, bus: &mut impl TermBus) {
-        let (first, _) = split_first_word(raw_arg);
-        if first.is_empty() {
-            self.push_line("usage: cat <path>");
-            return;
-        }
-        let path = normalize_guest_path(first);
-        let req = CallRequest {
-            service: String::from("vfs"),
-            action: String::from("read"),
-            resource: path.clone(),
-            args: vec![(String::from("path"), Value::Str(path.clone()))],
-            expected_version: None,
-            idempotency_key: None,
-            confirmed: false,
-        };
-        let resp = match bus.call(&req) {
-            Ok(resp) => resp,
-            Err(err) => {
-                self.push_line(&format!("cat: {path}: {err}"));
-                return;
-            }
-        };
-        if let Err(err) = resp.status {
-            self.push_line(&format!("cat: {path}: {}", call_error_detail(&resp, err)));
-            return;
-        }
-        match resp.payload.get("content") {
-            Some(Value::Str(text)) => {
-                let mut shown = 0usize;
-                for line in text.lines() {
-                    if shown >= MAX_CAT_LINES {
-                        self.push_line("... (truncated)");
-                        break;
-                    }
-                    self.push_line(line);
-                    shown += 1;
-                }
-                if shown == 0 {
-                    self.push_line("(empty file)");
-                }
-            }
-            Some(Value::Bytes(bytes)) => {
-                self.push_line(&format!("<binary {} bytes>", bytes.len()));
-            }
-            _ => self.push_line("(empty file)"),
-        }
-    }
-
-    fn exec_ui_info(&mut self, bus: &mut impl TermBus) {
-        let resp = match bus.call(&ui_request("info", Vec::new())) {
-            Ok(resp) => resp,
-            Err(err) => {
-                self.push_line(&format!("ui: {err}"));
-                return;
-            }
-        };
-        if let Err(err) = resp.status {
-            self.push_line(&format!("ui: {}", call_error_detail(&resp, err)));
-            return;
-        }
-        let w = resp
-            .payload
-            .get("width")
-            .and_then(Value::as_u64)
-            .unwrap_or(0);
-        let h = resp
-            .payload
-            .get("height")
-            .and_then(Value::as_u64)
-            .unwrap_or(0);
-        let bpp = resp.payload.get("bpp").and_then(Value::as_u64).unwrap_or(0);
-        let gop = u8::from(
-            resp.payload
-                .get("gop")
-                .and_then(Value::as_bool)
-                .unwrap_or(false),
-        );
-        let windows = resp
-            .payload
-            .get("windows")
-            .and_then(Value::as_u64)
-            .unwrap_or(0);
-        let blits = resp
-            .payload
-            .get("blits")
-            .and_then(Value::as_u64)
-            .unwrap_or(0);
-        self.push_line(&format!(
-            "fb={w}x{h}@{bpp} gop={gop} windows={windows} blits={blits}"
-        ));
-    }
-
-    fn exec_ui_windows(&mut self, bus: &mut impl TermBus) {
-        let resp = match bus.call(&ui_request("windows", Vec::new())) {
-            Ok(resp) => resp,
-            Err(err) => {
-                self.push_line(&format!("windows: {err}"));
-                return;
-            }
-        };
-        if let Err(err) = resp.status {
-            self.push_line(&format!("windows: {}", call_error_detail(&resp, err)));
-            return;
-        }
-        let windows = match resp.payload.get("windows") {
-            Some(Value::List(items)) => items.as_slice(),
-            _ => &[],
-        };
-        if windows.is_empty() {
-            self.push_line("(no windows)");
-            return;
-        }
-        for item in windows {
-            let id = item.get("id").and_then(Value::as_u64).unwrap_or(0);
-            let pid = item.get("owner_pid").and_then(Value::as_u64).unwrap_or(0);
-            let active = u8::from(item.get("active").and_then(Value::as_bool).unwrap_or(false));
-            let x = item.get("x").and_then(Value::as_u64).unwrap_or(0);
-            let y = item.get("y").and_then(Value::as_u64).unwrap_or(0);
-            let w = item.get("w").and_then(Value::as_u64).unwrap_or(0);
-            let h = item.get("h").and_then(Value::as_u64).unwrap_or(0);
-            let title = item.get("title").and_then(Value::as_str).unwrap_or("");
-            self.push_line(&format!(
-                "win={id} pid={pid} active={active} ({x},{y} {w}x{h}) {title}"
-            ));
-        }
-    }
-
-    fn exec_ui_cursor(&mut self, bus: &mut impl TermBus) {
-        let resp = match bus.call(&ui_request("cursor", Vec::new())) {
-            Ok(resp) => resp,
-            Err(err) => {
-                self.push_line(&format!("cursor: {err}"));
-                return;
-            }
-        };
-        if let Err(err) = resp.status {
-            self.push_line(&format!("cursor: {}", call_error_detail(&resp, err)));
-            return;
-        }
-        let x = resp.payload.get("x").and_then(Value::as_u64).unwrap_or(0);
-        let y = resp.payload.get("y").and_then(Value::as_u64).unwrap_or(0);
-        let down = u8::from(
-            resp.payload
-                .get("left_down")
-                .and_then(Value::as_bool)
-                .unwrap_or(false),
-        );
-        let visible = u8::from(
-            resp.payload
-                .get("visible")
-                .and_then(Value::as_bool)
-                .unwrap_or(false),
-        );
-        let devices = resp
-            .payload
-            .get("input_devices")
-            .and_then(Value::as_u64)
-            .unwrap_or(0);
-        let events = resp
-            .payload
-            .get("events_received")
-            .and_then(Value::as_u64)
-            .unwrap_or(0);
-        self.push_line(&format!(
-            "cursor x={x} y={y} down={down} visible={visible} devices={devices} events={events}"
-        ));
-    }
-
     /// Encodes the terminal's semantic tree and coalesced ANSI display list for `ui.set_scene`.
     pub fn encode_scene(&self) -> (Vec<Value>, Vec<Value>) {
         scene::encode_scene(self)
@@ -974,6 +866,36 @@ impl TermState {
 
 pub(super) fn compute_grid_cols(client_w: u32) -> usize {
     ((client_w.saturating_sub(16)) / CHAR_WIDTH).clamp(16, 200) as usize
+}
+
+fn push_wrapped_plain(
+    line: &str,
+    max_cols: usize,
+    plain_out: &mut Vec<String>,
+    ansi_out: &mut Vec<String>,
+) {
+    let cols = max_cols.max(1);
+    if line.is_empty() {
+        plain_out.push(String::new());
+        ansi_out.push(String::new());
+        return;
+    }
+    let mut chunk = String::new();
+    let mut count = 0usize;
+    for ch in line.chars() {
+        if count >= cols {
+            let c = core::mem::take(&mut chunk);
+            plain_out.push(c.clone());
+            ansi_out.push(c);
+            count = 0;
+        }
+        chunk.push(ch);
+        count += 1;
+    }
+    if !chunk.is_empty() {
+        plain_out.push(chunk.clone());
+        ansi_out.push(chunk);
+    }
 }
 
 pub(super) fn compute_grid_rows(client_h: u32) -> usize {
@@ -1041,22 +963,6 @@ pub fn encode_shortcut_for_pty(arg: &str) -> Option<u8> {
         "ctrl+n" => Some(0x0E),
         "ctrl+t" => Some(0x14),
         _ => None,
-    }
-}
-
-fn split_first_word(raw: &str) -> (&str, &str) {
-    let trimmed = raw.trim();
-    match trimmed.find(char::is_whitespace) {
-        Some(idx) => (&trimmed[..idx], trimmed[idx..].trim_start()),
-        None => (trimmed, ""),
-    }
-}
-
-fn normalize_guest_path(raw: &str) -> String {
-    if raw.starts_with('/') {
-        String::from(raw)
-    } else {
-        format!("/{raw}")
     }
 }
 
@@ -1242,6 +1148,7 @@ pub fn execute(config: &TermConfig, bus: &mut impl TermBus) -> Result<TermReport
     let window_id = open_term_window(config, bus)?;
     let mut state = TermState::new(config.title.clone(), client_w, client_h);
     state.set_shell_theme(query_live_shell_theme(bus));
+    state.sync_session_from_bus(bus);
     match push_term_scene(window_id, &state, bus) {
         Ok(ScenePushOutcome::Ok) => {}
         Ok(ScenePushOutcome::WindowClosed) => {
@@ -1280,154 +1187,204 @@ pub fn execute(config: &TermConfig, bus: &mut impl TermBus) -> Result<TermReport
             }
         }
 
-        let poll_req = ui_request(
-            "poll_event",
-            vec![(String::from("window_id"), Value::U64(window_id))],
-        );
-        let poll_resp = match bus.call(&poll_req) {
-            Ok(resp) => resp,
-            Err(_) => break,
-        };
-        if let Err(err) = poll_resp.status {
-            if err == RBusError::NotFound {
-                close_term_window(window_id, &state, bus);
-                break;
-            }
-            close_term_window(window_id, &state, bus);
-            return Err(TermFailure {
-                stage: "poll_event",
-                reason: String::from(call_error_detail(&poll_resp, err)),
-                exit_code: 4,
-            });
-        }
-
-        let has_event = poll_resp
-            .payload
-            .get("has_event")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-        if !has_event {
-            bus.sleep_briefly();
-            continue;
-        }
-
-        events_handled = events_handled.saturating_add(1);
-        let action = poll_resp
-            .payload
-            .get("action")
-            .and_then(Value::as_str)
-            .unwrap_or("");
-        let arg = poll_resp
-            .payload
-            .get("arg")
-            .and_then(Value::as_str)
-            .unwrap_or("");
-
+        let mut handled_any = false;
         let mut needs_redraw = false;
-        match action {
-            "close" => {
-                close_term_window(window_id, &state, bus);
+        let mut should_close = false;
+        let mut ipc_disconnected = false;
+        let mut poll_failure: Option<TermFailure> = None;
+
+        for _ in 0..16 {
+            if config.max_events > 0 && events_handled >= config.max_events {
                 break;
             }
-            "resize" => {
-                if let Some((new_w, new_h)) = parse_size_arg(arg) {
-                    state.resize(new_w, new_h);
-                    if let Some(pty) = state.active_pty.clone() {
-                        let _ = bus.call(&pty_request(
-                            "resize",
-                            vec![
-                                (String::from("pty_id"), Value::U64(pty.pty_id)),
-                                (String::from("cols"), Value::U64(state.vt.cols() as u64)),
-                                (String::from("rows"), Value::U64(state.vt.rows() as u64)),
-                            ],
-                        ));
+            let poll_req = ui_request(
+                "poll_event",
+                vec![(String::from("window_id"), Value::U64(window_id))],
+            );
+            let poll_resp = match bus.call(&poll_req) {
+                Ok(resp) => resp,
+                Err(_) => {
+                    ipc_disconnected = true;
+                    break;
+                }
+            };
+            if let Err(err) = poll_resp.status {
+                if err == RBusError::NotFound {
+                    should_close = true;
+                    break;
+                }
+                poll_failure = Some(TermFailure {
+                    stage: "poll_event",
+                    reason: String::from(call_error_detail(&poll_resp, err)),
+                    exit_code: 4,
+                });
+                break;
+            }
+
+            let has_event = poll_resp
+                .payload
+                .get("has_event")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            if !has_event {
+                break;
+            }
+            handled_any = true;
+            events_handled = events_handled.saturating_add(1);
+            let node_id = poll_resp
+                .payload
+                .get("node_id")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let action = poll_resp
+                .payload
+                .get("action")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let arg = poll_resp
+                .payload
+                .get("arg")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+
+            match action {
+                "close" => {
+                    should_close = true;
+                    break;
+                }
+                "window_blur" => {
+                    if state.context_menu.take().is_some() {
+                        needs_redraw = true;
                     }
-                    needs_redraw = true;
                 }
-            }
-            "scroll" => {
-                if !state.has_active_pty()
-                    && let Ok(delta) = arg.trim().parse::<i32>()
-                    && state.scroll_by(delta.saturating_mul(3))
-                {
-                    needs_redraw = true;
+                "click" => {
+                    if selection::handle_click(&mut state, node_id, arg, bus) {
+                        needs_redraw = true;
+                    }
                 }
-            }
-            "drop_file" => {
-                if arg.starts_with('/') && !arg.contains("..") {
+                "drag" => {
+                    if selection::handle_drag(&mut state, arg) {
+                        needs_redraw = true;
+                    }
+                }
+                "context_menu" => {
+                    if selection::handle_context_menu(&mut state, arg) {
+                        needs_redraw = true;
+                    }
+                }
+                "resize" => {
+                    if let Some((new_w, new_h)) = parse_size_arg(arg) {
+                        state.resize(new_w, new_h);
+                        if let Some(pty) = state.active_pty.clone() {
+                            let _ = bus.call(&pty_request(
+                                "resize",
+                                vec![
+                                    (String::from("pty_id"), Value::U64(pty.pty_id)),
+                                    (String::from("cols"), Value::U64(state.vt.cols() as u64)),
+                                    (String::from("rows"), Value::U64(state.vt.rows() as u64)),
+                                ],
+                            ));
+                        }
+                        needs_redraw = true;
+                    }
+                }
+                "scroll" => {
+                    if !state.has_active_pty()
+                        && let Ok(delta) = arg.trim().parse::<i32>()
+                        && state.scroll_by(delta.saturating_mul(3))
+                    {
+                        needs_redraw = true;
+                    }
+                }
+                "drop_file" => {
+                    if arg.starts_with('/') && !arg.contains("..") {
+                        if let Some(pty) = state.active_pty.clone() {
+                            let _ = pty_write_master(bus, pty.pty_id, arg.as_bytes());
+                        } else if state.paste_text(arg) {
+                            needs_redraw = true;
+                        }
+                    }
+                }
+                "clipboard_paste" => {
                     if let Some(pty) = state.active_pty.clone() {
-                        let _ = pty_write_master(bus, pty.pty_id, arg.as_bytes());
+                        if !arg.is_empty() {
+                            let _ = pty_write_master(bus, pty.pty_id, arg.as_bytes());
+                        }
                     } else if state.paste_text(arg) {
                         needs_redraw = true;
                     }
                 }
-            }
-            "clipboard_paste" => {
-                if let Some(pty) = state.active_pty.clone() {
-                    if !arg.is_empty() {
-                        let _ = pty_write_master(bus, pty.pty_id, arg.as_bytes());
+                "clipboard_copy" => {
+                    if selection::handle_clipboard_copy(&mut state, bus) {
+                        needs_redraw = true;
                     }
-                } else if state.paste_text(arg) {
-                    needs_redraw = true;
                 }
-            }
-            "clipboard_copy" => {
-                if let Some(pty) = state.active_pty.clone() {
-                    let _ = pty_write_master(bus, pty.pty_id, &[0x03]); // Ctrl+C to PTY child
-                } else {
-                    let text = state.copy_text();
-                    if !text.is_empty() {
+                "clipboard_cut" => {
+                    if !state.has_active_pty()
+                        && let Some(text) = state.cut_input()
+                    {
                         let _ = bus.call(&ui_request(
                             "clipboard_set",
                             vec![(String::from("text"), Value::Str(text))],
                         ));
+                        needs_redraw = true;
                     }
                 }
-            }
-            "clipboard_cut" => {
-                if !state.has_active_pty()
-                    && let Some(text) = state.cut_input()
-                {
-                    let _ = bus.call(&ui_request(
-                        "clipboard_set",
-                        vec![(String::from("text"), Value::Str(text))],
-                    ));
-                    needs_redraw = true;
-                }
-            }
-            "shortcut" if arg == "ctrl+w" && !state.has_active_pty() => {
-                close_term_window(window_id, &state, bus);
-                break;
-            }
-            "shortcut" => {
-                if let Some(pty) = state.active_pty.clone() {
-                    if let Some(ctrl_byte) = encode_shortcut_for_pty(arg) {
-                        let _ = pty_write_master(bus, pty.pty_id, &[ctrl_byte]);
-                    }
-                } else if arg == "ctrl+l" {
-                    state.output_lines.clear();
-                    state.raw_ansi_lines.clear();
-                    state.vt.clear_all();
-                    needs_redraw = true;
-                }
-            }
-            "key" if !state.has_active_pty() && matches!(arg, "PageUp" | "PageDown") => {
-                let delta = if arg == "PageUp" { 6 } else { -6 };
-                if state.scroll_by(delta) {
-                    needs_redraw = true;
-                }
-            }
-            "key" => match state.handle_key(arg, bus) {
-                KeyOutcome::Unchanged => {}
-                KeyOutcome::Redraw => needs_redraw = true,
-                KeyOutcome::Exit => {
-                    close_term_window(window_id, &state, bus);
+                "shortcut" if arg == "ctrl+w" && !state.has_active_pty() => {
+                    should_close = true;
                     break;
                 }
-            },
-            _ => {}
+                "shortcut" => {
+                    if let Some(pty) = state.active_pty.clone() {
+                        if let Some(ctrl_byte) = encode_shortcut_for_pty(arg) {
+                            let _ = pty_write_master(bus, pty.pty_id, &[ctrl_byte]);
+                        }
+                    } else if arg == "ctrl+l" {
+                        state.clear_scrollback();
+                        needs_redraw = true;
+                    }
+                }
+                "key" if !state.has_active_pty() && matches!(arg, "PageUp" | "PageDown") => {
+                    let delta = if arg == "PageUp" { 6 } else { -6 };
+                    if state.scroll_by(delta) {
+                        needs_redraw = true;
+                    }
+                }
+                "key" if arg == "Escape" && state.context_menu.is_some() => {
+                    state.context_menu = None;
+                    needs_redraw = true;
+                }
+                "key" => {
+                    let had_overlay = state.context_menu.take().is_some();
+                    let had_sel = state.selection.take().is_some_and(|s| s.is_non_empty());
+                    match state.handle_key(arg, bus) {
+                        KeyOutcome::Unchanged => {
+                            if had_overlay || had_sel {
+                                needs_redraw = true;
+                            }
+                        }
+                        KeyOutcome::Redraw => needs_redraw = true,
+                        KeyOutcome::Exit => {
+                            should_close = true;
+                            break;
+                        }
+                    }
+                }
+                _ => {}
+            }
         }
 
+        if let Some(err) = poll_failure {
+            close_term_window(window_id, &state, bus);
+            return Err(err);
+        }
+        if ipc_disconnected {
+            break;
+        }
+        if should_close {
+            close_term_window(window_id, &state, bus);
+            break;
+        }
         if needs_redraw {
             match push_term_scene(window_id, &state, bus) {
                 Ok(ScenePushOutcome::Ok) => {}
@@ -1441,6 +1398,10 @@ pub fn execute(config: &TermConfig, bus: &mut impl TermBus) -> Result<TermReport
                 }
             }
         }
+        if handled_any {
+            continue;
+        }
+        bus.sleep_briefly();
     }
 
     Ok(TermReport {

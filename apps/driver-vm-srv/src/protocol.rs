@@ -20,6 +20,17 @@ pub const AUX_FLAG_CLAIM_I2C_INPUT: u64 = 1 << 1;
 pub const AUX_FLAG_DISABLE_NET: u64 = 1 << 2;
 pub const AUX_FLAG_DISABLE_STORAGE: u64 = 1 << 3;
 pub const AUX_FLAG_STRICT_ISOLATION: u64 = 1 << 4;
+/// Claims an unclaimed secondary Intel LPSS I2C controller (`0x0C/0x80`, e.g. `00:15.1` for
+/// Cirrus CS35L41 smart speaker amps) alongside `AUX_FLAG_CLAIM_AUDIO`, skipping any I2C
+/// controller already owned by native `i2c-hid-drv` (e.g. `00:15.0` touchpad).
+pub const AUX_FLAG_CLAIM_AUDIO_I2C: u64 = 1 << 5;
+/// Explicitly claims an unclaimed USB xHCI controller (`0x0C/0x03`, `prog_if == 0x30`, preferring
+/// Intel PCH xHCI such as `00:14.0 8086:51ed` for CNVi Bluetooth `btusb`/`btintel` + USB hotplug).
+/// Only set by `supervisor` when native `xhci-drv` did NOT claim USB / not booting from USB.
+pub const AUX_FLAG_CLAIM_USB_BT: u64 = 1 << 6;
+/// Claims an unclaimed PCIe SD/MMC Host Controller (`0x08/0x05`, e.g. O2 Micro `56:00.0 1217:8621`)
+/// on virtual slot `00:07.0`.
+pub const AUX_FLAG_CLAIM_SDHCI: u64 = 1 << 7;
 
 /// Returns `true` when `aux_flags` permits PCIe network passthrough (Wi-Fi / exotic Ethernet).
 pub const fn aux_allows_net_passthrough(aux_flags: u64) -> bool {
@@ -47,8 +58,27 @@ pub const fn aux_strict_isolation_enabled(aux_flags: u64) -> bool {
     (aux_flags & AUX_FLAG_STRICT_ISOLATION) != 0
 }
 
+/// Returns `true` when `aux_flags` permits claiming an unclaimed secondary Intel LPSS I2C
+/// controller for smart audio amplifiers (`AUX_FLAG_CLAIM_AUDIO_I2C`).
+pub const fn aux_allows_audio_i2c_passthrough(aux_flags: u64) -> bool {
+    (aux_flags & AUX_FLAG_CLAIM_AUDIO_I2C) != 0
+}
+
+/// Returns `true` when `aux_flags` explicitly permits claiming an unclaimed USB xHCI controller
+/// for CNVi Bluetooth + USB hotplug (`AUX_FLAG_CLAIM_USB_BT`).
+pub const fn aux_allows_usb_bt_passthrough(aux_flags: u64) -> bool {
+    (aux_flags & AUX_FLAG_CLAIM_USB_BT) != 0
+}
+
+/// Returns `true` when `aux_flags` permits claiming an unclaimed PCIe SD/MMC Host Controller
+/// (`AUX_FLAG_CLAIM_SDHCI`).
+pub const fn aux_allows_sdhci_passthrough(aux_flags: u64) -> bool {
+    (aux_flags & AUX_FLAG_CLAIM_SDHCI) != 0
+}
+
 /// Pure PCIe claim eligibility helper verifying `aux_flags` gating and the hard USB xHCI
-/// (`0x0C/0x03`) exclusion invariant across all Driver-Domain subsystems.
+/// (`0x0C/0x03`) safety invariant: USB controllers are STRICTLY forbidden whenever
+/// [`AUX_FLAG_CLAIM_USB_BT`] is unset.
 pub const fn aux_may_claim_pci(
     aux_flags: u64,
     vendor_id: u16,
@@ -56,8 +86,28 @@ pub const fn aux_may_claim_pci(
     class: u8,
     subclass: u8,
 ) -> bool {
+    aux_may_claim_pci_with_progif(
+        aux_flags,
+        vendor_id,
+        device_id,
+        class,
+        subclass,
+        PCI_PROGIF_XHCI,
+    )
+}
+
+/// Like [`aux_may_claim_pci`], also checking PCI `prog_if` (requiring xHCI `0x30` for USB).
+pub const fn aux_may_claim_pci_with_progif(
+    aux_flags: u64,
+    vendor_id: u16,
+    device_id: u16,
+    class: u8,
+    subclass: u8,
+    prog_if: u8,
+) -> bool {
     if class == PCI_CLASS_SERIAL_BUS && subclass == PCI_SUBCLASS_USB {
-        return false;
+        return aux_allows_usb_bt_passthrough(aux_flags)
+            && is_usb_bt_xhci_pci(vendor_id, device_id, class, subclass, prog_if);
     }
     match (class, subclass) {
         (PCI_CLASS_NETWORK, PCI_SUBCLASS_OTHER_NET) => aux_allows_net_passthrough(aux_flags),
@@ -68,13 +118,20 @@ pub const fn aux_may_claim_pci(
             aux_allows_storage_passthrough(aux_flags)
                 && is_vmd_or_raid_storage_pci(vendor_id, device_id, class, subclass)
         }
-        (PCI_CLASS_MULTIMEDIA, PCI_SUBCLASS_AUDIO_LEGACY | PCI_SUBCLASS_HDA) => {
+        (
+            PCI_CLASS_MULTIMEDIA,
+            PCI_SUBCLASS_AUDIO_LEGACY | PCI_SUBCLASS_HDA | PCI_SUBCLASS_MULTIMEDIA_OTHER,
+        ) => {
             aux_allows_audio_passthrough(aux_flags)
                 && is_audio_domain_pci(vendor_id, device_id, class, subclass)
         }
         (PCI_CLASS_SERIAL_BUS, PCI_SUBCLASS_SERIAL_OTHER) => {
-            aux_allows_input_passthrough(aux_flags)
+            (aux_allows_input_passthrough(aux_flags) || aux_allows_audio_i2c_passthrough(aux_flags))
                 && is_lpss_i2c_input_pci(vendor_id, device_id, class, subclass)
+        }
+        (PCI_CLASS_BASE_PERIPHERAL, PCI_SUBCLASS_SD_HOST) => {
+            aux_allows_sdhci_passthrough(aux_flags)
+                && is_sdhci_pci(vendor_id, device_id, class, subclass)
         }
         _ => false,
     }
@@ -119,7 +176,8 @@ pub const fn unpack_driver_vm_endpoints4(packed: u64) -> (u64, u64, u64, u64) {
 }
 
 /// PCI class/subclasses for Storage (`0x01`), Network (`0x02`), Multimedia Audio (`0x04`),
-/// and Serial Bus (`0x0C`: USB `0x03` MUST NEVER be claimed; LPSS I2C HID is `0x80`).
+/// Base System Peripheral (`0x08`: SD Host `0x05`), and Serial Bus (`0x0C`: USB `0x03` ONLY when
+/// explicitly gated by [`AUX_FLAG_CLAIM_USB_BT`]; LPSS I2C is `0x80`).
 pub const PCI_CLASS_STORAGE: u8 = 0x01;
 pub const PCI_SUBCLASS_RAID: u8 = 0x04;
 pub const PCI_SUBCLASS_SAS: u8 = 0x07;
@@ -129,8 +187,12 @@ pub const PCI_SUBCLASS_OTHER_NET: u8 = 0x80;
 pub const PCI_CLASS_MULTIMEDIA: u8 = 0x04;
 pub const PCI_SUBCLASS_AUDIO_LEGACY: u8 = 0x01;
 pub const PCI_SUBCLASS_HDA: u8 = 0x03;
+pub const PCI_SUBCLASS_MULTIMEDIA_OTHER: u8 = 0x80;
+pub const PCI_CLASS_BASE_PERIPHERAL: u8 = 0x08;
+pub const PCI_SUBCLASS_SD_HOST: u8 = 0x05;
 pub const PCI_CLASS_SERIAL_BUS: u8 = 0x0C;
 pub const PCI_SUBCLASS_USB: u8 = 0x03;
+pub const PCI_PROGIF_XHCI: u8 = 0x30;
 pub const PCI_SUBCLASS_SERIAL_OTHER: u8 = 0x80;
 
 /// Returns `true` for unclaimed PCIe audio controllers delegated to the Audio Driver-Domain
@@ -203,6 +265,68 @@ pub const fn identify_input_pci(vendor_id: u16, device_id: u16) -> (&'static str
         }
         (0x8086, _) => ("Intel LPSS I2C HID", "i2c_designware_pci"),
         _ => ("Generic I2C HID Controller", "i2c_designware_pci"),
+    }
+}
+
+/// Returns `true` for unclaimed PCIe USB xHCI controllers (`0x0C/0x03`, `prog_if == 0x30`)
+/// eligible for explicit passthrough ONLY when [`AUX_FLAG_CLAIM_USB_BT`] is set.
+/// Strictly skips VirtIO (`0x1AF4`) and legacy UHCI/OHCI/EHCI controllers (`prog_if != 0x30`).
+pub const fn is_usb_bt_xhci_pci(
+    vendor_id: u16,
+    _device_id: u16,
+    class: u8,
+    subclass: u8,
+    prog_if: u8,
+) -> bool {
+    if vendor_id == 0 || vendor_id == 0xFFFF || vendor_id == 0x1AF4 {
+        return false;
+    }
+    class == PCI_CLASS_SERIAL_BUS && subclass == PCI_SUBCLASS_USB && prog_if == PCI_PROGIF_XHCI
+}
+
+/// Returns `true` for preferred Intel PCH USB xHCI controllers (e.g. Alder Lake `8086:51ed`,
+/// where internal CNVi Bluetooth + USB-A ports live) rather than Thunderbolt/USB4 xHCI bridges
+/// (`8086:461e`, `9a13`, `a71e`, `7ec0`).
+pub const fn is_preferred_pch_xhci_pci(vendor_id: u16, device_id: u16) -> bool {
+    vendor_id == 0x8086 && !matches!(device_id, 0x461E | 0x9A13 | 0xA71E | 0x7EC0 | 0x15EC)
+}
+
+/// Identifies PCIe USB xHCI controllers delegated to the Driver Domain for CNVi Bluetooth + USB.
+pub const fn identify_usb_pci(vendor_id: u16, device_id: u16) -> (&'static str, &'static str) {
+    match (vendor_id, device_id) {
+        (0x8086, 0x51ED | 0x54ED | 0x7AE0 | 0x7A60) => {
+            ("Intel Alder/Raptor Lake PCH xHCI", "xhci_pci")
+        }
+        (0x8086, 0x461E | 0x9A13 | 0xA71E | 0x7EC0) => ("Intel Thunderbolt/USB4 xHCI", "xhci_pci"),
+        (0x8086, 0xA0ED | 0x43ED | 0x06ED | 0x02ED | 0x7E7D) => ("Intel PCH USB xHCI", "xhci_pci"),
+        (0x8086, _) => ("Intel USB xHCI Controller", "xhci_pci"),
+        (0x1022, _) => ("AMD USB xHCI Controller", "xhci_pci"),
+        (0x1B21, _) => ("ASMedia USB xHCI Controller", "xhci_pci"),
+        (0x1912, _) => ("Renesas USB xHCI Controller", "xhci_pci"),
+        _ => ("Generic PCIe USB xHCI", "xhci_pci"),
+    }
+}
+
+/// Returns `true` for PCIe SD/MMC Host Controllers (`0x08/0x05`, skipping VirtIO `0x1AF4`)
+/// gated by [`AUX_FLAG_CLAIM_SDHCI`].
+pub const fn is_sdhci_pci(vendor_id: u16, _device_id: u16, class: u8, subclass: u8) -> bool {
+    if vendor_id == 0 || vendor_id == 0xFFFF || vendor_id == 0x1AF4 {
+        return false;
+    }
+    class == PCI_CLASS_BASE_PERIPHERAL && subclass == PCI_SUBCLASS_SD_HOST
+}
+
+/// Identifies PCIe SD/MMC Host Controllers supported by Linux `sdhci-pci`.
+pub const fn identify_sdhci_pci(vendor_id: u16, device_id: u16) -> (&'static str, &'static str) {
+    match (vendor_id, device_id) {
+        (0x1217, 0x8620 | 0x8621 | 0x8520) => ("O2 Micro/BayHub SD/MMC Host", "sdhci_pci"),
+        (0x1217, _) => ("O2 Micro SD Host Controller", "sdhci_pci"),
+        (0x10EC, 0x5227 | 0x5229 | 0x522A | 0x525A | 0x5260 | 0x5287) => {
+            ("Realtek PCIe SD Card Reader", "sdhci_pci")
+        }
+        (0x17A0, _) => ("Genesys Logic SD Host Controller", "sdhci_pci"),
+        (0x8086, _) => ("Intel SD Host Controller", "sdhci_pci"),
+        _ => ("Generic PCIe SD/MMC Host", "sdhci_pci"),
     }
 }
 
@@ -401,6 +525,8 @@ pub struct DriverDomainReport {
     pub audio_streams: u64,
     pub input_pci: String,
     pub input_devices: u64,
+    pub usb_pci: String,
+    pub sdhci_pci: String,
 }
 
 /// Encodes one AP row in the line-delimited wire format parsed by `rbus-broker`.
@@ -783,16 +909,22 @@ mod tests {
         assert_eq!(AUX_FLAG_DISABLE_NET, 1 << 2);
         assert_eq!(AUX_FLAG_DISABLE_STORAGE, 1 << 3);
         assert_eq!(AUX_FLAG_STRICT_ISOLATION, 1 << 4);
+        assert_eq!(AUX_FLAG_CLAIM_AUDIO_I2C, 1 << 5);
+        assert_eq!(AUX_FLAG_CLAIM_USB_BT, 1 << 6);
+        assert_eq!(AUX_FLAG_CLAIM_SDHCI, 1 << 7);
     }
 
     #[test]
-    fn aux_policy_flags_gate_net_storage_audio_input_and_never_allow_usb_xhci() {
-        // Default flags (0): net + storage allowed, audio + input disabled, strict off.
+    fn aux_policy_flags_gate_net_storage_audio_input_usb_bt_and_sdhci() {
+        // Default flags (0): net + storage allowed; audio, input, audio_i2c, usb_bt, sdhci, strict off.
         assert!(aux_allows_net_passthrough(0));
         assert!(aux_allows_storage_passthrough(0));
         assert!(!aux_allows_audio_passthrough(0));
         assert!(!aux_allows_input_passthrough(0));
         assert!(!aux_strict_isolation_enabled(0));
+        assert!(!aux_allows_audio_i2c_passthrough(0));
+        assert!(!aux_allows_usb_bt_passthrough(0));
+        assert!(!aux_allows_sdhci_passthrough(0));
 
         assert!(aux_may_claim_pci(
             0,
@@ -871,7 +1003,8 @@ mod tests {
             PCI_SUBCLASS_OTHER_NET
         ));
 
-        // Enabling audio, input, and strict flags works cleanly, while USB xHCI stays forbidden even for u64::MAX!
+        // Enabling audio, input, and strict flags works cleanly, while USB xHCI stays strictly
+        // forbidden whenever AUX_FLAG_CLAIM_USB_BT is NOT set (even with every other bit set!).
         let all_allowed =
             AUX_FLAG_CLAIM_AUDIO | AUX_FLAG_CLAIM_I2C_INPUT | AUX_FLAG_STRICT_ISOLATION;
         assert!(aux_strict_isolation_enabled(all_allowed));
@@ -885,12 +1018,26 @@ mod tests {
         assert!(aux_may_claim_pci(
             all_allowed,
             0x8086,
+            0x51C8,
+            PCI_CLASS_MULTIMEDIA,
+            PCI_SUBCLASS_MULTIMEDIA_OTHER
+        ));
+        assert!(!aux_may_claim_pci(
+            all_allowed,
+            0x1234,
+            0x5678,
+            PCI_CLASS_MULTIMEDIA,
+            PCI_SUBCLASS_MULTIMEDIA_OTHER
+        ));
+        assert!(aux_may_claim_pci(
+            all_allowed,
+            0x8086,
             0x51E8,
             PCI_CLASS_SERIAL_BUS,
             PCI_SUBCLASS_SERIAL_OTHER
         ));
         assert!(!aux_may_claim_pci(
-            u64::MAX,
+            !AUX_FLAG_CLAIM_USB_BT,
             0x8086,
             0x51ED,
             PCI_CLASS_SERIAL_BUS,
@@ -903,5 +1050,85 @@ mod tests {
             PCI_CLASS_SERIAL_BUS,
             PCI_SUBCLASS_USB
         ));
+
+        // AUX_FLAG_CLAIM_AUDIO_I2C allows unclaimed Intel LPSS I2C (00:15.1 CS35L41) even without CLAIM_I2C_INPUT.
+        assert!(aux_allows_audio_i2c_passthrough(AUX_FLAG_CLAIM_AUDIO_I2C));
+        assert!(aux_may_claim_pci(
+            AUX_FLAG_CLAIM_AUDIO_I2C,
+            0x8086,
+            0x51E9,
+            PCI_CLASS_SERIAL_BUS,
+            PCI_SUBCLASS_SERIAL_OTHER
+        ));
+        assert!(!aux_may_claim_pci(
+            AUX_FLAG_CLAIM_AUDIO_I2C,
+            0x8086,
+            0x51ED,
+            PCI_CLASS_SERIAL_BUS,
+            PCI_SUBCLASS_USB
+        ));
+
+        // USB xHCI is allowed ONLY when AUX_FLAG_CLAIM_USB_BT is explicitly set AND prog_if == 0x30!
+        assert!(aux_allows_usb_bt_passthrough(AUX_FLAG_CLAIM_USB_BT));
+        assert!(aux_may_claim_pci(
+            AUX_FLAG_CLAIM_USB_BT,
+            0x8086,
+            0x51ED,
+            PCI_CLASS_SERIAL_BUS,
+            PCI_SUBCLASS_USB
+        ));
+        assert!(aux_may_claim_pci_with_progif(
+            AUX_FLAG_CLAIM_USB_BT,
+            0x8086,
+            0x51ED,
+            PCI_CLASS_SERIAL_BUS,
+            PCI_SUBCLASS_USB,
+            PCI_PROGIF_XHCI
+        ));
+        // Non-xHCI USB (EHCI 0x20, OHCI 0x10, UHCI 0x00) and VirtIO are rejected even with AUX_FLAG_CLAIM_USB_BT!
+        assert!(!aux_may_claim_pci_with_progif(
+            AUX_FLAG_CLAIM_USB_BT,
+            0x8086,
+            0x51ED,
+            PCI_CLASS_SERIAL_BUS,
+            PCI_SUBCLASS_USB,
+            0x20
+        ));
+        assert!(!aux_may_claim_pci(
+            AUX_FLAG_CLAIM_USB_BT,
+            0x1AF4,
+            0x1040,
+            PCI_CLASS_SERIAL_BUS,
+            PCI_SUBCLASS_USB
+        ));
+        assert!(is_preferred_pch_xhci_pci(0x8086, 0x51ED));
+        assert!(!is_preferred_pch_xhci_pci(0x8086, 0x461E));
+        assert_eq!(identify_usb_pci(0x8086, 0x51ED).1, "xhci_pci");
+        assert_eq!(identify_usb_pci(0x8086, 0x461E).1, "xhci_pci");
+
+        // SDHCI (0x08/0x05) is gated by AUX_FLAG_CLAIM_SDHCI and rejects VirtIO.
+        assert!(!aux_may_claim_pci(
+            all_allowed,
+            0x1217,
+            0x8621,
+            PCI_CLASS_BASE_PERIPHERAL,
+            PCI_SUBCLASS_SD_HOST
+        ));
+        assert!(aux_allows_sdhci_passthrough(AUX_FLAG_CLAIM_SDHCI));
+        assert!(aux_may_claim_pci(
+            AUX_FLAG_CLAIM_SDHCI,
+            0x1217,
+            0x8621,
+            PCI_CLASS_BASE_PERIPHERAL,
+            PCI_SUBCLASS_SD_HOST
+        ));
+        assert!(!aux_may_claim_pci(
+            AUX_FLAG_CLAIM_SDHCI,
+            0x1AF4,
+            0x1040,
+            PCI_CLASS_BASE_PERIPHERAL,
+            PCI_SUBCLASS_SD_HOST
+        ));
+        assert_eq!(identify_sdhci_pci(0x1217, 0x8621).1, "sdhci_pci");
     }
 }

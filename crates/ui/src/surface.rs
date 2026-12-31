@@ -6,7 +6,8 @@ use alloc::collections::BTreeSet;
 use alloc::vec;
 use alloc::vec::Vec;
 
-use crate::color::{Color, PixelFormat};
+use crate::color::{Color, PixelFormat, blend_argb};
+use crate::draw::span_all_opaque;
 
 /// Maximum individual dirty rectangles tracked before coalescing into a bounding union.
 pub const MAX_DAMAGE_RECTS: usize = 16;
@@ -214,6 +215,47 @@ impl DamageTracker {
     pub fn take_damage(&mut self) -> Vec<Rect> {
         core::mem::take(&mut self.rects)
     }
+
+    /// Coalesces overlapping or redundant dirty rectangles in place whenever two rectangles
+    /// share pixels and their bounding union adds no extra area (or eliminates overlap), while
+    /// preserving disjoint bands (e.g. top bar + bottom dock) as separate rectangles.
+    pub fn coalesce_rects(rects: &mut Vec<Rect>) {
+        rects.retain(|r| !r.is_empty());
+        let mut changed = true;
+        while changed && rects.len() > 1 {
+            changed = false;
+            'outer: for i in 0..rects.len() {
+                for j in (i + 1)..rects.len() {
+                    let a = rects[i];
+                    let b = rects[j];
+                    if a.contains_rect(b) {
+                        rects.swap_remove(j);
+                        changed = true;
+                        break 'outer;
+                    }
+                    if b.contains_rect(a) {
+                        rects[i] = b;
+                        rects.swap_remove(j);
+                        changed = true;
+                        break 'outer;
+                    }
+                    if a.intersect(b).is_some() {
+                        let u = a.union(b);
+                        let u_area = u64::from(u.w).saturating_mul(u64::from(u.h));
+                        let sum_area = u64::from(a.w)
+                            .saturating_mul(u64::from(a.h))
+                            .saturating_add(u64::from(b.w).saturating_mul(u64::from(b.h)));
+                        if u_area <= sum_area {
+                            rects[i] = u;
+                            rects.swap_remove(j);
+                            changed = true;
+                            break 'outer;
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// Software-rendered off-screen pixel buffer storing packed `0xAARRGGBB` pixels.
@@ -411,14 +453,16 @@ impl Surface {
             let dst_start = dy * dst_stride + dst_x0;
             let src_row = &src[src_start..src_start + vis_w];
             let dst_row = &mut self.pixels[dst_start..dst_start + vis_w];
-            for (dst_px, &src_argb) in dst_row.iter_mut().zip(src_row.iter()) {
-                let alpha = (src_argb >> 24) & 0xFF;
-                if alpha == 255 {
-                    *dst_px = src_argb;
-                } else if alpha > 0 {
-                    let src_color = Color::from_argb_u32(src_argb);
-                    let dst_color = Color::from_argb_u32(*dst_px);
-                    *dst_px = src_color.blend_over(dst_color).to_argb_u32();
+            if span_all_opaque(src_row) {
+                dst_row.copy_from_slice(src_row);
+            } else {
+                for (dst_px, &src_argb) in dst_row.iter_mut().zip(src_row.iter()) {
+                    let alpha = src_argb >> 24;
+                    if alpha == 255 {
+                        *dst_px = src_argb;
+                    } else if alpha > 0 {
+                        *dst_px = blend_argb(src_argb, *dst_px);
+                    }
                 }
             }
         }

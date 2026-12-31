@@ -618,6 +618,8 @@ pub(crate) fn is_sensitive_audit_target(service: &str, action: &str, resource: &
         || lower.starts_with("/vault/")
         || lower.contains("/vault/")
         || lower.contains("vault.rfsenc")
+        || lower.contains("wifi-system.rfsenc")
+        || lower.contains("wifi-system.key")
         || lower.contains("passphrase")
         || lower.contains("password")
         || lower.contains("secret")
@@ -626,9 +628,17 @@ pub(crate) fn is_sensitive_audit_target(service: &str, action: &str, resource: &
 
 pub(crate) fn sanitize_policy_token(raw: &str) -> String {
     let lower = raw.to_ascii_lowercase();
-    if ["pass", "secret", "token", "/vault", "bearer"]
-        .iter()
-        .any(|k| lower.contains(k))
+    if [
+        "pass",
+        "secret",
+        "token",
+        "/vault",
+        "bearer",
+        "wifi-system.rfsenc",
+        "wifi-system.key",
+    ]
+    .iter()
+    .any(|k| lower.contains(k))
     {
         return String::from("redacted_policy_detail");
     }

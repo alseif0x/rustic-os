@@ -7,8 +7,9 @@
 
 use alloc::vec::Vec;
 
-use crate::color::Color;
-use crate::icons::{CursorShape, IconAtlas, cursor_bounds, draw_cursor_aa};
+use crate::color::{Color, blend_argb};
+use crate::draw::span_all_opaque;
+use crate::icons::{CursorShape, CursorSprite, IconAtlas, cursor_bounds};
 use crate::shadow::{ShadowCache, ShadowElevation};
 use crate::surface::{Rect, Surface};
 
@@ -22,6 +23,7 @@ use super::{
 pub struct CursorSaveUnder {
     saved_rect: Option<Rect>,
     pixels: Vec<u32>,
+    cached_sprite: Option<CursorSprite>,
 }
 
 impl CursorSaveUnder {
@@ -30,6 +32,7 @@ impl CursorSaveUnder {
         Self {
             saved_rect: None,
             pixels: Vec::new(),
+            cached_sprite: None,
         }
     }
 
@@ -119,7 +122,16 @@ impl CursorSaveUnder {
         }
         self.saved_rect = Some(vis);
 
-        draw_cursor_aa(surface, x, y, shape, scale_pct);
+        let sprite_stale = self
+            .cached_sprite
+            .as_ref()
+            .is_none_or(|s| !s.matches(shape, scale_pct));
+        if sprite_stale {
+            self.cached_sprite = Some(CursorSprite::bake(shape, scale_pct));
+        }
+        if let Some(ref sprite) = self.cached_sprite {
+            sprite.blit_onto(surface, x, y);
+        }
         // Anchor the 100% DPI arrow hotspot tip to pure black while keeping the full
         // anti-aliased vector cursor body and drop shadow intact inside `vis`.
         if shape == CursorShape::Arrow && scale_pct == 100 && vis.contains_point(x, y) {
@@ -178,14 +190,16 @@ pub fn blit_surface_clipped(dst: &mut Surface, src: &Surface, dst_x: u32, dst_y:
         let dst_start = (vis.y as usize + row) * dst_stride + dst_x0;
         let src_row = &src_pixels[src_start..src_start + vis_w];
         let dst_row = &mut dst_pixels[dst_start..dst_start + vis_w];
-        for (dst_px, &src_argb) in dst_row.iter_mut().zip(src_row.iter()) {
-            let alpha = (src_argb >> 24) & 0xFF;
-            if alpha == 255 {
-                *dst_px = src_argb;
-            } else if alpha > 0 {
-                let sc = Color::from_argb_u32(src_argb);
-                let dc = Color::from_argb_u32(*dst_px);
-                *dst_px = sc.blend_over(dc).to_argb_u32();
+        if span_all_opaque(src_row) {
+            dst_row.copy_from_slice(src_row);
+        } else {
+            for (dst_px, &src_argb) in dst_row.iter_mut().zip(src_row.iter()) {
+                let alpha = src_argb >> 24;
+                if alpha == 255 {
+                    *dst_px = src_argb;
+                } else if alpha > 0 {
+                    *dst_px = blend_argb(src_argb, *dst_px);
+                }
             }
         }
     }
@@ -234,6 +248,70 @@ pub(super) fn resolve_window_bounds(
     } else {
         Rect::new(x, y, w, h)
     }
+}
+
+/// Clamps a normal decorated window's size and origin so oversized or off-edge windows stay
+/// inside `work` without spawning past any screen edge, while preserving explicit in-screen
+/// coordinates (such as low-level `ui open` / authorized `ui capture` API calls).
+pub(super) fn clamp_normal_window_bounds(mut bounds: Rect, work: Rect) -> Rect {
+    let max_w = work.w.max(1);
+    let max_h = work.h.max(1);
+    let oversized_h = bounds.h >= max_h;
+    if bounds.w > max_w {
+        bounds.w = max_w;
+    }
+    if bounds.h > max_h {
+        bounds.h = max_h;
+    }
+    let max_x = work.right().saturating_sub(bounds.w as i32).max(work.x);
+    let max_y = work.bottom().saturating_sub(bounds.h as i32).max(work.y);
+    bounds.x = bounds.x.clamp(work.x, max_x);
+    if bounds.y < 0 || oversized_h {
+        bounds.y = work.y;
+    } else if bounds.y > max_y {
+        bounds.y = max_y;
+    }
+    bounds
+}
+
+/// Smart-cascades `bounds` by `(+28, +28)` (wrapping cleanly inside `work`) whenever another
+/// visible non-overlay window on `active_workspace` already occupies the exact same `(x, y)`.
+pub(super) fn cascade_window_bounds(
+    mut bounds: Rect,
+    windows: &[Window],
+    active_workspace: u8,
+    work: Rect,
+) -> Rect {
+    const CASCADE_STEP: i32 = 28;
+    let max_x = work.right().saturating_sub(bounds.w as i32).max(work.x);
+    let max_y = work.bottom().saturating_sub(bounds.h as i32).max(work.y);
+    let span_x = (max_x - work.x + 1).max(1);
+    let span_y = (max_y - work.y + 1).max(1);
+    for _ in 0..super::MAX_WINDOWS {
+        let collides = windows.iter().any(|existing| {
+            existing.visible
+                && existing.workspace == active_workspace
+                && (existing.flags & WIN_FLAG_OVERLAY) == 0
+                && existing.bounds.x == bounds.x
+                && existing.bounds.y == bounds.y
+        });
+        if !collides {
+            break;
+        }
+        let next_x = bounds.x.saturating_add(CASCADE_STEP);
+        let next_y = bounds.y.saturating_add(CASCADE_STEP);
+        bounds.x = if next_x <= max_x {
+            next_x
+        } else {
+            work.x + (next_x - work.x).rem_euclid(span_x)
+        };
+        bounds.y = if next_y <= max_y {
+            next_y
+        } else {
+            work.y + (next_y - work.y).rem_euclid(span_y)
+        };
+    }
+    bounds
 }
 
 /// Validates window outer bounds against standard chrome minimums (or `1x1` for frameless/overlay).
@@ -322,11 +400,7 @@ impl Desktop {
         corner_radius: u32,
         elevation: ShadowElevation,
     ) -> &ShadowCache {
-        if self.shadow_cache.elevation() != elevation
-            || self.shadow_cache.corner_radius() != corner_radius.min(64)
-        {
-            self.shadow_cache = ShadowCache::new(corner_radius, elevation);
-        }
+        self.shadow_cache.select_or_bake(corner_radius, elevation);
         &self.shadow_cache
     }
 
@@ -335,8 +409,10 @@ impl Desktop {
         &self.cursor_save
     }
 
-    pub(super) fn mark_full_dirty(&mut self) {
+    /// Marks the entire desktop surface dirty so the next render pass blits every pixel.
+    pub fn mark_full_dirty(&mut self) {
         self.full_dirty = true;
+        self.cursor_only_dirty = false;
         self.damage.mark_dirty(self.surface.bounds());
     }
 
@@ -377,27 +453,32 @@ impl Desktop {
     }
 
     pub(super) fn enqueue_pending_cursor_damage(&mut self) {
-        if !self.cursor_only_dirty {
-            return;
-        }
         let bounds = self.surface.bounds();
-        if let Some(prev) = self
+        let prev = self
             .cursor_save
             .saved_rect()
-            .and_then(|r| r.intersect(bounds))
-        {
-            self.damage.mark_dirty(prev);
+            .and_then(|r| r.intersect(bounds));
+        let next = self
+            .pointer
+            .visible
+            .then(|| {
+                cursor_bounds(
+                    self.pointer.x,
+                    self.pointer.y,
+                    self.cursor_shape,
+                    u32::from(self.scale_pct),
+                )
+                .intersect(bounds)
+            })
+            .flatten();
+        if !self.cursor_only_dirty && prev == next {
+            return;
         }
-        if self.pointer.visible {
-            let next = cursor_bounds(
-                self.pointer.x,
-                self.pointer.y,
-                self.cursor_shape,
-                u32::from(self.scale_pct),
-            );
-            if let Some(clamped) = next.intersect(bounds) {
-                self.damage.mark_dirty(clamped);
-            }
+        if let Some(p) = prev {
+            self.damage.mark_dirty(p);
+        }
+        if let Some(n) = next {
+            self.damage.mark_dirty(n);
         }
     }
 
@@ -439,7 +520,7 @@ impl Desktop {
             .iter()
             .position(|w| w.id == id)
             .ok_or(UiError::WindowNotFound)?;
-        let client_rect = self.windows[pos].client_rect();
+        let client_rect = self.window_client_rect(&self.windows[pos]);
         let win_bounds = self.windows[pos].bounds;
         if client_rect.is_empty() || width == 0 || height == 0 {
             return Err(UiError::InvalidGeometry);
@@ -481,9 +562,14 @@ impl Desktop {
             }
         }
 
+        let tile_opaque = span_all_opaque(&argb[..expected_pixels]);
         if needs_alloc {
+            self.set_client_opaque_flag(id, tile_opaque);
             self.mark_clamped_dirty(win_bounds);
         } else {
+            if !tile_opaque {
+                self.set_client_opaque_flag(id, false);
+            }
             let dirty = Rect::new(
                 client_rect.x.saturating_add(dst_x as i32),
                 client_rect.y.saturating_add(dst_y as i32),

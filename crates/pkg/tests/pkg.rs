@@ -86,7 +86,7 @@ impl PkgFs for MockCowFs {
     fn snap_create(&mut self, name: &str) -> Result<(), PkgError> {
         self.snap_ops += 1;
         if self.snapshots.contains_key(name) {
-            return Err(PkgError::FsError);
+            return Err(PkgError::SnapshotExists);
         }
         self.snapshots.insert(name.to_string(), self.live.clone());
         Ok(())
@@ -476,4 +476,52 @@ fn manual_rollback_restores_previous_version_without_ai() {
     assert_eq!(fs.read_file("/bin/editor").unwrap(), b"editor-v1-binary");
     assert_eq!(fs.read_file("/etc/editor.cfg"), Err(PkgError::FsError));
     assert_eq!(mgr.read_receipt(&fs, "editor").unwrap(), r1);
+}
+
+#[test]
+fn subsequent_upgrade_after_reboot_advances_past_existing_and_orphan_snapshots() {
+    let seed = [0x5Au8; 32];
+    let pubkey = ed25519_public_from_seed(&seed);
+    let pkg_v1 = Package::create_signed(
+        &seed,
+        "sys-update",
+        "5.3.0+aaa",
+        vec![PkgFile {
+            path: "/etc/rustic-version".to_string(),
+            executable: false,
+            bytes: b"5.3.0+aaa\n".to_vec(),
+        }],
+    )
+    .unwrap()
+    .encode();
+    let pkg_v2 = Package::create_signed(
+        &seed,
+        "sys-update",
+        "5.3.0+bbb",
+        vec![PkgFile {
+            path: "/etc/rustic-version".to_string(),
+            executable: false,
+            bytes: b"5.3.0+bbb\n".to_vec(),
+        }],
+    )
+    .unwrap()
+    .encode();
+
+    let mut fs = MockCowFs::new();
+    let mut boot1_mgr = PkgManager::new();
+    let r1 = boot1_mgr
+        .install_and_activate(&mut fs, &pkg_v1, &[pubkey], 100)
+        .unwrap();
+    assert_eq!(r1.snapshot_name, "pkg-pre-sys-update-1");
+
+    // Pre-seed an orphan snapshot from an earlier aborted install so retry-on-SnapshotExists is also covered.
+    fs.snap_create("pkg-pre-sys-update-2").unwrap();
+
+    // Simulate a reboot: fresh PkgManager starts with next_seq == 1 against the same persistent FS.
+    let mut boot2_mgr = PkgManager::new();
+    let r2 = boot2_mgr
+        .install_and_activate(&mut fs, &pkg_v2, &[pubkey], 200)
+        .unwrap();
+    assert_eq!(r2.snapshot_name, "pkg-pre-sys-update-3");
+    assert_eq!(fs.read_file("/etc/rustic-version").unwrap(), b"5.3.0+bbb\n");
 }

@@ -582,6 +582,7 @@ impl<F: BrokerFs> BrokerEngine<F> {
                 if self.active_user.is_empty() {
                     self.active_user = self.configured_default_user();
                 }
+                let _ = self.migrate_saved_wifi_passphrases_to_system_store();
                 if let Some(ui) = self.ui.as_deref_mut() {
                     let _ = ui.notify("Session Unlocked", "Encrypted /vault ready");
                 }
@@ -673,6 +674,9 @@ impl<F: BrokerFs> BrokerEngine<F> {
             && self.fs.vault_unlock(password).is_ok()
         {
             vault_unlocked = true;
+        }
+        if vault_unlocked {
+            let _ = self.migrate_saved_wifi_passphrases_to_system_store();
         }
         let profile_loaded = self.apply_user_profile(username);
         self.sys.pending_session_event = Some(String::from("login_ok"));

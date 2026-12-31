@@ -7,8 +7,67 @@ use alloc::collections::VecDeque;
 use alloc::vec::Vec;
 
 use crate::error::NetError;
-use crate::frame::{TCP_FLAG_ACK, TcpHeader};
-use crate::stack::{InternalTcpState, MAX_TCP_TX_BUFFER, NetStack, PeerAddr, TCP_MSS, TcpConnId};
+use crate::frame::{
+    IP_PROTO_TCP, IPV4_DEFAULT_TTL, TCP_FLAG_ACK, TCP_FLAG_FIN, TCP_FLAG_PSH, TCP_FLAG_SYN,
+    TCP_LOCAL_WSCALE, TcpHeader, encode_ipv4, encode_syn_tcp_options, encode_tcp_with_options,
+};
+use crate::ipv6::{IPV6_DEFAULT_HOP_LIMIT, encode_ipv6, encode_tcp_v6_with_options};
+use crate::stack::{
+    InternalTcpState, MAX_TCP_RETRIES, MAX_TCP_TX_BUFFER, NetStack, PeerAddr, TCP_MSS,
+    TCP_RX_WINDOW, TCP_SCALED_RX_BUF_CAP, TcpConn, TcpConnId, seq_gt, seq_lt,
+};
+
+pub(crate) fn should_emit_window_update(
+    state: InternalTcpState,
+    last_adv_wnd: u16,
+    new_wnd: u16,
+    rcv_wscale: u8,
+) -> bool {
+    let mss_scaled = ((TCP_MSS >> rcv_wscale).max(1)) as u16;
+    let reopened = (last_adv_wnd < mss_scaled && new_wnd >= mss_scaled)
+        || new_wnd.saturating_sub(last_adv_wnd) >= (TCP_RX_WINDOW / 2);
+    reopened
+        && matches!(
+            state,
+            InternalTcpState::Established | InternalTcpState::FinWait1 | InternalTcpState::FinWait2
+        )
+}
+
+impl TcpConn {
+    pub(crate) fn rx_buf_cap(&self) -> usize {
+        if self.wscale_enabled {
+            TCP_SCALED_RX_BUF_CAP
+        } else {
+            usize::from(TCP_RX_WINDOW)
+        }
+    }
+
+    pub(crate) fn rx_free_bytes(&self) -> usize {
+        self.rx_buf_cap().saturating_sub(self.rx_buf.len())
+    }
+
+    pub(crate) fn rx_window(&self) -> u16 {
+        let free = self.rx_free_bytes();
+        ((free >> self.rcv_wscale).min(usize::from(u16::MAX))) as u16
+    }
+
+    pub(crate) fn scaled_snd_wnd(&self, raw_window: u16) -> u32 {
+        u32::from(raw_window)
+            .checked_shl(u32::from(self.snd_wscale))
+            .unwrap_or(u32::MAX)
+    }
+
+    pub(crate) fn syn_options(&self, include_wscale: bool) -> Vec<u8> {
+        let is_ipv6 = matches!(self.peer, PeerAddr::V6(_));
+        let ws = include_wscale.then_some(TCP_LOCAL_WSCALE);
+        encode_syn_tcp_options(is_ipv6, ws)
+    }
+
+    pub(crate) fn clear_deferred_ack(&mut self) {
+        self.ack_pending = false;
+        self.unacked_rx_segs = 0;
+    }
+}
 
 impl NetStack {
     /// Starts listening for incoming TCP `SYN` connections on `local_port` using `isn`
@@ -117,16 +176,15 @@ impl NetStack {
             }
             let new_wnd = conn.rx_window();
             if !drained.is_empty()
-                && conn.last_adv_wnd < (TCP_MSS as u16)
-                && new_wnd >= (TCP_MSS as u16)
-                && matches!(
+                && should_emit_window_update(
                     conn.state,
-                    InternalTcpState::Established
-                        | InternalTcpState::FinWait1
-                        | InternalTcpState::FinWait2
+                    conn.last_adv_wnd,
+                    new_wnd,
+                    conn.rcv_wscale,
                 )
             {
                 conn.last_adv_wnd = new_wnd;
+                conn.clear_deferred_ack();
                 send_window_update = Some((
                     conn.peer,
                     TcpHeader {
@@ -150,6 +208,230 @@ impl NetStack {
             let _ = self.emit_tcp_segment(peer, &hdr, &[], self.last_tick);
         }
         out
+    }
+
+    /// Processes an incoming Ethernet II frame while coalescing pure in-order TCP ACKs
+    /// within an RX burst. Callers MUST invoke [`Self::flush_deferred_acks`] once the
+    /// burst finishes so the peer receives a cumulative ACK immediately.
+    pub fn on_rx_frame_deferred(&mut self, frame: &[u8], now_tick: u64) {
+        self.defer_pure_acks = true;
+        self.on_rx_frame(frame, now_tick);
+        self.defer_pure_acks = false;
+    }
+
+    /// Emits a single cumulative TCP ACK for every connection with deferred burst ACKs.
+    pub fn flush_deferred_acks(&mut self, now_tick: u64) {
+        self.last_tick = now_tick;
+        let mut to_emit: Vec<(PeerAddr, TcpHeader)> = Vec::new();
+        for conn in self.tcp_conns.values_mut() {
+            if !conn.ack_pending || conn.state == InternalTcpState::Closed {
+                continue;
+            }
+            conn.clear_deferred_ack();
+            let wnd = conn.rx_window();
+            conn.last_adv_wnd = wnd;
+            to_emit.push((
+                conn.peer,
+                TcpHeader {
+                    src_port: conn.local_port,
+                    dst_port: conn.dst_port,
+                    seq: conn.snd_nxt,
+                    ack: conn.rcv_nxt,
+                    flags: TCP_FLAG_ACK,
+                    window: wnd,
+                    checksum: 0,
+                    urgent_ptr: 0,
+                },
+            ));
+        }
+        for (peer, hdr) in to_emit {
+            let _ = self.emit_tcp_segment(peer, &hdr, &[], now_tick);
+        }
+    }
+
+    pub(crate) fn emit_tcp_segment_with_options(
+        &mut self,
+        peer: PeerAddr,
+        header: &TcpHeader,
+        options: &[u8],
+        payload: &[u8],
+        now_tick: u64,
+    ) -> Result<(), NetError> {
+        match peer {
+            PeerAddr::V4(dst_ip) => {
+                let tcp_bytes =
+                    encode_tcp_with_options(self.config.ip, dst_ip, header, options, payload)?;
+                let ip_id = self.alloc_ip_id();
+                let ipv4 = encode_ipv4(
+                    self.config.ip,
+                    dst_ip,
+                    IP_PROTO_TCP,
+                    ip_id,
+                    IPV4_DEFAULT_TTL,
+                    &tcp_bytes,
+                )?;
+                self.queue_ipv4(dst_ip, ipv4, now_tick)
+            }
+            PeerAddr::V6(dst_ip) => {
+                let src_ip = self.select_ipv6_src(dst_ip);
+                let tcp_bytes =
+                    encode_tcp_v6_with_options(src_ip, dst_ip, header, options, payload)?;
+                let ipv6 = encode_ipv6(
+                    src_ip,
+                    dst_ip,
+                    IP_PROTO_TCP,
+                    IPV6_DEFAULT_HOP_LIMIT,
+                    &tcp_bytes,
+                )?;
+                self.emit_ipv6_packet(dst_ip, ipv6)
+            }
+        }
+    }
+
+    pub(crate) fn emit_tcp_segment(
+        &mut self,
+        peer: PeerAddr,
+        header: &TcpHeader,
+        payload: &[u8],
+        now_tick: u64,
+    ) -> Result<(), NetError> {
+        self.emit_tcp_segment_with_options(peer, header, &[], payload, now_tick)
+    }
+
+    pub(crate) fn poll_tcp_timers(&mut self, now_tick: u64) {
+        let mut to_emit: Vec<(PeerAddr, TcpHeader, Vec<u8>)> = Vec::new();
+        let max_rto = self.base_rto_ticks.saturating_mul(4);
+
+        for conn in self.tcp_conns.values_mut() {
+            let Some(deadline) = conn.rto_deadline else {
+                continue;
+            };
+            if now_tick < deadline {
+                continue;
+            }
+            if conn.retries >= MAX_TCP_RETRIES {
+                conn.state = InternalTcpState::Closed;
+                conn.tx_buf.clear();
+                conn.clear_rto();
+                continue;
+            }
+            conn.retries += 1;
+            conn.dup_acks = 0;
+            conn.rto_ticks = conn.rto_ticks.saturating_mul(2).min(max_rto);
+            conn.rto_deadline = Some(now_tick.saturating_add(conn.rto_ticks));
+
+            let wnd = conn.rx_window();
+            conn.last_adv_wnd = wnd;
+
+            match conn.state {
+                InternalTcpState::SynSent => {
+                    to_emit.push((
+                        conn.peer,
+                        TcpHeader {
+                            src_port: conn.local_port,
+                            dst_port: conn.dst_port,
+                            seq: conn.snd_una,
+                            ack: 0,
+                            flags: TCP_FLAG_SYN,
+                            window: TCP_RX_WINDOW,
+                            checksum: 0,
+                            urgent_ptr: 0,
+                        },
+                        Vec::new(),
+                    ));
+                }
+                InternalTcpState::SynReceived => {
+                    to_emit.push((
+                        conn.peer,
+                        TcpHeader {
+                            src_port: conn.local_port,
+                            dst_port: conn.dst_port,
+                            seq: conn.snd_una,
+                            ack: conn.rcv_nxt,
+                            flags: TCP_FLAG_SYN | TCP_FLAG_ACK,
+                            window: TCP_RX_WINDOW,
+                            checksum: 0,
+                            urgent_ptr: 0,
+                        },
+                        Vec::new(),
+                    ));
+                }
+                InternalTcpState::Established
+                | InternalTcpState::FinWait1
+                | InternalTcpState::CloseWait
+                | InternalTcpState::Closing
+                | InternalTcpState::LastAck => {
+                    if !conn.tx_buf.is_empty() {
+                        let len = if conn.snd_wnd == 0 {
+                            1
+                        } else {
+                            conn.tx_buf.len().min(TCP_MSS).min(conn.snd_wnd as usize)
+                        };
+                        let payload = conn.copy_tx_slice(0, len);
+                        let end_seq = conn.snd_una.wrapping_add(len as u32);
+                        conn.snd_nxt = end_seq;
+                        if seq_gt(end_seq, conn.snd_max) {
+                            conn.snd_max = end_seq;
+                        }
+                        conn.clear_deferred_ack();
+                        to_emit.push((
+                            conn.peer,
+                            TcpHeader {
+                                src_port: conn.local_port,
+                                dst_port: conn.dst_port,
+                                seq: conn.snd_una,
+                                ack: conn.rcv_nxt,
+                                flags: TCP_FLAG_ACK | TCP_FLAG_PSH,
+                                window: wnd,
+                                checksum: 0,
+                                urgent_ptr: 0,
+                            },
+                            payload,
+                        ));
+                    } else if let Some(fseq) = conn.fin_seq
+                        && seq_lt(conn.snd_una, fseq.wrapping_add(1))
+                    {
+                        conn.clear_deferred_ack();
+                        to_emit.push((
+                            conn.peer,
+                            TcpHeader {
+                                src_port: conn.local_port,
+                                dst_port: conn.dst_port,
+                                seq: fseq,
+                                ack: conn.rcv_nxt,
+                                flags: TCP_FLAG_FIN | TCP_FLAG_ACK,
+                                window: wnd,
+                                checksum: 0,
+                                urgent_ptr: 0,
+                            },
+                            Vec::new(),
+                        ));
+                    } else {
+                        conn.clear_rto();
+                    }
+                }
+                InternalTcpState::FinWait2 | InternalTcpState::Closed => {
+                    conn.clear_rto();
+                }
+            }
+        }
+
+        for (peer, hdr, payload) in to_emit {
+            if (hdr.flags & TCP_FLAG_SYN) != 0 {
+                let is_ipv6 = matches!(peer, PeerAddr::V6(_));
+                let include_ws = (hdr.flags & TCP_FLAG_ACK) == 0
+                    || self.tcp_conns.values().any(|c| {
+                        c.peer == peer
+                            && c.local_port == hdr.src_port
+                            && c.dst_port == hdr.dst_port
+                            && c.wscale_enabled
+                    });
+                let opts = encode_syn_tcp_options(is_ipv6, include_ws.then_some(TCP_LOCAL_WSCALE));
+                let _ = self.emit_tcp_segment_with_options(peer, &hdr, &opts, &payload, now_tick);
+            } else {
+                let _ = self.emit_tcp_segment(peer, &hdr, &payload, now_tick);
+            }
+        }
     }
 }
 
@@ -391,5 +673,87 @@ mod tests {
         );
         assert!(stack.tcp_unlisten(2222));
         assert_eq!(stack.tcp_accept(2222), None);
+    }
+
+    #[test]
+    fn tcp_syn_emits_mss_and_wscale_and_coalesces_deferred_acks() {
+        use crate::frame::{TCP_IPV4_MSS, parse_tcp_syn_options};
+
+        let mut stack = NetStack::new(NetConfig {
+            mac: SERVER_MAC,
+            ip: SERVER_IP,
+            netmask: [255, 255, 255, 0],
+            gateway: CLIENT_IP,
+        });
+        stack.arp_cache.insert(CLIENT_IP, CLIENT_MAC);
+
+        let conn_id = stack.tcp_connect(CLIENT_IP, 443, 55_000, 0x1000_0000, 1);
+        let frames = stack.poll_tx_frames(1);
+        assert_eq!(frames.len(), 1);
+        let (_eth, ip_raw) = parse_ethernet(&frames[0]).unwrap();
+        let (ip, tcp_raw) = parse_ipv4(ip_raw).unwrap();
+        let (syn_hdr, _) = parse_tcp(ip.src_ip, ip.dst_ip, tcp_raw).unwrap();
+        let opts = parse_tcp_syn_options(tcp_raw);
+        assert_eq!(opts.mss, Some(TCP_IPV4_MSS));
+        assert_eq!(opts.wscale, Some(TCP_LOCAL_WSCALE));
+        assert_eq!(syn_hdr.window, TCP_RX_WINDOW);
+
+        // Peer responds with SYN+ACK offering WSCALE=3 -> enables 256 KiB scaled RX window.
+        let sa_opts = encode_syn_tcp_options(false, Some(3));
+        let sa_hdr = TcpHeader {
+            src_port: 443,
+            dst_port: 55_000,
+            seq: 0x2000_0000,
+            ack: 0x1000_0001,
+            flags: TCP_FLAG_SYN | TCP_FLAG_ACK,
+            window: 32_768,
+            checksum: 0,
+            urgent_ptr: 0,
+        };
+        let sa_tcp = encode_tcp_with_options(CLIENT_IP, SERVER_IP, &sa_hdr, &sa_opts, &[]).unwrap();
+        let sa_ip = encode_ipv4(
+            CLIENT_IP,
+            SERVER_IP,
+            IP_PROTO_TCP,
+            1,
+            IPV4_DEFAULT_TTL,
+            &sa_tcp,
+        )
+        .unwrap();
+        let sa_frame = encode_ethernet(SERVER_MAC, CLIENT_MAC, ETH_TYPE_IPV4, &sa_ip);
+        stack.on_rx_frame(&sa_frame, 2);
+        let hs_acks = stack.poll_tx_frames(2);
+        assert_eq!(hs_acks.len(), 1);
+        assert_eq!(stack.tcp_state(conn_id), TcpState::Established);
+
+        // Deliver 6 consecutive 1400 B in-order segments in deferred-ACK mode:
+        // zero ACKs emitted mid-burst, then ONE cumulative ACK on flush_deferred_acks().
+        let seg_payload = alloc::vec![0xABu8; 1400];
+        let mut seq = 0x2000_0001u32;
+        for i in 0..6u32 {
+            let f = client_frame(443, 55_000, seq, 0x1000_0001, TCP_FLAG_ACK, &seg_payload);
+            stack.on_rx_frame_deferred(&f, 3 + u64::from(i));
+            seq = seq.wrapping_add(1400);
+        }
+        assert!(
+            stack.poll_tx_frames(9).is_empty(),
+            "in-order burst segments must coalesce ACKs"
+        );
+        stack.flush_deferred_acks(9);
+        let acks = stack.poll_tx_frames(9);
+        assert_eq!(acks.len(), 1);
+        let (ack_hdr, _) = decode_server_tcp(&acks[0]);
+        assert_eq!(ack_hdr.ack, seq);
+
+        // Verify >64 KiB (80 KiB) buffers cleanly under negotiated WSCALE=2.
+        for i in 0..60u32 {
+            let f = client_frame(443, 55_000, seq, 0x1000_0001, TCP_FLAG_ACK, &seg_payload);
+            stack.on_rx_frame_deferred(&f, 10 + u64::from(i));
+            seq = seq.wrapping_add(1400);
+        }
+        stack.flush_deferred_acks(70);
+        let _ = stack.poll_tx_frames(70);
+        let received = stack.tcp_recv(conn_id);
+        assert_eq!(received.len(), 66 * 1400);
     }
 }

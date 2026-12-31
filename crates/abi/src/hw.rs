@@ -18,7 +18,7 @@
 //! | 41 | [`DEVICE_RELEASE`] | `dev_handle` | 0 | 0 | 0 |
 //! | 42 | [`FB_INFO`] | `out_buf_va` | `out_len` | 0 | Encoded byte length |
 //! | 43 | [`FB_MAP`] | 0 | 0 | 0 | Mapped user VA |
-//! | 48 | [`IRQ_BIND`] | `dev_handle` | `msix_entry_index` | 0 | `irq_handle` |
+//! | 48 | [`IRQ_BIND`] | `dev_handle` | `msix_entry_index` | `flags` (`0` \| `IRQ_BIND_PREFER_MSI`) | `irq_handle` |
 //! | 49 | [`IRQ_ACK`] | `irq_handle` | 0 | 0 | Pending interrupt count |
 //! | 50 | [`PORT_IN8`] | `port` (`0x60`/`0x64`) | 0 | 0 | Byte read |
 //! | 51 | [`PORT_OUT8`] | `port` (`0x60`/`0x64`) | `value` | 0 | 0 |
@@ -69,6 +69,15 @@ pub const fn is_allowed_io_port(port: u16) -> bool {
 pub const MAX_MSIX_VECTORS: usize = 32;
 /// Handle domain tag assigned to Ring-3 MSI-X IRQ capability handles.
 pub const IRQ_HANDLE_DOMAIN: u8 = 4;
+
+/// Flag for [`IRQ_BIND`] (`RDX`): prefer single-vector PCI MSI (disabling MSI-X if present)
+/// so passthrough VMs advertising virtual MSI keep hardware interrupt routing in sync.
+pub const IRQ_BIND_PREFER_MSI: u64 = 1;
+
+/// Only `0` or [`IRQ_BIND_PREFER_MSI`] are valid [`IRQ_BIND`] `RDX` flag bits.
+pub const fn irq_bind_flags_valid(flags: u64) -> bool {
+    flags & !IRQ_BIND_PREFER_MSI == 0
+}
 
 /// Enable PCI Memory Space decode (PCI Command register bit 1).
 pub const ENABLE_MEM: u64 = 1;
@@ -252,15 +261,19 @@ pub struct PciDeviceInfo {
     pub function: u8,
     pub vendor_id: u16,
     pub device_id: u16,
+    pub subsys_vendor_id: u16,
+    pub subsys_device_id: u16,
+    pub prog_if: u8,
+    pub revision: u8,
     pub bars: [PciBarInfo; MAX_BARS],
     pub virtio_caps: [VirtioCapInfo; MAX_VIRTIO_CAPS],
     pub virtio_cap_count: u8,
 }
 
 impl PciDeviceInfo {
-    /// Exact little-endian wire length of [`PciDeviceInfo`] (`248` bytes).
+    /// Exact little-endian wire length of [`PciDeviceInfo`] (`256` bytes).
     pub const ENCODED_LEN: usize =
-        8 + MAX_BARS * PciBarInfo::ENCODED_LEN + MAX_VIRTIO_CAPS * VirtioCapInfo::ENCODED_LEN;
+        8 + MAX_BARS * PciBarInfo::ENCODED_LEN + MAX_VIRTIO_CAPS * VirtioCapInfo::ENCODED_LEN + 8;
 
     /// Returns the valid prefix of [`Self::virtio_caps`] bounded by [`Self::virtio_cap_count`].
     pub fn virtio_caps(&self) -> &[VirtioCapInfo] {
@@ -303,6 +316,13 @@ impl PciDeviceInfo {
             out[start..start + VirtioCapInfo::ENCODED_LEN].copy_from_slice(&wire.encode());
         }
 
+        let ext_base = caps_base + MAX_VIRTIO_CAPS * VirtioCapInfo::ENCODED_LEN;
+        out[ext_base..ext_base + 2].copy_from_slice(&self.subsys_vendor_id.to_le_bytes());
+        out[ext_base + 2..ext_base + 4].copy_from_slice(&self.subsys_device_id.to_le_bytes());
+        out[ext_base + 4] = self.prog_if;
+        out[ext_base + 5] = self.revision;
+        // Bytes ext_base+6..ext_base+8 remain zeroed reserved bytes.
+
         out
     }
 
@@ -338,12 +358,25 @@ impl PciDeviceInfo {
             *slot = cap;
         }
 
+        let ext_base = caps_base + MAX_VIRTIO_CAPS * VirtioCapInfo::ENCODED_LEN;
+        if bytes[ext_base + 6..ext_base + 8] != [0; 2] {
+            return Err(Error::Protocol);
+        }
+        let subsys_vendor_id = u16::from_le_bytes([bytes[ext_base], bytes[ext_base + 1]]);
+        let subsys_device_id = u16::from_le_bytes([bytes[ext_base + 2], bytes[ext_base + 3]]);
+        let prog_if = bytes[ext_base + 4];
+        let revision = bytes[ext_base + 5];
+
         Ok(Self {
             bus,
             device,
             function,
             vendor_id,
             device_id,
+            subsys_vendor_id,
+            subsys_device_id,
+            prog_if,
+            revision,
             bars,
             virtio_caps,
             virtio_cap_count,

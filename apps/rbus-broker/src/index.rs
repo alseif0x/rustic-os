@@ -51,9 +51,10 @@ pub struct IndexStats {
 
 /// Returns `true` iff `path` is permitted to enter the plaintext search index.
 ///
-/// Security invariant: `/vault`, `/vault/...`, and `/var/vault.rfsenc` are ALWAYS
-/// excluded so encrypted vault secrets can never leak into search results even
-/// while unlocked.
+/// Security invariant: `/vault`, `/vault/...`, `/var/vault.rfsenc`,
+/// `/var/wifi-system.rfsenc`, and `/var/wifi-system.key` are ALWAYS excluded so
+/// encrypted vault secrets and pre-login Wi-Fi sealing material can never leak into
+/// search results even while unlocked.
 pub fn is_indexable_path(path: &str) -> bool {
     if !path.starts_with('/') {
         return false;
@@ -62,6 +63,8 @@ pub fn is_indexable_path(path: &str) -> bool {
         return false;
     }
     if path == "/var/vault.rfsenc"
+        || path == "/var/wifi-system.rfsenc"
+        || path == "/var/wifi-system.key"
         || path == "/var/audit.log"
         || path.starts_with("/var/log/rbus-audit")
     {
@@ -310,9 +313,11 @@ mod tests {
             "/work/beta/notes.txt",
             b"General desktop notes with quantum coffee.\n"
         ));
-        // /vault MUST NEVER be indexed.
+        // /vault and sealed system Wi-Fi credential store MUST NEVER be indexed.
         assert!(!idx.upsert("/vault/secret.txt", b"top secret vault passphrase quantum"));
         assert!(!idx.upsert("/var/vault.rfsenc", b"quantum ciphertext"));
+        assert!(!idx.upsert("/var/wifi-system.rfsenc", b"quantum wifi sealed"));
+        assert!(!idx.upsert("/var/wifi-system.key", b"quantum wifi key"));
 
         let all_hits = idx.search("quantum branch", "/work", 10);
         assert_eq!(all_hits.len(), 2);

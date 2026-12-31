@@ -363,7 +363,7 @@ fn net_wifi_driver_domain_status_scan_connect_disconnect_and_validation() {
     assert!(saved.contains("security=WPA3-SAE"));
     assert!(!saved.contains(secret));
 
-    // 6. Disconnect clears active association.
+    // 6. Disconnect clears active association, marks user_disconnected=true, and suppresses autoconnect_ssid.
     let disc = engine.handle_call(
         ADMIN,
         &CallRequest {
@@ -381,6 +381,44 @@ fn net_wifi_driver_domain_status_scan_connect_disconnect_and_validation() {
     assert_eq!(
         disc.payload.get("connected").and_then(Value::as_bool),
         Some(false)
+    );
+    let st_after_disc = net_call(&mut engine, ADMIN, "wifi_status", Vec::new(), 18);
+    assert_eq!(
+        st_after_disc.payload.get("user_disconnected"),
+        Some(&Value::Bool(true))
+    );
+    assert_eq!(
+        st_after_disc
+            .payload
+            .get("autoconnect_ssid")
+            .and_then(Value::as_str),
+        Some("")
+    );
+    assert_eq!(
+        st_after_disc
+            .payload
+            .get("connect_stage")
+            .and_then(Value::as_str),
+        Some("idle")
+    );
+
+    // 7. Explicit reconnect resets user_disconnected=false and succeeds without passphrase via system store.
+    let recon = net_call(
+        &mut engine,
+        ADMIN,
+        "wifi_connect",
+        vec![(
+            String::from("ssid"),
+            Value::Str(String::from("RusticLab-5G")),
+        )],
+        19,
+    );
+    assert_eq!(recon.status, Ok(()));
+    assert_eq!(recon.payload.get("connected"), Some(&Value::Bool(true)));
+    let st_recon = net_call(&mut engine, ADMIN, "wifi_status", Vec::new(), 20);
+    assert_eq!(
+        st_recon.payload.get("user_disconnected"),
+        Some(&Value::Bool(false))
     );
 }
 
@@ -895,4 +933,139 @@ fn m99_audio_and_input_domain_telemetry_defaults_updates_and_clamping() {
     assert_eq!(got_audio, &"A".repeat(64));
     assert_eq!(got_input.len(), 63);
     assert_eq!(got_input, &"I".repeat(63));
+}
+
+#[test]
+fn wifi_connect_renews_dhcp_on_default_fallback_and_preserves_static_lan_ip() {
+    use crate::net_client::{HttpsResult, NetBackend, NetCallError, NetInfo};
+    use alloc::{boxed::Box, rc::Rc};
+    use core::cell::{Cell, RefCell};
+    use rustic_net::{HttpMethod, Protocol};
+
+    struct DhcpTrackingNet {
+        info: NetInfo,
+        renews: Rc<Cell<u64>>,
+    }
+
+    impl NetBackend for DhcpTrackingNet {
+        fn info(&mut self) -> Result<NetInfo, NetCallError> {
+            Ok(self.info)
+        }
+        fn dhcp_renew(&mut self) -> Result<NetInfo, NetCallError> {
+            self.renews.set(self.renews.get() + 1);
+            self.info.ip = [192, 168, 1, 77];
+            self.info.gateway = [192, 168, 1, 1];
+            self.info.dns_server = [1, 1, 1, 1];
+            self.info.dhcp_acquired = true;
+            Ok(self.info)
+        }
+        fn set_trust(&mut self, _: &[u8], _: u64) -> Result<(u64, u64), NetCallError> {
+            Ok((0, 0))
+        }
+        fn allow_egress(
+            &mut self,
+            _: Option<&str>,
+            _: Protocol,
+            _: u16,
+            _: Option<[u8; 4]>,
+        ) -> Result<u64, NetCallError> {
+            Ok(0)
+        }
+        fn clear_egress(&mut self) -> Result<(), NetCallError> {
+            Ok(())
+        }
+        fn dns_resolve(&mut self, _: &str, _: [u8; 4], _: u16) -> Result<[u8; 4], NetCallError> {
+            Ok([1, 1, 1, 1])
+        }
+        fn https_request(
+            &mut self,
+            _: HttpMethod,
+            _: &str,
+            _: Option<[u8; 4]>,
+            _: u16,
+            _: &str,
+            _: &[u8],
+        ) -> Result<HttpsResult, NetCallError> {
+            Ok(HttpsResult {
+                status: 200,
+                body: Vec::new(),
+                is_h2: false,
+                reused: false,
+            })
+        }
+    }
+
+    let mut engine = BrokerEngine::new(MockFs::default());
+    let renews = Rc::new(Cell::new(0u64));
+    engine.attach_net(Box::new(DhcpTrackingNet {
+        info: NetInfo {
+            mac: [0x02, 0x52, 0x55, 0x53, 0x44, 0x01],
+            ip: [10, 0, 2, 15],
+            netmask: [255, 255, 255, 0],
+            gateway: [10, 0, 2, 2],
+            dns_server: [10, 0, 2, 3],
+            rules: 0,
+            anchors: 0,
+            dhcp_acquired: false,
+        },
+        renews: Rc::clone(&renews),
+    }));
+    engine.attach_driver_vm(Box::new(MockDriverVmBackend {
+        wifi_scan_rows: String::from("Home-5G|aa:bb:cc:dd:ee:01|36|-48|WPA2"),
+        bt_scan_rows: String::new(),
+        connects: Rc::new(RefCell::new(Vec::new())),
+        disconnects: Rc::new(Cell::new(0)),
+        bt_pairs: Rc::new(RefCell::new(Vec::new())),
+        bt_disconnects: Rc::new(RefCell::new(Vec::new())),
+        restarts: Rc::new(Cell::new(0)),
+        flr_performed: false,
+        fail_connect: false,
+    }));
+
+    // 1. Default 10.0.2.15 fallback automatically triggers DHCP renew after wifi_connect.
+    let c1 = net_call(
+        &mut engine,
+        ADMIN,
+        "wifi_connect",
+        vec![
+            (String::from("ssid"), Value::Str(String::from("Home-5G"))),
+            (
+                String::from("passphrase"),
+                Value::Str(String::from("correcthorsebattery")),
+            ),
+        ],
+        1,
+    );
+    assert_eq!(c1.status, Ok(()));
+    assert_eq!(renews.get(), 1);
+
+    // 2. Explicit static LAN IP (dhcp_acquired == false, ip != 10.0.2.15) is NOT overwritten.
+    engine.attach_net(Box::new(DhcpTrackingNet {
+        info: NetInfo {
+            mac: [0x02, 0x52, 0x55, 0x53, 0x44, 0x01],
+            ip: [192, 168, 1, 54],
+            netmask: [255, 255, 255, 0],
+            gateway: [192, 168, 1, 1],
+            dns_server: [1, 1, 1, 1],
+            rules: 0,
+            anchors: 0,
+            dhcp_acquired: false,
+        },
+        renews: Rc::clone(&renews),
+    }));
+    let c2 = net_call(
+        &mut engine,
+        ADMIN,
+        "wifi_connect",
+        vec![
+            (String::from("ssid"), Value::Str(String::from("Home-5G"))),
+            (
+                String::from("passphrase"),
+                Value::Str(String::from("correcthorsebattery")),
+            ),
+        ],
+        2,
+    );
+    assert_eq!(c2.status, Ok(()));
+    assert_eq!(renews.get(), 1);
 }

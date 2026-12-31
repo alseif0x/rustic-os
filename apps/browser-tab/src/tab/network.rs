@@ -17,6 +17,13 @@ use super::quickjs::{OriginStorageStore, run_page_scripts};
 use super::scene::{encode_browser_scene_v6, find_text_matches, page_window_title};
 use super::*;
 
+/// Hard memory bound on a single streamed HTTPS GET page (2 MiB).
+const MAX_STREAM_PAGE_BYTES: usize = 2 * 1024 * 1024;
+/// Maximum `net.https_stream_poll` iterations per streamed page fetch.
+const MAX_STREAM_POLLS: usize = 512;
+/// Maximum consecutive empty `net.https_stream_poll` responses before timing out.
+const MAX_STREAM_EMPTY_POLLS: usize = 120;
+
 pub(super) fn call_error_detail(resp: &CallResponse, fallback: RBusError) -> &str {
     if let Some(s) = resp.payload.as_str().filter(|s| !s.is_empty()) {
         return s;
@@ -80,10 +87,14 @@ pub(super) fn fetch_https_raw(
     let host_is_ip_literal = host_unb.contains(':')
         || (host_unb.split('.').count() == 4
             && host_unb.split('.').all(|p| p.parse::<u8>().is_ok()));
+    let effective_ip = ip.filter(|_| !host_is_ip_literal);
     let mut args = vec![
-        (String::from("host"), Value::Str(host_unb)),
+        (String::from("host"), Value::Str(host_unb.clone())),
         (String::from("port"), Value::U64(u64::from(parsed.port))),
-        (String::from("path"), Value::Str(parsed.path_and_query)),
+        (
+            String::from("path"),
+            Value::Str(parsed.path_and_query.clone()),
+        ),
     ];
     let action = match method {
         HttpMethod::Get => "https_get",
@@ -93,9 +104,7 @@ pub(super) fn fetch_https_raw(
             "https_post"
         }
     };
-    if let Some(pinned_ip) = ip
-        && !host_is_ip_literal
-    {
+    if let Some(pinned_ip) = effective_ip {
         args.push((String::from("ip"), Value::Str(String::from(pinned_ip))));
     }
 
@@ -109,10 +118,29 @@ pub(super) fn fetch_https_raw(
         confirmed: false,
     };
 
-    let resp = bus
-        .call(&req)
-        .map_err(|err| (err, String::from(err.as_str())))?;
+    let resp = match bus.call(&req) {
+        Ok(resp) => resp,
+        Err(RBusError::TooLarge) if method == HttpMethod::Get => {
+            return fetch_https_stream_get(
+                &host_unb,
+                parsed.port,
+                &parsed.path_and_query,
+                effective_ip,
+                bus,
+            );
+        }
+        Err(err) => return Err((err, String::from(err.as_str()))),
+    };
     if let Err(err) = resp.status {
+        if err == RBusError::TooLarge && method == HttpMethod::Get {
+            return fetch_https_stream_get(
+                &host_unb,
+                parsed.port,
+                &parsed.path_and_query,
+                effective_ip,
+                bus,
+            );
+        }
         return Err((err, String::from(call_error_detail(&resp, err))));
     }
 
@@ -127,6 +155,109 @@ pub(super) fn fetch_https_raw(
         _ => Vec::new(),
     };
     Ok((status, bytes))
+}
+
+fn fetch_https_stream_get(
+    host: &str,
+    port: u16,
+    path: &str,
+    ip: Option<&str>,
+    bus: &mut impl TabBus,
+) -> Result<(u64, Vec<u8>), (RBusError, String)> {
+    let mut start_args = vec![
+        (String::from("method"), Value::Str(String::from("GET"))),
+        (String::from("host"), Value::Str(String::from(host))),
+        (String::from("port"), Value::U64(u64::from(port))),
+        (String::from("path"), Value::Str(String::from(path))),
+    ];
+    if let Some(pinned_ip) = ip {
+        start_args.push((String::from("ip"), Value::Str(String::from(pinned_ip))));
+    }
+    let start_req = CallRequest {
+        service: String::from("net"),
+        action: String::from("https_stream_start"),
+        resource: String::from("service:net"),
+        args: start_args,
+        expected_version: None,
+        idempotency_key: None,
+        confirmed: false,
+    };
+    let start_resp = bus
+        .call(&start_req)
+        .map_err(|err| (err, String::from(err.as_str())))?;
+    if let Err(err) = start_resp.status {
+        return Err((err, String::from(call_error_detail(&start_resp, err))));
+    }
+    let Some(stream_id) = start_resp
+        .payload
+        .get("stream_id")
+        .and_then(Value::as_u64)
+        .filter(|&id| id > 0)
+    else {
+        return Err((RBusError::Io, String::from("missing_stream_id")));
+    };
+    let mut status = start_resp
+        .payload
+        .get("status")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let mut body = Vec::new();
+    let mut empty_polls = 0usize;
+
+    for _ in 0..MAX_STREAM_POLLS {
+        let poll_req = CallRequest {
+            service: String::from("net"),
+            action: String::from("https_stream_poll"),
+            resource: String::from("service:net"),
+            args: vec![(String::from("stream_id"), Value::U64(stream_id))],
+            expected_version: None,
+            idempotency_key: None,
+            confirmed: false,
+        };
+        let resp = bus
+            .call(&poll_req)
+            .map_err(|err| (err, String::from(err.as_str())))?;
+        if let Err(err) = resp.status {
+            return Err((err, String::from(call_error_detail(&resp, err))));
+        }
+        let poll_status = resp
+            .payload
+            .get("status")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        if poll_status != 0 {
+            status = poll_status;
+        }
+        let chunk: &[u8] = match resp.payload.get("chunk") {
+            Some(Value::Str(s)) => s.as_bytes(),
+            Some(Value::Bytes(b)) => b.as_slice(),
+            _ => b"",
+        };
+        if !chunk.is_empty() {
+            empty_polls = 0;
+            if body.len().saturating_add(chunk.len()) > MAX_STREAM_PAGE_BYTES {
+                return Err((RBusError::TooLarge, String::from("stream_page_too_large")));
+            }
+            body.extend_from_slice(chunk);
+        } else {
+            empty_polls += 1;
+        }
+        if resp
+            .payload
+            .get("done")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        {
+            return Ok((status, body));
+        }
+        if empty_polls >= MAX_STREAM_EMPTY_POLLS {
+            return Err((RBusError::Io, String::from("stream_timeout")));
+        }
+        if chunk.is_empty() {
+            bus.sleep_briefly();
+        }
+    }
+    Err((RBusError::Io, String::from("stream_incomplete")))
 }
 
 pub(super) fn is_file_url(url: &str) -> bool {

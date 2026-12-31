@@ -302,12 +302,24 @@ impl<F: BrokerFs> BrokerEngine<F> {
         let items = nodes
             .into_iter()
             .map(|n| {
+                let is_private = n.actions.iter().any(|a| {
+                    a.eq_ignore_ascii_case("password")
+                        || a.eq_ignore_ascii_case("secret")
+                        || a.eq_ignore_ascii_case("private")
+                        || a.eq_ignore_ascii_case("masked")
+                        || a.eq_ignore_ascii_case("sensitive")
+                });
+                let safe_value = if is_private && !n.value.is_empty() {
+                    String::from("[REDACTED]")
+                } else {
+                    n.value
+                };
                 Value::Map(vec![
                     (String::from("id"), Value::U64(u64::from(n.id))),
                     (String::from("role"), Value::Str(n.role)),
                     (String::from("name"), Value::Str(n.name)),
                     (String::from("text"), Value::Str(n.text)),
-                    (String::from("value"), Value::Str(n.value)),
+                    (String::from("value"), Value::Str(safe_value)),
                     (String::from("href"), Value::Str(n.href)),
                     (String::from("focused"), Value::Bool(n.focused)),
                     (String::from("x"), Value::U64(n.x.max(0) as u64)),

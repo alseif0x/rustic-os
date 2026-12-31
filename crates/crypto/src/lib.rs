@@ -15,6 +15,7 @@ pub mod curve25519;
 pub mod error;
 pub mod hmac;
 pub mod p256;
+pub mod p384;
 pub mod rsa;
 pub mod sha512;
 pub mod shadow;
@@ -31,8 +32,13 @@ pub use curve25519::{
 pub use error::CryptoError;
 pub use hmac::{derive_secret, hkdf_expand, hkdf_expand_label, hkdf_extract, hmac_sha256, sha256};
 pub use p256::{
-    ecdsa_p256_verify_der, ecdsa_p256_verify_raw, p256_derive_scalar_bytes, p256_diffie_hellman,
-    p256_public_from_secret, parse_p256_public_key,
+    ecdsa_p256_verify_der, ecdsa_p256_verify_digest_der, ecdsa_p256_verify_digest_raw,
+    ecdsa_p256_verify_raw, p256_derive_scalar_bytes, p256_diffie_hellman, p256_public_from_secret,
+    parse_p256_public_key,
+};
+pub use p384::{
+    ecdsa_p384_verify_der, ecdsa_p384_verify_digest_der, ecdsa_p384_verify_digest_raw,
+    ecdsa_p384_verify_raw, parse_p384_public_key,
 };
 pub use rsa::RsaPublicKey;
 pub use sha512::{Sha512, sha512};
@@ -51,7 +57,9 @@ pub use tpm2::{
     parse_response_header, pcr_extend_sha256, seal_vault_blob, unseal_vault_blob,
 };
 pub use x509::{
-    OID_BASIC_CONSTRAINTS, OID_COMMON_NAME, OID_EC_PUBLIC_KEY, OID_ECDSA_WITH_SHA256, OID_ED25519,
-    OID_PRIME256V1, OID_RSA_ENCRYPTION, OID_RSASSA_PSS, OID_SHA256_WITH_RSA, OID_SUBJECT_ALT_NAME,
-    SubjectPublicKey, X509Cert, dns_name_matches, parse_ca_bundle, verify_chain,
+    OID_BASIC_CONSTRAINTS, OID_COMMON_NAME, OID_EC_PUBLIC_KEY, OID_ECDSA_WITH_SHA256,
+    OID_ECDSA_WITH_SHA384, OID_ED25519, OID_PRIME256V1, OID_RSA_ENCRYPTION, OID_RSASSA_PSS,
+    OID_SECP384R1, OID_SHA256, OID_SHA256_WITH_RSA, OID_SHA384, OID_SHA384_WITH_RSA, OID_SHA512,
+    OID_SHA512_WITH_RSA, OID_SUBJECT_ALT_NAME, SubjectPublicKey, X509Cert, dns_name_matches,
+    parse_ca_bundle, verify_chain,
 };

@@ -331,6 +331,31 @@ impl H2Client {
         res
     }
 
+    /// Returns `true` when `stream_id` has completed response headers for a non-redirect
+    /// response whose declared `content-length` or buffered payload already exceeds
+    /// `max_body_bytes` so single-shot callers can fail fast before buffering huge bodies.
+    pub fn stream_exceeds_body_cap(&self, stream_id: u32, max_body_bytes: usize) -> bool {
+        let Some(st) = self.streams.get(&stream_id) else {
+            return false;
+        };
+        if !st.headers_complete || matches!(st.status, Some(301 | 302 | 303 | 307 | 308)) {
+            return false;
+        }
+        if compressed_content_encoding(&st.headers).is_some() {
+            return st.body.len() > max_body_bytes.saturating_add(4096);
+        }
+        if st
+            .headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("content-length"))
+            .and_then(|(_, v)| v.trim().parse::<usize>().ok())
+            .is_some_and(|cl| cl > max_body_bytes)
+        {
+            return true;
+        }
+        st.body.len() > max_body_bytes
+    }
+
     /// Takes the completed response (or stream error) for `stream_id`, if ready.
     pub fn take_completed(&mut self, stream_id: u32) -> Option<Result<HttpResponse, NetError>> {
         self.completed.remove(&stream_id)
@@ -338,6 +363,10 @@ impl H2Client {
 
     /// Drains any incrementally received response status and `DATA` chunk for `stream_id`
     /// without waiting for `END_STREAM` (enabling real-time SSE over HTTP/2).
+    ///
+    /// When the response carries a compressed `content-encoding` (`gzip`, `x-gzip`, or
+    /// `deflate`), compressed bytes remain buffered until `END_STREAM` triggers
+    /// [`Self::finalize_stream`] so decompression succeeds on the full payload.
     pub fn poll_stream_chunk(&mut self, stream_id: u32) -> Result<H2StreamChunk, NetError> {
         if let Some(done_res) = self.completed.remove(&stream_id) {
             let resp = done_res?;
@@ -350,7 +379,11 @@ impl H2Client {
         let Some(st) = self.streams.get_mut(&stream_id) else {
             return Err(NetError::TcpClosed);
         };
-        let data = core::mem::take(&mut st.body);
+        let data = if compressed_content_encoding(&st.headers).is_some() {
+            Vec::new()
+        } else {
+            core::mem::take(&mut st.body)
+        };
         Ok(H2StreamChunk {
             status: st.status,
             data,
@@ -697,21 +730,17 @@ impl H2Client {
         let mut body = st.body;
 
         // Decompress Content-Encoding (gzip / deflate) identically to HTTP/1.1 parser.
-        let ce = st
-            .headers
-            .iter()
-            .find(|(k, _)| k.eq_ignore_ascii_case("content-encoding"))
-            .map(|(_, v)| v.to_ascii_lowercase());
-        if let Some(enc) = ce {
-            let enc = enc.trim();
-            if enc == "gzip" || enc == "x-gzip" {
-                body =
-                    inflate_gzip(&body, MAX_HTTP_BODY_BYTES).map_err(|_| NetError::HttpFormat)?;
-            } else if enc == "deflate" {
-                body = inflate_zlib(&body, MAX_HTTP_BODY_BYTES)
+        if !body.is_empty()
+            && let Some(enc) = compressed_content_encoding(&st.headers)
+        {
+            body = match enc {
+                CompressedEncoding::Gzip => {
+                    inflate_gzip(&body, MAX_HTTP_BODY_BYTES).map_err(|_| NetError::HttpFormat)?
+                }
+                CompressedEncoding::Deflate => inflate_zlib(&body, MAX_HTTP_BODY_BYTES)
                     .or_else(|_| inflate_raw(&body, MAX_HTTP_BODY_BYTES))
-                    .map_err(|_| NetError::HttpFormat)?;
-            }
+                    .map_err(|_| NetError::HttpFormat)?,
+            };
         }
 
         self.completed.insert(
@@ -729,6 +758,26 @@ impl H2Client {
 impl Default for H2Client {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CompressedEncoding {
+    Gzip,
+    Deflate,
+}
+
+fn compressed_content_encoding(headers: &[(String, String)]) -> Option<CompressedEncoding> {
+    let enc = headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("content-encoding"))
+        .map(|(_, v)| v.trim())?;
+    if enc.eq_ignore_ascii_case("gzip") || enc.eq_ignore_ascii_case("x-gzip") {
+        Some(CompressedEncoding::Gzip)
+    } else if enc.eq_ignore_ascii_case("deflate") {
+        Some(CompressedEncoding::Deflate)
+    } else {
+        None
     }
 }
 

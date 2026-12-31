@@ -147,7 +147,7 @@ pub(super) fn build_appearance_scene(
             name,
             kind.label(),
             "",
-            is_cur,
+            false,
             (sx, sy, sw_w, sh),
             &["focus", "click"],
         );
@@ -243,14 +243,14 @@ pub(super) fn build_appearance_scene(
             name,
             label,
             "",
-            is_cur,
+            false,
             (wx, wy, wp_w, wh),
             &["focus", "click"],
         );
     }
 
-    // Card 4: Shell Layout, Top Bar Behavior & Window Controls Placement (y = 294..470).
-    sb.card(&pal, x, 294, cw, 176, 10);
+    // Card 4: Shell Layout, Top Bar Behavior & Window Controls Placement (y = 294..466).
+    sb.card(&pal, x, 294, cw, 172, 10);
     sb.text_px(
         inner_x,
         302,

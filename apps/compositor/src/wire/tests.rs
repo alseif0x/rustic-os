@@ -472,6 +472,8 @@ fn m92_telemetry_and_shell_control_wire_round_trip_and_invalid_rejections() {
         cow_healthy: true,
         net_online: true,
         bt_enabled: false,
+        wifi_connected: true,
+        wifi_rssi: -52,
     };
     let packed_tel = telemetry.pack_u64();
     assert!(is_valid_shell_telemetry_packed(packed_tel));
@@ -521,11 +523,12 @@ fn m92_telemetry_and_shell_control_wire_round_trip_and_invalid_rejections() {
 
     // Reject malformed telemetry words and trailing words.
     for bad_tel in [
-        packed_tel & !(1u64 << 63),   // missing bit 63 valid marker
-        (1u64 << 63) | 101,           // cpu > 100
-        (1u64 << 63) | (101u64 << 8), // ram > 100
-        (1u64 << 63) | (3u64 << 32),  // invalid power profile
-        packed_tel | (1u64 << 40),    // reserved bit set
+        packed_tel & !(1u64 << 63),    // missing bit 63 valid marker
+        (1u64 << 63) | 101,            // cpu > 100
+        (1u64 << 63) | (101u64 << 8),  // ram > 100
+        (1u64 << 63) | (3u64 << 32),   // invalid power profile
+        (1u64 << 63) | (128u64 << 40), // out-of-range wifi_rssi
+        packed_tel | (1u64 << 48),     // reserved bit set
     ] {
         assert!(!is_valid_shell_telemetry_packed(bad_tel));
         let frame = runtime::encode([UI_OP_SET_TELEMETRY, bad_tel, 0, 0, 0, 0, 0, 0]);

@@ -223,14 +223,17 @@ mod guest {
             loop {
                 match endpoint.receive() {
                     Ok(reply) => {
-                        if reply.correlation() != corr {
-                            return Err(LlmCallError::new(RBusError::Io, "llm_corr_mismatch"));
-                        }
                         if self.driver_pid != 0 && reply.sender() != self.driver_pid {
                             return Err(LlmCallError::new(
                                 RBusError::Denied,
                                 "llm_sender_mismatch",
                             ));
+                        }
+                        if reply.correlation() < corr {
+                            continue;
+                        }
+                        if reply.correlation() != corr {
+                            return Err(LlmCallError::new(RBusError::Io, "llm_corr_mismatch"));
                         }
                         return rt_abi::decode(reply.payload())
                             .map_err(|_| LlmCallError::new(RBusError::Io, "llm_decode_failed"));

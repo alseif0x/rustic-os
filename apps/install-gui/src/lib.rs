@@ -13,6 +13,7 @@ pub mod app;
 pub mod i18n;
 mod install_state;
 pub mod scene;
+mod scene_network;
 mod scene_steps;
 
 use alloc::string::String;

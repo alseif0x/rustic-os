@@ -6,6 +6,7 @@ use rustic_rbus::{
     ActionDesc, ActionMask, AuditOutcome, CallRequest, ParamDesc, ParamType, RBusError, Value,
 };
 
+use super::net_autoconfig::SavedWifiProfile;
 use super::{BrokerEngine, BrokerFs, CallerContext, ExecFailure, ExecSuccess, require_str_arg};
 use crate::driver_vm_client::DriverVmBackend;
 
@@ -58,6 +59,10 @@ pub(crate) struct WifiDomainState {
     pub rssi_dbm: i64,
     pub security: String,
     pub networks: Vec<WifiAp>,
+    pub saved_ssids: Vec<String>,
+    pub saved_profiles: Vec<SavedWifiProfile>,
+    pub saved_profiles_loaded: bool,
+    pub user_disconnected: bool,
 }
 
 impl WifiDomainState {
@@ -184,6 +189,10 @@ impl WifiDomainState {
                 String::from("networks_count"),
                 Value::U64(self.networks.len() as u64),
             ),
+            (
+                String::from("saved_ssids"),
+                Value::List(self.saved_ssids.iter().cloned().map(Value::Str).collect()),
+            ),
         ])
     }
 
@@ -219,7 +228,7 @@ fn clamp_str(raw: &str, max_bytes: usize) -> String {
     String::from(&raw[..end])
 }
 
-fn validate_ssid(raw: &str) -> Result<String, ExecFailure> {
+pub(super) fn validate_ssid(raw: &str) -> Result<String, ExecFailure> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.len() > 32 || trimmed.bytes().any(|b| b < 0x20 || b == 0x7F) {
         return Err(ExecFailure::with_detail(RBusError::Invalid, "invalid_ssid"));
@@ -227,7 +236,7 @@ fn validate_ssid(raw: &str) -> Result<String, ExecFailure> {
     Ok(String::from(trimmed))
 }
 
-fn validate_passphrase(raw: &str) -> Result<(), ExecFailure> {
+pub(super) fn validate_passphrase(raw: &str) -> Result<(), ExecFailure> {
     if raw.is_empty() {
         return Ok(());
     }
@@ -240,7 +249,7 @@ fn validate_passphrase(raw: &str) -> Result<(), ExecFailure> {
     Ok(())
 }
 
-fn parse_ap_lines(raw: &str) -> Vec<WifiAp> {
+pub(super) fn parse_ap_lines(raw: &str) -> Vec<WifiAp> {
     let mut out = Vec::new();
     for line in raw.lines().map(str::trim).filter(|l| !l.is_empty()) {
         // Format: ssid|bssid|channel|rssi_dbm|security
@@ -302,7 +311,12 @@ pub(super) fn wifi_action_descs() -> Vec<ActionDesc> {
             "wifi_scan",
             "List Wi-Fi access points scanned by the isolated VT-d Driver Domain VM",
             M::READ,
-            &[],
+            &[(
+                "cached",
+                Bool,
+                false,
+                "Return cached AP rows without triggering a live scan",
+            )],
         ),
         act(
             "wifi_connect",
@@ -419,6 +433,7 @@ impl<F: BrokerFs> BrokerEngine<F> {
     /// Attaches (or replaces) the isolated Ring-3 `driver-vm-srv` live RPC backend.
     pub fn attach_driver_vm(&mut self, backend: Box<dyn DriverVmBackend>) {
         self.driver_vm = Some(backend);
+        self.driver_vm_telemetry_backoff.record_success();
     }
 
     /// Records an administrative `broker.attach_driver_vm` attempt in the audit log.
@@ -442,30 +457,146 @@ impl<F: BrokerFs> BrokerEngine<F> {
     }
 
     pub(super) fn exec_net_wifi_status(&mut self) -> Result<ExecSuccess, ExecFailure> {
-        if let Some(vm) = self.driver_vm.as_mut()
-            && let Ok(live) = vm.live_status()
-        {
-            self.wifi.vm_running = live.vm_running;
-            self.wifi.dd_agent_ready = live.dd_agent_ready;
-            self.wifi.restart_count = live.restart_count;
-            self.wifi.l2_bridged_tx = live.l2_bridged_tx;
-            self.wifi.l2_bridged_rx = live.l2_bridged_rx;
-            self.wifi.vmresume_count = live.vmresume_count;
+        if !self.wifi.saved_profiles_loaded {
+            self.load_wifi_profiles_from_fs();
         }
-        Ok((
-            None,
-            self.wifi.status_payload(),
-            String::from("service:net"),
-        ))
+        let mut bt_ready_addr: Option<Option<String>> = None;
+        let now_tick = self.last_tick;
+        if !self.driver_vm_telemetry_backoff.in_backoff(now_tick)
+            && let Some(vm) = self.driver_vm.as_mut()
+        {
+            match vm.live_status() {
+                Ok(live) => {
+                    self.driver_vm_telemetry_backoff.record_success();
+                    self.wifi.vm_running = live.vm_running;
+                    self.wifi.dd_agent_ready = live.dd_agent_ready;
+                    self.wifi.restart_count = live.restart_count;
+                    self.wifi.l2_bridged_tx = live.l2_bridged_tx;
+                    self.wifi.l2_bridged_rx = live.l2_bridged_rx;
+                    if live.l2_bridged_tx > self.wifi.tx_frames {
+                        self.wifi.tx_frames = live.l2_bridged_tx;
+                    }
+                    if live.l2_bridged_rx > self.wifi.rx_frames {
+                        self.wifi.rx_frames = live.l2_bridged_rx;
+                    }
+                    self.wifi.vmresume_count = live.vmresume_count;
+                    if live.guest_exits > 0 {
+                        self.wifi.guest_exits = live.guest_exits;
+                    }
+                    if live.virtio_mmio_exits > 0 {
+                        self.wifi.virtio_mmio_exits = live.virtio_mmio_exits;
+                    }
+                    if let Some(log) = live.guest_log
+                        && !log.is_empty()
+                    {
+                        if let Some(addr_opt) = super::bt_ops::parse_bt_ready_log(&log) {
+                            bt_ready_addr = Some(addr_opt);
+                        }
+                        self.wifi.guest_log = log;
+                    }
+                    if let Some(kver) = live.dd_kernel_ver
+                        && !kver.is_empty()
+                    {
+                        self.wifi.dd_kernel_ver = kver;
+                    }
+                    match vm.wifi_link_status() {
+                        Ok(link) if link.link_known => {
+                            self.wifi.connected = link.connected;
+                            if link.connected {
+                                if !link.ssid.is_empty() {
+                                    self.wifi.ssid = link.ssid;
+                                }
+                                if !link.security.is_empty() {
+                                    self.wifi.security = link.security;
+                                }
+                                if link.channel > 0 {
+                                    self.wifi.channel = link.channel;
+                                }
+                                if link.rssi_dbm != 0 {
+                                    self.wifi.rssi_dbm = i64::from(link.rssi_dbm);
+                                }
+                            } else {
+                                self.wifi.ssid.clear();
+                                self.wifi.bssid.clear();
+                                self.wifi.channel = 0;
+                                self.wifi.rssi_dbm = 0;
+                                self.wifi.security = String::from("none");
+                            }
+                        }
+                        Ok(_) => {}
+                        Err(err)
+                            if err.rbus_error == RBusError::Io
+                                || err.detail.contains("timeout") =>
+                        {
+                            self.driver_vm_telemetry_backoff.record_timeout(now_tick);
+                        }
+                        Err(_) => {}
+                    }
+                }
+                Err(err) if err.rbus_error == RBusError::Io || err.detail.contains("timeout") => {
+                    self.driver_vm_telemetry_backoff.record_timeout(now_tick);
+                }
+                Err(_) => {}
+            }
+        }
+        if let Some(addr_opt) = bt_ready_addr {
+            self.mark_bt_driver_vm_ready(addr_opt.as_deref());
+        }
+        let autoconnect_ssid = self.compute_autoconnect_ssid();
+        let connect_stage = String::from(self.wifi_async.connect.stage.as_str());
+        let mut payload = self.wifi.status_payload();
+        if let Value::Map(ref mut entries) = payload {
+            entries.push((
+                String::from("autoconnect_ssid"),
+                Value::Str(autoconnect_ssid),
+            ));
+            entries.push((String::from("connect_stage"), Value::Str(connect_stage)));
+            entries.push((
+                String::from("user_disconnected"),
+                Value::Bool(self.wifi.user_disconnected),
+            ));
+        }
+        Ok((None, payload, String::from("service:net")))
     }
 
-    pub(super) fn exec_net_wifi_scan(&mut self) -> Result<ExecSuccess, ExecFailure> {
-        if let Some(vm) = self.driver_vm.as_mut()
-            && let Ok(raw) = vm.wifi_scan()
-        {
-            let parsed = parse_ap_lines(&raw);
-            if !parsed.is_empty() {
-                self.wifi.networks = parsed;
+    fn compute_autoconnect_ssid(&mut self) -> String {
+        if self.wifi.user_disconnected || self.wifi.connected {
+            return String::new();
+        }
+        let candidates: Vec<(String, bool)> = self
+            .wifi
+            .saved_profiles
+            .iter()
+            .filter(|p| p.auto_connect)
+            .map(|p| (p.ssid.clone(), p.security.eq_ignore_ascii_case("Open")))
+            .collect();
+        for (ssid, is_open) in candidates {
+            if is_open
+                || self.has_system_wifi_passphrase(&ssid)
+                || self.lookup_saved_wifi_passphrase(&ssid).is_some()
+            {
+                return ssid;
+            }
+        }
+        String::new()
+    }
+
+    pub(super) fn exec_net_wifi_scan(
+        &mut self,
+        req: &CallRequest,
+    ) -> Result<ExecSuccess, ExecFailure> {
+        let cached_only = req.arg("cached").and_then(Value::as_bool).unwrap_or(false);
+        if let Some(vm) = self.driver_vm.as_mut() {
+            let scan_res = if cached_only {
+                vm.wifi_scan_cached()
+            } else {
+                vm.wifi_scan()
+            };
+            if let Ok(raw) = scan_res {
+                let parsed = parse_ap_lines(&raw);
+                if !parsed.is_empty() {
+                    self.wifi.networks = parsed;
+                }
             }
         }
         let payload = Value::Map(vec![
@@ -491,8 +622,8 @@ impl<F: BrokerFs> BrokerEngine<F> {
         req: &CallRequest,
     ) -> Result<ExecSuccess, ExecFailure> {
         let ssid = validate_ssid(require_str_arg(req, "ssid")?)?;
-        let passphrase = req.arg("passphrase").and_then(Value::as_str).unwrap_or("");
-        validate_passphrase(passphrase)?;
+        let raw_pass = req.arg("passphrase").and_then(Value::as_str).unwrap_or("");
+        validate_passphrase(raw_pass)?;
 
         if !self.wifi.vm_running && self.wifi.networks.is_empty() && self.driver_vm.is_none() {
             return Err(ExecFailure::with_detail(
@@ -500,6 +631,12 @@ impl<F: BrokerFs> BrokerEngine<F> {
                 "wifi_driver_vm_inactive",
             ));
         }
+
+        let effective_pass = if raw_pass.is_empty() {
+            self.lookup_saved_wifi_passphrase(&ssid).unwrap_or_default()
+        } else {
+            String::from(raw_pass)
+        };
 
         let matched = self
             .wifi
@@ -509,7 +646,7 @@ impl<F: BrokerFs> BrokerEngine<F> {
             .cloned();
         let (bssid, channel, rssi_dbm, security) = match matched {
             Some(ap) => {
-                if ap.security != "Open" && passphrase.is_empty() {
+                if ap.security != "Open" && effective_pass.is_empty() {
                     return Err(ExecFailure::with_detail(
                         RBusError::Invalid,
                         "passphrase_required",
@@ -521,7 +658,7 @@ impl<F: BrokerFs> BrokerEngine<F> {
                 String::from("02:52:55:53:54:01"),
                 36,
                 -52,
-                if passphrase.is_empty() {
+                if effective_pass.is_empty() {
                     String::from("Open")
                 } else {
                     String::from("WPA3-SAE")
@@ -530,24 +667,48 @@ impl<F: BrokerFs> BrokerEngine<F> {
         };
 
         if let Some(vm) = self.driver_vm.as_mut() {
-            vm.wifi_connect(&ssid, passphrase)
+            vm.wifi_connect(&ssid, &effective_pass)
                 .map_err(|e| ExecFailure::with_detail(e.rbus_error, e.detail))?;
+            self.driver_vm_telemetry_backoff.record_success();
+            let force_dhcp = req
+                .arg("auto_dhcp")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let lease_info = if let Some(net) = self.net.as_deref_mut()
+                && let Ok(cur) = net.info()
+                && (force_dhcp
+                    || cur.dhcp_acquired
+                    || cur.ip == [10, 0, 2, 15]
+                    || cur.ip == [0, 0, 0, 0])
+                && let Ok(info) = net.dhcp_renew()
+                && info.dhcp_acquired
+            {
+                Some(info)
+            } else {
+                None
+            };
+            if let Some(info) = lease_info {
+                self.update_net_config_file(&[("mode", "dhcp")]);
+                let _ = self.autoconfig_firewall_after_lease(
+                    info.dns_server,
+                    info.gateway,
+                    info.ip,
+                    true,
+                );
+                let _ = self.auto_load_public_web_trust();
+            }
         }
 
         self.wifi.connected = true;
+        self.wifi.user_disconnected = false;
         self.wifi.ssid = ssid.clone();
         self.wifi.bssid = bssid;
         self.wifi.channel = channel;
         self.wifi.rssi_dbm = rssi_dbm;
         self.wifi.security = security.clone();
 
-        // Persist sanitized non-secret Wi-Fi profile metadata (never plaintext passphrases).
-        let _ = self.fs.mkdir("/etc");
-        let _ = self.fs.mkdir("/etc/net");
-        let cfg = format!("ssid={ssid}\nsecurity={security}\nchannel={channel}\n");
-        let _ = self
-            .fs
-            .write_file("/etc/net/wifi.cfg", cfg.as_bytes(), false);
+        // Persist sanitized non-secret Wi-Fi profile metadata (+ encrypted keyring if unlocked).
+        self.persist_wifi_profile(&ssid, &security, channel, true, &effective_pass, true);
 
         Ok((
             None,
@@ -560,13 +721,16 @@ impl<F: BrokerFs> BrokerEngine<F> {
         if let Some(vm) = self.driver_vm.as_mut() {
             vm.wifi_disconnect()
                 .map_err(|e| ExecFailure::with_detail(e.rbus_error, e.detail))?;
+            self.driver_vm_telemetry_backoff.record_success();
         }
         self.wifi.connected = false;
+        self.wifi.user_disconnected = true;
         self.wifi.ssid.clear();
         self.wifi.bssid.clear();
         self.wifi.channel = 0;
         self.wifi.rssi_dbm = 0;
         self.wifi.security = String::from("none");
+        self.wifi_async.reset_on_disconnect();
         Ok((
             None,
             self.wifi.status_payload(),
@@ -584,7 +748,15 @@ impl<F: BrokerFs> BrokerEngine<F> {
         let (restart_count, flr_performed) = vm
             .restart_domain()
             .map_err(|e| ExecFailure::with_detail(e.rbus_error, e.detail))?;
+        self.driver_vm_telemetry_backoff.record_success();
         self.wifi.restart_count = restart_count;
+        self.wifi.connected = false;
+        self.wifi.ssid.clear();
+        self.wifi.bssid.clear();
+        self.wifi.channel = 0;
+        self.wifi.rssi_dbm = 0;
+        self.wifi.security = String::from("none");
+        self.wifi_async.reset_on_disconnect();
         let mut payload = self.wifi.status_payload();
         if let Value::Map(ref mut entries) = payload {
             entries.push((String::from("flr_performed"), Value::Bool(flr_performed)));
@@ -613,6 +785,9 @@ impl<F: BrokerFs> BrokerEngine<F> {
         }
         if let Some(v) = req.arg("bt_enabled").and_then(Value::as_bool) {
             self.wifi.bt_enabled = v;
+            if v {
+                self.mark_bt_driver_vm_ready(None);
+            }
         }
         if let Some(v) = req.arg("guest_exits").and_then(Value::as_u64) {
             self.wifi.guest_exits = v;

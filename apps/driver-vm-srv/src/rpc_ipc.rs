@@ -42,6 +42,16 @@ pub const DRV_RPC_FLAG_VM_RUNNING: u64 = 1 << 0;
 pub const DRV_RPC_FLAG_DD_AGENT_READY: u64 = 1 << 1;
 pub const DRV_RPC_FLAG_PASSTHROUGH_BOUND: u64 = 1 << 2;
 pub const DRV_RPC_FLAG_FLR_SUPPORTED: u64 = 1 << 3;
+pub const DRV_RPC_FLAG_BT_READY: u64 = 1 << 5;
+pub use crate::rpc_async::{
+    DRV_CONN_STATE_ASSOCIATED, DRV_CONN_STATE_AUTHENTICATING, DRV_CONN_STATE_ERROR,
+    DRV_CONN_STATE_IDLE, DRV_JOB_STATE_DONE, DRV_JOB_STATE_ERROR, DRV_JOB_STATE_IDLE,
+    DRV_JOB_STATE_RUNNING, DRV_LINK_FLAG_CONNECTED, DRV_LINK_FLAG_CONNECTING,
+    DRV_LINK_FLAG_LINK_KNOWN, DRV_RPC_FLAG_WIFI_LINK_UP, DRV_RPC_OP_BT_SCAN_POLL,
+    DRV_RPC_OP_BT_SCAN_START, DRV_RPC_OP_WIFI_CONNECT_POLL, DRV_RPC_OP_WIFI_CONNECT_START,
+    DRV_RPC_OP_WIFI_LINK_STATUS, DRV_RPC_OP_WIFI_SCAN_POLL, DRV_RPC_OP_WIFI_SCAN_START,
+    RpcCoreOutcome, RpcIpcCore,
+};
 
 const HOST_BRIDGE_MAC: [u8; 6] = [0x02, 0x52, 0x55, 0x53, 0x00, 0x01];
 const MAX_SSID_LEN: usize = 32;
@@ -71,7 +81,11 @@ const fn status_reply(status: u64) -> [u64; 8] {
     [status, 0, 0, 0, 0, 0, 0, 0]
 }
 
-fn validate_out_range(out_off: u64, out_cap: u64, vmo_len: usize) -> Result<(usize, usize), u64> {
+pub(crate) fn validate_out_range(
+    out_off: u64,
+    out_cap: u64,
+    vmo_len: usize,
+) -> Result<(usize, usize), u64> {
     let start = usize::try_from(out_off).map_err(|_| DRV_RPC_STATUS_BOUNDS)?;
     let cap = usize::try_from(out_cap).map_err(|_| DRV_RPC_STATUS_BOUNDS)?;
     let end = start.checked_add(cap).ok_or(DRV_RPC_STATUS_BOUNDS)?;
@@ -81,7 +95,7 @@ fn validate_out_range(out_off: u64, out_cap: u64, vmo_len: usize) -> Result<(usi
     Ok((start, cap))
 }
 
-fn read_utf8_field(
+pub(crate) fn read_utf8_field(
     vmo: &[u8],
     off: u64,
     len: u64,
@@ -131,14 +145,17 @@ pub fn write_rows_to_vmo(
     Ok(written)
 }
 
-/// Enqueues both `DD-CTRL` `NetScanReq` and `0x88B5` `WifiScanReq` and flushes to guest RAM.
+/// Enqueues `DD-CTRL` `NetScanReq` (and legacy `0x88B5` `WifiScanReq` only before `DD-CTRL`
+/// ready so the Linux agent never runs duplicate concurrent `iw scan` invocations).
 pub fn trigger_wifi_scan(rt: &mut DriverDomainRuntime, mem: &mut dyn GuestMem) {
     rt.send_dd_ctrl(&DdCtrlMsg::NetScanReq);
-    rt.bridge.enqueue_ctrl(
-        rt.bus.net.mac,
-        HOST_BRIDGE_MAC,
-        &DriverControlMsg::WifiScanReq,
-    );
+    if !rt.dd_agent_ready {
+        rt.bridge.enqueue_ctrl(
+            rt.bus.net.mac,
+            HOST_BRIDGE_MAC,
+            &DriverControlMsg::WifiScanReq,
+        );
+    }
     rt.pump_dataplane(mem);
 }
 
@@ -197,6 +214,15 @@ pub fn build_status_reply(rt: &DriverDomainRuntime, flags: RpcRuntimeFlags) -> [
     if flags.flr_supported {
         bits |= DRV_RPC_FLAG_FLR_SUPPORTED;
     }
+    if rt.wifi_link_up {
+        bits |= DRV_RPC_FLAG_WIFI_LINK_UP;
+    }
+    if rt.report.bt_enabled
+        || (!rt.report.bt_controller_addr.is_empty()
+            && rt.report.bt_controller_addr != "00:00:00:00:00:00")
+    {
+        bits |= DRV_RPC_FLAG_BT_READY;
+    }
     let bstats = rt.bridge.stats();
     [
         DRV_RPC_STATUS_OK,
@@ -208,6 +234,69 @@ pub fn build_status_reply(rt: &DriverDomainRuntime, flags: RpcRuntimeFlags) -> [
         0,
         0,
     ]
+}
+
+fn build_extended_status_reply(
+    rt: &mut DriverDomainRuntime,
+    flags: RpcRuntimeFlags,
+    words: [u64; 8],
+    vmo: Option<&mut [u8]>,
+) -> [u64; 8] {
+    rt.sync_report_snapshot();
+    let mut reply = build_status_reply(rt, flags);
+    if words[2] == 0 && words[4] == 0 && words[6] == 0 {
+        return reply;
+    }
+    reply[6] = rt.report.guest_exits;
+    reply[7] = rt.report.virtio_mmio_exits;
+    if let Some(buf) = vmo {
+        if let Ok((start, cap)) = validate_out_range(words[1], words[2], buf.len())
+            && cap > 0
+        {
+            let log = rt.report.guest_log.as_str();
+            let max_cap = cap.min(0xFFFF);
+            let tail = if log.len() <= max_cap {
+                log
+            } else {
+                let mut cut = log.len() - max_cap;
+                while cut < log.len() && !log.is_char_boundary(cut) {
+                    cut += 1;
+                }
+                &log[cut..]
+            };
+            let bytes = tail.as_bytes();
+            buf[start..start + bytes.len()].copy_from_slice(bytes);
+            reply[1] |= (bytes.len() as u64) << 32;
+        }
+        if words[4] > 0
+            && !rt.report.dd_kernel_ver.is_empty()
+            && let Ok((kstart, kcap)) = validate_out_range(words[3], words[4], buf.len())
+            && kcap > 0
+        {
+            let kver = rt.report.dd_kernel_ver.as_str();
+            let mut end = kver.len().min(kcap).min(255);
+            while end > 0 && !kver.is_char_boundary(end) {
+                end -= 1;
+            }
+            buf[kstart..kstart + end].copy_from_slice(&kver.as_bytes()[..end]);
+            reply[1] |= (end as u64) << 48;
+        }
+        if words[6] > 0
+            && !rt.report.bt_controller_addr.is_empty()
+            && rt.report.bt_controller_addr != "00:00:00:00:00:00"
+            && let Ok((bstart, bcap)) = validate_out_range(words[5], words[6], buf.len())
+            && bcap > 0
+        {
+            let addr = rt.report.bt_controller_addr.as_str();
+            let mut end = addr.len().min(bcap).min(255);
+            while end > 0 && !addr.is_char_boundary(end) {
+                end -= 1;
+            }
+            buf[bstart..bstart + end].copy_from_slice(&addr.as_bytes()[..end]);
+            reply[1] |= (end as u64) << 56;
+        }
+    }
+    reply
 }
 
 /// Pure host-testable dispatcher for `DRV_RPC_OP_*` control-plane RPC requests.
@@ -230,7 +319,9 @@ pub fn dispatch_rpc_request(
             if let Err(status) = validate_out_range(words[1], words[2], buf.len()) {
                 return RpcDispatchOutcome::Reply(status_reply(status));
             }
-            trigger_wifi_scan(rt, mem);
+            if words[3] == 0 {
+                trigger_wifi_scan(rt, mem);
+            }
             RpcDispatchOutcome::Reply(encode_wifi_scan_reply(rt, buf, words[1], words[2]))
         }
         DRV_RPC_OP_WIFI_CONNECT => {
@@ -256,29 +347,37 @@ pub fn dispatch_rpc_request(
                 }
             };
             let passphrase_len = psk.len() as u8;
+            rt.wifi_connecting_ssid = ssid.clone();
             // Forward credentials transiently into the guest VM; never store or log `psk`.
+            // When `dd_agent_ready` is true, send ONLY over `DD-CTRL` (hvc0) so the legacy
+            // L2 `RDRV` frame (which omits passphrases) never clobbers `wpa_supplicant`.
             rt.send_dd_ctrl(&DdCtrlMsg::NetConnectReq {
                 ssid: ssid.clone(),
                 psk,
             });
-            rt.bridge.enqueue_ctrl(
-                rt.bus.net.mac,
-                HOST_BRIDGE_MAC,
-                &DriverControlMsg::WifiConnectReq {
-                    ssid,
-                    passphrase_len,
-                },
-            );
+            if !rt.dd_agent_ready {
+                rt.bridge.enqueue_ctrl(
+                    rt.bus.net.mac,
+                    HOST_BRIDGE_MAC,
+                    &DriverControlMsg::WifiConnectReq {
+                        ssid,
+                        passphrase_len,
+                    },
+                );
+            }
             rt.pump_dataplane(mem);
             RpcDispatchOutcome::Reply(status_reply(DRV_RPC_STATUS_OK))
         }
         DRV_RPC_OP_WIFI_DISCONNECT => {
+            rt.note_wifi_disconnect();
             rt.send_dd_ctrl(&DdCtrlMsg::NetDisconnectReq);
-            rt.bridge.enqueue_ctrl(
-                rt.bus.net.mac,
-                HOST_BRIDGE_MAC,
-                &DriverControlMsg::WifiDisconnectReq,
-            );
+            if !rt.dd_agent_ready {
+                rt.bridge.enqueue_ctrl(
+                    rt.bus.net.mac,
+                    HOST_BRIDGE_MAC,
+                    &DriverControlMsg::WifiDisconnectReq,
+                );
+            }
             rt.pump_dataplane(mem);
             RpcDispatchOutcome::Reply(status_reply(DRV_RPC_STATUS_OK))
         }
@@ -289,7 +388,9 @@ pub fn dispatch_rpc_request(
             if let Err(status) = validate_out_range(words[1], words[2], buf.len()) {
                 return RpcDispatchOutcome::Reply(status_reply(status));
             }
-            trigger_bt_scan(rt, mem);
+            if words[3] == 0 {
+                trigger_bt_scan(rt, mem);
+            }
             RpcDispatchOutcome::Reply(encode_bt_scan_reply(rt, buf, words[1], words[2]))
         }
         DRV_RPC_OP_BT_PAIR => {
@@ -329,7 +430,9 @@ pub fn dispatch_rpc_request(
             RpcDispatchOutcome::Reply(status_reply(DRV_RPC_STATUS_OK))
         }
         DRV_RPC_OP_RESTART_DOMAIN => RpcDispatchOutcome::RestartDomain,
-        DRV_RPC_OP_STATUS => RpcDispatchOutcome::Reply(build_status_reply(rt, flags)),
+        DRV_RPC_OP_STATUS => {
+            RpcDispatchOutcome::Reply(build_extended_status_reply(rt, flags, words, vmo))
+        }
         DRV_RPC_OP_EXIT => RpcDispatchOutcome::DetachAndReply(status_reply(DRV_RPC_STATUS_OK)),
         _ => RpcDispatchOutcome::Reply(status_reply(DRV_RPC_STATUS_INVALID)),
     }
@@ -338,20 +441,14 @@ pub fn dispatch_rpc_request(
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
 mod guest {
     use super::*;
-    use crate::{
-        runtime::{PciIrqForwarder, RunSliceResult},
-        vmm::VcpuRunner,
-    };
+    use crate::ipc_reply::{OutboundReplyQueue, ReplyDelivery, try_send_endpoint};
     use rustic_sdk::{
         Error,
         abi::{ipc as ipc_abi, runtime as rt_abi},
-        ipc::{Endpoint, Message},
+        ipc::Endpoint,
         runtime as sdk_runtime,
         vmo::{Vmo, VmoMapping},
     };
-
-    const SCAN_PUMP_MAX_STEPS: u32 = 256;
-    const SCAN_PUMP_MAX_EXT_INTR: u32 = 64;
 
     struct AttachedVmo {
         vmo: Vmo,
@@ -371,21 +468,6 @@ mod guest {
                 .as_mut_slice()
                 .and_then(|buf| buf.get_mut(..len))
         }
-    }
-
-    fn send_reply(endpoint: &Endpoint, corr: u64, words: [u64; 8]) -> Result<(), Error> {
-        let encoded = rt_abi::encode(words);
-        let msg = Message::new(corr, &encoded)?;
-        for _ in 0..8 {
-            match endpoint.send(&msg) {
-                Ok(()) => return Ok(()),
-                Err(Error::Ipc(ipc_abi::Error::WouldBlock)) => {
-                    sdk_runtime::wait_set(&[endpoint.token()], 1).map_err(|_| Error::Protocol)?;
-                }
-                Err(err) => return Err(err),
-            }
-        }
-        Err(Error::Ipc(ipc_abi::Error::WouldBlock))
     }
 
     fn attach_vmo(slot: &mut Option<AttachedVmo>, handle: u64, vmo_bytes: u64) -> [u64; 8] {
@@ -433,13 +515,18 @@ mod guest {
     pub struct RpcPollResult {
         pub injected_guest_work: bool,
         pub restart_corr: Option<u64>,
-        pub vm_stopped: bool,
     }
 
-    /// Ring-3 non-blocking `DRV_RPC_OP_*` IPC+VMO server bound to `rpc_ep`.
+    /// Ring-3 100% non-blocking `DRV_RPC_OP_*` (`1..=17`) IPC+VMO server bound to `rpc_ep`.
+    ///
+    /// Never runs a nested vCPU pump loop: both async Contract A opcodes (`11..=17`)
+    /// and legacy sync opcodes (`words[3] == 0` on scan/connect) return immediately
+    /// to the persistent event loop so `input_ep`/`net_ep`/`blk_ep`/`snd_ep` never stall.
     pub struct GuestRpcIpcServer {
         endpoint: Option<Endpoint>,
         vmo: Option<AttachedVmo>,
+        core: RpcIpcCore,
+        outbound: OutboundReplyQueue,
     }
 
     impl GuestRpcIpcServer {
@@ -447,6 +534,8 @@ mod guest {
             Self {
                 endpoint,
                 vmo: None,
+                core: RpcIpcCore::new(),
+                outbound: OutboundReplyQueue::new(),
             }
         }
 
@@ -456,6 +545,46 @@ mod guest {
 
         pub fn is_open(&self) -> bool {
             self.endpoint.is_some()
+        }
+
+        pub fn cancel_pending_for_restart(&mut self) {
+            self.core.cancel_pending_legacy();
+        }
+
+        pub fn pending_remaining_ticks(&self, now_tick: u64) -> Option<u64> {
+            match (
+                self.core.pending_remaining_ticks(now_tick),
+                self.outbound.pending_remaining_ticks(),
+            ) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            }
+        }
+
+        fn flush_outbound(&mut self, now_tick: u64) {
+            let closed = if let Some(ep) = self.endpoint.as_ref() {
+                self.outbound
+                    .flush(now_tick, |c, w| try_send_endpoint(ep, c, w))
+                    == ReplyDelivery::PeerClosed
+            } else {
+                false
+            };
+            if closed {
+                self.close();
+            }
+        }
+
+        fn deliver_reply(&mut self, corr: u64, words: [u64; 8], now_tick: u64) {
+            let closed = if let Some(ep) = self.endpoint.as_ref() {
+                self.outbound
+                    .send_or_queue(corr, words, now_tick, |c, w| try_send_endpoint(ep, c, w))
+                    == ReplyDelivery::PeerClosed
+            } else {
+                false
+            };
+            if closed {
+                self.close();
+            }
         }
 
         /// Sends the completion reply for a previously deferred [`DRV_RPC_OP_RESTART_DOMAIN`].
@@ -472,22 +601,31 @@ mod guest {
                 DRV_RPC_STATUS_IO
             };
             let words = [status, restart_count, u64::from(flr_done), 0, 0, 0, 0, 0];
-            if let Some(ep) = self.endpoint.as_ref()
-                && send_reply(ep, corr, words).is_err()
-            {
-                self.close();
+            self.deliver_reply(corr, words, sdk_runtime::clock());
+        }
+
+        /// Advances async scan/connect jobs and completes any deferred legacy RPCs.
+        pub fn poll_pending(&mut self, rt: &DriverDomainRuntime, now_tick: u64) {
+            self.flush_outbound(now_tick);
+            let vmo_slice = self.vmo.as_mut().and_then(AttachedVmo::slice_mut);
+            let completed = self.core.poll_pending(rt, vmo_slice, now_tick);
+            for (corr, reply) in completed {
+                self.deliver_reply(corr, reply, now_tick);
+                if self.endpoint.is_none() {
+                    break;
+                }
             }
         }
 
-        /// Drains pending `DRV_RPC_OP_*` messages from `rpc_ep` without blocking the VMM loop.
-        pub fn poll_requests(
+        /// Drains all immediately available `DRV_RPC_OP_*` messages from `rpc_ep` in `< 1 ms`.
+        pub(crate) fn poll_requests(
             &mut self,
             rt: &mut DriverDomainRuntime,
             mem: &mut dyn GuestMem,
-            runner: &mut impl VcpuRunner,
-            forwarder: &mut impl PciIrqForwarder,
             flags: RpcRuntimeFlags,
+            now_tick: u64,
         ) -> RpcPollResult {
+            self.poll_pending(rt, now_tick);
             let mut result = RpcPollResult::default();
             loop {
                 let msg = {
@@ -505,101 +643,48 @@ mod guest {
                 };
                 let corr = msg.correlation();
                 let Ok(words) = rt_abi::decode(msg.payload()) else {
-                    if let Some(ep) = self.endpoint.as_ref()
-                        && send_reply(ep, corr, status_reply(DRV_RPC_STATUS_INVALID)).is_err()
-                    {
-                        self.close();
-                    }
+                    self.deliver_reply(corr, status_reply(DRV_RPC_STATUS_INVALID), now_tick);
                     continue;
                 };
 
-                match words[0] {
-                    DRV_RPC_OP_ATTACH_VMO => {
-                        let reply = attach_vmo(&mut self.vmo, words[1], words[2]);
-                        if let Some(ep) = self.endpoint.as_ref()
-                            && send_reply(ep, corr, reply).is_err()
-                        {
-                            self.close();
+                if words[0] == DRV_RPC_OP_ATTACH_VMO {
+                    self.core.cancel_pending_legacy();
+                    let reply = attach_vmo(&mut self.vmo, words[1], words[2]);
+                    self.deliver_reply(corr, reply, now_tick);
+                    continue;
+                }
+
+                let vmo_slice = self.vmo.as_mut().and_then(AttachedVmo::slice_mut);
+                match self
+                    .core
+                    .dispatch(corr, words, rt, mem, vmo_slice, flags, now_tick)
+                {
+                    RpcCoreOutcome::Reply {
+                        words: reply,
+                        injected_guest_work,
+                    } => {
+                        if injected_guest_work {
+                            result.injected_guest_work = true;
+                        }
+                        self.deliver_reply(corr, reply, now_tick);
+                    }
+                    RpcCoreOutcome::Pending {
+                        injected_guest_work,
+                    } => {
+                        if injected_guest_work {
+                            result.injected_guest_work = true;
                         }
                     }
-                    DRV_RPC_OP_WIFI_SCAN | DRV_RPC_OP_BT_SCAN => {
-                        let is_wifi = words[0] == DRV_RPC_OP_WIFI_SCAN;
-                        let reply = match self.vmo.as_mut().and_then(AttachedVmo::slice_mut) {
-                            None => status_reply(DRV_RPC_STATUS_NO_VMO),
-                            Some(buf) => match validate_out_range(words[1], words[2], buf.len()) {
-                                Err(st) => status_reply(st),
-                                Ok(_) => {
-                                    if is_wifi {
-                                        trigger_wifi_scan(rt, mem);
-                                    } else {
-                                        trigger_bt_scan(rt, mem);
-                                    }
-                                    result.injected_guest_work = true;
-                                    // Give the guest agent a bounded non-blocking slice to reply immediately.
-                                    if matches!(
-                                        rt.run_slice_budget(
-                                            runner,
-                                            mem,
-                                            forwarder,
-                                            SCAN_PUMP_MAX_STEPS,
-                                            SCAN_PUMP_MAX_EXT_INTR,
-                                        ),
-                                        RunSliceResult::Stopped
-                                    ) {
-                                        result.vm_stopped = true;
-                                    }
-                                    if is_wifi {
-                                        encode_wifi_scan_reply(rt, buf, words[1], words[2])
-                                    } else {
-                                        encode_bt_scan_reply(rt, buf, words[1], words[2])
-                                    }
-                                }
-                            },
-                        };
-                        if let Some(ep) = self.endpoint.as_ref()
-                            && send_reply(ep, corr, reply).is_err()
-                        {
-                            self.close();
+                    RpcCoreOutcome::DetachAndReply(reply) => {
+                        if let Some(attached) = self.vmo.take() {
+                            attached.detach();
                         }
-                        if result.vm_stopped {
-                            break;
-                        }
+                        self.deliver_reply(corr, reply, now_tick);
                     }
-                    _ => {
-                        let vmo_slice = self.vmo.as_mut().and_then(AttachedVmo::slice_mut);
-                        match dispatch_rpc_request(words, rt, mem, vmo_slice, flags) {
-                            RpcDispatchOutcome::Reply(reply) => {
-                                if matches!(
-                                    words[0],
-                                    DRV_RPC_OP_WIFI_CONNECT
-                                        | DRV_RPC_OP_WIFI_DISCONNECT
-                                        | DRV_RPC_OP_BT_PAIR
-                                        | DRV_RPC_OP_BT_DISCONNECT
-                                ) && reply[0] == DRV_RPC_STATUS_OK
-                                {
-                                    result.injected_guest_work = true;
-                                }
-                                if let Some(ep) = self.endpoint.as_ref()
-                                    && send_reply(ep, corr, reply).is_err()
-                                {
-                                    self.close();
-                                }
-                            }
-                            RpcDispatchOutcome::DetachAndReply(reply) => {
-                                if let Some(attached) = self.vmo.take() {
-                                    attached.detach();
-                                }
-                                if let Some(ep) = self.endpoint.as_ref()
-                                    && send_reply(ep, corr, reply).is_err()
-                                {
-                                    self.close();
-                                }
-                            }
-                            RpcDispatchOutcome::RestartDomain => {
-                                result.restart_corr = Some(corr);
-                                break;
-                            }
-                        }
+                    RpcCoreOutcome::RestartDomain => {
+                        self.core.cancel_pending_legacy();
+                        result.restart_corr = Some(corr);
+                        break;
                     }
                 }
             }
@@ -607,6 +692,8 @@ mod guest {
         }
 
         pub fn close(&mut self) {
+            self.outbound.clear();
+            self.core.cancel_pending_legacy();
             if let Some(attached) = self.vmo.take() {
                 attached.detach();
             }
@@ -809,6 +896,56 @@ mod tests {
     }
 
     #[test]
+    fn dd_agent_ready_wifi_scan_and_connect_avoid_duplicate_rdrv_clobber() {
+        let mut ram = vec![0u8; 0x2_0000];
+        let mut rt = setup_dual_virtio_rt(&mut ram);
+        rt.dd_agent_ready = true;
+        let mut mem = SliceGuestMem::new(&mut ram);
+        let mut vmo = vec![0u8; 4096];
+        let flags = RpcRuntimeFlags::default();
+
+        let _ = dispatch_rpc_request(
+            [DRV_RPC_OP_WIFI_SCAN, 0, 1024, 0, 0, 0, 0, 0],
+            &mut rt,
+            &mut mem,
+            Some(&mut vmo),
+            flags,
+        );
+        let ssid = b"Office5G";
+        let secret = b"MyStrongWpa3Pass!";
+        vmo[0..ssid.len()].copy_from_slice(ssid);
+        vmo[64..64 + secret.len()].copy_from_slice(secret);
+        let _ = dispatch_rpc_request(
+            [
+                DRV_RPC_OP_WIFI_CONNECT,
+                0,
+                ssid.len() as u64,
+                64,
+                secret.len() as u64,
+                0,
+                0,
+                0,
+            ],
+            &mut rt,
+            &mut mem,
+            Some(&mut vmo),
+            flags,
+        );
+        // Zero RDRV control frames queued on virtio-net RX when DD-CTRL agent is active.
+        assert_eq!(rt.bridge.stats().ctrl_tx_msgs, 0);
+        let dd_frames = read_console_rx_dd_frames(&mem);
+        assert_eq!(dd_frames.len(), 2);
+        assert_eq!(dd_frames[0].msg, DdCtrlMsg::NetScanReq);
+        assert_eq!(
+            dd_frames[1].msg,
+            DdCtrlMsg::NetConnectReq {
+                ssid: String::from("Office5G"),
+                psk: String::from("MyStrongWpa3Pass!"),
+            }
+        );
+    }
+
+    #[test]
     fn bt_ops_status_restart_exit_and_error_validation() {
         let mut ram = vec![0u8; 0x2_0000];
         let mut rt = setup_dual_virtio_rt(&mut ram);
@@ -903,6 +1040,37 @@ mod tests {
                 0,
             ])
         );
+
+        // STATUS with out_cap > 0 also returns live guest_exits, virtio_mmio_exits, guest_log tail, and dd_kernel_ver.
+        rt.report.guest_exits = 12_345;
+        rt.report.dd_kernel_ver = String::from("7.0.0-48-generic");
+        rt.devices
+            .serial_out
+            .extend_from_slice(b"LINUX-LIVE:READY\n");
+        let mut status_vmo = [0u8; 256];
+        rt.report.bt_enabled = true;
+        rt.report.bt_controller_addr = String::from("B0:3C:DC:89:C7:3F");
+        match dispatch_rpc_request(
+            [DRV_RPC_OP_STATUS, 0, 128, 128, 64, 192, 32, 0],
+            &mut rt,
+            &mut mem,
+            Some(&mut status_vmo),
+            flags,
+        ) {
+            RpcDispatchOutcome::Reply(words) => {
+                assert_eq!(words[0], DRV_RPC_STATUS_OK);
+                assert_ne!(words[1] & DRV_RPC_FLAG_BT_READY, 0);
+                let log_len = ((words[1] >> 32) & 0xFFFF) as usize;
+                let kver_len = ((words[1] >> 48) & 0xFF) as usize;
+                let bt_len = ((words[1] >> 56) & 0xFF) as usize;
+                assert_eq!(&status_vmo[..log_len], b"LINUX-LIVE:READY\n");
+                assert_eq!(&status_vmo[128..128 + kver_len], b"7.0.0-48-generic");
+                assert_eq!(&status_vmo[192..192 + bt_len], b"B0:3C:DC:89:C7:3F");
+                assert_eq!(words[6], 12_345);
+                assert_eq!(words[7], rt.report.virtio_mmio_exits);
+            }
+            other => panic!("unexpected extended status outcome: {other:?}"),
+        }
 
         // RESTART_DOMAIN returns RestartDomain outcome for persistent supervisor loop.
         assert_eq!(

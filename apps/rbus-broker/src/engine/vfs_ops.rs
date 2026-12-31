@@ -666,6 +666,7 @@ impl<F: BrokerFs> BrokerEngine<F> {
             .fs
             .vault_unlock(passphrase)
             .map_err(ExecFailure::from_vfs)?;
+        let _ = self.migrate_saved_wifi_passphrases_to_system_store();
         let payload = Value::Map(vec![
             (String::from("unlocked"), Value::Bool(true)),
             (String::from("created"), Value::Bool(created)),

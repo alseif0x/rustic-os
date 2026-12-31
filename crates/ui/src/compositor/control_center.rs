@@ -335,12 +335,12 @@ impl Desktop {
             super::a11y::draw_focus_ring(
                 &mut self.surface,
                 r,
+                clip,
                 pal.accent,
                 self.a11y,
                 self.scale_pct,
             );
         }
-        let _ = clip;
     }
 
     #[allow(clippy::too_many_arguments)]

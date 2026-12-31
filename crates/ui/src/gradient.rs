@@ -324,33 +324,44 @@ type Glow = (u32, u32, u32, u32, u32); // (cx%, cy%, rx%, ry%, 0xAARRGGBB)
 type PresetSpec = ([(u8, u32); 3], &'static [Glow]);
 
 const PRESETS: [PresetSpec; 4] = [
+    // EmberDusk: deep obsidian-plum twilight with warm copper-amber corona & sapphire shadow
     (
-        [(0, 0xFF0B_0E14), (132, 0xFF12_1722), (255, 0xFF18_131A)],
+        [(0, 0xFF09_0C14), (130, 0xFF13_1828), (255, 0xFF1C_1220)],
         &[
-            (76, 24, 52, 48, 0x44D9_6838),
-            (64, 34, 34, 30, 0x26E8_9A4B),
-            (22, 78, 50, 46, 0x3C2A_4870),
-            (48, 62, 58, 28, 0x1E4B_3368),
+            (76, 22, 54, 48, 0x54E8_6D38),
+            (62, 34, 38, 32, 0x36F5_9E42),
+            (20, 76, 54, 48, 0x4826_558C),
+            (46, 58, 56, 30, 0x2C6D_3A8A),
         ],
     ),
+    // NordicFjord: midnight indigo-navy with glacier cyan, aurora teal, sapphire violet & ice sheen
     (
-        [(0, 0xFF13_171C), (128, 0xFF1A_2028), (255, 0xFF12_151A)],
-        &[(28, 18, 62, 52, 0x3438_5470), (78, 84, 54, 48, 0x2A2C_4058)],
-    ),
-    (
-        [(0, 0xFFF4_F1EC), (130, 0xFFE9_EEF5), (255, 0xFFE2_E8F2)],
+        [(0, 0xFF0A_101D), (128, 0xFF11_1C30), (255, 0xFF0B_1424)],
         &[
-            (74, 22, 52, 46, 0x50F2_B892),
-            (24, 74, 54, 48, 0x489C_BCE8),
-            (46, 44, 44, 38, 0x40FF_F9F2),
+            (26, 20, 60, 50, 0x5225_89C8),
+            (72, 28, 54, 42, 0x4410_B981),
+            (68, 78, 56, 48, 0x3E4F_46E5),
+            (44, 46, 42, 32, 0x2838_BDF8),
         ],
     ),
+    // AlabasterDawn: luminous silk-alabaster daylight with warm sunrise peach, sky azure & pearl
     (
-        [(0, 0xFF0D_0F12), (128, 0xFF15_181E), (255, 0xFF10_1216)],
+        [(0, 0xFFF7_F4EF), (128, 0xFFEE_F3FA), (255, 0xFFE3_EBF7)],
         &[
-            (26, 24, 52, 44, 0x304A_5568),
-            (78, 76, 46, 42, 0x2A3B_3E47),
-            (66, 30, 28, 24, 0x18A6_6341),
+            (76, 20, 56, 48, 0x5CF6_B890),
+            (22, 74, 58, 50, 0x5288_B8F2),
+            (52, 42, 46, 38, 0x48FF_FAF4),
+            (74, 78, 44, 36, 0x34B8_A8F4),
+        ],
+    ),
+    // MonolithCarbon: architectural obsidian-graphite with cool steel blue & forged bronze rim
+    (
+        [(0, 0xFF0A_0C10), (128, 0xFF13_1720), (255, 0xFF0C_0F15)],
+        &[
+            (24, 22, 56, 46, 0x3C4B_6282),
+            (78, 76, 52, 46, 0x343B_485E),
+            (66, 26, 34, 28, 0x24C9_7A48),
+            (36, 72, 40, 32, 0x2038_7898),
         ],
     ),
 ];

@@ -154,43 +154,54 @@ impl Memory {
     /// Expands the global kernel heap by `pages` zeroed HHDM-mapped frames
     /// (up to 64 MiB total across calls). Atomic on frame exhaustion or bounds
     /// refusal: on error, every frame acquired by this call is returned.
+    ///
+    /// Falls back to smaller contiguous runs (halving down to 16 pages = 64 KiB)
+    /// when long-uptime physical RAM fragmentation prevents a 128-page contiguous run.
     pub(crate) fn grow_kernel_heap(&mut self, pages: usize) -> Result<usize, Error> {
-        const MAX_CHUNKS: usize =
-            kheap::MAX_GROW_BYTES / (kheap::MAX_CONTIGUOUS_PAGES * PAGE_SIZE as usize);
+        const MAX_CHUNKS: usize = 128;
+        const MIN_FALLBACK_PAGES: usize = 16;
         if pages == 0 {
             return Err(Error::Frames(FrameError::InvalidRange));
         }
         let bytes = pages
             .checked_mul(PAGE_SIZE as usize)
             .ok_or(Error::Frames(FrameError::InvalidRange))?;
-        let chunks_needed = pages.div_ceil(kheap::MAX_CONTIGUOUS_PAGES);
-        if chunks_needed > MAX_CHUNKS || !kheap::can_expand(chunks_needed, bytes) {
+        let min_chunks = pages.div_ceil(kheap::MAX_CONTIGUOUS_PAGES);
+        if min_chunks > MAX_CHUNKS || !kheap::can_expand(min_chunks, bytes) {
             return Err(Error::Frames(FrameError::InvalidRange));
         }
         let mut chunks = [(0u64, 0usize); MAX_CHUNKS];
-        let mut allocated = 0;
+        let mut allocated = 0usize;
         let mut remaining = pages;
+        let mut max_take = kheap::MAX_CONTIGUOUS_PAGES;
         while remaining > 0 {
-            let take = remaining.min(kheap::MAX_CONTIGUOUS_PAGES);
-            match self
-                .physical
-                .frames
-                .allocate_contiguous_bounded(take, kheap::MAX_CONTIGUOUS_PAGES)
-            {
-                Ok(physical) => {
-                    chunks[allocated] = (physical, take);
-                    allocated += 1;
-                    remaining -= take;
+            let mut take = remaining.min(max_take);
+            loop {
+                if allocated >= MAX_CHUNKS
+                    || !kheap::can_expand(allocated + remaining.div_ceil(take), bytes)
+                {
+                    rollback_heap_chunks(&mut self.physical, &chunks[..allocated]);
+                    return Err(Error::Frames(FrameError::InvalidRange));
                 }
-                Err(error) => {
-                    for &(physical, count) in &chunks[..allocated] {
-                        for page in 0..count {
-                            self.physical
-                                .release(physical + page as u64 * PAGE_SIZE)
-                                .expect("rollback kernel heap frame");
-                        }
+                match self
+                    .physical
+                    .frames
+                    .allocate_contiguous_bounded(take, kheap::MAX_CONTIGUOUS_PAGES)
+                {
+                    Ok(physical) => {
+                        chunks[allocated] = (physical, take);
+                        allocated += 1;
+                        remaining -= take;
+                        break;
                     }
-                    return Err(error.into());
+                    Err(FrameError::Exhausted) if take > MIN_FALLBACK_PAGES => {
+                        take = (take / 2).max(MIN_FALLBACK_PAGES);
+                        max_take = take;
+                    }
+                    Err(error) => {
+                        rollback_heap_chunks(&mut self.physical, &chunks[..allocated]);
+                        return Err(error.into());
+                    }
                 }
             }
         }
@@ -212,5 +223,49 @@ impl Memory {
 
     pub(crate) fn kernel_heap_stats(&self) -> KernelHeapStats {
         kheap::stats()
+    }
+
+    /// Enables lock-order-safe out-of-lock dynamic kernel heap growth for interactive
+    /// sessions (`Shell` / `Rbus` / `Net` / `Desktop`).
+    pub(crate) fn enable_dynamic_kheap_growth(&self) {
+        kheap::enable_dynamic_growth();
+    }
+
+    /// Fast lock-free check used on the SMP scheduler exit path to decide whether to
+    /// acquire `MEM_LOCK (5)` and expand the kernel heap.
+    #[inline]
+    pub(crate) fn kheap_needs_growth() -> bool {
+        kheap::needs_growth()
+    }
+
+    /// Expands the kernel heap by `kheap::DYNAMIC_GROW_PAGES` (2 MiB) when free heap
+    /// space has fallen below `kheap::LOW_WATER_BYTES` and physical RAM remains well
+    /// above the emergency reserve. Returns newly added bytes (or 0 if skipped/capped).
+    pub(crate) fn maybe_grow_kernel_heap(&mut self) -> usize {
+        if !kheap::needs_growth() {
+            return 0;
+        }
+        kheap::clear_growth_hint();
+        if self.kernel_heap_stats().free >= kheap::LOW_WATER_BYTES {
+            return 0;
+        }
+        let safe_floor = self
+            .emergency_reserve_frames()
+            .saturating_add(kheap::DYNAMIC_GROW_PAGES.saturating_mul(4));
+        if self.free_frames() < safe_floor {
+            return 0;
+        }
+        self.grow_kernel_heap(kheap::DYNAMIC_GROW_PAGES)
+            .unwrap_or(0)
+    }
+}
+
+fn rollback_heap_chunks(physical: &mut Physical, chunks: &[(u64, usize)]) {
+    for &(base, count) in chunks {
+        for page in 0..count {
+            physical
+                .release(base + page as u64 * PAGE_SIZE)
+                .expect("rollback kernel heap frame");
+        }
     }
 }

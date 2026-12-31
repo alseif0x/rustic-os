@@ -22,6 +22,13 @@ pub enum ButtonStyle {
     Danger,
 }
 
+/// Optional interaction state overrides for [`SceneBuilder::button_with_opts`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ButtonOpts {
+    pub focused: bool,
+    pub disabled: bool,
+}
+
 /// Semantic pill/badge tones in Aurora Forge v5.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BadgeTone {
@@ -383,7 +390,8 @@ impl SceneBuilder {
         self.fill_rect(x, y, w, 1, pal.border_subtle);
     }
 
-    /// Draws an interactive rounded Aurora Forge button and registers its semantic `"button"` node.
+    /// Draws an interactive rounded Aurora Forge button and registers its semantic `"button"` node
+    /// with `focused: false` by default (visual emphasis never hijacks keyboard focus).
     #[allow(clippy::too_many_arguments)]
     pub fn button(
         &mut self,
@@ -397,45 +405,131 @@ impl SceneBuilder {
         h: u64,
         pal: &ThemePalette,
     ) {
-        let (bg, border, fg, weight) = match style {
-            ButtonStyle::Primary => (pal.accent, pal.accent, pal.text_on_accent, WEIGHT_MEDIUM),
-            ButtonStyle::Secondary => (
-                pal.bg_elevated,
+        self.button_with_opts(
+            id,
+            name,
+            label,
+            style,
+            x,
+            y,
+            w,
+            h,
+            pal,
+            ButtonOpts::default(),
+        );
+    }
+
+    /// Draws a disabled rounded button with muted visuals and semantic `actions: ["disabled"]`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn button_disabled(
+        &mut self,
+        id: u64,
+        name: &str,
+        label: &str,
+        style: ButtonStyle,
+        x: u64,
+        y: u64,
+        w: u64,
+        h: u64,
+        pal: &ThemePalette,
+    ) {
+        self.button_with_opts(
+            id,
+            name,
+            label,
+            style,
+            x,
+            y,
+            w,
+            h,
+            pal,
+            ButtonOpts {
+                focused: false,
+                disabled: true,
+            },
+        );
+    }
+
+    /// Draws a rounded Aurora Forge button with explicit focus/disabled options.
+    #[allow(clippy::too_many_arguments)]
+    pub fn button_with_opts(
+        &mut self,
+        id: u64,
+        name: &str,
+        label: &str,
+        style: ButtonStyle,
+        x: u64,
+        y: u64,
+        w: u64,
+        h: u64,
+        pal: &ThemePalette,
+        opts: ButtonOpts,
+    ) {
+        let (bg, mut border, fg, weight) = if opts.disabled {
+            (
+                pal.bg_row_alt,
                 pal.border_subtle,
-                pal.text_primary,
-                WEIGHT_MEDIUM,
-            ),
-            ButtonStyle::Ghost => (
-                pal.bg_surface,
-                pal.border_subtle,
-                pal.text_secondary,
-                WEIGHT_MEDIUM,
-            ),
-            ButtonStyle::ActivePill => {
-                (pal.accent_soft, pal.accent, pal.text_primary, WEIGHT_MEDIUM)
+                pal.text_muted,
+                WEIGHT_REGULAR,
+            )
+        } else {
+            match style {
+                ButtonStyle::Primary => (pal.accent, pal.accent, pal.text_on_accent, WEIGHT_MEDIUM),
+                ButtonStyle::Secondary => (
+                    pal.bg_elevated,
+                    pal.border_strong,
+                    pal.text_primary,
+                    WEIGHT_MEDIUM,
+                ),
+                ButtonStyle::Ghost => (
+                    pal.bg_row_alt,
+                    pal.border_strong,
+                    pal.text_secondary,
+                    WEIGHT_MEDIUM,
+                ),
+                ButtonStyle::ActivePill => {
+                    (pal.accent_soft, pal.accent, pal.text_primary, WEIGHT_BOLD)
+                }
+                ButtonStyle::Success => (pal.success_soft, pal.success, pal.success, WEIGHT_MEDIUM),
+                ButtonStyle::Warning => (pal.warning_soft, pal.warning, pal.warning, WEIGHT_MEDIUM),
+                ButtonStyle::Danger => (pal.danger_soft, pal.danger, pal.danger, WEIGHT_MEDIUM),
             }
-            ButtonStyle::Success => (pal.success_soft, pal.success, pal.success, WEIGHT_MEDIUM),
-            ButtonStyle::Warning => (pal.warning_soft, pal.warning, pal.warning, WEIGHT_MEDIUM),
-            ButtonStyle::Danger => (pal.danger_soft, pal.danger, pal.danger, WEIGHT_MEDIUM),
         };
-        let radius = if h <= 24 { 4 } else { 6 };
+        let focused = !opts.disabled && opts.focused;
+        let border_thick = if focused {
+            border = pal.accent;
+            2
+        } else {
+            1
+        };
+        let radius = if style == ButtonStyle::ActivePill {
+            (h / 2).min(10) as u16
+        } else if h <= 24 {
+            4
+        } else {
+            6
+        };
         self.rounded_rect(x, y, w, h, radius, bg);
-        self.rounded_border(x, y, w, h, radius, 1, border);
+        self.rounded_border(x, y, w, h, radius, border_thick, border);
         let px: u16 = if h <= 24 { 12 } else { 13 };
         let approx_w = text_width(label, px, weight);
         let tx = x + w.saturating_sub(approx_w) / 2;
         let ty = center_text_y(y, h, px);
         self.text_px(tx.max(x + 6), ty, px, weight, FAMILY_SANS, fg, label);
+        let actions: &[&str] = if opts.disabled {
+            &["disabled"]
+        } else {
+            &["click"]
+        };
         self.push_node(
             id,
             "button",
             name,
             label,
             "",
-            // Selection is not focus: only the default action seeds initial focus.
-            style == ButtonStyle::Primary,
+            focused,
             (x, y, w, h),
-            &["click"],
+            actions,
         );
     }
 
@@ -457,7 +551,7 @@ impl SceneBuilder {
         let (bg, border, fg) = if active {
             (pal.accent_soft, pal.accent, pal.accent)
         } else {
-            (pal.bg_elevated, pal.border_subtle, pal.text_primary)
+            (pal.bg_elevated, pal.border_strong, pal.text_primary)
         };
         self.rounded_rect(x, y, w, h, 6, bg);
         self.rounded_border(x, y, w, h, 6, 1, border);
@@ -555,7 +649,7 @@ impl SceneBuilder {
             BadgeTone::Warning => (pal.warning_soft, pal.warning),
             BadgeTone::Danger => (pal.danger_soft, pal.danger),
             BadgeTone::Info => (pal.info_soft, pal.info),
-            BadgeTone::Neutral => (pal.bg_elevated, pal.text_secondary),
+            BadgeTone::Neutral => (pal.bg_row_alt, pal.text_muted),
         };
         let r = (h / 2).min(12) as u16;
         self.rounded_rect(x, y, w, h, r, bg);
@@ -590,12 +684,45 @@ mod tests {
 
     #[test]
     fn dark_and_light_palettes_contrast_and_accent_sync() {
+        use crate::ui_kit::tokens::{app_badge_color, app_badge_tint};
+
         let dark = ThemePalette::dark();
         let light = ThemePalette::light();
         assert!(dark.dark && !light.dark);
         assert_ne!(dark.bg_window, light.bg_window);
         assert_ne!(dark.text_primary, light.text_primary);
         assert_eq!(dark.accent, 0xFF3B_7AD6);
+        assert_eq!(dark.bg_window, 0xFF11_151E);
+        assert_eq!(dark.bg_surface, 0xFF17_1C28);
+        assert_eq!(dark.bg_elevated, 0xFF20_2736);
+        assert_eq!(dark.bg_sidebar, 0xFF0D_1017);
+        assert_eq!(dark.bg_input, 0xFF0B_0E14);
+        assert_eq!(dark.border_subtle, 0xFF26_3042);
+        assert_eq!(dark.border_strong, 0xFF3B_4861);
+        assert_eq!(dark.text_primary, 0xFFF1_F5F9);
+        assert_eq!(light.bg_window, 0xFFF4_F6FA);
+        assert_eq!(light.bg_surface, 0xFFFF_FFFF);
+        assert_eq!(light.bg_sidebar, 0xFFEA_EEF5);
+        assert_eq!(light.border_subtle, 0xFFD0_D8E6);
+        assert_eq!(light.border_strong, 0xFFA3_B1C6);
+
+        assert_eq!(app_badge_color(icon::TERMINAL, dark.accent), 0xFF10_B981);
+        assert_eq!(app_badge_color(icon::BROWSER, dark.accent), 0xFF38_BDF8);
+        assert_eq!(app_badge_color(icon::FILES, dark.accent), 0xFF3B_82F6);
+        assert_eq!(app_badge_color(icon::EDITOR, dark.accent), 0xFFF5_9E0B);
+        assert_eq!(app_badge_color(icon::STORE, dark.accent), 0xFF63_66F1);
+        assert_eq!(app_badge_color(icon::COPILOT, dark.accent), 0xFFA8_55F7);
+        assert_eq!(
+            app_badge_color(icon::SHIELD_CHECK, dark.accent),
+            0xFF22_C55E
+        );
+        assert_eq!(app_badge_color(icon::SETTINGS, dark.accent), 0xFF94_A3B8);
+        assert_eq!(app_badge_color(icon::SYSMON, dark.accent), 0xFF06_B6D4);
+        assert_eq!(app_badge_color(icon::HWDIAG, dark.accent), 0xFFF9_7316);
+        assert_eq!(app_badge_color(icon::INSPECTOR, dark.accent), 0xFF14_B8A6);
+        assert_eq!(app_badge_color(icon::HEX_LOGO, dark.accent), dark.accent);
+        assert_eq!(app_badge_tint(0xFF10_B981, true), 0x3810_B981);
+        assert_eq!(app_badge_tint(0xFF10_B981, false), 0x2610_B981);
 
         let payload = Value::Map(vec![
             (String::from("theme"), Value::Str(String::from("light"))),
@@ -681,5 +808,131 @@ mod tests {
             cmds.iter()
                 .any(|c| c.get("kind").and_then(Value::as_str) == Some("text_px"))
         );
+    }
+
+    #[test]
+    fn button_never_hijacks_focus_even_for_primary_style() {
+        let pal = ThemePalette::dark();
+        let mut sb = SceneBuilder::new();
+        for (idx, style) in [
+            ButtonStyle::Primary,
+            ButtonStyle::Secondary,
+            ButtonStyle::Ghost,
+            ButtonStyle::ActivePill,
+            ButtonStyle::Success,
+            ButtonStyle::Warning,
+            ButtonStyle::Danger,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            sb.button(
+                10 + idx as u64,
+                "btn",
+                "Action",
+                style,
+                10,
+                10 + (idx as u64) * 32,
+                100,
+                28,
+                &pal,
+            );
+        }
+        let (nodes, _) = sb.finish("Buttons", 400, 300);
+        for node in nodes.iter().skip(1) {
+            assert_eq!(
+                node.get("focused").and_then(Value::as_bool),
+                Some(false),
+                "SceneBuilder::button() must never default focused=true"
+            );
+        }
+    }
+
+    #[test]
+    fn button_disabled_and_visual_grammar_distinguish_buttons_cards_and_badges() {
+        for pal in [ThemePalette::dark(), ThemePalette::light()] {
+            let mut card_sb = SceneBuilder::new();
+            card_sb.card(&pal, 0, 0, 200, 100, 8);
+            let card_bg = card_sb.cmds[0].get("color").and_then(Value::as_u64);
+            let card_border = card_sb.cmds[1].get("color").and_then(Value::as_u64);
+
+            let mut sec_sb = SceneBuilder::new();
+            sec_sb.button(1, "sec", "Sec", ButtonStyle::Secondary, 0, 0, 90, 28, &pal);
+            assert_eq!(
+                sec_sb.cmds[0].get("color").and_then(Value::as_u64),
+                Some(u64::from(pal.bg_elevated))
+            );
+            assert_eq!(
+                sec_sb.cmds[1].get("color").and_then(Value::as_u64),
+                Some(u64::from(pal.border_strong))
+            );
+
+            let mut ghost_sb = SceneBuilder::new();
+            ghost_sb.button(2, "ghost", "Ghost", ButtonStyle::Ghost, 0, 0, 90, 28, &pal);
+            let ghost_bg = ghost_sb.cmds[0].get("color").and_then(Value::as_u64);
+            let ghost_border = ghost_sb.cmds[1].get("color").and_then(Value::as_u64);
+            assert_eq!(ghost_bg, Some(u64::from(pal.bg_row_alt)));
+            assert_eq!(ghost_border, Some(u64::from(pal.border_strong)));
+            assert_ne!((ghost_bg, ghost_border), (card_bg, card_border));
+
+            let mut pill_sb = SceneBuilder::new();
+            pill_sb.button(
+                3,
+                "pill",
+                "Active",
+                ButtonStyle::ActivePill,
+                0,
+                0,
+                90,
+                28,
+                &pal,
+            );
+            assert_eq!(
+                pill_sb.cmds[1].get("kind").and_then(Value::as_str),
+                Some("rounded_border")
+            );
+            assert_eq!(
+                pill_sb.cmds[1].get("color").and_then(Value::as_u64),
+                Some(u64::from(pal.accent))
+            );
+
+            let mut badge_sb = SceneBuilder::new();
+            badge_sb.badge("ReadOnly", BadgeTone::Neutral, 0, 0, 80, 20, &pal);
+            assert!(
+                !badge_sb
+                    .cmds
+                    .iter()
+                    .any(|c| c.get("kind").and_then(Value::as_str) == Some("rounded_border")),
+                "read-only badge must remain borderless to contrast with clickable pills"
+            );
+
+            let mut dis_sb = SceneBuilder::new();
+            dis_sb.button_disabled(
+                4,
+                "dis",
+                "Disabled",
+                ButtonStyle::Primary,
+                0,
+                0,
+                90,
+                28,
+                &pal,
+            );
+            let (dis_nodes, dis_cmds) = dis_sb.finish("Dis", 200, 100);
+            let dis_node = &dis_nodes[1];
+            assert_eq!(
+                dis_node.get("focused").and_then(Value::as_bool),
+                Some(false)
+            );
+            let acts: Vec<&str> = match dis_node.get("actions") {
+                Some(Value::List(v)) => v.iter().filter_map(Value::as_str).collect(),
+                _ => Vec::new(),
+            };
+            assert_eq!(acts, vec!["disabled"]);
+            assert_eq!(
+                dis_cmds[2].get("color").and_then(Value::as_u64),
+                Some(u64::from(pal.text_muted))
+            );
+        }
     }
 }

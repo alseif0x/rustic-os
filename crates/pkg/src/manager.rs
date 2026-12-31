@@ -335,11 +335,7 @@ impl PkgManager {
     ) -> Result<InstallReceipt, PkgError> {
         let pkg = Package::decode_and_verify(pkg_bytes, trusted_pubkeys)?;
 
-        let seq = self.next_seq;
-        self.next_seq = self.next_seq.wrapping_add(1);
-        let snapshot_name = format!("pkg-pre-{}-{seq}", pkg.name);
-
-        fs.snap_create(&snapshot_name)?;
+        let snapshot_name = self.create_pre_op_snapshot(fs, &format!("pkg-pre-{}-", pkg.name))?;
 
         match apply_package(fs, &pkg, &snapshot_name, tick) {
             Ok(receipt) => Ok(receipt),
@@ -369,10 +365,7 @@ impl PkgManager {
         let prev_dna = self.load_installed_dna(fs, &pkg.name, &installed);
         let plan = validate_activation(&pkg, host, &installed, prev_dna.as_ref())?;
 
-        let seq = self.next_seq;
-        self.next_seq = self.next_seq.wrapping_add(1);
-        let snapshot_name = format!("pkg-pre-{}-{seq}", pkg.name);
-        fs.snap_create(&snapshot_name)?;
+        let snapshot_name = self.create_pre_op_snapshot(fs, &format!("pkg-pre-{}-", pkg.name))?;
 
         match apply_package_v2(fs, &pkg, &snapshot_name, auto_installed, tick) {
             Ok(receipt) => Ok((receipt, plan)),
@@ -405,10 +398,7 @@ impl PkgManager {
             return Err(PkgError::DependencyInUse);
         }
 
-        let seq = self.next_seq;
-        self.next_seq = self.next_seq.wrapping_add(1);
-        let snapshot_name = format!("pkg-pre-rm-{name}-{seq}");
-        fs.snap_create(&snapshot_name)?;
+        let snapshot_name = self.create_pre_op_snapshot(fs, &format!("pkg-pre-rm-{name}-"))?;
 
         match apply_removal(
             fs,
@@ -532,6 +522,41 @@ impl PkgManager {
         let path = format!("{RECEIPT_DIR}/{package_name}.meta");
         let bytes = fs.read_file(&path)?;
         InstallReceipt::decode_meta(&bytes)
+    }
+
+    fn create_pre_op_snapshot<F: PkgFs>(
+        &mut self,
+        fs: &mut F,
+        prefix: &str,
+    ) -> Result<String, PkgError> {
+        // After a reboot, `next_seq` resets to 1 in RAM while previous `pkg-pre-*` CoW
+        // snapshots still exist on disk. Seed past any persisted receipt sequence first,
+        // and advance past orphan snapshots if `snap_create` reports `SnapshotExists`.
+        if let Ok(receipts) = self.list_receipts(fs) {
+            let mut max_seen = 0u64;
+            for r in &receipts {
+                if let Some(tail) = r.snapshot_name.rsplit('-').next()
+                    && let Ok(parsed) = tail.parse::<u64>()
+                {
+                    max_seen = max_seen.max(parsed);
+                }
+            }
+            if max_seen >= self.next_seq {
+                self.next_seq = max_seen.saturating_add(1);
+            }
+        }
+        const MAX_SNAPSHOT_ATTEMPTS: usize = 64;
+        for _ in 0..MAX_SNAPSHOT_ATTEMPTS {
+            let seq = self.next_seq;
+            self.next_seq = self.next_seq.saturating_add(1);
+            let snapshot_name = format!("{prefix}{seq}");
+            match fs.snap_create(&snapshot_name) {
+                Ok(()) => return Ok(snapshot_name),
+                Err(PkgError::SnapshotExists) => continue,
+                Err(err) => return Err(err),
+            }
+        }
+        Err(PkgError::SnapshotExists)
     }
 
     fn load_installed_dna<F: PkgFs>(

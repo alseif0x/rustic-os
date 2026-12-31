@@ -9,7 +9,8 @@ use rustic_sdk::ui_kit::{
 };
 
 use crate::app::{
-    MAX_VISIBLE_ROWS, NODE_BTN_APPLY_UPGRADE, NODE_BTN_CHECK_OTA, NODE_BTN_CONFIRM_HEALTH,
+    DEFAULT_PUBLIC_REPO_URL, MAX_VISIBLE_ROWS, NODE_BTN_APPLY_UPGRADE, NODE_BTN_CANCEL_OTA,
+    NODE_BTN_CHANNEL_TOGGLE, NODE_BTN_CHECK_OTA, NODE_BTN_CONFIRM_HEALTH, NODE_BTN_REBOOT_NOW,
     NODE_BTN_REFRESH, NODE_BTN_ROLLBACK_SLOT, NODE_BTN_SYS_UPGRADE, NODE_BTN_TAB_APPS,
     NODE_BTN_TAB_INSTALLED, NODE_BTN_TAB_REPOS, NODE_BTN_TAB_SYSTEM, NODE_HEADING,
     NODE_INPUT_REPO_URL, NODE_INPUT_UPGRADE_PATH, NODE_ROW_ACTION_BASE, NODE_ROW_LAUNCH_BASE,
@@ -92,9 +93,28 @@ fn set_last_node_value(sb: &mut SceneBuilder, val: String) {
     }
 }
 
-pub fn build_scene(state: &StoreState, w: u64, h: u64) -> (Vec<Value>, Vec<Value>) {
-    let cw = w.saturating_sub(4).max(480);
-    let ch = h.saturating_sub(28).max(360);
+pub const STORE_CHROME_W: u64 = 2;
+pub const STORE_CHROME_H: u64 = 36;
+
+/// Builds the App Store scene from outer window dimensions `(outer_w, outer_h)`, subtracting
+/// Aurora Forge v5 window chrome `(2, 36)` once.
+pub fn build_scene(state: &StoreState, outer_w: u64, outer_h: u64) -> (Vec<Value>, Vec<Value>) {
+    build_scene_client(
+        state,
+        outer_w.saturating_sub(STORE_CHROME_W),
+        outer_h.saturating_sub(STORE_CHROME_H),
+    )
+}
+
+/// Builds the App Store scene directly from client-area dimensions `(client_w, client_h)`
+/// without subtracting window chrome a second time.
+pub fn build_scene_client(
+    state: &StoreState,
+    client_w: u64,
+    client_h: u64,
+) -> (Vec<Value>, Vec<Value>) {
+    let cw = client_w.max(480);
+    let ch = client_h.max(360);
     let pal = state.theme.palette();
     let sidebar_w = if cw >= 560 {
         SIDEBAR_WIDE
@@ -320,7 +340,7 @@ fn render_packages_tab(
             NODE_INPUT_REPO_URL,
             "RepoUrlInput",
             &state.repo_url,
-            "https://repo.rustic.test/repo/index.sig",
+            DEFAULT_PUBLIC_REPO_URL,
             state.focused_input == NODE_INPUT_REPO_URL,
             main_x + 12,
             72,
@@ -332,18 +352,25 @@ fn render_packages_tab(
         50u64
     };
 
-    let filtered: Vec<(usize, &_)> = state
+    let all_filtered: Vec<(usize, &_)> = state
         .items
         .iter()
         .enumerate()
         .filter(|(_, it)| !installed_only || it.kind == PkgKind::Installed)
+        .collect();
+    let total_matching = all_filtered.len();
+    let max_scroll = total_matching.saturating_sub(MAX_VISIBLE_ROWS);
+    let scroll = state.list_scroll.min(max_scroll);
+    let filtered: Vec<(usize, &_)> = all_filtered
+        .into_iter()
+        .skip(scroll)
         .take(MAX_VISIBLE_ROWS)
         .collect();
 
     let list_h = ch.saturating_sub(list_y + 32).max(120);
     sb.card(pal, main_x, list_y, card_w, list_h, 10);
     let hdr = if installed_only {
-        format!("Installed Packages ({})", filtered.len())
+        format!("Installed Packages ({total_matching})")
     } else {
         format!("Packages ({}) — Ed25519 + CoW Atomic", state.items.len())
     };
@@ -616,17 +643,40 @@ fn render_system_ab_tab(
         ),
     );
 
-    // Card 2: Signed System Update & HTTPS OTA Controls (y=184..336).
-    sb.card(pal, main_x, 184, card_w, 152, 10);
+    // Card 2: Signed System Update & HTTPS OTA Controls (y=180..338).
+    sb.card(pal, main_x, 180, card_w, 158, 10);
+    let ch_btn_w = 112u64;
+    let ch_btn_x = main_x + card_w.saturating_sub(ch_btn_w + 12);
+    let is_lan = state.ota_channel == "lan";
     sb.text_px(
         main_x + 12,
-        192,
+        190,
         12,
         WEIGHT_BOLD,
         FAMILY_SANS,
         pal.text_primary,
-        &fit_line("Apply Signed System Update (.rpkg or HTTPS OTA)", inner_w),
+        &fit_line(
+            "System Update & HTTPS OTA",
+            inner_w.saturating_sub(ch_btn_w + 8),
+        ),
     );
+    sb.button(
+        NODE_BTN_CHANNEL_TOGGLE,
+        "ChannelToggle",
+        if is_lan { "LAN Dev" } else { "Public" },
+        if is_lan {
+            ButtonStyle::Warning
+        } else {
+            ButtonStyle::Secondary
+        },
+        ch_btn_x,
+        186,
+        ch_btn_w,
+        22,
+        pal,
+    );
+    set_last_node_value(sb, state.ota_channel.clone());
+
     draw_text_input(
         sb,
         pal,
@@ -636,7 +686,7 @@ fn render_system_ab_tab(
         "/packages/sys-update.rpkg",
         state.focused_input == NODE_INPUT_UPGRADE_PATH,
         main_x + 12,
-        212,
+        214,
         inner_w,
         26,
     );
@@ -653,7 +703,7 @@ fn render_system_ab_tab(
         "Apply A/B",
         ButtonStyle::Primary,
         main_x + 12,
-        248,
+        246,
         w1,
         28,
         pal,
@@ -664,7 +714,7 @@ fn render_system_ab_tab(
         "Confirm OK",
         ButtonStyle::Success,
         main_x + 12 + w1 + gap,
-        248,
+        246,
         w2,
         28,
         pal,
@@ -675,65 +725,153 @@ fn render_system_ab_tab(
         "Rollback",
         ButtonStyle::Danger,
         main_x + 12 + w1 + gap + w2 + gap,
-        248,
+        246,
         w3,
         28,
         pal,
     );
 
-    // Row 2: HTTPS OTA Check + Install Update (copper ButtonStyle::Primary).
-    let ota_w1 = ((inner_w.saturating_sub(gap)) / 2).clamp(96, 132);
-    let ota_w2 = ((inner_w.saturating_sub(gap)) / 2).clamp(112, 148);
-    sb.button(
-        NODE_BTN_CHECK_OTA,
-        "CheckOta",
-        "Check OTA",
-        ButtonStyle::Secondary,
-        main_x + 12,
-        286,
-        ota_w1,
-        28,
-        pal,
-    );
-    sb.button(
-        NODE_BTN_SYS_UPGRADE,
-        "InstallOta",
-        "Install Update",
-        ButtonStyle::Primary,
-        main_x + 12 + ota_w1 + gap,
-        286,
-        ota_w2,
-        28,
-        pal,
-    );
-    let ota_hint = if state.slots.update_available && !state.slots.available_version.is_empty() {
+    // Row 2: Active OTA progress bar + Cancel button, OR Check / Install (+ Reboot Now).
+    let show_reboot = !state.ota_job.active
+        && (state.slots.reboot_required
+            || matches!(state.slots.boot_pending_slot.as_str(), "A" | "B")
+            || matches!(state.slots.pending_slot.as_str(), "A" | "B"));
+    if state.ota_job.active {
+        let cancel_w = 92u64;
+        let bar_w = inner_w.saturating_sub(cancel_w + gap).max(120);
+        let prog_label = state.ota_job.format_progress_label();
+        sb.text_px(
+            main_x + 12,
+            282,
+            11,
+            WEIGHT_MEDIUM,
+            FAMILY_SANS,
+            pal.text_primary,
+            &fit_line(&prog_label, bar_w),
+        );
+        sb.progress_bar(
+            state.ota_job.bar_percent(),
+            main_x + 12,
+            298,
+            bar_w,
+            10,
+            pal,
+        );
+        sb.button(
+            NODE_BTN_CANCEL_OTA,
+            "CancelOta",
+            "Cancel",
+            ButtonStyle::Danger,
+            main_x + 12 + bar_w + gap,
+            282,
+            cancel_w,
+            28,
+            pal,
+        );
+    } else if show_reboot {
+        let avail2 = inner_w.saturating_sub(gap * 2);
+        let ota_w1 = (avail2 * 30 / 100).max(86);
+        let ota_w2 = (avail2 * 38 / 100).max(108);
+        let ota_w3 = avail2.saturating_sub(ota_w1 + ota_w2).max(86);
+        sb.button(
+            NODE_BTN_CHECK_OTA,
+            "CheckOta",
+            "Check OTA",
+            ButtonStyle::Secondary,
+            main_x + 12,
+            282,
+            ota_w1,
+            28,
+            pal,
+        );
+        sb.button(
+            NODE_BTN_SYS_UPGRADE,
+            "InstallOta",
+            "Install Update",
+            ButtonStyle::Secondary,
+            main_x + 12 + ota_w1 + gap,
+            282,
+            ota_w2,
+            28,
+            pal,
+        );
+        sb.button(
+            NODE_BTN_REBOOT_NOW,
+            "RebootNow",
+            "Reboot Now",
+            ButtonStyle::Primary,
+            main_x + 12 + ota_w1 + gap + ota_w2 + gap,
+            282,
+            ota_w3,
+            28,
+            pal,
+        );
+    } else {
+        let ota_w1 = ((inner_w.saturating_sub(gap)) / 2).clamp(96, 132);
+        let ota_w2 = ((inner_w.saturating_sub(gap)) / 2).clamp(112, 148);
+        sb.button(
+            NODE_BTN_CHECK_OTA,
+            "CheckOta",
+            "Check OTA",
+            ButtonStyle::Secondary,
+            main_x + 12,
+            282,
+            ota_w1,
+            28,
+            pal,
+        );
+        sb.button(
+            NODE_BTN_SYS_UPGRADE,
+            "InstallOta",
+            "Install Update",
+            ButtonStyle::Primary,
+            main_x + 12 + ota_w1 + gap,
+            282,
+            ota_w2,
+            28,
+            pal,
+        );
+    }
+    let ota_hint = if state.ota_job.active {
+        if !state.ota_job.pkg_name.is_empty() && !state.ota_job.target_version.is_empty() {
+            format!(
+                "Updating {} v{} in background — click Cancel to abort",
+                state.ota_job.pkg_name, state.ota_job.target_version
+            )
+        } else {
+            String::from("Background OTA update in progress — click Cancel to abort")
+        }
+    } else if show_reboot {
+        format!(
+            "Update staged (pending slot {}) — click Reboot Now to activate",
+            if matches!(state.slots.boot_pending_slot.as_str(), "A" | "B") {
+                state.slots.boot_pending_slot.as_str()
+            } else {
+                state.slots.active_slot.as_str()
+            }
+        )
+    } else if state.slots.update_available && !state.slots.available_version.is_empty() {
         format!("Update ready: v{}", state.slots.available_version)
+    } else if is_lan && !state.repo_ip.is_empty() {
+        format!("LAN: {} ({})", state.repo_url, state.repo_ip)
     } else {
         format!("Repo: {}", state.repo_url)
     };
-    let hint_x = main_x + 12 + ota_w1 + gap + ota_w2 + 10;
-    if hint_x + 80 < main_x + card_w {
-        let hint_w = (main_x + card_w).saturating_sub(hint_x + 10);
-        sb.text_px(
-            hint_x,
-            294,
-            11,
-            WEIGHT_REGULAR,
-            FAMILY_SANS,
-            pal.text_muted,
-            &fit_line(&ota_hint, hint_w),
-        );
-    } else {
-        sb.text_px(
-            main_x + 12,
-            320,
-            11,
-            WEIGHT_REGULAR,
-            FAMILY_SANS,
-            pal.text_muted,
-            &fit_line(&ota_hint, inner_w),
-        );
-    }
+    sb.text_px(
+        main_x + 12,
+        320,
+        11,
+        WEIGHT_REGULAR,
+        FAMILY_SANS,
+        if state.ota_job.active {
+            pal.accent
+        } else if show_reboot {
+            pal.warning
+        } else {
+            pal.text_muted
+        },
+        &fit_line(&ota_hint, inner_w),
+    );
 }
 
 fn render_repos_tab(
@@ -778,7 +916,7 @@ fn render_repos_tab(
         NODE_INPUT_REPO_URL,
         "RepoUrlInput",
         &state.repo_url,
-        "https://repo.rustic.test:443/repo/index.sig",
+        DEFAULT_PUBLIC_REPO_URL,
         state.focused_input == NODE_INPUT_REPO_URL,
         main_x + 12,
         110,
@@ -796,4 +934,25 @@ fn render_repos_tab(
         30,
         pal,
     );
+    let is_lan = state.ota_channel == "lan";
+    sb.button(
+        NODE_BTN_CHANNEL_TOGGLE,
+        "ChannelToggle",
+        if is_lan {
+            "Channel: LAN Dev"
+        } else {
+            "Channel: Public"
+        },
+        if is_lan {
+            ButtonStyle::Warning
+        } else {
+            ButtonStyle::Secondary
+        },
+        main_x + 184,
+        152,
+        148,
+        30,
+        pal,
+    );
+    set_last_node_value(sb, state.ota_channel.clone());
 }

@@ -24,10 +24,19 @@ pub const ARP_OP_REPLY: u16 = 2;
 pub const IPV4_MIN_HEADER_LEN: usize = 20;
 /// Default IPv4 TTL used on transmitted packets.
 pub const IPV4_DEFAULT_TTL: u8 = 64;
+/// IPv4 protocol number for ICMP (RFC 792).
+pub const IP_PROTO_ICMP: u8 = 1;
 /// IPv4 protocol number for TCP.
 pub const IP_PROTO_TCP: u8 = 6;
 /// IPv4 protocol number for UDP.
 pub const IP_PROTO_UDP: u8 = 17;
+
+/// ICMPv4 header length in bytes (type + code + checksum + identifier + sequence).
+pub const ICMP_HEADER_LEN: usize = 8;
+/// ICMPv4 Echo Reply message type.
+pub const ICMP_ECHO_REPLY: u8 = 0;
+/// ICMPv4 Echo Request message type.
+pub const ICMP_ECHO_REQUEST: u8 = 8;
 
 /// UDP header length in bytes.
 pub const UDP_HEADER_LEN: usize = 8;
@@ -67,6 +76,15 @@ pub struct Ipv4Header {
     pub ttl: u8,
     pub identification: u16,
     pub total_len: u16,
+}
+
+/// Decoded ICMPv4 Echo Request / Echo Reply packet (RFC 792).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Icmpv4Echo {
+    pub icmp_type: u8,
+    pub identifier: u16,
+    pub sequence: u16,
+    pub payload: Vec<u8>,
 }
 
 /// Decoded UDP datagram header.
@@ -379,13 +397,84 @@ pub fn parse_udp(
 }
 
 /// Encodes a 20-byte-header TCP segment with its IPv4 pseudo-header checksum (RFC 793).
-pub fn encode_tcp(
+/// Standard IPv4 Ethernet TCP MSS (`1500 - 20 IPv4 - 20 TCP`).
+pub const TCP_IPV4_MSS: u16 = 1460;
+/// Standard IPv6 Ethernet TCP MSS (`1500 - 40 IPv6 - 20 TCP`).
+pub const TCP_IPV6_MSS: u16 = 1440;
+/// Local RFC 7323 TCP Window Scale shift count (`65_535 << 2 = 262_140` B).
+pub const TCP_LOCAL_WSCALE: u8 = 2;
+
+/// Negotiated TCP options parsed from a `SYN` / `SYN+ACK` header.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TcpSynOptions {
+    pub mss: Option<u16>,
+    pub wscale: Option<u8>,
+}
+
+/// Encodes 4-byte-aligned TCP `SYN`/`SYN+ACK` options (`MSS` and optional RFC 7323 `WSCALE`).
+pub fn encode_syn_tcp_options(is_ipv6: bool, wscale: Option<u8>) -> Vec<u8> {
+    let mss = if is_ipv6 { TCP_IPV6_MSS } else { TCP_IPV4_MSS };
+    let [hi, lo] = mss.to_be_bytes();
+    if let Some(shift) = wscale {
+        // Kind=2 Len=4 MSS (4 B) + NOP (1 B) + Kind=3 Len=3 WSCALE (3 B) = 8 B aligned.
+        alloc::vec![2, 4, hi, lo, 1, 3, 3, shift.min(14)]
+    } else {
+        alloc::vec![2, 4, hi, lo]
+    }
+}
+
+/// Parses RFC 793 `MSS` and RFC 7323 `Window Scale` options from a raw TCP segment header.
+pub fn parse_tcp_syn_options(bytes: &[u8]) -> TcpSynOptions {
+    let mut out = TcpSynOptions::default();
+    if bytes.len() < TCP_MIN_HEADER_LEN {
+        return out;
+    }
+    let data_offset = usize::from(bytes[12] >> 4) * 4;
+    if data_offset <= TCP_MIN_HEADER_LEN || data_offset > bytes.len() {
+        return out;
+    }
+    let opts = &bytes[TCP_MIN_HEADER_LEN..data_offset];
+    let mut i = 0usize;
+    while i < opts.len() {
+        match opts[i] {
+            0 => break, // End of Option List
+            1 => {
+                // NOP
+                i += 1;
+            }
+            kind => {
+                if i + 1 >= opts.len() {
+                    break;
+                }
+                let len = usize::from(opts[i + 1]);
+                if len < 2 || i + len > opts.len() {
+                    break;
+                }
+                if kind == 2 && len == 4 {
+                    out.mss = Some(u16::from_be_bytes([opts[i + 2], opts[i + 3]]));
+                } else if kind == 3 && len == 3 {
+                    out.wscale = Some(opts[i + 2].min(14));
+                }
+                i += len;
+            }
+        }
+    }
+    out
+}
+
+/// Encodes a TCP segment with optional 4-byte-aligned TCP options and IPv4 pseudo-header checksum.
+pub fn encode_tcp_with_options(
     src_ip: [u8; 4],
     dst_ip: [u8; 4],
     header: &TcpHeader,
+    options: &[u8],
     payload: &[u8],
 ) -> Result<Vec<u8>, NetError> {
-    let total_usize = TCP_MIN_HEADER_LEN
+    if options.len() > 40 || !options.len().is_multiple_of(4) {
+        return Err(NetError::Invalid);
+    }
+    let header_len = TCP_MIN_HEADER_LEN + options.len();
+    let total_usize = header_len
         .checked_add(payload.len())
         .ok_or(NetError::Invalid)?;
     if total_usize > usize::from(u16::MAX) - IPV4_MIN_HEADER_LEN {
@@ -396,15 +485,25 @@ pub fn encode_tcp(
     out.extend_from_slice(&header.dst_port.to_be_bytes());
     out.extend_from_slice(&header.seq.to_be_bytes());
     out.extend_from_slice(&header.ack.to_be_bytes());
-    out.push(5 << 4); // Data offset = 5 words (20 bytes)
+    out.push(((header_len / 4) as u8) << 4);
     out.push(header.flags);
     out.extend_from_slice(&header.window.to_be_bytes());
     out.extend_from_slice(&[0u8, 0u8]);
     out.extend_from_slice(&header.urgent_ptr.to_be_bytes());
+    out.extend_from_slice(options);
     out.extend_from_slice(payload);
     let csum = transport_checksum(src_ip, dst_ip, IP_PROTO_TCP, &out);
     out[16..18].copy_from_slice(&csum.to_be_bytes());
     Ok(out)
+}
+
+pub fn encode_tcp(
+    src_ip: [u8; 4],
+    dst_ip: [u8; 4],
+    header: &TcpHeader,
+    payload: &[u8],
+) -> Result<Vec<u8>, NetError> {
+    encode_tcp_with_options(src_ip, dst_ip, header, &[], payload)
 }
 
 /// Parses and validates a TCP segment (header length, options skip, and pseudo-header checksum).
@@ -444,4 +543,50 @@ pub fn parse_tcp(
         },
         &bytes[data_offset..],
     ))
+}
+
+fn encode_icmpv4_echo(icmp_type: u8, identifier: u16, sequence: u16, payload: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(ICMP_HEADER_LEN + payload.len());
+    out.push(icmp_type);
+    out.push(0); // code = 0
+    out.extend_from_slice(&[0, 0]); // checksum placeholder
+    out.extend_from_slice(&identifier.to_be_bytes());
+    out.extend_from_slice(&sequence.to_be_bytes());
+    out.extend_from_slice(payload);
+    let csum = internet_checksum(&out);
+    out[2..4].copy_from_slice(&csum.to_be_bytes());
+    out
+}
+
+/// Encodes an ICMPv4 Echo Request (`type = 8`, RFC 792) with a valid RFC 1071 checksum.
+pub fn encode_icmpv4_echo_request(identifier: u16, sequence: u16, payload: &[u8]) -> Vec<u8> {
+    encode_icmpv4_echo(ICMP_ECHO_REQUEST, identifier, sequence, payload)
+}
+
+/// Encodes an ICMPv4 Echo Reply (`type = 0`, RFC 792) with a valid RFC 1071 checksum.
+pub fn encode_icmpv4_echo_reply(identifier: u16, sequence: u16, payload: &[u8]) -> Vec<u8> {
+    encode_icmpv4_echo(ICMP_ECHO_REPLY, identifier, sequence, payload)
+}
+
+/// Parses and validates an ICMPv4 Echo Request or Echo Reply packet (RFC 792).
+pub fn parse_icmpv4_echo(bytes: &[u8]) -> Result<Icmpv4Echo, NetError> {
+    if bytes.len() < ICMP_HEADER_LEN {
+        return Err(NetError::Invalid);
+    }
+    if internet_checksum(bytes) != 0 {
+        return Err(NetError::Invalid);
+    }
+    let icmp_type = bytes[0];
+    let code = bytes[1];
+    if (icmp_type != ICMP_ECHO_REQUEST && icmp_type != ICMP_ECHO_REPLY) || code != 0 {
+        return Err(NetError::Invalid);
+    }
+    let identifier = u16::from_be_bytes([bytes[4], bytes[5]]);
+    let sequence = u16::from_be_bytes([bytes[6], bytes[7]]);
+    Ok(Icmpv4Echo {
+        icmp_type,
+        identifier,
+        sequence,
+        payload: bytes[ICMP_HEADER_LEN..].to_vec(),
+    })
 }

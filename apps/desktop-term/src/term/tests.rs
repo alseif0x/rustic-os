@@ -14,28 +14,42 @@ use super::*;
 
 struct MockTermBus {
     events: VecDeque<(&'static str, String)>,
+    node_events: VecDeque<(u64, &'static str, String)>,
     scenes: Vec<(Vec<Value>, Vec<Value>)>,
     closed_windows: Vec<u64>,
     clipboard: String,
     poll_not_found_after_empty: bool,
+    batch_mode: bool,
+    yielded_frame: bool,
     tick: u64,
     pty_written: Vec<Vec<u8>>,
     pty_reads: VecDeque<(Vec<u8>, bool, u64)>,
     pty_resizes: Vec<(u64, u64)>,
+    written_files: Vec<(String, String)>,
+    created_dirs: Vec<String>,
+    removed_files: Vec<String>,
+    ping_targets: Vec<String>,
 }
 
 impl MockTermBus {
     fn new() -> Self {
         Self {
             events: VecDeque::new(),
+            node_events: VecDeque::new(),
             scenes: Vec::new(),
             closed_windows: Vec::new(),
             clipboard: String::new(),
             poll_not_found_after_empty: false,
+            batch_mode: false,
+            yielded_frame: false,
             tick: 100,
             pty_written: Vec::new(),
             pty_reads: VecDeque::new(),
             pty_resizes: Vec::new(),
+            written_files: Vec::new(),
+            created_dirs: Vec::new(),
+            removed_files: Vec::new(),
+            ping_targets: Vec::new(),
         }
     }
 
@@ -95,7 +109,34 @@ impl TermBus for MockTermBus {
                 })
             }
             ("ui", "poll_event") => {
-                if let Some((action, arg)) = self.events.pop_front() {
+                if !self.batch_mode && self.yielded_frame {
+                    self.yielded_frame = false;
+                    return Ok(CallResponse {
+                        status: Ok(()),
+                        new_version: None,
+                        payload: Value::Map(vec![(String::from("has_event"), Value::Bool(false))]),
+                        audit_seq: 3,
+                    });
+                }
+                if let Some((node_id, action, arg)) = self.node_events.pop_front() {
+                    if !self.batch_mode {
+                        self.yielded_frame = true;
+                    }
+                    Ok(CallResponse {
+                        status: Ok(()),
+                        new_version: None,
+                        payload: Value::Map(vec![
+                            (String::from("has_event"), Value::Bool(true)),
+                            (String::from("node_id"), Value::U64(node_id)),
+                            (String::from("action"), Value::Str(String::from(action))),
+                            (String::from("arg"), Value::Str(arg)),
+                        ]),
+                        audit_seq: 3,
+                    })
+                } else if let Some((action, arg)) = self.events.pop_front() {
+                    if !self.batch_mode {
+                        self.yielded_frame = true;
+                    }
                     Ok(CallResponse {
                         status: Ok(()),
                         new_version: None,
@@ -144,6 +185,15 @@ impl TermBus for MockTermBus {
                     audit_seq: 4,
                 })
             }
+            ("ui", "clipboard_get") => Ok(CallResponse {
+                status: Ok(()),
+                new_version: None,
+                payload: Value::Map(vec![(
+                    String::from("text"),
+                    Value::Str(self.clipboard.clone()),
+                )]),
+                audit_seq: 4,
+            }),
             ("ui", "info") => Ok(CallResponse {
                 status: Ok(()),
                 new_version: None,
@@ -217,20 +267,226 @@ impl TermBus for MockTermBus {
                 ]),
                 audit_seq: 8,
             }),
-            ("vfs", "read") => Ok(CallResponse {
+            ("vfs", "read") => {
+                let req_path = req.arg("path").and_then(Value::as_str).unwrap_or("");
+                let content = self
+                    .written_files
+                    .iter()
+                    .rev()
+                    .find(|(p, _)| p == req_path)
+                    .map(|(_, c)| c.clone())
+                    .unwrap_or_else(|| String::from("Welcome to RusticOS!\nLine two.\n"));
+                Ok(CallResponse {
+                    status: Ok(()),
+                    new_version: Some(1),
+                    payload: Value::Map(vec![
+                        (String::from("path"), Value::Str(String::from(req_path))),
+                        (String::from("content"), Value::Str(content)),
+                    ]),
+                    audit_seq: 9,
+                })
+            }
+            ("vfs", "write") => {
+                let path = req.arg("path").and_then(Value::as_str).unwrap_or("");
+                let content = req.arg("content").and_then(Value::as_str).unwrap_or("");
+                self.written_files
+                    .push((String::from(path), String::from(content)));
+                Ok(CallResponse {
+                    status: Ok(()),
+                    new_version: Some(2),
+                    payload: Value::Map(vec![(String::from("ok"), Value::Bool(true))]),
+                    audit_seq: 9,
+                })
+            }
+            ("vfs", "mkdir") => {
+                let path = req.arg("path").and_then(Value::as_str).unwrap_or("");
+                self.created_dirs.push(String::from(path));
+                Ok(CallResponse {
+                    status: Ok(()),
+                    new_version: Some(1),
+                    payload: Value::Map(vec![(String::from("ok"), Value::Bool(true))]),
+                    audit_seq: 9,
+                })
+            }
+            ("vfs", "unlink") => {
+                let path = req.arg("path").and_then(Value::as_str).unwrap_or("");
+                self.removed_files.push(String::from(path));
+                Ok(CallResponse {
+                    status: Ok(()),
+                    new_version: None,
+                    payload: Value::Map(vec![(String::from("ok"), Value::Bool(true))]),
+                    audit_seq: 9,
+                })
+            }
+            ("vfs", "stat") => Ok(CallResponse {
                 status: Ok(()),
                 new_version: Some(1),
                 payload: Value::Map(vec![
-                    (
-                        String::from("path"),
-                        Value::Str(String::from("/work/welcome.txt")),
-                    ),
-                    (
-                        String::from("content"),
-                        Value::Str(String::from("Welcome to RusticOS!\nLine two.\n")),
-                    ),
+                    (String::from("kind"), Value::Str(String::from("file"))),
+                    (String::from("size"), Value::U64(42)),
+                    (String::from("generation"), Value::U64(1)),
                 ]),
                 audit_seq: 9,
+            }),
+            ("net", "ping") => {
+                let target = req.arg("target").and_then(Value::as_str).unwrap_or("");
+                self.ping_targets.push(String::from(target));
+                Ok(CallResponse {
+                    status: Ok(()),
+                    new_version: None,
+                    payload: Value::Map(vec![
+                        (String::from("target"), Value::Str(String::from(target))),
+                        (String::from("ip"), Value::Str(String::from("1.1.1.1"))),
+                        (String::from("rtt_ticks"), Value::U64(2)),
+                        (String::from("bytes"), Value::U64(32)),
+                        (String::from("ttl"), Value::U64(57)),
+                    ]),
+                    audit_seq: 16,
+                })
+            }
+            ("net", "info") => Ok(CallResponse {
+                status: Ok(()),
+                new_version: None,
+                payload: Value::Map(vec![
+                    (String::from("ip"), Value::Str(String::from("192.168.1.42"))),
+                    (
+                        String::from("netmask"),
+                        Value::Str(String::from("255.255.255.0")),
+                    ),
+                    (
+                        String::from("gateway"),
+                        Value::Str(String::from("192.168.1.1")),
+                    ),
+                    (String::from("dns"), Value::Str(String::from("1.1.1.1"))),
+                    (
+                        String::from("mac"),
+                        Value::Str(String::from("52:54:00:12:34:56")),
+                    ),
+                    (String::from("dhcp"), Value::Bool(true)),
+                    (String::from("ipv6"), Value::Str(String::from("fe80::1"))),
+                ]),
+                audit_seq: 16,
+            }),
+            ("net", "dns") => Ok(CallResponse {
+                status: Ok(()),
+                new_version: None,
+                payload: Value::Map(vec![
+                    (
+                        String::from("host"),
+                        Value::Str(String::from("example.com")),
+                    ),
+                    (
+                        String::from("ip"),
+                        Value::Str(String::from("93.184.216.34")),
+                    ),
+                ]),
+                audit_seq: 16,
+            }),
+            ("net", "https_get") => Ok(CallResponse {
+                status: Ok(()),
+                new_version: None,
+                payload: Value::Map(vec![
+                    (String::from("status"), Value::U64(200)),
+                    (
+                        String::from("body"),
+                        Value::Str(String::from("hello-https")),
+                    ),
+                ]),
+                audit_seq: 16,
+            }),
+            ("net", "wifi_status") => Ok(CallResponse {
+                status: Ok(()),
+                new_version: None,
+                payload: Value::Map(vec![
+                    (String::from("vm_running"), Value::Bool(true)),
+                    (String::from("dd_agent_ready"), Value::Bool(true)),
+                    (
+                        String::from("dd_kernel_ver"),
+                        Value::Str(String::from("7.0.0-48-generic")),
+                    ),
+                    (
+                        String::from("pci_device"),
+                        Value::Str(String::from("Intel AX211 (8086:51f0)")),
+                    ),
+                    (
+                        String::from("guest_log"),
+                        Value::Str(String::from(
+                            "RUSTIC-DD:READY mods=12 virtio=eth0 nic=wlan0 wifi=1\nRUSTIC-DD:LINK-UP if=wlan0",
+                        )),
+                    ),
+                    (String::from("connected"), Value::Bool(false)),
+                ]),
+                audit_seq: 16,
+            }),
+            ("net", "wifi_scan") => Ok(CallResponse {
+                status: Ok(()),
+                new_version: None,
+                payload: Value::Map(vec![(
+                    String::from("networks"),
+                    Value::List(vec![Value::Map(vec![
+                        (String::from("ssid"), Value::Str(String::from("Home-5G"))),
+                        (String::from("channel"), Value::U64(36)),
+                        (String::from("rssi_dbm"), Value::Str(String::from("-48"))),
+                        (String::from("security"), Value::Str(String::from("WPA3"))),
+                    ])]),
+                )]),
+                audit_seq: 16,
+            }),
+            ("sys", "telemetry") => Ok(CallResponse {
+                status: Ok(()),
+                new_version: None,
+                payload: Value::Map(vec![
+                    (String::from("cpu_usage_pct"), Value::U64(12)),
+                    (String::from("cpu_cores"), Value::U64(4)),
+                    (String::from("total_frames"), Value::U64(262_144)),
+                    (String::from("free_frames"), Value::U64(200_000)),
+                    (String::from("heap_pages"), Value::U64(64)),
+                    (
+                        String::from("procs"),
+                        Value::List(vec![Value::Map(vec![
+                            (String::from("pid"), Value::U64(15)),
+                            (String::from("cpu_pct"), Value::U64(2)),
+                            (String::from("role"), Value::Str(String::from("app"))),
+                            (
+                                String::from("name"),
+                                Value::Str(String::from("desktop-term")),
+                            ),
+                        ])]),
+                    ),
+                ]),
+                audit_seq: 17,
+            }),
+            ("sys", "driver_domains") => Ok(CallResponse {
+                status: Ok(()),
+                new_version: None,
+                payload: Value::Map(vec![
+                    (String::from("mode"), Value::Str(String::from("hybrid"))),
+                    (String::from("vm_running"), Value::Bool(true)),
+                    (String::from("dd_agent_ready"), Value::Bool(true)),
+                    (
+                        String::from("dd_kernel_ver"),
+                        Value::Str(String::from("7.0.0-48-generic")),
+                    ),
+                ]),
+                audit_seq: 17,
+            }),
+            ("sys", "dmesg") => Ok(CallResponse {
+                status: Ok(()),
+                new_version: None,
+                payload: Value::Map(vec![(
+                    String::from("text"),
+                    Value::Str(String::from("[0.10] rustic-kernel booted")),
+                )]),
+                audit_seq: 17,
+            }),
+            ("sys", "lspci") => Ok(CallResponse {
+                status: Ok(()),
+                new_version: None,
+                payload: Value::Map(vec![(
+                    String::from("text"),
+                    Value::Str(String::from("00:14.3 Network controller: Intel AX211")),
+                )]),
+                audit_seq: 17,
             }),
             ("pty", "open") => Ok(CallResponse {
                 status: Ok(()),
@@ -298,6 +554,58 @@ impl TermBus for MockTermBus {
                 new_version: None,
                 payload: Value::Map(vec![(String::from("closed"), Value::Bool(true))]),
                 audit_seq: 15,
+            }),
+            ("ssh", "status") => Ok(CallResponse {
+                status: Ok(()),
+                new_version: None,
+                payload: Value::Map(vec![
+                    (String::from("enabled"), Value::Bool(true)),
+                    (String::from("running"), Value::Bool(true)),
+                    (String::from("port"), Value::U64(22)),
+                    (String::from("authorized_keys_count"), Value::U64(1)),
+                    (String::from("active_sessions"), Value::U64(0)),
+                    (
+                        String::from("host_fingerprint"),
+                        Value::Str(String::from("SHA256:testfp")),
+                    ),
+                ]),
+                audit_seq: 18,
+            }),
+            ("ssh", "enable") => Ok(CallResponse {
+                status: Ok(()),
+                new_version: None,
+                payload: Value::Map(vec![(
+                    String::from("port"),
+                    Value::U64(req.arg("port").and_then(Value::as_u64).unwrap_or(22)),
+                )]),
+                audit_seq: 19,
+            }),
+            ("ssh", "disable") => Ok(CallResponse {
+                status: Ok(()),
+                new_version: None,
+                payload: Value::Map(vec![]),
+                audit_seq: 20,
+            }),
+            ("ssh", "add_key") => Ok(CallResponse {
+                status: Ok(()),
+                new_version: None,
+                payload: Value::Map(vec![(String::from("count"), Value::U64(1))]),
+                audit_seq: 21,
+            }),
+            ("ssh", "list_keys") => Ok(CallResponse {
+                status: Ok(()),
+                new_version: None,
+                payload: Value::Map(vec![(
+                    String::from("keys"),
+                    Value::List(vec![Value::Str(String::from("ssh-ed25519 AAAA test@pc"))]),
+                )]),
+                audit_seq: 22,
+            }),
+            ("ssh", "remove_key") => Ok(CallResponse {
+                status: Ok(()),
+                new_version: None,
+                payload: Value::Map(vec![(String::from("count"), Value::U64(0))]),
+                audit_seq: 23,
             }),
             _ => Err(RBusError::NotFound),
         }
@@ -515,10 +823,10 @@ fn shell_mode_omits_bulky_header_banner_and_syncs_dark_and_light_canvas() {
         dark_nodes[1].get("name").and_then(Value::as_str),
         Some("banner")
     );
-    // Canvas is Obsidian Mist (#14161A) with zero duplicate HEADER_BANNER text drawn.
+    // Canvas is Obsidian Slate Terminal (#0C1018) with zero duplicate HEADER_BANNER text drawn.
     assert_eq!(
         dark_cmds[0].get("color").and_then(Value::as_u64),
-        Some(0xFF14_161A)
+        Some(0xFF0C_1018)
     );
     assert!(
         !dark_cmds.iter().any(|c| {
@@ -546,4 +854,354 @@ fn shell_mode_omits_bulky_header_banner_and_syncs_dark_and_light_canvas() {
         c.get("text").and_then(Value::as_str) == Some(PROMPT_PREFIX)
             && c.get("color").and_then(Value::as_u64) == Some(0xFFE8_703A)
     }));
+}
+
+#[test]
+fn mouse_drag_selection_and_right_click_copy_paste_context_menu_work() {
+    use selection::{CTX_MENU_COPY, CTX_MENU_PASTE, CTX_MENU_SELECT_ALL};
+
+    let mut bus = MockTermBus::new();
+    // Row 0 is "Ready. Type 'help', 'ansi' (256/RGB), or 'edit <path>' (PTY)." at y = 8..24.
+    // Drag across cols 0..5 ("Ready") -> Right-click -> Click "Copiar" -> Right-click -> Click "Pegar".
+    bus.node_events
+        .push_back((0, "click", String::from("8,12")));
+    bus.node_events
+        .push_back((0, "drag", String::from("48,12")));
+    bus.node_events
+        .push_back((0, "context_menu", String::from("60,18")));
+    bus.node_events
+        .push_back((CTX_MENU_COPY, "click", String::new()));
+    bus.node_events
+        .push_back((0, "context_menu", String::from("70,22")));
+    bus.node_events
+        .push_back((CTX_MENU_PASTE, "click", String::new()));
+    bus.node_events
+        .push_back((0, "context_menu", String::from("70,22")));
+    bus.node_events
+        .push_back((CTX_MENU_SELECT_ALL, "click", String::new()));
+    bus.node_events.push_back((0, "close", String::new()));
+
+    execute(&TermConfig::default(), &mut bus).unwrap();
+
+    // Copied exact drag-selected substring "Ready" into system clipboard and pasted into prompt!
+    assert_eq!(bus.clipboard, "Ready");
+    assert!(
+        bus.scenes.iter().any(|(nodes, _)| {
+            nodes.iter().any(|n| {
+                n.get("id").and_then(Value::as_u64) == Some(CTX_MENU_COPY)
+                    && n.get("role").and_then(Value::as_str) == Some("button")
+            })
+        }),
+        "right-click must emit clickable Copy/Paste context menu buttons"
+    );
+    assert!(
+        bus.scenes.iter().any(|(nodes, _)| {
+            nodes.iter().any(|n| {
+                n.get("id").and_then(Value::as_u64) == Some(PROMPT_NODE_ID)
+                    && n.get("text")
+                        .and_then(Value::as_str)
+                        .is_some_and(|t| t.ends_with("Ready"))
+            })
+        }),
+        "clicking Paste in right-click menu must paste clipboard into prompt"
+    );
+    // Root document node advertises "drag" so compositor activates CanvasSelect.
+    let (first_nodes, _) = &bus.scenes[0];
+    let actions = first_nodes[0]
+        .get("actions")
+        .and_then(Value::as_list)
+        .expect("document node actions");
+    assert!(actions.iter().any(|a| a.as_str() == Some("drag")));
+}
+
+#[test]
+fn full_terminal_commands_ping_net_fs_sys_pipes_redirection_and_tab_complete_work() {
+    let mut bus = MockTermBus::new();
+    // Network commands: ping, ip, nslookup, curl, wifi
+    bus.push_text("ping -c 2 1.1.1.1");
+    bus.push_key("Enter");
+    bus.push_text("ip");
+    bus.push_key("Enter");
+    bus.push_text("nslookup example.com");
+    bus.push_key("Enter");
+    bus.push_text("curl https://example.com/");
+    bus.push_key("Enter");
+    bus.push_text("wifi status");
+    bus.push_key("Enter");
+    // Filesystem + pipeline + redirection + chaining
+    bus.push_text("mkdir /work/sub ; echo hello world > /work/out.txt");
+    bus.push_key("Enter");
+    bus.push_text("cat /work/welcome.txt | grep RusticOS | wc");
+    bus.push_key("Enter");
+    // System diagnostics
+    bus.push_text("uname -a");
+    bus.push_key("Enter");
+    bus.push_text("ps");
+    bus.push_key("Enter");
+    bus.push_text("free");
+    bus.push_key("Enter");
+    bus.push_text("drivers");
+    bus.push_key("Enter");
+    bus.push_text("lspci");
+    bus.push_key("Enter");
+    bus.push_text("dmesg 5");
+    bus.push_key("Enter");
+    // Tab completion ("hostn" -> "hostname ") + cursor Left/Insert editing
+    bus.push_text("hostn");
+    bus.push_key("Tab");
+    bus.push_key("Enter");
+    bus.push_close();
+
+    let report = execute(&TermConfig::default(), &mut bus).unwrap();
+    assert_eq!(report.commands_run, 14);
+    assert_eq!(
+        bus.ping_targets,
+        vec![String::from("1.1.1.1"), String::from("1.1.1.1")]
+    );
+    assert_eq!(bus.created_dirs, vec![String::from("/work/sub")]);
+    assert!(
+        bus.written_files
+            .iter()
+            .any(|(p, c)| p == "/work/out.txt" && c.trim() == "hello world")
+    );
+
+    let all_texts: Vec<String> = bus
+        .scenes
+        .iter()
+        .flat_map(|(nodes, _)| {
+            nodes
+                .iter()
+                .filter_map(|n| n.get("text").and_then(Value::as_str).map(String::from))
+        })
+        .collect();
+    assert!(
+        all_texts
+            .iter()
+            .any(|t| t.contains("32 bytes from 1.1.1.1: icmp_seq=2 ttl=57 time=20 ms"))
+    );
+    assert!(all_texts.iter().any(|t| t.contains("inet  192.168.1.42")));
+    assert!(
+        all_texts
+            .iter()
+            .any(|t| t.contains("Address: 93.184.216.34"))
+    );
+    assert!(all_texts.iter().any(|t| t.contains("hello-https")));
+    assert!(all_texts.iter().any(|t| t.contains("7.0.0-48-generic")));
+    assert!(
+        all_texts
+            .iter()
+            .any(|t| t.contains("RusticOS rustic-os 5.0.0"))
+    );
+    assert!(all_texts.iter().any(|t| t.contains("desktop-term")));
+    assert!(all_texts.iter().any(|t| t.contains("Mem (MiB):")));
+    assert!(all_texts.iter().any(|t| t.contains("Intel AX211")));
+    assert!(all_texts.iter().any(|t| t == "rustic-os"));
+}
+
+#[test]
+fn sshd_subcommands_control_daemon_and_keys_in_desktop_terminal() {
+    let mut bus = MockTermBus::new();
+    for line in [
+        "sshd start",
+        "sshd status",
+        "sshd add-key ssh-ed25519 AAAA test@pc",
+        "sshd keys",
+        "sshd rm-key 0",
+        "sshd stop",
+    ] {
+        bus.push_text(line);
+        bus.push_key("Enter");
+    }
+    bus.push_close();
+    let report = execute(&TermConfig::default(), &mut bus).unwrap();
+    assert_eq!(report.commands_run, 6);
+    let all_texts: Vec<String> = bus
+        .scenes
+        .iter()
+        .flat_map(|(nodes, _)| {
+            nodes
+                .iter()
+                .filter_map(|n| n.get("text").and_then(Value::as_str).map(String::from))
+        })
+        .collect();
+    assert!(
+        all_texts
+            .iter()
+            .any(|t| t.contains("sshd: enabled (port 22)"))
+    );
+    assert!(
+        all_texts
+            .iter()
+            .any(|t| t.contains("sshd: enabled=true running=true port=22 keys=1"))
+    );
+    assert!(
+        all_texts
+            .iter()
+            .any(|t| t.contains("sshd: key added (count=1)"))
+    );
+    assert!(
+        all_texts
+            .iter()
+            .any(|t| t.contains("0: ssh-ed25519 AAAA test@pc"))
+    );
+    assert!(
+        all_texts
+            .iter()
+            .any(|t| t.contains("sshd: key removed (count=0)"))
+    );
+    assert!(all_texts.iter().any(|t| t.contains("sshd: disabled")));
+}
+
+#[test]
+fn wifi_log_and_scan_display_guest_log_and_rssi_dbm() {
+    let mut bus = MockTermBus::new();
+    for line in ["wifi status", "wifi log", "wifi scan"] {
+        bus.push_text(line);
+        bus.push_key("Enter");
+    }
+    bus.push_close();
+    let report = execute(&TermConfig::default(), &mut bus).unwrap();
+    assert_eq!(report.commands_run, 3);
+    let all_texts: Vec<String> = bus
+        .scenes
+        .iter()
+        .flat_map(|(nodes, _)| {
+            nodes
+                .iter()
+                .filter_map(|n| n.get("text").and_then(Value::as_str).map(String::from))
+        })
+        .collect();
+    assert!(all_texts.iter().any(|t| t.contains("RUSTIC-DD:LINK-UP")));
+    assert!(
+        all_texts
+            .iter()
+            .any(|t| t.contains("Home-5G") && t.contains("-48 dBm"))
+    );
+}
+
+#[test]
+fn resize_reflows_long_lines_clamps_context_menu_and_preserves_selection_copy_paste() {
+    use selection::{CTX_MENU_CLEAR, CTX_MENU_COPY, CTX_MENU_PASTE, CTX_MENU_SELECT_ALL};
+
+    // 1. Long line wraps when resized narrower and unwraps back cleanly when widened.
+    let mut state = TermState::new(String::from(DEFAULT_TITLE), 720, 420);
+    let long_line = "0123456789".repeat(8); // 80 chars
+    state.push_line(&long_line);
+    assert!(
+        state.visible_lines().iter().any(|l| l == &long_line),
+        "80-char line fits on 1 row at 720px width"
+    );
+    state.resize(360, 260);
+    let max_cols_narrow = state.max_cols();
+    assert!(
+        state
+            .visible_lines()
+            .iter()
+            .all(|l| l.chars().count() <= max_cols_narrow),
+        "all lines must wrap cleanly <= {max_cols_narrow} cols after narrow resize"
+    );
+    state.resize(720, 420);
+    assert!(
+        state.visible_lines().iter().any(|l| l == &long_line),
+        "widening back to 720px must reflow line back onto 1 full row"
+    );
+
+    // 2. Live resize clears stale context menu, clamps new menu strictly in bounds,
+    //    and drag selection + Copiar/Pegar/Seleccionar todo/Limpiar consola work after resize.
+    let mut bus = MockTermBus::new();
+    bus.node_events
+        .push_back((0, "context_menu", String::from("500,320")));
+    bus.node_events
+        .push_back((0, "resize", String::from("360x260")));
+    bus.node_events
+        .push_back((0, "click", String::from("8,12")));
+    bus.node_events
+        .push_back((0, "drag", String::from("48,12")));
+    bus.node_events
+        .push_back((0, "context_menu", String::from("355,255")));
+    bus.node_events
+        .push_back((CTX_MENU_COPY, "click", String::new()));
+    bus.node_events
+        .push_back((0, "context_menu", String::from("355,255")));
+    bus.node_events
+        .push_back((CTX_MENU_PASTE, "click", String::new()));
+    bus.node_events
+        .push_back((0, "context_menu", String::from("20,20")));
+    bus.node_events
+        .push_back((CTX_MENU_SELECT_ALL, "click", String::new()));
+    bus.node_events
+        .push_back((0, "context_menu", String::from("20,20")));
+    bus.node_events
+        .push_back((CTX_MENU_CLEAR, "click", String::new()));
+    bus.node_events.push_back((0, "close", String::new()));
+
+    execute(&TermConfig::default(), &mut bus).unwrap();
+    assert_eq!(bus.clipboard, "Ready");
+
+    // Scene right after resize (index 2): stale context menu must be dismissed.
+    let (resized_nodes, _) = &bus.scenes[2];
+    assert_eq!(resized_nodes[0].get("w").and_then(Value::as_u64), Some(360));
+    assert_eq!(resized_nodes[0].get("h").and_then(Value::as_u64), Some(260));
+    assert!(
+        !resized_nodes
+            .iter()
+            .any(|n| n.get("id").and_then(Value::as_u64) == Some(CTX_MENU_COPY)),
+        "resize must dismiss any previously open context menu"
+    );
+
+    // Every scene showing the right-click context menu after resize keeps all 4 menu buttons in bounds.
+    let mut saw_clamped_menu = false;
+    for (nodes, _) in bus.scenes.iter().skip(3) {
+        let doc_w = nodes[0].get("w").and_then(Value::as_u64).unwrap();
+        let doc_h = nodes[0].get("h").and_then(Value::as_u64).unwrap();
+        for nid in [
+            CTX_MENU_COPY,
+            CTX_MENU_PASTE,
+            CTX_MENU_SELECT_ALL,
+            CTX_MENU_CLEAR,
+        ] {
+            if let Some(btn) = nodes
+                .iter()
+                .find(|n| n.get("id").and_then(Value::as_u64) == Some(nid))
+            {
+                saw_clamped_menu = true;
+                let bx = btn.get("x").and_then(Value::as_u64).unwrap();
+                let by = btn.get("y").and_then(Value::as_u64).unwrap();
+                let bw = btn.get("w").and_then(Value::as_u64).unwrap();
+                let bh = btn.get("h").and_then(Value::as_u64).unwrap();
+                assert!(
+                    bx + bw <= doc_w && by + bh <= doc_h,
+                    "context menu button {nid} ({bx},{by},{bw},{bh}) overflows ({doc_w}x{doc_h})"
+                );
+            }
+        }
+    }
+    assert!(
+        saw_clamped_menu,
+        "expected clamped context menu after resize"
+    );
+
+    // Final scene after Limpiar consola has only banner + prompt (scrollback cleared cleanly).
+    let (final_nodes, _) = bus.scenes.last().unwrap();
+    assert!(
+        !final_nodes
+            .iter()
+            .any(|n| n.get("name").and_then(Value::as_str) == Some("line_0")),
+        "Limpiar consola must clear scrollback lines"
+    );
+}
+
+#[test]
+fn terminal_batch_drains_burst_keystrokes_into_single_redraw() {
+    let mut bus = MockTermBus::new();
+    bus.batch_mode = true;
+    bus.push_text("echo hi");
+    bus.push_key("Enter");
+    let cfg = TermConfig::parse("max_events=8").unwrap();
+    let rep = execute(&cfg, &mut bus).unwrap();
+    assert_eq!(rep.events_handled, 8);
+    assert_eq!(rep.commands_run, 1);
+    // Initial scene + ONE coalesced scene for all 8 queued keystrokes!
+    assert_eq!(bus.scenes.len(), 2);
+    assert!(bus.last_node_texts().iter().any(|t| t == "hi"));
 }

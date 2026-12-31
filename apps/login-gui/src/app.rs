@@ -94,6 +94,9 @@ pub struct LoginState {
     pub keymap: String,
     pub shell_theme: ShellThemeSnapshot,
     pub wall_secs: u64,
+    pub ntp_offset_secs: i64,
+    pub ntp_synced: bool,
+    pub tz_offset_min: Option<i64>,
     pub hostname: String,
     pub timezone: String,
     pub username: String,
@@ -117,6 +120,9 @@ impl LoginState {
             refocus: false,
             shell_theme: ShellThemeSnapshot::default(),
             wall_secs: 0,
+            ntp_offset_secs: 0,
+            ntp_synced: false,
+            tz_offset_min: None,
             hostname: String::from("rustic-os"),
             timezone: String::from("UTC"),
             username: String::from("user"),
@@ -278,6 +284,25 @@ fn refresh_session_meta(bus: &mut impl LoginBus, state: &mut LoginState) {
         if let Some(tz) = resp.payload.get("timezone").and_then(Value::as_str) {
             state.timezone = String::from(tz);
         }
+        if let Some(mins) = resp
+            .payload
+            .get("tz_offset_min")
+            .and_then(Value::as_str)
+            .and_then(|s| s.parse::<i64>().ok())
+        {
+            state.tz_offset_min = Some(mins.clamp(-720, 840));
+        }
+        if let Some(synced) = resp.payload.get("ntp_synced").and_then(Value::as_bool) {
+            state.ntp_synced = synced;
+        }
+        if let Some(off) = resp
+            .payload
+            .get("ntp_offset_secs")
+            .and_then(Value::as_str)
+            .and_then(|s| s.parse::<i64>().ok())
+        {
+            state.ntp_offset_secs = off;
+        }
         if let Some(configured) = resp
             .payload
             .get("shadow_configured")
@@ -435,7 +460,7 @@ pub fn execute(bus: &mut impl LoginBus, cfg: &LoginConfig) -> Result<(), &'stati
     loop {
         let mut handled_any = false;
         let mut dismissed_unauth = false;
-        for _ in 0..32 {
+        for _ in 0..16 {
             let poll = bus
                 .call(&rbus_req(
                     "ui",
@@ -445,8 +470,9 @@ pub fn execute(bus: &mut impl LoginBus, cfg: &LoginConfig) -> Result<(), &'stati
                 ))
                 .map_err(|_| "poll_failed")?;
             if poll.status.is_err() {
-                dismissed_unauth = !state.authenticated;
-                break;
+                // Window closed externally (e.g. logout/reboot teardown by supervisor):
+                // exit cleanly rather than triggering a respawn loop.
+                return Ok(());
             }
             let has_event = poll
                 .payload
@@ -492,6 +518,21 @@ pub fn execute(bus: &mut impl LoginBus, cfg: &LoginConfig) -> Result<(), &'stati
             }
 
             match (node_id, action) {
+                (_, "window_blur") => {
+                    state.focused_input = 0;
+                }
+                (_, "focus_changed") => {
+                    let fid = arg.trim().parse::<u64>().unwrap_or(0);
+                    state.focused_input = if fid == NODE_INPUT_PASS {
+                        NODE_INPUT_PASS
+                    } else if fid == NODE_INPUT_USER
+                        && (state.mode == LoginMode::Login || state.initial_setup)
+                    {
+                        NODE_INPUT_USER
+                    } else {
+                        0
+                    };
+                }
                 (NODE_INPUT_USER, "focus" | "click")
                     if state.mode == LoginMode::Login || state.initial_setup =>
                 {
@@ -574,9 +615,49 @@ pub fn execute(bus: &mut impl LoginBus, cfg: &LoginConfig) -> Result<(), &'stati
         }
 
         let now = bus.wall_secs();
-        let clock_changed = now > 0 && (now / 60) != (state.wall_secs / 60);
+        let mut clock_changed = now > 0 && (now / 60) != (state.wall_secs / 60);
         if clock_changed {
             state.wall_secs = now;
+        }
+        // Pre-login Wi-Fi + NTP sync completes asynchronously a few seconds after login-gui
+        // launches; poll `session.status` gently until `ntp_synced` settles so the displayed
+        // clock snaps to exact wall time without waiting for a login.
+        if !state.ntp_synced
+            && idle_polls > 0
+            && idle_polls.is_multiple_of(60)
+            && let Ok(resp) = bus.call(&rbus_req(
+                "session",
+                "status",
+                "service:session",
+                Vec::new(),
+            ))
+            && resp.status.is_ok()
+        {
+            let prev_off = state.ntp_offset_secs;
+            let prev_tz = state.tz_offset_min;
+            if let Some(mins) = resp
+                .payload
+                .get("tz_offset_min")
+                .and_then(Value::as_str)
+                .and_then(|s| s.parse::<i64>().ok())
+            {
+                state.tz_offset_min = Some(mins.clamp(-720, 840));
+            }
+            if let Some(synced) = resp.payload.get("ntp_synced").and_then(Value::as_bool) {
+                state.ntp_synced = synced;
+            }
+            if let Some(off) = resp
+                .payload
+                .get("ntp_offset_secs")
+                .and_then(Value::as_str)
+                .and_then(|s| s.parse::<i64>().ok())
+            {
+                state.ntp_offset_secs = off;
+            }
+            if state.ntp_offset_secs != prev_off || state.tz_offset_min != prev_tz {
+                state.wall_secs = now;
+                clock_changed = true;
+            }
         }
 
         if core::mem::take(&mut state.refocus) {
@@ -926,5 +1007,143 @@ mod tests {
             vec![(String::from("joe"), String::from("FreshAdmin2026!"))]
         );
         assert_eq!(bus.closes, 1);
+    }
+
+    #[test]
+    fn external_window_close_exits_cleanly_without_respawn_and_blur_clears_focus() {
+        struct ExternalCloseBus {
+            opens: u64,
+            polls: u64,
+            last_nodes: Vec<Value>,
+        }
+        impl LoginBus for ExternalCloseBus {
+            fn call(&mut self, req: &CallRequest) -> Result<CallResponse, RBusError> {
+                match (req.service.as_str(), req.action.as_str()) {
+                    ("ui", "info") => Ok(ok_resp(Value::Map(vec![
+                        (String::from("width"), Value::U64(1280)),
+                        (String::from("height"), Value::U64(800)),
+                    ]))),
+                    ("ui", "open") => {
+                        self.opens += 1;
+                        Ok(ok_resp(Value::Map(vec![(
+                            String::from("window_id"),
+                            Value::U64(self.opens),
+                        )])))
+                    }
+                    ("ui", "set_scene") => {
+                        if let Some(Value::List(nodes)) = req.arg("nodes") {
+                            self.last_nodes = nodes.clone();
+                        }
+                        Ok(ok_resp(Value::Null))
+                    }
+                    ("ui", "poll_event") => {
+                        self.polls += 1;
+                        if self.polls == 1 {
+                            Ok(ok_resp(Value::Map(vec![
+                                (String::from("has_event"), Value::Bool(true)),
+                                (String::from("node_id"), Value::U64(0)),
+                                (
+                                    String::from("action"),
+                                    Value::Str(String::from("window_blur")),
+                                ),
+                                (String::from("arg"), Value::Str(String::new())),
+                            ])))
+                        } else if self.polls == 2 {
+                            Ok(ok_resp(Value::Map(vec![(
+                                String::from("has_event"),
+                                Value::Bool(false),
+                            )])))
+                        } else {
+                            // Supervisor closed the window -> compositor returns NotFound.
+                            Ok(CallResponse {
+                                status: Err(RBusError::NotFound),
+                                new_version: None,
+                                payload: Value::Null,
+                                audit_seq: 1,
+                            })
+                        }
+                    }
+                    _ => Ok(ok_resp(Value::Null)),
+                }
+            }
+            fn sleep_briefly(&mut self) {}
+        }
+
+        let mut bus = ExternalCloseBus {
+            opens: 0,
+            polls: 0,
+            last_nodes: Vec::new(),
+        };
+        let cfg = LoginConfig {
+            mode: LoginMode::Login,
+            max_idle_polls: 4,
+            ..LoginConfig::default()
+        };
+        execute(&mut bus, &cfg).unwrap();
+        assert_eq!(
+            bus.opens, 1,
+            "external window closure must exit cleanly instead of respawning"
+        );
+        // After window_blur, zero nodes should declare focused: true.
+        assert!(
+            bus.last_nodes
+                .iter()
+                .all(|n| n.get("focused").and_then(Value::as_bool) != Some(true)),
+            "window_blur must clear stale focus rings"
+        );
+    }
+
+    #[test]
+    fn login_clock_applies_ntp_offset_and_tz_offset_from_session_status() {
+        // Simulated CMOS RTC 1h ahead of UTC (14:30 UTC stored as 15:30) with Europe/Madrid (+60m)
+        // and NTP offset -3600s -> must display exact 15:30 local (NOT 16:30!).
+        struct NtpStatusBus;
+        impl LoginBus for NtpStatusBus {
+            fn call(&mut self, req: &CallRequest) -> Result<CallResponse, RBusError> {
+                if req.service == "session" && req.action == "status" {
+                    return Ok(ok_resp(Value::Map(vec![
+                        (String::from("user"), Value::Str(String::from("joe"))),
+                        (String::from("has_password"), Value::Bool(true)),
+                        (String::from("shadow_configured"), Value::Bool(true)),
+                        (String::from("theme"), Value::Str(String::from("dark"))),
+                        (String::from("lang"), Value::Str(String::from("es"))),
+                        (
+                            String::from("hostname"),
+                            Value::Str(String::from("rustic-pc")),
+                        ),
+                        (
+                            String::from("timezone"),
+                            Value::Str(String::from("Europe/Madrid")),
+                        ),
+                        (
+                            String::from("tz_offset_min"),
+                            Value::Str(String::from("60")),
+                        ),
+                        (String::from("ntp_synced"), Value::Bool(true)),
+                        (
+                            String::from("ntp_offset_secs"),
+                            Value::Str(String::from("-3600")),
+                        ),
+                    ])));
+                }
+                Ok(ok_resp(Value::Null))
+            }
+            fn sleep_briefly(&mut self) {}
+            fn wall_secs(&self) -> u64 {
+                1_798_731_000
+            }
+        }
+        let mut bus = NtpStatusBus;
+        let mut state = LoginState::new(LoginMode::Login);
+        refresh_session_meta(&mut bus, &mut state);
+        assert!(state.ntp_synced);
+        assert_eq!(state.ntp_offset_secs, -3600);
+        assert_eq!(state.tz_offset_min, Some(60));
+        // 2026-12-31 15:30:00 UTC in RTC + (-3600 NTP) + (+3600 Madrid) = 15:30 (not 16:30!).
+        let (clock_synced, _) = crate::scene::format_clock_and_date(&state, true);
+        assert_eq!(clock_synced, "15:30");
+        state.ntp_offset_secs = 0;
+        let (clock_unsynced, _) = crate::scene::format_clock_and_date(&state, true);
+        assert_eq!(clock_unsynced, "16:30");
     }
 }

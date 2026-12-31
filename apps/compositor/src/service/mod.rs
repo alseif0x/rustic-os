@@ -2,8 +2,11 @@
 //! Pure `#![no_std]` compositor service state machine and Ring-3 IPC event loop.
 
 mod a11y_display;
+mod lifecycle;
 mod scene_v5;
 mod trusted;
+
+pub use lifecycle::InputBackoffState;
 
 use alloc::collections::{BTreeMap, VecDeque};
 use alloc::format;
@@ -12,16 +15,16 @@ use alloc::vec::Vec;
 
 use rustic_ui::{
     ABS_MAX, ABS_X, ABS_Y, ActionEvent, Color, DEFAULT_MONO_FONT_PX, DEFAULT_UI_FONT_PX, Desktop,
-    DesktopOutcome, EV_ABS, EV_SYN, FontFamily, InputEvent, InputOrigin, Keymap, NodeId,
-    PixelFormat, Rect, SemanticTree, ShellConfig, Surface, UiError, WindowId, decode_evdev,
-    scaled_px_size,
+    DesktopOutcome, EV_ABS, EV_REL, EV_SYN, FontFamily, InputEvent, InputOrigin, Keymap, NodeId,
+    PixelFormat, REL_X, REL_Y, Rect, SemanticTree, ShellConfig, Surface, UiError, WindowId,
+    decode_evdev, scaled_px_size,
 };
 
 use crate::wire::{
     MAX_TITLE_BYTES, PresentRectArgs, Reply, Request, SceneCmd, UI_STATUS_BOUNDS, UI_STATUS_DENIED,
     UI_STATUS_FULL, UI_STATUS_INVALID, UI_STATUS_NO_VMO, UI_STATUS_NOT_FOUND,
     UI_STATUS_OUT_OF_BOUNDS, UI_STATUS_UNAUTHORIZED, UI_STATUS_UNSUPPORTED, decode_action_payload,
-    decode_scene, encode_action_payload, encode_tree, encode_windows, pack_event_origin_flags,
+    decode_scene, encode_action_payload, encode_windows, pack_event_origin_flags,
     reply_present_rect, validate_vmo_range,
 };
 
@@ -61,12 +64,16 @@ pub trait BlitSink {
     fn pixel_format(&self) -> PixelFormat;
     fn write_row_u32(&mut self, byte_offset: usize, pixels: &[u32]);
     fn write_row_bytes(&mut self, byte_offset: usize, bytes: &[u8]);
+    /// Drains write-combining framebuffer buffers once after all dirty rects in a frame are written.
+    fn flush_frame(&mut self) {}
     /// Optional 2D hardware-accelerated present path (e.g. `virtio-gpu-drv`).
     /// Returns `Some(true)` if the dirty rectangle was presented via GPU 2D acceleration,
     /// `Some(false)` if rejected, or `None` to fall back to row-wise linear framebuffer blitting.
     fn present_rect(&mut self, _rect: Rect, _surface: &Surface) -> Option<bool> {
         None
     }
+    /// Adjusts hardware/OLED output luminance scaling (`15..=100%`, default `100%`).
+    fn set_brightness_pct(&mut self, _pct: u8) {}
     fn shutdown(&mut self) {}
 }
 
@@ -126,15 +133,19 @@ pub struct CompositorService<S: BlitSink> {
     /// Focus each app declared in its last scene, to tell a real focus request from an
     /// app repeating its default on every redraw.
     declared_focus: BTreeMap<WindowId, Option<NodeId>>,
+    last_active_window: Option<WindowId>,
     closed_events: BTreeMap<WindowId, (u64, VecDeque<QueuedEvent>)>,
     launch_queue: VecDeque<String>,
     abs_x: u16,
     abs_y: u16,
     abs_pending: bool,
+    rel_dx: i32,
+    rel_dy: i32,
     row_u32: Vec<u32>,
     row_bytes: Vec<u8>,
     scene_v5: scene_v5::SceneV5State,
     shell_cfg_packed: u64,
+    brightness_pct: u8,
 }
 
 impl<S: BlitSink> CompositorService<S> {
@@ -152,15 +163,19 @@ impl<S: BlitSink> CompositorService<S> {
             window_owners: BTreeMap::new(),
             window_flags: BTreeMap::new(),
             declared_focus: BTreeMap::new(),
+            last_active_window: None,
             closed_events: BTreeMap::new(),
             launch_queue: VecDeque::new(),
             abs_x: 0,
             abs_y: 0,
             abs_pending: false,
+            rel_dx: 0,
+            rel_dy: 0,
             row_u32: Vec::new(),
             row_bytes: Vec::new(),
             scene_v5: scene_v5::SceneV5State::new(),
             shell_cfg_packed: ShellConfig::default().pack_u64(),
+            brightness_pct: 100,
         };
         service.render_and_blit();
         service
@@ -176,6 +191,7 @@ impl<S: BlitSink> CompositorService<S> {
     /// coalesce into a single dirty-rect blit pass.
     fn handle_input_event_deferred_with_origin(&mut self, event: InputEvent, origin: InputOrigin) {
         let outcomes = self.desktop.handle_input_with_origin(event, origin);
+        self.sync_active_window_focus_events(origin);
         for outcome in outcomes {
             match outcome {
                 DesktopOutcome::Action(ev) => {
@@ -254,10 +270,21 @@ impl<S: BlitSink> CompositorService<S> {
         self.render_and_blit();
     }
 
-    /// Processes one raw Linux evdev `(ev_type, code, value)` packet without immediate blit.
+    /// Processes one raw Linux evdev `(ev_type, code, value)` packet without immediate blit,
+    /// coalescing `EV_REL` (`REL_X`/`REL_Y`) motion bursts into a single diagonal move.
     pub fn handle_raw_evdev_deferred(&mut self, ev_type: u16, code: u16, value: u32) {
         self.events_received = self.events_received.saturating_add(1);
+        if ev_type == EV_REL && (code == REL_X || code == REL_Y) {
+            self.flush_pending_abs();
+            if code == REL_X {
+                self.rel_dx = self.rel_dx.saturating_add(value as i32);
+            } else {
+                self.rel_dy = self.rel_dy.saturating_add(value as i32);
+            }
+            return;
+        }
         if ev_type == EV_ABS {
+            self.flush_pending_rel();
             if code == ABS_X {
                 self.abs_x = value.min(u32::from(ABS_MAX)) as u16;
                 self.abs_pending = true;
@@ -268,22 +295,11 @@ impl<S: BlitSink> CompositorService<S> {
             return;
         }
         if ev_type == EV_SYN {
-            if self.abs_pending {
-                self.abs_pending = false;
-                self.handle_input_event_deferred(InputEvent::PointerMoveAbs {
-                    x_norm: self.abs_x,
-                    y_norm: self.abs_y,
-                });
-            }
+            self.flush_pending_abs();
             return;
         }
-        if self.abs_pending {
-            self.abs_pending = false;
-            self.handle_input_event_deferred(InputEvent::PointerMoveAbs {
-                x_norm: self.abs_x,
-                y_norm: self.abs_y,
-            });
-        }
+        self.flush_pending_abs();
+        self.flush_pending_rel();
         if let Some(ev) = decode_evdev(ev_type, code, value) {
             self.handle_input_event_deferred(ev);
         }
@@ -293,6 +309,7 @@ impl<S: BlitSink> CompositorService<S> {
     /// batching `ABS_X` + `ABS_Y` across `EV_SYN` into single diagonal pointer moves.
     pub fn handle_raw_evdev(&mut self, ev_type: u16, code: u16, value: u32) {
         self.handle_raw_evdev_deferred(ev_type, code, value);
+        self.flush_pending_rel();
         self.render_and_blit();
     }
 
@@ -329,6 +346,11 @@ impl<S: BlitSink> CompositorService<S> {
         self.window_flags.get(&window_id).copied().unwrap_or(0)
     }
 
+    /// Active display luminance scaling percentage (`15..=100`, default `100`).
+    pub const fn brightness_pct(&self) -> u8 {
+        self.brightness_pct
+    }
+
     /// Number of dirty-rect blit passes pushed to the hardware GOP or VirtIO-GPU framebuffer.
     pub fn blits(&self) -> u64 {
         self.blits
@@ -357,6 +379,7 @@ impl<S: BlitSink> CompositorService<S> {
 
     /// Renders pending desktop damage and blits dirty rects into the display sink when present.
     pub fn render_and_blit(&mut self) {
+        self.flush_pending_rel();
         let (surface, dirty) = self.desktop.render();
         if dirty.is_empty() || !self.sink.is_gop() {
             return;
@@ -392,22 +415,39 @@ impl<S: BlitSink> CompositorService<S> {
             let x0 = vis.x as usize;
 
             if bpp == 4 {
-                self.row_u32.clear();
-                self.row_u32.reserve(cols);
-                for row in 0..(vis.h as usize) {
-                    let y = vis.y as usize + row;
-                    let src_start = y * surf_w + x0;
-                    self.row_u32.clear();
-                    for &argb in &pixels[src_start..src_start + cols] {
-                        self.row_u32.push(fmt.pack_u32(Color::from_argb_u32(argb)));
+                let is_native_bgrx =
+                    fmt.red_shift == 16 && fmt.green_shift == 8 && fmt.blue_shift == 0;
+                if is_native_bgrx {
+                    for row in 0..(vis.h as usize) {
+                        let y = vis.y as usize + row;
+                        let src_start = y * surf_w + x0;
+                        let Some(byte_off) = y
+                            .checked_mul(pitch)
+                            .and_then(|r| x0.checked_mul(4).and_then(|x| r.checked_add(x)))
+                        else {
+                            break;
+                        };
+                        self.sink
+                            .write_row_u32(byte_off, &pixels[src_start..src_start + cols]);
                     }
-                    let Some(byte_off) = y
-                        .checked_mul(pitch)
-                        .and_then(|r| x0.checked_mul(4).and_then(|x| r.checked_add(x)))
-                    else {
-                        break;
-                    };
-                    self.sink.write_row_u32(byte_off, &self.row_u32);
+                } else {
+                    self.row_u32.clear();
+                    self.row_u32.reserve(cols);
+                    for row in 0..(vis.h as usize) {
+                        let y = vis.y as usize + row;
+                        let src_start = y * surf_w + x0;
+                        self.row_u32.clear();
+                        for &argb in &pixels[src_start..src_start + cols] {
+                            self.row_u32.push(fmt.pack_u32(Color::from_argb_u32(argb)));
+                        }
+                        let Some(byte_off) = y
+                            .checked_mul(pitch)
+                            .and_then(|r| x0.checked_mul(4).and_then(|x| r.checked_add(x)))
+                        else {
+                            break;
+                        };
+                        self.sink.write_row_u32(byte_off, &self.row_u32);
+                    }
                 }
                 blitted_any = true;
             } else if bpp == 3 {
@@ -434,6 +474,7 @@ impl<S: BlitSink> CompositorService<S> {
         }
 
         if blitted_any {
+            self.sink.flush_frame();
             self.blits = self.blits.saturating_add(1);
         }
     }
@@ -470,6 +511,7 @@ impl<S: BlitSink> CompositorService<S> {
             Request::ActivateWindow { window_id } => {
                 match self.desktop.activate_window(window_id) {
                     Ok(()) => {
+                        self.sync_active_window_focus_events(InputOrigin::Synthetic);
                         self.render_and_blit();
                         Reply::ok()
                     }
@@ -495,6 +537,7 @@ impl<S: BlitSink> CompositorService<S> {
                         self.window_owners.remove(&window_id);
                         self.window_flags.remove(&window_id);
                         self.declared_focus.remove(&window_id);
+                        self.sync_active_window_focus_events(InputOrigin::Synthetic);
                         self.render_and_blit();
                         Reply::ok()
                     }
@@ -546,7 +589,7 @@ impl<S: BlitSink> CompositorService<S> {
                 let Some(win) = self.desktop.window(window_id) else {
                     return Reply::error(UI_STATUS_NOT_FOUND);
                 };
-                let (encoded, count) = match encode_tree(&win.tree) {
+                let (encoded, count) = match a11y_display::encode_redacted_tree(&win.tree) {
                     Ok(res) => res,
                     Err(status) => return Reply::error(status),
                 };
@@ -875,6 +918,7 @@ impl<S: BlitSink> CompositorService<S> {
                     self.window_flags.remove(&id);
                 }
                 self.closed_events.remove(&id);
+                self.on_window_opened_focus_sync(id);
                 self.render_and_blit();
                 Reply::window_opened(id)
             }
@@ -898,7 +942,7 @@ impl<S: BlitSink> CompositorService<S> {
         if !is_admin && win.owner_pid != caller_pid {
             return Reply::error(UI_STATUS_UNAUTHORIZED);
         }
-        let client_rect = win.client_rect();
+        let client_rect = self.desktop.window_client_rect(win);
         let win_title = win.title.clone();
 
         let Some(buf) = vmo else {
@@ -922,48 +966,20 @@ impl<S: BlitSink> CompositorService<S> {
                 .map_or(nodes[0].id, |n| n.id);
             SemanticTree { root, nodes }
         };
-
-        // Preserve live `TextInput` buffers and keyboard focus while the app still has unconsumed
-        // `focus`, `click`, or `set_value` events queued, preventing a stale `set_scene` from
-        // overwriting newer keystrokes or stealing focus back to the previous field (e.g. from
-        // password -> user or notes -> password after a mouse click).
-        //
-        // Focus otherwise belongs to the user: it survives redraws unless the app declares a
-        // *different* focus than in its previous scene or the focused control disappeared.
-        let declared = tree.focused_node();
-        let previously_declared = self.declared_focus.insert(window_id, declared);
-        if let Some(old_win) = self.desktop.window(window_id) {
-            let mut preserve_focus = declared.is_none() || previously_declared == Some(declared);
-            for queued in self.events.get(&window_id).into_iter().flatten() {
-                let ev = &queued.event;
-                if ev.action == "focus" || ev.action == "click" {
-                    preserve_focus = true;
-                } else if ev.action == "set_value" {
-                    preserve_focus = true;
-                    if let Some(old_node) = old_win.tree.get(ev.node_id)
-                        && old_node.role == rustic_ui::Role::TextInput
-                        && let Some(new_node) = tree.get_mut(ev.node_id)
-                        && new_node.role == rustic_ui::Role::TextInput
-                    {
-                        new_node.value = old_node.value.clone();
-                    }
-                }
-            }
-            let kept = old_win
-                .tree
-                .focused_node()
-                .filter(|_| preserve_focus)
-                .is_some_and(|old_focused| tree.set_focus(old_focused));
-            // Apps may flag several nodes; exactly one control can own the keyboard.
-            if !kept && let Some(id) = declared {
-                tree.set_focus(id);
-            }
-        }
+        self.preserve_scene_focus_and_text(window_id, &mut tree);
 
         let mut replaced_chars: u64 = 0;
         if !cmds.is_empty() {
             let bg = self.desktop.shell_palette().window_bg;
-            let mut surface = Surface::new(client_rect.w, client_rect.h, bg);
+            let mut surface = match self.desktop.take_window_surface(window_id) {
+                Some(mut existing)
+                    if existing.width() == client_rect.w && existing.height() == client_rect.h =>
+                {
+                    existing.clear(bg);
+                    existing
+                }
+                _ => Surface::new(client_rect.w, client_rect.h, bg),
+            };
             for cmd in cmds {
                 match cmd {
                     SceneCmd::FillRect { x, y, w, h, color } => {
@@ -1067,7 +1083,7 @@ impl<S: BlitSink> CompositorService<S> {
         if !is_admin && win.owner_pid != caller_pid {
             return Reply::error(UI_STATUS_UNAUTHORIZED);
         }
-        let client_rect = win.client_rect();
+        let client_rect = self.desktop.window_client_rect(win);
         if client_rect.is_empty() {
             return Reply::error(UI_STATUS_INVALID);
         }
@@ -1166,7 +1182,7 @@ impl<S: BlitSink> CompositorService<S> {
         if !args.is_admin && win.owner_pid != args.caller_pid {
             return Reply::error(UI_STATUS_UNAUTHORIZED);
         }
-        if win.client_rect().is_empty()
+        if self.desktop.window_client_rect(win).is_empty()
             || args.width == 0
             || args.height == 0
             || args.width > MAX_DESKTOP_WIDTH
@@ -1366,7 +1382,11 @@ impl<S: BlitSink> CompositorService<S> {
     }
 
     pub(super) fn push_window_resize_event(&mut self, window_id: WindowId) {
-        let Some(client) = self.desktop.window(window_id).map(|w| w.client_rect()) else {
+        let Some(client) = self
+            .desktop
+            .window(window_id)
+            .map(|w| self.desktop.window_client_rect(w))
+        else {
             return;
         };
         let q = self.events.entry(window_id).or_default();

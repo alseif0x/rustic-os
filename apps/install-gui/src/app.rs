@@ -8,12 +8,15 @@ use rustic_sdk::{
 };
 
 pub use crate::install_state::{
-    DetectedDisk, WizardConfig, WizardState, disk_display_name, has_driver_domain_touchpad,
-    is_vmd_driver_domain_disk, parse_hw_summary, probe_hardware,
+    DetectedDisk, InstallerWifiAp, NetTab, WizardConfig, WizardState, disk_display_name,
+    has_driver_domain_touchpad, is_vmd_driver_domain_disk, parse_hw_summary, probe_hardware,
 };
 use crate::{
     i18n::{Lang, TIMEZONES, tr},
-    install_state::{refresh_net_status, sync_shell_theme},
+    install_state::{
+        connect_wifi_network, disconnect_wifi_network, refresh_net_status, scan_wifi_networks,
+        sync_shell_theme,
+    },
     scene::build_scene,
 };
 
@@ -66,6 +69,15 @@ pub const NODE_BTN_INSTALL: u64 = 80;
 pub const NODE_BTN_REBOOT: u64 = 81;
 pub const NODE_BTN_POWEROFF: u64 = 82;
 
+pub const NODE_BTN_NET_TAB_WIFI: u64 = 90;
+pub const NODE_BTN_WIFI_SCAN: u64 = 92;
+pub const NODE_BTN_WIFI_DISCONNECT: u64 = 93;
+pub const NODE_INPUT_WIFI_SSID: u64 = 94;
+pub const NODE_INPUT_WIFI_PASS: u64 = 95;
+pub const NODE_BTN_WIFI_CONNECT: u64 = 96;
+pub const NODE_WIFI_ROW_BASE: u64 = 100;
+pub const MAX_VISIBLE_WIFI_APS: usize = 3;
+
 pub trait WizardBus {
     fn call(&mut self, req: &CallRequest) -> Result<CallResponse, RBusError>;
     fn sleep_briefly(&mut self);
@@ -112,6 +124,46 @@ fn push_scene(
         return Err("set_scene_rejected");
     }
     Ok(())
+}
+
+fn poll_install_progress(bus: &mut impl WizardBus, state: &mut WizardState) -> bool {
+    let Ok(st) = bus.call(&rbus_req(
+        "sys",
+        "install_status",
+        "service:sys",
+        Vec::new(),
+    )) else {
+        return false;
+    };
+    if st.status.is_err() {
+        return false;
+    }
+    let new_state = st
+        .payload
+        .get("state")
+        .and_then(Value::as_str)
+        .unwrap_or("running");
+    let new_pct = st
+        .payload
+        .get("percent")
+        .and_then(Value::as_u64)
+        .unwrap_or(state.install_percent);
+    let new_msg = st
+        .payload
+        .get("message")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    if new_state != state.install_state
+        || new_pct != state.install_percent
+        || new_msg != state.install_message
+    {
+        state.install_state = String::from(new_state);
+        state.install_percent = new_pct;
+        state.install_message = String::from(new_msg);
+        state.status_line = String::from(new_msg);
+        return true;
+    }
+    false
 }
 
 /// Runs the interactive graphical RusticOS Installer wizard event loop.
@@ -218,47 +270,42 @@ pub fn execute(bus: &mut impl WizardBus, cfg: &WizardConfig) -> Result<(), &'sta
         }
 
         if handled_any {
+            if state.install_state == "running" {
+                status_poll_div += 1;
+                if status_poll_div.is_multiple_of(3) {
+                    let _ = poll_install_progress(bus, &mut state);
+                }
+            }
             push_scene(bus, window_id, &state, w, h)?;
             continue;
         }
 
         idle_polls += 1;
+        if cfg.max_idle_polls == 0
+            && state.step == 3
+            && state.net_tab == NetTab::Wifi
+            && (!state.wifi_dd_agent_ready || (state.wifi_aps.is_empty() && idle_polls <= 360))
+            && idle_polls.is_multiple_of(60)
+        {
+            if state.wifi_dd_agent_ready {
+                scan_wifi_networks(bus, &mut state);
+            } else {
+                refresh_net_status(bus, &mut state);
+            }
+            push_scene(bus, window_id, &state, w, h)?;
+        }
         if state.install_state == "running" {
             status_poll_div += 1;
-            if status_poll_div.is_multiple_of(3)
-                && let Ok(st) = bus.call(&rbus_req(
-                    "sys",
-                    "install_status",
-                    "service:sys",
-                    Vec::new(),
-                ))
-                && st.status.is_ok()
-            {
-                let new_state = st
-                    .payload
-                    .get("state")
-                    .and_then(Value::as_str)
-                    .unwrap_or("running");
-                let new_pct = st
-                    .payload
-                    .get("percent")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(state.install_percent);
-                let new_msg = st
-                    .payload
-                    .get("message")
-                    .and_then(Value::as_str)
-                    .unwrap_or("");
-                if new_state != state.install_state
-                    || new_pct != state.install_percent
-                    || new_msg != state.install_message
-                {
-                    state.install_state = String::from(new_state);
-                    state.install_percent = new_pct;
-                    state.install_message = String::from(new_msg);
-                    state.status_line = String::from(new_msg);
-                    push_scene(bus, window_id, &state, w, h)?;
-                }
+            let mut needs_redraw = false;
+            if status_poll_div.is_multiple_of(3) && poll_install_progress(bus, &mut state) {
+                needs_redraw = true;
+            }
+            if cfg.max_idle_polls == 0 && status_poll_div.is_multiple_of(30) {
+                state.install_pulse = state.install_pulse.wrapping_add(1) % 4;
+                needs_redraw = true;
+            }
+            if needs_redraw {
+                push_scene(bus, window_id, &state, w, h)?;
             }
         }
         if cfg.max_idle_polls > 0 && idle_polls >= cfg.max_idle_polls {
@@ -297,6 +344,9 @@ fn handle_event(
     match (node_id, action) {
         (NODE_BTN_BACK, "click") if state.step > 0 && state.install_state != "running" => {
             state.step -= 1;
+            if state.step == 3 {
+                refresh_net_status(bus, state);
+            }
         }
         (NODE_BTN_NEXT, "click") if state.step < 6 && state.install_state != "running" => {
             if state.step == 5 && state.vault_pass.trim().is_empty() {
@@ -308,51 +358,84 @@ fn handle_event(
                 ));
             } else {
                 state.step += 1;
+                if state.step == 3 {
+                    refresh_net_status(bus, state);
+                    if state.net_tab == NetTab::Wifi
+                        && state.wifi_dd_agent_ready
+                        && state.wifi_aps.is_empty()
+                    {
+                        scan_wifi_networks(bus, state);
+                    }
+                }
             }
         }
         (NODE_BTN_LANG_ES, "click") => {
             state.lang = Lang::Es;
             state.keymap = String::from("es");
             state.tz_index = 1; // Europe/Madrid
-            let _ = bus.call(&rbus_req(
-                "ui",
-                "keymap",
-                "service:ui",
-                vec![(String::from("layout"), Value::Str(String::from("es")))],
-            ));
-            state.status_line = String::from("Idioma: Espanol (teclado ES aplicado)");
+            let ok = bus
+                .call(&rbus_req(
+                    "ui",
+                    "keymap",
+                    "service:ui",
+                    vec![(String::from("layout"), Value::Str(String::from("es")))],
+                ))
+                .is_ok_and(|r| r.status.is_ok());
+            state.status_line = String::from(if ok {
+                "Idioma: Espanol (teclado ES aplicado)"
+            } else {
+                "Idioma: Espanol (pendiente aplicar teclado ES)"
+            });
         }
         (NODE_BTN_LANG_EN, "click") => {
             state.lang = Lang::En;
             state.keymap = String::from("us");
             state.tz_index = 0; // UTC
-            let _ = bus.call(&rbus_req(
-                "ui",
-                "keymap",
-                "service:ui",
-                vec![(String::from("layout"), Value::Str(String::from("us")))],
-            ));
-            state.status_line = String::from("Language: English (US layout applied)");
+            let ok = bus
+                .call(&rbus_req(
+                    "ui",
+                    "keymap",
+                    "service:ui",
+                    vec![(String::from("layout"), Value::Str(String::from("us")))],
+                ))
+                .is_ok_and(|r| r.status.is_ok());
+            state.status_line = String::from(if ok {
+                "Language: English (US layout applied)"
+            } else {
+                "Language: English (US layout pending)"
+            });
         }
         (NODE_BTN_KEYMAP_ES, "click") => {
             state.keymap = String::from("es");
-            let _ = bus.call(&rbus_req(
-                "ui",
-                "keymap",
-                "service:ui",
-                vec![(String::from("layout"), Value::Str(String::from("es")))],
-            ));
-            state.status_line = String::from("Keymap: ES ISO-ES");
+            let ok = bus
+                .call(&rbus_req(
+                    "ui",
+                    "keymap",
+                    "service:ui",
+                    vec![(String::from("layout"), Value::Str(String::from("es")))],
+                ))
+                .is_ok_and(|r| r.status.is_ok());
+            state.status_line = String::from(if ok {
+                "Keymap: ES ISO-ES"
+            } else {
+                "Keymap: ES (error al aplicar)"
+            });
         }
         (NODE_BTN_KEYMAP_US, "click") => {
             state.keymap = String::from("us");
-            let _ = bus.call(&rbus_req(
-                "ui",
-                "keymap",
-                "service:ui",
-                vec![(String::from("layout"), Value::Str(String::from("us")))],
-            ));
-            state.status_line = String::from("Keymap: US ANSI");
+            let ok = bus
+                .call(&rbus_req(
+                    "ui",
+                    "keymap",
+                    "service:ui",
+                    vec![(String::from("layout"), Value::Str(String::from("us")))],
+                ))
+                .is_ok_and(|r| r.status.is_ok());
+            state.status_line = String::from(if ok {
+                "Keymap: US ANSI"
+            } else {
+                "Keymap: US (apply failed)"
+            });
         }
         (NODE_INPUT_KEYTEST, "set_value") => {
             state.key_test = String::from(arg);
@@ -386,23 +469,79 @@ fn handle_event(
             state.tz_index = idx;
             state.status_line = format!("Timezone: {}", TIMEZONES[idx].id);
         }
-        (NODE_BTN_NET_PUBLIC, "click") => {
+        (NODE_BTN_NET_TAB_WIFI, "click") => {
+            state.net_tab = NetTab::Wifi;
             state.net_profile = String::from("public_dhcp");
-            state.status_line = String::from(tr(
-                state.lang,
-                "Perfil de red: DHCP + HTTPS Publico",
-                "Network profile: DHCP + Public HTTPS",
-            ));
+            state.focused_input = NODE_INPUT_WIFI_SSID;
+            refresh_net_status(bus, state);
+            if state.wifi_dd_agent_ready && state.wifi_aps.is_empty() {
+                scan_wifi_networks(bus, state);
+            } else {
+                state.status_line = state.net_status.clone();
+            }
+        }
+        (NODE_BTN_NET_PUBLIC, "click") => {
+            state.net_tab = NetTab::Ethernet;
+            state.net_profile = String::from("public_dhcp");
+            refresh_net_status(bus, state);
+            state.status_line = state.net_status.clone();
         }
         (NODE_BTN_NET_OFFLINE, "click") => {
+            state.net_tab = NetTab::Offline;
             state.net_profile = String::from("offline");
             state.status_line = String::from(tr(
                 state.lang,
-                "Perfil de red: Offline estricto",
-                "Network profile: Strict Offline",
+                "Instalacion sin conexion seleccionada",
+                "Offline installation selected",
             ));
         }
+        (NODE_BTN_WIFI_SCAN, "click") => {
+            state.net_tab = NetTab::Wifi;
+            state.net_profile = String::from("public_dhcp");
+            scan_wifi_networks(bus, state);
+        }
+        (NODE_BTN_WIFI_DISCONNECT, "click") => {
+            disconnect_wifi_network(bus, state);
+        }
+        (NODE_INPUT_WIFI_SSID, "focus" | "click") => {
+            state.focused_input = NODE_INPUT_WIFI_SSID;
+        }
+        (NODE_INPUT_WIFI_SSID, "set_value") => {
+            state.focused_input = NODE_INPUT_WIFI_SSID;
+            state.wifi_ssid_input = String::from(arg);
+        }
+        (NODE_INPUT_WIFI_SSID, "submit") => {
+            state.focused_input = NODE_INPUT_WIFI_PASS;
+        }
+        (NODE_INPUT_WIFI_PASS, "focus" | "click") => {
+            state.focused_input = NODE_INPUT_WIFI_PASS;
+        }
+        (NODE_INPUT_WIFI_PASS, "set_value") => {
+            state.focused_input = NODE_INPUT_WIFI_PASS;
+            state.wifi_pass_input = String::from(arg);
+        }
+        (NODE_INPUT_WIFI_PASS, "submit") | (NODE_BTN_WIFI_CONNECT, "click") => {
+            connect_wifi_network(bus, state);
+        }
+        (id, "click")
+            if (NODE_WIFI_ROW_BASE..NODE_WIFI_ROW_BASE + MAX_VISIBLE_WIFI_APS as u64)
+                .contains(&id) =>
+        {
+            let idx = (id - NODE_WIFI_ROW_BASE) as usize;
+            if let Some(ap) = state.wifi_aps.get(idx) {
+                state.wifi_ssid_input = ap.ssid.clone();
+                state.focused_input = NODE_INPUT_WIFI_PASS;
+                state.status_line = format!(
+                    "{}: '{}' ({}, {} dBm)",
+                    tr(state.lang, "Red seleccionada", "Selected network"),
+                    ap.ssid,
+                    ap.security,
+                    ap.rssi_dbm
+                );
+            }
+        }
         (NODE_BTN_NET_TEST, "click") => {
+            let _ = bus.call(&rbus_req("net", "dhcp", "service:net", Vec::new()));
             refresh_net_status(bus, state);
             state.status_line = state.net_status.clone();
         }
@@ -630,395 +769,5 @@ fn handle_event(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use alloc::collections::VecDeque;
-    use rustic_installer::install::InstallPlan;
-
-    struct MockWizardBus {
-        events: VecDeque<(u64, &'static str, &'static str)>,
-        queued_plan: Option<String>,
-        power_requested: Option<String>,
-        keymap_calls: Vec<String>,
-        theme_calls: Vec<String>,
-        status_polls: u64,
-    }
-
-    impl MockWizardBus {
-        fn new(events: Vec<(u64, &'static str, &'static str)>) -> Self {
-            Self {
-                events: events.into(),
-                queued_plan: None,
-                power_requested: None,
-                keymap_calls: Vec::new(),
-                theme_calls: Vec::new(),
-                status_polls: 0,
-            }
-        }
-    }
-
-    fn ok_resp(payload: Value) -> CallResponse {
-        CallResponse {
-            status: Ok(()),
-            new_version: None,
-            payload,
-            audit_seq: 1,
-        }
-    }
-
-    impl WizardBus for MockWizardBus {
-        fn call(&mut self, req: &CallRequest) -> Result<CallResponse, RBusError> {
-            match (req.service.as_str(), req.action.as_str()) {
-                ("ui", "open") => Ok(ok_resp(Value::Map(vec![(
-                    String::from("window_id"),
-                    Value::U64(1),
-                )]))),
-                ("ui", "set_scene") => {
-                    assert!(
-                        matches!(req.arg("cmds"), Some(Value::List(v)) if !v.is_empty()),
-                        "set_scene must pass non-empty `cmds` list"
-                    );
-                    Ok(ok_resp(Value::Null))
-                }
-                ("ui", "close") => Ok(ok_resp(Value::Null)),
-                ("ui", "info") => Ok(ok_resp(Value::Map(vec![
-                    (String::from("width"), Value::U64(1280)),
-                    (String::from("height"), Value::U64(800)),
-                    (String::from("gop"), Value::Bool(true)),
-                ]))),
-                ("ui", "keymap") => {
-                    if let Some(l) = req.arg("layout").and_then(Value::as_str) {
-                        self.keymap_calls.push(String::from(l));
-                    }
-                    Ok(ok_resp(Value::Null))
-                }
-                ("ui", "theme") => {
-                    if let Some(m) = req.arg("mode").and_then(Value::as_str) {
-                        self.theme_calls.push(String::from(m));
-                    }
-                    Ok(ok_resp(Value::Null))
-                }
-                ("net", "info") => Ok(ok_resp(Value::Map(vec![
-                    (String::from("ip"), Value::Str(String::from("10.0.2.15"))),
-                    (
-                        String::from("gateway"),
-                        Value::Str(String::from("10.0.2.2")),
-                    ),
-                    (String::from("dns"), Value::Str(String::from("10.0.2.3"))),
-                ]))),
-                ("audio", "tone") => Ok(ok_resp(Value::Null)),
-                ("sys", "hw_info") => Ok(ok_resp(Value::Map(vec![
-                    (
-                        String::from("hw_summary"),
-                        Value::Str(String::from(
-                            "live=1\ndisks=ahci:524288:256,nvme:786432:384\nnet_drv=virtio-net-drv\naudio_drv=virtio-snd-drv\ninput_drv=virtio-input-drv\n",
-                        )),
-                    ),
-                    (
-                        String::from("install_state"),
-                        Value::Str(String::from("idle")),
-                    ),
-                    (String::from("install_percent"), Value::U64(0)),
-                    (
-                        String::from("install_message"),
-                        Value::Str(String::from("Ready")),
-                    ),
-                ]))),
-                ("sys", "install_start") => {
-                    self.queued_plan = req.arg("plan").and_then(Value::as_str).map(String::from);
-                    Ok(ok_resp(Value::Null))
-                }
-                ("sys", "install_status") => {
-                    self.status_polls += 1;
-                    Ok(ok_resp(Value::Map(vec![
-                        (String::from("state"), Value::Str(String::from("done"))),
-                        (String::from("percent"), Value::U64(100)),
-                        (String::from("message"), Value::Str(String::from("Done!"))),
-                    ])))
-                }
-                ("sys", "power") => {
-                    self.power_requested =
-                        req.arg("action").and_then(Value::as_str).map(String::from);
-                    Ok(ok_resp(Value::Null))
-                }
-                ("ui", "poll_event") => {
-                    if let Some((node_id, action, arg)) = self.events.pop_front() {
-                        Ok(ok_resp(Value::Map(vec![
-                            (String::from("has_event"), Value::Bool(true)),
-                            (String::from("node_id"), Value::U64(node_id)),
-                            (String::from("action"), Value::Str(String::from(action))),
-                            (String::from("arg"), Value::Str(String::from(arg))),
-                        ])))
-                    } else {
-                        Ok(ok_resp(Value::Map(vec![(
-                            String::from("has_event"),
-                            Value::Bool(false),
-                        )])))
-                    }
-                }
-                _ => Ok(ok_resp(Value::Null)),
-            }
-        }
-
-        fn sleep_briefly(&mut self) {}
-    }
-
-    #[test]
-    fn full_seven_step_wizard_produces_exact_install_plan_and_power_action() {
-        let mut bus = MockWizardBus::new(vec![
-            (NODE_BTN_LANG_ES, "click", ""),
-            (NODE_BTN_NEXT, "click", ""), // -> step 1 (keyboard/theme)
-            (NODE_BTN_THEME_LIGHT, "click", ""),
-            (NODE_BTN_NEXT, "click", ""),        // -> step 2 (timezone)
-            (NODE_BTN_TZ_BASE + 1, "click", ""), // Europe/Madrid
-            (NODE_BTN_NEXT, "click", ""),        // -> step 3 (network)
-            (NODE_BTN_NET_PUBLIC, "click", ""),
-            (NODE_BTN_NEXT, "click", ""), // -> step 4 (drivers/apps/AI)
-            (NODE_BTN_AUDIO_TEST, "click", ""),
-            (NODE_BTN_APP_WASM, "click", ""), // disable wasm-run
-            (NODE_BTN_AI_RO, "click", ""),
-            (NODE_BTN_NEXT, "click", ""), // -> step 5 (disk/account/vault)
-            (NODE_BTN_DISK_BASE + 1, "click", ""), // choose NVMe (2nd disk)
-            (NODE_INPUT_HOST, "set_value", "mi-pc-rustic"),
-            (NODE_INPUT_USER, "set_value", "joe"),
-            (NODE_INPUT_VAULT, "set_value", "secreto-123"),
-            (NODE_BTN_NEXT, "click", ""), // -> step 6 (summary/install)
-            (NODE_BTN_INSTALL, "click", ""),
-        ]);
-        let cfg = WizardConfig {
-            max_idle_polls: 4,
-            ..WizardConfig::default()
-        };
-        execute(&mut bus, &cfg).unwrap();
-
-        let plan_raw = bus.queued_plan.expect("install_start must be called");
-        let plan = InstallPlan::parse(&plan_raw);
-        assert_eq!(plan.disk_driver, "nvme");
-        assert_eq!(plan.lang, "es");
-        assert_eq!(plan.keymap, "es");
-        assert_eq!(plan.theme, "light");
-        assert_eq!(plan.timezone, "Europe/Madrid");
-        assert_eq!(plan.tz_offset_min, 60);
-        assert_eq!(plan.net_profile, "public_dhcp");
-        assert_eq!(plan.hostname, "mi-pc-rustic");
-        assert_eq!(plan.username, "joe");
-        assert_eq!(plan.profile, "custom");
-        assert_eq!(plan.ai_policy, "readonly");
-        assert_eq!(plan.vault_passphrase, "secreto-123");
-        assert!(!plan.should_install_bin("wasm-run.elf"));
-        assert!(plan.should_install_bin("browser-tab.elf"));
-        assert!(bus.keymap_calls.contains(&String::from("es")));
-        assert!(bus.theme_calls.contains(&String::from("light")));
-        assert!(bus.status_polls >= 1);
-        assert_eq!(plan.install_mode, "erase");
-    }
-
-    #[test]
-    fn vmd_flag_is_parsed_and_defaults_to_absent() {
-        let mut state = WizardState::default();
-        parse_hw_summary("live=1\ndisks=\nvmd=1\ntouchpad_err=5\n", &mut state);
-        assert!(state.vmd_active && state.disks.is_empty());
-        assert_eq!(state.touchpad_err, 5);
-        parse_hw_summary("live=1\ndisks=\nvmd=0\n", &mut state);
-        assert!(!state.vmd_active);
-    }
-
-    #[test]
-    fn dualboot_gpt_detection_auto_selects_and_toggles_install_mode() {
-        let mut state = WizardState::default();
-        parse_hw_summary(
-            "live=1\n\
-             disks=ahci:786432:384,nvme:524288:256\n\
-             disk_gpt=ahci:1:1:2:190:Windows,nvme:0:0:0:256:Blank\n\
-             net_drv=virtio-net-drv\n",
-            &mut state,
-        );
-        assert_eq!(state.disks.len(), 2);
-        assert!(state.disks[0].supports_dualboot());
-        assert!(!state.disks[1].supports_dualboot());
-        assert_eq!(state.install_mode, "dualboot");
-        assert_eq!(state.build_install_plan().install_mode, "dualboot");
-
-        // Switching to the blank NVMe disk falls back cleanly to erase mode.
-        let mut bus = MockWizardBus::new(Vec::new());
-        let (mut w, mut h) = (860, 560);
-        handle_event(
-            &mut bus,
-            &mut state,
-            NODE_BTN_DISK_BASE + 1,
-            "click",
-            "",
-            &mut w,
-            &mut h,
-        );
-        assert_eq!(state.install_mode, "erase");
-        handle_event(
-            &mut bus,
-            &mut state,
-            NODE_BTN_MODE_DUALBOOT,
-            "click",
-            "",
-            &mut w,
-            &mut h,
-        );
-        assert_eq!(state.install_mode, "erase");
-
-        // Switching back to the Windows AHCI disk re-enables Dual-Boot cleanly.
-        handle_event(
-            &mut bus,
-            &mut state,
-            NODE_BTN_DISK_BASE,
-            "click",
-            "",
-            &mut w,
-            &mut h,
-        );
-        assert_eq!(state.install_mode, "dualboot");
-        handle_event(
-            &mut bus,
-            &mut state,
-            NODE_BTN_MODE_ERASE,
-            "click",
-            "",
-            &mut w,
-            &mut h,
-        );
-        assert_eq!(state.install_mode, "erase");
-        handle_event(
-            &mut bus,
-            &mut state,
-            NODE_BTN_MODE_DUALBOOT,
-            "click",
-            "",
-            &mut w,
-            &mut h,
-        );
-        assert_eq!(state.install_mode, "dualboot");
-        let (nodes, cmds) = build_scene(&state, 860, 560);
-        assert!(!nodes.is_empty() && !cmds.is_empty());
-    }
-
-    #[test]
-    fn account_step_requires_non_empty_password_before_proceeding_to_install() {
-        let mut bus = MockWizardBus::new(Vec::new());
-        let mut state = WizardState {
-            step: 5,
-            lang: Lang::En,
-            ..WizardState::default()
-        };
-        let (mut w, mut h) = (860, 560);
-
-        // Blank password blocks Next from Step 5 -> Step 6.
-        handle_event(
-            &mut bus,
-            &mut state,
-            NODE_BTN_NEXT,
-            "click",
-            "",
-            &mut w,
-            &mut h,
-        );
-        assert_eq!(state.step, 5);
-        assert_eq!(state.focused_input, NODE_INPUT_VAULT);
-        assert!(state.status_line.contains("Password required"));
-
-        // Whitespace-only password also blocks Next and direct Install.
-        handle_event(
-            &mut bus,
-            &mut state,
-            NODE_INPUT_VAULT,
-            "set_value",
-            "   ",
-            &mut w,
-            &mut h,
-        );
-        handle_event(
-            &mut bus,
-            &mut state,
-            NODE_BTN_NEXT,
-            "click",
-            "",
-            &mut w,
-            &mut h,
-        );
-        assert_eq!(state.step, 5);
-        handle_event(
-            &mut bus,
-            &mut state,
-            NODE_BTN_INSTALL,
-            "click",
-            "",
-            &mut w,
-            &mut h,
-        );
-        assert!(bus.queued_plan.is_none());
-        assert_eq!(state.step, 5);
-
-        // Non-empty password unlocks Step 6 and permits install_start.
-        handle_event(
-            &mut bus,
-            &mut state,
-            NODE_INPUT_VAULT,
-            "set_value",
-            "secret123",
-            &mut w,
-            &mut h,
-        );
-        handle_event(
-            &mut bus,
-            &mut state,
-            NODE_BTN_NEXT,
-            "click",
-            "",
-            &mut w,
-            &mut h,
-        );
-        assert_eq!(state.step, 6);
-        handle_event(
-            &mut bus,
-            &mut state,
-            NODE_BTN_INSTALL,
-            "click",
-            "",
-            &mut w,
-            &mut h,
-        );
-        let plan = InstallPlan::parse(bus.queued_plan.as_deref().expect("install plan queued"));
-        assert_eq!(plan.vault_passphrase, "secret123");
-    }
-
-    #[test]
-    fn vmd_driver_domain_disk_is_parsed_and_selected() {
-        let mut state = WizardState::default();
-        parse_hw_summary(
-            "live=1\n\
-             disks=driver-vm:1048576:512\n\
-             disk_gpt=driver-vm:1:1:3:256000:Windows\n\
-             vmd=1\n",
-            &mut state,
-        );
-        assert!(state.vmd_active);
-        assert_eq!(state.disks.len(), 1);
-        assert_eq!(state.selected_disk, 0);
-        let disk = &state.disks[0];
-        assert!(is_vmd_driver_domain_disk(disk));
-        assert_eq!(disk.sectors, 1_048_576);
-        assert_eq!(disk.mib, 512);
-        assert!(disk.has_gpt && disk.has_esp);
-        assert_eq!(disk.part_count, 3);
-        assert_eq!(disk.free_mib, 256_000);
-        assert_eq!(disk.os_label, "Windows");
-        assert_eq!(
-            disk_display_name(disk, Lang::Es),
-            "NVMe / RAID (Intel VMD Driver-Domain)"
-        );
-        assert_eq!(
-            disk_display_name(disk, Lang::En),
-            "NVMe / RAID (Intel VMD Driver-Domain)"
-        );
-        assert_eq!(state.install_mode, "dualboot");
-        let plan = state.build_install_plan();
-        assert_eq!(plan.disk_driver, "driver-vm");
-        assert_eq!(plan.install_mode, "dualboot");
-    }
-}
+#[path = "app_tests.rs"]
+mod tests;

@@ -158,7 +158,7 @@ pub const LAUNCHER_BUTTONS: [LauncherButton; 8] = [
     },
     LauncherButton {
         id: "browser",
-        label: "Firefox",
+        label: "Browser",
         x: 88,
         w: 74,
     },
@@ -420,11 +420,13 @@ impl WindowChrome {
         Self::v5_client_rect(window_bounds, 100)
     }
 
-    /// Aurora Forge v5 logical title bar (`34dp`), floating radius (`12dp`), and resize band (`6dp`).
+    /// Aurora Forge v5 logical title bar (`34dp`), floating radius (`12dp`), inner resize band
+    /// (`4dp`), and outer invisible resize grab apron (`3dp`).
     pub const V5_TITLE_BAR_HEIGHT: u32 = 34;
-    pub const V5_CORNER_RADIUS: u32 = 8;
-    pub const V5_RESIZE_EDGE_PX: i32 = 6;
-    pub const V5_OVERLAY_CORNER_RADIUS: u32 = 10;
+    pub const V5_CORNER_RADIUS: u32 = 12;
+    pub const V5_RESIZE_EDGE_PX: i32 = 4;
+    pub const V5_RESIZE_OUTER_PX: i32 = 3;
+    pub const V5_OVERLAY_CORNER_RADIUS: u32 = 14;
     pub const V5_CAPSULE_WIDTH: u32 = 26;
     pub const V5_CAPSULE_HEIGHT: u32 = 22;
     pub const V5_CAPSULE_RADIUS: u32 = 6;
@@ -500,8 +502,8 @@ impl WindowChrome {
         None
     }
 
-    /// Hit-tests `(px, py)` against all 4 perimeter edges (`6dp`) and 4 diagonal corners
-    /// (prioritized within `12dp` along the perimeter band).
+    /// Hit-tests `(px, py)` against all 4 perimeter edges (`4dp` inward) and 4 diagonal corners
+    /// (prioritized within `8dp` along the perimeter band).
     pub const fn v5_hit_resize_edge(
         bounds: Rect,
         px: i32,
@@ -538,6 +540,51 @@ impl WindowChrome {
             _ if ns => Some(ResizeEdge::South),
             _ if nw => Some(ResizeEdge::West),
             _ => Some(ResizeEdge::East),
+        }
+    }
+
+    /// Hit-tests `(px, py)` against the perimeter resize band extending `V5_RESIZE_OUTER_PX`
+    /// (`3dp`) outside `bounds` and `V5_RESIZE_EDGE_PX` (`4dp`) inside `bounds`.
+    pub const fn v5_hit_resize_edge_with_outer(
+        bounds: Rect,
+        px: i32,
+        py: i32,
+        scale_pct: u32,
+    ) -> Option<ResizeEdge> {
+        if bounds.contains_point(px, py) {
+            return Self::v5_hit_resize_edge(bounds, px, py, scale_pct);
+        }
+        let outer = dp(Self::V5_RESIZE_OUTER_PX as u32, scale_pct) as i32;
+        if px < bounds.x.saturating_sub(outer)
+            || px >= bounds.right().saturating_add(outer)
+            || py < bounds.y.saturating_sub(outer)
+            || py >= bounds.bottom().saturating_add(outer)
+        {
+            return None;
+        }
+        let max_band = (if bounds.w < bounds.h {
+            bounds.w
+        } else {
+            bounds.h
+        } / 2) as i32;
+        if max_band <= 0 {
+            return None;
+        }
+        let rc = dp((Self::V5_RESIZE_EDGE_PX as u32) * 2, scale_pct) as i32;
+        let corner = if rc < max_band { rc } else { max_band };
+        let (dl, dr) = (px - bounds.x, bounds.right() - 1 - px);
+        let (dt, db) = (py - bounds.y, bounds.bottom() - 1 - py);
+        let (nw, ne, nn, ns) = (dl < 0, dr < 0, dt < 0, db < 0);
+        match (dt < corner, db < corner, dl < corner, dr < corner) {
+            (true, _, true, _) => Some(ResizeEdge::NorthWest),
+            (true, _, _, true) => Some(ResizeEdge::NorthEast),
+            (_, true, true, _) => Some(ResizeEdge::SouthWest),
+            (_, true, _, true) => Some(ResizeEdge::SouthEast),
+            _ if nn => Some(ResizeEdge::North),
+            _ if ns => Some(ResizeEdge::South),
+            _ if nw => Some(ResizeEdge::West),
+            _ if ne => Some(ResizeEdge::East),
+            _ => None,
         }
     }
 
@@ -687,6 +734,8 @@ pub(super) enum DragMode {
         start_px: i32,
         start_py: i32,
         start_bounds: Rect,
+        last_resize_emit_ms: u64,
+        last_resize_emit_size: (u32, u32),
     },
     CanvasSelect {
         id: WindowId,
@@ -765,7 +814,7 @@ pub struct DesktopMenuItem {
 /// Native right-click wallpaper context menu items.
 pub const DESKTOP_CONTEXT_ITEMS: [DesktopMenuItem; 6] = [
     DesktopMenuItem {
-        id: "terminal",
+        id: "new_terminal",
         label: "New Terminal",
     },
     DesktopMenuItem {
@@ -826,12 +875,12 @@ impl DesktopContextMenu {
     }
 
     pub(super) fn hit_item(&self, px: i32, py: i32) -> Option<&'static str> {
-        for (idx, item) in DESKTOP_CONTEXT_ITEMS.iter().enumerate() {
-            if self.item_rect(idx).contains_point(px, py) {
-                return Some(item.id);
-            }
-        }
-        None
+        self.hit_item_index(px, py)
+            .map(|idx| DESKTOP_CONTEXT_ITEMS[idx].id)
+    }
+
+    pub(super) fn hit_item_index(&self, px: i32, py: i32) -> Option<usize> {
+        (0..DESKTOP_CONTEXT_ITEMS.len()).find(|&idx| self.item_rect(idx).contains_point(px, py))
     }
 }
 

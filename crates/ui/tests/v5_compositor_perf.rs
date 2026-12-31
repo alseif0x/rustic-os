@@ -382,7 +382,7 @@ fn open_window_with_flags_centered_fullscreen_frameless_overlay_and_always_on_to
         x_norm: ((395u64 * u64::from(rustic_ui::ABS_MAX)) / 1279) as u16,
         y_norm: ((30u64 * u64::from(rustic_ui::ABS_MAX)) / 799) as u16,
     });
-    let click_out = desktop.handle_input(InputEvent::PointerButton {
+    let mut click_out = desktop.handle_input(InputEvent::PointerButton {
         button: MouseButton::Left,
         pressed: true,
     });
@@ -390,14 +390,14 @@ fn open_window_with_flags_centered_fullscreen_frameless_overlay_and_always_on_to
         desktop.window(w_frameless).is_some(),
         "clicking top-right of frameless window must not trigger chrome close"
     );
+    click_out.extend(desktop.handle_input(InputEvent::PointerButton {
+        button: MouseButton::Left,
+        pressed: false,
+    }));
     assert!(click_out.iter().any(|o| matches!(
         o,
         DesktopOutcome::Action(ev) if ev.window_id == w_frameless && ev.node_id == btn_id && ev.action == "click"
     )));
-    let _ = desktop.handle_input(InputEvent::PointerButton {
-        button: MouseButton::Left,
-        pressed: false,
-    });
 
     // 5. WIN_FLAG_OVERLAY + WIN_FLAG_CENTERED + WIN_FLAG_ALWAYS_ON_TOP (Spotlight pattern):
     //    omitted from taskbar pills and pinned above subsequently opened standard windows!
@@ -480,4 +480,81 @@ fn desktop_reusable_v5_icon_atlas_and_shadow_cache_work_in_place() {
     assert_eq!(active_cache.elevation(), ShadowElevation::ActiveWindow);
     assert_eq!(active_cache.corner_radius(), 16);
     active_cache.draw(&mut target, Rect::new(24, 24, 48, 40), full);
+}
+
+#[test]
+fn moving_resizing_and_closing_window_at_2560x1600_leaves_zero_shadow_trails_on_gop() {
+    let (w, h) = (2560u32, 1600u32);
+    let mut desktop = Desktop::new(w, h);
+    let mut gop_fb = vec![0u32; (w as usize) * (h as usize)];
+
+    let blit_dirty = |desk: &mut Desktop, fb: &mut [u32]| {
+        let (surf, dirty) = desk.render();
+        let sw = surf.width() as usize;
+        let px = surf.pixels();
+        for &r in dirty {
+            let Some(vis) = r.intersect(surf.bounds()) else {
+                continue;
+            };
+            let x0 = vis.x as usize;
+            let cols = vis.w as usize;
+            for row in 0..(vis.h as usize) {
+                let y = vis.y as usize + row;
+                let off = y * sw + x0;
+                fb[off..off + cols].copy_from_slice(&px[off..off + cols]);
+            }
+        }
+    };
+
+    let w1 = desktop
+        .open_window(
+            1,
+            String::from("RusticOS Installer"),
+            Rect::new(160, 220, 860, 560),
+        )
+        .expect("open w1");
+    let w2 = desktop
+        .open_window(
+            2,
+            String::from("RusticOS Settings"),
+            Rect::new(1120, 240, 740, 540),
+        )
+        .expect("open w2");
+    blit_dirty(&mut desktop, &mut gop_fb);
+    assert_eq!(gop_fb.as_slice(), desktop.surface().pixels());
+
+    // Simulate multi-step diagonal dragging of both windows (matching bare-metal UX3402Z).
+    for step in 1..=6 {
+        desktop
+            .move_window(w2, 1120 + step * 28, 240 + step * 22)
+            .expect("drag w2");
+        blit_dirty(&mut desktop, &mut gop_fb);
+        assert_eq!(
+            gop_fb.as_slice(),
+            desktop.surface().pixels(),
+            "stale drop-shadow/chrome pixel left on GOP framebuffer after w2 drag step {step}"
+        );
+    }
+
+    // Focus switch shrinks previous active shadow and expands newly active shadow.
+    desktop.activate_window(w1).expect("focus w1");
+    blit_dirty(&mut desktop, &mut gop_fb);
+    assert_eq!(gop_fb.as_slice(), desktop.surface().pixels());
+
+    desktop.move_window(w1, 120, 480).expect("move w1");
+    blit_dirty(&mut desktop, &mut gop_fb);
+    assert_eq!(gop_fb.as_slice(), desktop.surface().pixels());
+
+    desktop.resize_window(w1, 920, 600).expect("resize w1");
+    blit_dirty(&mut desktop, &mut gop_fb);
+    assert_eq!(gop_fb.as_slice(), desktop.surface().pixels());
+
+    // Minimize and close must erase full shadow halos too.
+    desktop.minimize_window(w2).expect("minimize w2");
+    blit_dirty(&mut desktop, &mut gop_fb);
+    assert_eq!(gop_fb.as_slice(), desktop.surface().pixels());
+
+    desktop.close_window(w1).expect("close w1");
+    blit_dirty(&mut desktop, &mut gop_fb);
+    assert_eq!(gop_fb.as_slice(), desktop.surface().pixels());
 }

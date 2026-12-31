@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Aurora Forge v5 color tokens (`Obsidian Mist` Dark / `Alabaster Mist` Light),
+//! Aurora Forge v5 color tokens (`Obsidian Slate` Dark / `Alabaster Mist` Light),
 //! 5 accent presets, 60 `IconId` constants, window flags, and live `ui.shell_config` sync.
 
 use alloc::string::String;
@@ -77,7 +77,7 @@ impl AccentKind {
     }
 }
 
-/// Complete Aurora Forge v5 semantic palette for either Dark (`Obsidian Mist`) or Light (`Alabaster Mist`).
+/// Complete Aurora Forge v5 semantic palette for either Dark (`Obsidian Slate`) or Light (`Alabaster Mist`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ThemePalette {
     pub dark: bool,
@@ -116,18 +116,18 @@ impl ThemePalette {
             Self {
                 dark: true,
                 accent_kind,
-                bg_window: 0xFF1B_1D21,
-                bg_surface: 0xFF22_252A,
-                bg_elevated: 0xFF2C_3036,
-                bg_sidebar: 0xFF17_191C,
-                bg_input: 0xFF14_161A,
-                bg_row_alt: 0xFF1F_2226,
-                bg_hover: 0xFF31_363D,
-                border_subtle: 0xFF30_343A,
-                border_strong: 0xFF4A_515B,
-                text_primary: 0xFFE8_EAED,
-                text_secondary: 0xFFB4_BAC3,
-                text_muted: 0xFF8A_919C,
+                bg_window: 0xFF11_151E,
+                bg_surface: 0xFF17_1C28,
+                bg_elevated: 0xFF20_2736,
+                bg_sidebar: 0xFF0D_1017,
+                bg_input: 0xFF0B_0E14,
+                bg_row_alt: 0xFF14_1924,
+                bg_hover: 0xFF26_2F42,
+                border_subtle: 0xFF26_3042,
+                border_strong: 0xFF3B_4861,
+                text_primary: 0xFFF1_F5F9,
+                text_secondary: 0xFFB8_C2D1,
+                text_muted: 0xFF83_90A6,
                 text_on_accent: 0xFFFF_FFFF,
                 accent,
                 accent_hover,
@@ -145,15 +145,15 @@ impl ThemePalette {
             Self {
                 dark: false,
                 accent_kind,
-                bg_window: 0xFFF7_F7F8,
+                bg_window: 0xFFF4_F6FA,
                 bg_surface: 0xFFFF_FFFF,
-                bg_elevated: 0xFFEE_EFF1,
-                bg_sidebar: 0xFFEE_EFF1,
+                bg_elevated: 0xFFEA_EEF5,
+                bg_sidebar: 0xFFEA_EEF5,
                 bg_input: 0xFFFF_FFFF,
                 bg_row_alt: 0xFFF8_FAFC,
                 bg_hover: 0xFFDF_E6F0,
-                border_subtle: 0xFFD4_DCE8,
-                border_strong: 0xFFAE_BACB,
+                border_subtle: 0xFFD0_D8E6,
+                border_strong: 0xFFA3_B1C6,
                 text_primary: 0xFF12_1722,
                 text_secondary: 0xFF47_5569,
                 text_muted: 0xFF64_748B,
@@ -371,4 +371,29 @@ pub mod icon {
     pub const PIN: u16 = 57;
     pub const KEYBOARD: u16 = 58;
     pub const CALENDAR: u16 = 59;
+}
+
+/// Returns the cohesive per-application badge ARGB8888 color (lockstep with the Floating Dock)
+/// for a given [`icon`] ID, falling back to `accent` for unmapped icons.
+pub const fn app_badge_color(icon_id: u16, accent: u32) -> u32 {
+    match icon_id {
+        icon::TERMINAL => 0xFF10_B981,                    // Emerald
+        icon::BROWSER => 0xFF38_BDF8,                     // Sky
+        icon::FILES | icon::FOLDER => 0xFF3B_82F6,        // Azure
+        icon::EDITOR | icon::CODE => 0xFFF5_9E0B,         // Amber
+        icon::STORE | icon::PACKAGE => 0xFF63_66F1,       // Indigo
+        icon::COPILOT => 0xFFA8_55F7,                     // Violet
+        icon::SHIELD | icon::SHIELD_CHECK => 0xFF22_C55E, // Shield Emerald
+        icon::SETTINGS | icon::SLIDERS => 0xFF94_A3B8,    // Slate
+        icon::SYSMON => 0xFF06_B6D4,                      // Cyan
+        icon::HWDIAG => 0xFFF9_7316,                      // Orange
+        icon::INSPECTOR => 0xFF14_B8A6,                   // Teal
+        _ => accent,
+    }
+}
+
+/// Returns a soft translucent squircle fill tinted with `badge_color` for Dark or Light mode.
+pub const fn app_badge_tint(badge_color: u32, dark: bool) -> u32 {
+    let alpha: u32 = if dark { 0x38 } else { 0x26 };
+    (badge_color & 0x00FF_FFFF) | (alpha << 24)
 }

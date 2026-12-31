@@ -30,9 +30,31 @@ pub const OP_SET_DOH: u64 = 18;
 pub const OP_NET_STATS: u64 = 19;
 pub const OP_HTTPS_STREAM_START: u64 = 20;
 pub const OP_HTTPS_STREAM_POLL: u64 = 21;
+pub const OP_PING4: u64 = 27;
+pub const OP_DHCP_START: u64 = 28;
+pub const OP_DHCP_POLL: u64 = 29;
 pub use crate::tcp_server::{
     OP_TCP_ACCEPT, OP_TCP_CLOSE, OP_TCP_IO, OP_TCP_LISTEN, OP_TCP_UNLISTEN, TcpServerRequest,
 };
+
+/// Contract B async DHCPv4 state discriminants (`OP_DHCP_START` / `OP_DHCP_POLL`).
+pub const DHCP_STATE_IDLE: u8 = 0;
+pub const DHCP_STATE_DISCOVERING: u8 = 1;
+pub const DHCP_STATE_REQUESTING: u8 = 2;
+pub const DHCP_STATE_SLAAC: u8 = 3;
+pub const DHCP_STATE_BOUND: u8 = 4;
+pub const DHCP_STATE_FAILED: u8 = 5;
+
+/// Flag bit inside `OP_DHCP_POLL` `packed_meta` bits `16..24` indicating DHCP lease acquired.
+pub const DHCP_POLL_FLAG_ACQUIRED: u8 = 1 << 0;
+
+/// Packs `(state, attempt, flags, elapsed_ms)` into Contract B `OP_DHCP_POLL` word 1.
+pub const fn pack_dhcp_meta(state: u8, attempt: u8, flags: u8, elapsed_ms: u64) -> u64 {
+    (state as u64)
+        | ((attempt as u64) << 8)
+        | ((flags as u64) << 16)
+        | ((elapsed_ms & 0xFF_FFFF_FFFF) << 24)
+}
 
 /// IPC reply status codes (word 0 of reply payload).
 pub const STATUS_OK: u64 = 0;
@@ -71,8 +93,8 @@ pub const HTTPS_FLAG_HAS_HEADERS: u8 = 2;
 pub const MAX_HOST_BYTES: usize = 255;
 /// Maximum UTF-8 HTTP path byte length accepted on the wire.
 pub const MAX_PATH_BYTES: usize = 2048;
-/// Maximum X.509 CA DER/PEM trust bundle byte length accepted on the wire.
-pub const MAX_CA_DER_BYTES: usize = 32_768;
+/// Maximum X.509 CA DER/PEM trust bundle byte length accepted on the wire (128 KiB).
+pub const MAX_CA_DER_BYTES: usize = 131_072;
 /// Maximum HTTP request body byte length accepted on the wire (128 KiB).
 pub const MAX_REQ_BODY_BYTES: usize = 131_072;
 
@@ -493,6 +515,10 @@ pub enum Request {
         dns: [u8; 4],
     },
     DhcpRenew,
+    DhcpStart {
+        flags: u64,
+    },
+    DhcpPoll,
     WsExchange {
         req_offset: u64,
         req_len: u64,
@@ -511,6 +537,9 @@ pub enum Request {
     Ipv6Info,
     Ping6 {
         dst_ip: [u8; 16],
+    },
+    Ping4 {
+        dst_ip: [u8; 4],
     },
     HttpsV6Request {
         req_offset: u64,
@@ -640,6 +669,8 @@ impl Request {
                 0,
             ],
             Self::DhcpRenew => [OP_DHCP_RENEW, 0, 0, 0, 0, 0, 0, 0],
+            Self::DhcpStart { flags } => [OP_DHCP_START, flags, 0, 0, 0, 0, 0, 0],
+            Self::DhcpPoll => [OP_DHCP_POLL, 0, 0, 0, 0, 0, 0, 0],
             Self::WsExchange {
                 req_offset,
                 req_len,
@@ -678,6 +709,7 @@ impl Request {
                 let (lo, hi) = pack_ipv6(dst_ip);
                 [OP_PING6, lo, hi, 0, 0, 0, 0, 0]
             }
+            Self::Ping4 { dst_ip } => [OP_PING4, pack_ipv4(dst_ip), 0, 0, 0, 0, 0, 0],
             Self::HttpsV6Request {
                 req_offset,
                 req_len,
@@ -886,6 +918,8 @@ impl Request {
                 )
             }
             OP_DHCP_RENEW => (Self::DhcpRenew, 1),
+            OP_DHCP_START => (Self::DhcpStart { flags: words[1] }, 2),
+            OP_DHCP_POLL => (Self::DhcpPoll, 1),
             OP_WS_EXCHANGE => {
                 if words[2] == 0 || words[4] == 0 {
                     return Err(WireError::Invalid);
@@ -938,6 +972,10 @@ impl Request {
                 },
                 3,
             ),
+            OP_PING4 => {
+                let dst_ip = unpack_ipv4(words[1]).ok_or(WireError::Invalid)?;
+                (Self::Ping4 { dst_ip }, 2)
+            }
             OP_HTTPS_V6 => {
                 if words[2] == 0 || words[4] == 0 {
                     return Err(WireError::Invalid);
@@ -1043,92 +1081,60 @@ pub struct Reply {
     pub w4: u64,
     pub w5: u64,
     pub w6: u64,
+    pub w7: u64,
 }
 
 impl Reply {
-    pub const fn ok() -> Self {
+    #[allow(clippy::too_many_arguments)]
+    pub const fn new_words(
+        status: u64,
+        w1: u64,
+        w2: u64,
+        w3: u64,
+        w4: u64,
+        w5: u64,
+        w6: u64,
+        w7: u64,
+    ) -> Self {
         Self {
-            status: STATUS_OK,
-            w1: 0,
-            w2: 0,
-            w3: 0,
-            w4: 0,
-            w5: 0,
-            w6: 0,
+            status,
+            w1,
+            w2,
+            w3,
+            w4,
+            w5,
+            w6,
+            w7,
         }
+    }
+
+    pub const fn ok() -> Self {
+        Self::new_words(STATUS_OK, 0, 0, 0, 0, 0, 0, 0)
     }
 
     pub const fn error(status: u64) -> Self {
-        Self {
-            status,
-            w1: 0,
-            w2: 0,
-            w3: 0,
-            w4: 0,
-            w5: 0,
-            w6: 0,
-        }
+        Self::new_words(status, 0, 0, 0, 0, 0, 0, 0)
     }
 
     pub const fn attached(mapped_bytes: u64) -> Self {
-        Self {
-            status: STATUS_OK,
-            w1: mapped_bytes,
-            w2: 0,
-            w3: 0,
-            w4: 0,
-            w5: 0,
-            w6: 0,
-        }
+        Self::new_words(STATUS_OK, mapped_bytes, 0, 0, 0, 0, 0, 0)
     }
 
     pub const fn trust_set(ca_bytes: u64, now_unix_secs: u64) -> Self {
-        Self {
-            status: STATUS_OK,
-            w1: ca_bytes,
-            w2: now_unix_secs,
-            w3: 0,
-            w4: 0,
-            w5: 0,
-            w6: 0,
-        }
+        Self::new_words(STATUS_OK, ca_bytes, now_unix_secs, 0, 0, 0, 0, 0)
     }
 
     pub const fn egress_allowed(rule_count: u64) -> Self {
-        Self {
-            status: STATUS_OK,
-            w1: rule_count,
-            w2: 0,
-            w3: 0,
-            w4: 0,
-            w5: 0,
-            w6: 0,
-        }
+        Self::new_words(STATUS_OK, rule_count, 0, 0, 0, 0, 0, 0)
     }
 
     pub const fn dns_resolved(ip: [u8; 4]) -> Self {
-        Self {
-            status: STATUS_OK,
-            w1: pack_ipv4(ip),
-            w2: 0,
-            w3: 0,
-            w4: 0,
-            w5: 0,
-            w6: 0,
-        }
+        Self::new_words(STATUS_OK, pack_ipv4(ip), 0, 0, 0, 0, 0, 0)
     }
 
     pub const fn dns_aaaa_resolved(ip: [u8; 16]) -> Self {
         let (lo, hi) = pack_ipv6(ip);
-        Self {
-            status: STATUS_OK,
-            w1: lo,
-            w2: hi,
-            w3: 0,
-            w4: 0,
-            w5: 0,
-            w6: 0,
-        }
+        Self::new_words(STATUS_OK, lo, hi, 0, 0, 0, 0, 0)
     }
 
     pub const fn ipv6_info(global: Option<[u8; 16]>, gateway: Option<[u8; 16]>) -> Self {
@@ -1141,51 +1147,32 @@ impl Reply {
             None => (0, 0),
         };
         let flags = (global.is_some() as u64) | ((gateway.is_some() as u64) << 1);
-        Self {
-            status: STATUS_OK,
-            w1: glo,
-            w2: ghi,
-            w3: gwlo,
-            w4: gwhi,
-            w5: flags,
-            w6: 0,
-        }
+        Self::new_words(STATUS_OK, glo, ghi, gwlo, gwhi, flags, 0, 0)
     }
 
     pub const fn ping6_ok(rtt_ticks: u64, bytes: u64) -> Self {
-        Self {
-            status: STATUS_OK,
-            w1: rtt_ticks,
-            w2: bytes,
-            w3: 0,
-            w4: 0,
-            w5: 0,
-            w6: 0,
-        }
+        Self::new_words(STATUS_OK, rtt_ticks, bytes, 0, 0, 0, 0, 0)
+    }
+
+    pub const fn ping4_ok(rtt_ticks: u64, bytes: u64, ttl: u8) -> Self {
+        Self::new_words(STATUS_OK, rtt_ticks, bytes, ttl as u64, 0, 0, 0, 0)
     }
 
     pub const fn ws_ok(opcode: u64, payload_len: u64) -> Self {
-        Self {
-            status: STATUS_OK,
-            w1: opcode,
-            w2: payload_len,
-            w3: 0,
-            w4: 0,
-            w5: 0,
-            w6: 0,
-        }
+        Self::new_words(STATUS_OK, opcode, payload_len, 0, 0, 0, 0, 0)
     }
 
     pub const fn ntp_ok(unix_secs: u64, unix_nanos: u32, stratum: u8) -> Self {
-        Self {
-            status: STATUS_OK,
-            w1: unix_secs,
-            w2: unix_nanos as u64,
-            w3: stratum as u64,
-            w4: 0,
-            w5: 0,
-            w6: 0,
-        }
+        Self::new_words(
+            STATUS_OK,
+            unix_secs,
+            unix_nanos as u64,
+            stratum as u64,
+            0,
+            0,
+            0,
+            0,
+        )
     }
 
     pub const fn https_ok(http_status: u64, body_len: u64) -> Self {
@@ -1194,15 +1181,7 @@ impl Reply {
 
     pub const fn https_ok_meta(http_status: u64, body_len: u64, is_h2: bool, reused: bool) -> Self {
         let meta = (if is_h2 { 2u64 } else { 1u64 }) | ((reused as u64) << 8);
-        Self {
-            status: STATUS_OK,
-            w1: http_status,
-            w2: body_len,
-            w3: meta,
-            w4: 0,
-            w5: 0,
-            w6: 0,
-        }
+        Self::new_words(STATUS_OK, http_status, body_len, meta, 0, 0, 0, 0)
     }
 
     const fn stream_proto(headers_ready: bool, is_h2: bool) -> u64 {
@@ -1221,15 +1200,16 @@ impl Reply {
         is_h2: bool,
         headers_ready: bool,
     ) -> Self {
-        Self {
-            status: STATUS_OK,
-            w1: http_status,
-            w2: stream_id,
-            w3: Self::stream_proto(headers_ready, is_h2),
-            w4: headers_ready as u64,
-            w5: 0,
-            w6: 0,
-        }
+        Self::new_words(
+            STATUS_OK,
+            http_status,
+            stream_id,
+            Self::stream_proto(headers_ready, is_h2),
+            headers_ready as u64,
+            0,
+            0,
+            0,
+        )
     }
 
     pub const fn https_stream_chunk(
@@ -1239,27 +1219,20 @@ impl Reply {
         headers_ready: bool,
         is_h2: bool,
     ) -> Self {
-        Self {
-            status: STATUS_OK,
-            w1: bytes_written,
-            w2: done as u64,
-            w3: http_status,
-            w4: headers_ready as u64,
-            w5: Self::stream_proto(headers_ready, is_h2),
-            w6: 0,
-        }
+        Self::new_words(
+            STATUS_OK,
+            bytes_written,
+            done as u64,
+            http_status,
+            headers_ready as u64,
+            Self::stream_proto(headers_ready, is_h2),
+            0,
+            0,
+        )
     }
 
     pub const fn doh_set(enabled: bool) -> Self {
-        Self {
-            status: STATUS_OK,
-            w1: enabled as u64,
-            w2: 0,
-            w3: 0,
-            w4: 0,
-            w5: 0,
-            w6: 0,
-        }
+        Self::new_words(STATUS_OK, enabled as u64, 0, 0, 0, 0, 0, 0)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1274,27 +1247,20 @@ impl Reply {
         dns_cache_entries: u64,
         dns_cache_hits: u64,
     ) -> Self {
-        Self {
-            status: STATUS_OK,
-            w1: (h2_requests & 0xFFFF_FFFF) | ((h1_requests & 0xFFFF_FFFF) << 32),
-            w2: (pool_hits & 0xFFFF_FFFF) | ((pool_misses & 0xFFFF_FFFF) << 32),
-            w3: (pool_active & 0xFFFF_FFFF) | ((doh_enabled as u64) << 32),
-            w4: doh_queries,
-            w5: dns_cache_entries,
-            w6: dns_cache_hits,
-        }
+        Self::new_words(
+            STATUS_OK,
+            (h2_requests & 0xFFFF_FFFF) | ((h1_requests & 0xFFFF_FFFF) << 32),
+            (pool_hits & 0xFFFF_FFFF) | ((pool_misses & 0xFFFF_FFFF) << 32),
+            (pool_active & 0xFFFF_FFFF) | ((doh_enabled as u64) << 32),
+            doh_queries,
+            dns_cache_entries,
+            dns_cache_hits,
+            0,
+        )
     }
 
     pub const fn egress_list(bytes_len: u64, dns_entries: u64, dns_hits: u64) -> Self {
-        Self {
-            status: STATUS_OK,
-            w1: bytes_len,
-            w2: dns_entries,
-            w3: dns_hits,
-            w4: 0,
-            w5: 0,
-            w6: 0,
-        }
+        Self::new_words(STATUS_OK, bytes_len, dns_entries, dns_hits, 0, 0, 0, 0)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1308,15 +1274,45 @@ impl Reply {
         dns_server: [u8; 4],
         dhcp_acquired: bool,
     ) -> Self {
-        Self {
-            status: STATUS_OK,
-            w1: pack_mac(mac),
-            w2: pack_ipv4(ip),
-            w3: rules,
-            w4: anchors,
-            w5: pack_ipv4(gateway) | (pack_ipv4(dns_server) << 32),
-            w6: (dhcp_acquired as u64) | (pack_ipv4(netmask) << 32),
-        }
+        Self::new_words(
+            STATUS_OK,
+            pack_mac(mac),
+            pack_ipv4(ip),
+            rules,
+            anchors,
+            pack_ipv4(gateway) | (pack_ipv4(dns_server) << 32),
+            (dhcp_acquired as u64) | (pack_ipv4(netmask) << 32),
+            0,
+        )
+    }
+
+    /// Contract B reply for `OP_DHCP_START`: `[STATUS_OK, job_id, state_u64, 0, 0, 0, 0, 0]`.
+    pub const fn dhcp_started(job_id: u64, state: u8) -> Self {
+        Self::new_words(STATUS_OK, job_id, state as u64, 0, 0, 0, 0, 0)
+    }
+
+    /// Contract B reply for `OP_DHCP_POLL`:
+    /// `[STATUS_OK, packed_meta, pack_ipv4(ip), pack_ipv4(netmask), pack_ipv4(gateway), pack_ipv4(dns), job_id, err_status]`.
+    #[allow(clippy::too_many_arguments)]
+    pub const fn dhcp_poll(
+        packed_meta: u64,
+        ip: [u8; 4],
+        netmask: [u8; 4],
+        gateway: [u8; 4],
+        dns: [u8; 4],
+        job_id: u64,
+        err_status: u64,
+    ) -> Self {
+        Self::new_words(
+            STATUS_OK,
+            packed_meta,
+            pack_ipv4(ip),
+            pack_ipv4(netmask),
+            pack_ipv4(gateway),
+            pack_ipv4(dns),
+            job_id,
+            err_status,
+        )
     }
 
     pub fn encode(self) -> [u8; 64] {
@@ -1328,15 +1324,12 @@ impl Reply {
             self.w4,
             self.w5,
             self.w6,
-            0,
+            self.w7,
         ])
     }
 
     pub fn decode(bytes: &[u8]) -> Result<Self, WireError> {
         let words = runtime::decode(bytes).map_err(|_| WireError::Size)?;
-        if words[7] != 0 {
-            return Err(WireError::Invalid);
-        }
         Ok(Self {
             status: words[0],
             w1: words[1],
@@ -1345,6 +1338,7 @@ impl Reply {
             w4: words[4],
             w5: words[5],
             w6: words[6],
+            w7: words[7],
         })
     }
 }

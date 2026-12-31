@@ -2,15 +2,35 @@
 //! M84 compositor handlers for accessibility (`A11yConfig`, screen-reader log, focus cycle),
 //! multi-monitor scanout queries, HiDPI scaling, and zero-copy shared-VMO surface present.
 
-use rustic_ui::{QuickDrawerTab, ShellOverlayKind, ShellTelemetry, UiError, WindowId};
+use alloc::string::String;
+use rustic_ui::{
+    QuickDrawerTab, SemanticTree, ShellOverlayKind, ShellTelemetry, UiError, WindowId,
+};
+
+/// Encodes `tree` for `ui.tree`, redacting values on private/password semantic nodes.
+pub(super) fn encode_redacted_tree(
+    tree: &SemanticTree,
+) -> Result<(alloc::vec::Vec<u8>, usize), u64> {
+    if !tree.nodes.iter().any(rustic_ui::is_private_semantic_node) {
+        return crate::wire::encode_tree(tree);
+    }
+    let mut redacted = tree.clone();
+    for node in &mut redacted.nodes {
+        if rustic_ui::is_private_semantic_node(node) && !node.value.is_empty() {
+            node.value = String::from("[REDACTED]");
+        }
+    }
+    crate::wire::encode_tree(&redacted)
+}
 
 use crate::wire::{
-    ExtRequest, PresentZcArgs, Reply, SHELL_CTRL_QUERY, SHELL_CTRL_SET_DND, SHELL_CTRL_SET_OVERLAY,
-    SHELL_CTRL_SET_PERF_HUD, SHELL_CTRL_SET_REDUCED_MOTION, SHELL_CTRL_SET_TILING,
-    UI_STATUS_BOUNDS, UI_STATUS_INVALID, UI_STATUS_NO_VMO, UI_STATUS_NOT_FOUND,
-    UI_STATUS_UNAUTHORIZED, encode_a11y_log, encode_monitors, is_valid_shell_config_packed,
-    is_valid_shell_telemetry_packed, pack_shell_state, reply_a11y_status, reply_focus_cycle,
-    reply_present_zc, reply_set_scale, validate_vmo_range,
+    ExtRequest, PresentZcArgs, Reply, SHELL_CTRL_QUERY, SHELL_CTRL_SET_BRIGHTNESS,
+    SHELL_CTRL_SET_DND, SHELL_CTRL_SET_OVERLAY, SHELL_CTRL_SET_PERF_HUD,
+    SHELL_CTRL_SET_REDUCED_MOTION, SHELL_CTRL_SET_TILING, UI_STATUS_BOUNDS, UI_STATUS_INVALID,
+    UI_STATUS_NO_VMO, UI_STATUS_NOT_FOUND, UI_STATUS_UNAUTHORIZED, encode_a11y_log,
+    encode_monitors, is_valid_shell_config_packed, is_valid_shell_telemetry_packed,
+    pack_shell_state, reply_a11y_status, reply_focus_cycle, reply_present_zc, reply_set_scale,
+    validate_vmo_range,
 };
 
 use super::{BlitSink, CompositorService, MAX_DESKTOP_HEIGHT, MAX_DESKTOP_WIDTH};
@@ -190,6 +210,12 @@ impl<S: BlitSink> CompositorService<S> {
             SHELL_CTRL_SET_REDUCED_MOTION if arg1 <= 1 && arg2 == 0 => {
                 self.desktop.set_reduced_motion(arg1 == 1);
             }
+            SHELL_CTRL_SET_BRIGHTNESS if (15..=100).contains(&arg1) && arg2 == 0 => {
+                let pct = arg1 as u8;
+                self.brightness_pct = pct;
+                self.sink.set_brightness_pct(pct);
+                self.desktop.mark_full_dirty();
+            }
             _ => return Reply::error(UI_STATUS_INVALID),
         }
         self.render_and_blit();
@@ -234,6 +260,7 @@ impl<S: BlitSink> CompositorService<S> {
         };
         match self.desktop.focus_cycle(window_id, reverse) {
             Ok(Some(entry)) => {
+                self.sync_active_window_focus_events(rustic_ui::InputOrigin::Synthetic);
                 let bytes = entry.announcement.as_bytes();
                 if bytes.len() > dst.len() {
                     return Reply::error(UI_STATUS_BOUNDS);
@@ -243,6 +270,7 @@ impl<S: BlitSink> CompositorService<S> {
                 reply_focus_cycle(true, entry.node_id, bytes.len() as u64, self.blits)
             }
             Ok(None) => {
+                self.sync_active_window_focus_events(rustic_ui::InputOrigin::Synthetic);
                 self.render_and_blit();
                 reply_focus_cycle(false, 0, 0, self.blits)
             }
@@ -301,7 +329,7 @@ impl<S: BlitSink> CompositorService<S> {
         } else {
             p.stride_pixels
         };
-        if win.client_rect().is_empty()
+        if self.desktop.window_client_rect(win).is_empty()
             || p.width == 0
             || p.height == 0
             || p.width > MAX_DESKTOP_WIDTH

@@ -68,6 +68,12 @@ VIRTIO_MODULE_PATTERNS: tuple[str, ...] = (
 )
 
 WIFI_INTEL_MODULE_PATTERNS: tuple[str, ...] = (
+    # WPA2-CCMP (AES-CCM), WPA3-SAE/PMF (AES-CMAC), TKIP fallback, and AES-NI/GHASH offload.
+    "crypto/ccm.ko*",
+    "crypto/cmac.ko*",
+    "crypto/michael_mic.ko*",
+    "arch/x86/crypto/aesni-intel.ko*",
+    "arch/x86/crypto/ghash-clmulni-intel.ko*",
     "net/rfkill/rfkill.ko*",
     "net/wireless/cfg80211.ko*",
     "net/mac80211/mac80211.ko*",
@@ -94,6 +100,8 @@ BT_MODULE_PATTERNS: tuple[str, ...] = (
     "net/bluetooth/bluetooth.ko*",
     "drivers/bluetooth/btintel.ko*",
     "drivers/bluetooth/btintel_pcie.ko*",
+    "drivers/bluetooth/btrtl.ko*",
+    "drivers/bluetooth/btbcm.ko*",
     "drivers/bluetooth/btusb.ko*",
 )
 
@@ -101,49 +109,69 @@ STORAGE_MODULE_PATTERNS: tuple[str, ...] = (
     "drivers/pci/controller/vmd.ko*",
     "drivers/nvme/host/nvme-core.ko*",
     "drivers/nvme/host/nvme.ko*",
+    "drivers/mmc/core/mmc_core.ko*",
+    "drivers/mmc/host/sdhci*.ko*",
+    "drivers/mmc/core/mmc_block.ko*",
 )
 
 AUDIO_MODULE_PATTERNS: tuple[str, ...] = (
     "sound/core/snd.ko*",
     "sound/pci/hda/snd-hda-intel.ko*",
     "sound/pci/hda/snd-hda-codec*.ko*",
+    "sound/pci/hda/snd-hda-scodec-cs35l41*.ko*",
+    "sound/hda/controllers/snd-hda-intel.ko*",
+    "sound/hda/codecs/realtek/snd-hda-codec-*.ko*",
+    "sound/hda/codecs/generic/snd-hda-codec-generic.ko*",
+    "sound/hda/codecs/side-codecs/snd-hda-scodec-cs35l41*.ko*",
+    "sound/soc/codecs/snd-soc-cs35l41*.ko*",
+    "sound/soc/intel/boards/snd-soc-intel-sof-realtek*.ko*",
     "sound/soc/sof/snd-sof*.ko*",
     "sound/soc/sof/intel/snd-sof*.ko*",
 )
 
 INPUT_MODULE_PATTERNS: tuple[str, ...] = (
+    "drivers/mfd/intel-lpss*.ko*",
     "drivers/i2c/busses/i2c-designware*.ko*",
+    "drivers/hid/hid-multitouch.ko*",
     "drivers/hid/i2c-hid/i2c-hid*.ko*",
-    "drivers/usb/host/xhci-pci.ko*",
-    "drivers/hid/usbhid/usbhid.ko*",
+    "drivers/usb/host/xhci*.ko*",
+    "drivers/usb/storage/*.ko*",
+    "drivers/hid/usbhid/*.ko*",
 )
 
 # Reusable firmware prefix families (relative to `/lib/firmware`).
 FW_INTEL_AX211: tuple[str, ...] = (
+    "regulatory.db",
     "iwlwifi-so-a0-gf-a0",
+    "iwlwifi-so-a0-gf4-a0",
     "iwlwifi-so-a0-hr-b0",
     "iwlwifi-so-a0-jf-b0",
     "iwlwifi-ty-a0-gf-a0",
     "iwlwifi-QuZ-a0-hr-b0",
     "iwlwifi-cc-a0",
-    "intel/ibt-0040-0041",
-    "intel/ibt-0041-0041",
-    "intel/ibt-1040-0041",
+    "intel/ibt-0040-",
+    "intel/ibt-0041-",
+    "intel/ibt-1040-",
 )
 
 FW_INTEL_ALDERLAKE_SOF: tuple[str, ...] = (
     "intel/sof/sof-adl",
     "intel/sof-tplg/sof-adl",
     "intel/sof-tplg/sof-hda",
+    "cirrus/cs35l41-dsp1-spk-prot-1043",
+    "cirrus/cs35l41-dsp1-spk-cali-1043",
+    "cirrus/cs35l41-dsp1-spk-prot.",
 )
 
 FW_AUDIO_ALL: tuple[str, ...] = (
     "intel/sof/",
     "intel/sof-tplg/",
     "intel/avs/",
+    "cirrus/cs35l41-dsp1-spk-prot-1043",
 )
 
 FW_BROAD_WIFI: tuple[str, ...] = (
+    "regulatory.db",
     "iwlwifi-",
     "intel/ibt-",
     "rtw89/",
@@ -180,7 +208,7 @@ def _dedup_tuple(items: tuple[str, ...]) -> tuple[str, ...]:
 PROFILES: dict[str, DriverDomainProfile] = {
     "ux3402z": DriverDomainProfile(
         name="ux3402z",
-        description="ASUS Zenbook 14 OLED UX3402Z (Alder Lake): AX211 Wi-Fi, Intel BT, SOF audio, VMD/NVMe, I2C-HID",
+        description="ASUS Zenbook 14 OLED UX3402Z (Alder Lake): AX211 Wi-Fi, Intel BT, SOF/CS35L41 audio, VMD/NVMe/SDHCI, I2C-HID, USB xHCI",
         firmware_prefixes=_dedup_tuple(FW_INTEL_AX211 + FW_INTEL_ALDERLAKE_SOF),
         module_patterns=_dedup_tuple(
             VIRTIO_MODULE_PATTERNS
@@ -545,27 +573,70 @@ def collect_firmware_files(
     )
 
 
+def parse_modules_dep(modules_dir: Path) -> dict[str, list[str]]:
+    """Parse `<modules_dir>/modules.dep` into `{rel_mod: [dep_rel_mod, ...]}`."""
+    dep_file = modules_dir / "modules.dep"
+    if not dep_file.is_file():
+        return {}
+    graph: dict[str, list[str]] = {}
+    for raw_line in dep_file.read_text(encoding="utf-8", errors="ignore").splitlines():
+        line = raw_line.strip()
+        if not line or ":" not in line:
+            continue
+        mod_rel, deps_str = line.split(":", 1)
+        mod_rel = mod_rel.strip().lstrip("/")
+        deps = [d.strip().lstrip("/") for d in deps_str.split() if d.strip()]
+        if mod_rel:
+            graph[mod_rel] = deps
+    return graph
+
+
 def collect_kernel_modules_for_patterns(
     modules_dir: Path | None,
     patterns: tuple[str, ...],
 ) -> list[tuple[str, Path]]:
-    """Collect kernel modules matching `patterns` under `<modules_dir>/kernel/...`."""
+    """Collect kernel modules matching `patterns` under `<modules_dir>/kernel/...`,
+    recursively resolving transitive dependencies from `modules.dep` in topological order
+    (deepest dependencies first, dependents after)."""
     if modules_dir is None or not modules_dir.is_dir():
         return []
     kernel_root = modules_dir / "kernel"
     if not kernel_root.is_dir():
         return []
 
-    found: list[tuple[str, Path]] = []
-    seen: set[str] = set()
+    dep_graph = parse_modules_dep(modules_dir)
+    seed_rels: list[str] = []
+    seed_seen: set[str] = set()
     for pattern in patterns:
         for entry in sorted(kernel_root.glob(pattern)):
             if not entry.is_file():
                 continue
             rel = entry.relative_to(modules_dir).as_posix()
-            if rel not in seen:
-                seen.add(rel)
-                found.append((rel, entry.resolve()))
+            if rel not in seed_seen:
+                seed_seen.add(rel)
+                seed_rels.append(rel)
+
+    found: list[tuple[str, Path]] = []
+    visited: set[str] = set()
+    visiting: set[str] = set()
+
+    def _visit(rel: str) -> None:
+        if rel in visited or rel in visiting:
+            return
+        mod_path = modules_dir / rel
+        if not mod_path.is_file():
+            return
+        visiting.add(rel)
+        # In `modules.dep`, Linux lists immediate/transitive deps left-to-right from closest
+        # to deepest, so iterating reversed emits deepest prerequisites first.
+        for dep in reversed(dep_graph.get(rel, ())):
+            _visit(dep)
+        visiting.remove(rel)
+        visited.add(rel)
+        found.append((rel, mod_path.resolve()))
+
+    for rel in seed_rels:
+        _visit(rel)
     return found
 
 
@@ -601,6 +672,52 @@ def encode_cpio_entry(ino: int, mode: int, nlink: int, name: str, data: bytes = 
     return bytes(out)
 
 
+def collect_wifi_userspace_tools() -> list[tuple[str, int, Path]]:
+    """Collect host `iw` and `wpa_supplicant` binaries plus their `ldd` shared libraries
+    so PID-1 `rustic-dd-agent` can run real 802.11 Wi-Fi scans and WPA2/WPA3 association."""
+    tool_bins = ("iw", "wpa_supplicant")
+    search_dirs = (Path("/usr/sbin"), Path("/sbin"), Path("/usr/bin"), Path("/bin"))
+    entries: dict[str, tuple[int, Path]] = {}
+
+    def _add_path(target_rel: str, host_path: Path, mode: int = 0o100755) -> None:
+        rel = target_rel.lstrip("/")
+        resolved = host_path.resolve()
+        if rel and resolved.is_file() and rel not in entries:
+            entries[rel] = (mode, resolved)
+
+    for tool in tool_bins:
+        found: Path | None = None
+        for d in search_dirs:
+            cand = d / tool
+            if cand.is_file() and os.access(cand, os.X_OK):
+                found = cand
+                break
+        if found is None:
+            continue
+        _add_path(f"usr/sbin/{tool}", found, 0o100755)
+        try:
+            res = subprocess.run(
+                ["ldd", str(found)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+        except OSError:
+            continue
+        for line in res.stdout.splitlines():
+            m = re.search(r"=>\s+(/\S+)", line)
+            if m:
+                lib_path = Path(m.group(1))
+                _add_path(m.group(1), lib_path, 0o100755)
+                continue
+            m2 = re.match(r"^\s*(/\S+)", line)
+            if m2:
+                loader_path = Path(m2.group(1))
+                _add_path(m2.group(1), loader_path, 0o100755)
+
+    return [(rel, mode, path) for rel, (mode, path) in sorted(entries.items())]
+
+
 def build_initramfs_cpio_gz(
     *,
     kernel_version: str,
@@ -611,6 +728,7 @@ def build_initramfs_cpio_gz(
     source: str = "host",
     init_kind: str = "rustic-dd-agent-elf",
     conf_path: str = "etc/rustic-dd.conf",
+    extra_files: list[tuple[str, int, Path]] | None = None,
 ) -> bytes:
     """Build a deterministic SVR4 `newc` gzipped `initramfs.cpio.gz` in pure Python."""
     dirs: set[str] = {
@@ -654,6 +772,24 @@ def build_initramfs_cpio_gz(
         target = f"lib/modules/{kernel_version}/{rel.lstrip('/')}"
         _register_parents(target)
         files.append((target, 0o100644, host_path.read_bytes()))
+
+    if extra_files:
+        for rel, mode, host_path in extra_files:
+            target = rel.lstrip("/")
+            if not target or not host_path.is_file():
+                continue
+            _register_parents(target)
+            files.append((target, mode, host_path.read_bytes()))
+
+    if module_files:
+        order_lines = [rel.lstrip("/") for rel, _ in module_files]
+        files.append(
+            (
+                "etc/rustic-dd-modules.order",
+                0o100644,
+                ("\n".join(order_lines) + "\n").encode("utf-8"),
+            )
+        )
 
     archive = bytearray()
     ino = 1
@@ -913,6 +1049,7 @@ def build_driver_domain(
     max_versions_per_family: int = 2,
     all_versions: bool = False,
     embed_agent: bool = True,
+    include_wifi_tools: bool = True,
     agent_dir: Path = AGENT_SRC_DIR,
     kconfig_fragment: Path = DEFAULT_KCONFIG_FRAGMENT,
     lts_version: str = DEFAULT_LTS_VERSION,
@@ -980,6 +1117,7 @@ def build_driver_domain(
             init_bytes = FALLBACK_INIT_SCRIPT.encode("utf-8")
             init_kind = "fallback-shell-script"
 
+        extra_files = collect_wifi_userspace_tools() if include_wifi_tools else []
         initrd_bytes = build_initramfs_cpio_gz(
             kernel_version=kver,
             profile=profile,
@@ -989,6 +1127,7 @@ def build_driver_domain(
             source=source,
             init_kind=init_kind,
             conf_path="etc/rustic-dd.conf",
+            extra_files=extra_files,
         )
         initrd_source = "generated-newc-cpio-gz"
 
@@ -1124,6 +1263,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="embed fallback /init shell script instead of compiling static rustic-dd-agent ELF",
     )
     parser.add_argument(
+        "--no-wifi-tools",
+        action="store_true",
+        help="skip bundling host iw/wpa_supplicant userspace binaries and shared libs into initramfs",
+    )
+    parser.add_argument(
         "--kconfig",
         default=str(DEFAULT_KCONFIG_FRAGMENT),
         help="kconfig fragment for --source lts-mini (default: tools/driver_domain/rustic_dd.config)",
@@ -1192,6 +1336,7 @@ def main(argv: list[str] | None = None) -> int:
             max_versions_per_family=args.max_firmware_versions,
             all_versions=args.all_versions,
             embed_agent=not args.no_agent,
+            include_wifi_tools=not args.no_wifi_tools,
             kconfig_fragment=Path(args.kconfig),
             lts_version=args.lts_version,
             lts_sha256=args.lts_sha256,

@@ -23,6 +23,17 @@ pub const REG_ASQ: usize = 0x28;
 pub const REG_ACQ: usize = 0x30;
 pub const DOORBELL_BASE: usize = 0x1000;
 
+/// Selects the NVMe interrupt mask register write (`(offset, value)`) matching
+/// the active completion mode: clear masks via [`REG_INTMC`] when an MSI/MSI-X
+/// IRQ handle is bound, or mask all vectors via [`REG_INTMS`] in polling-only mode.
+pub const fn interrupt_mask_write(irq_bound: bool) -> (usize, u32) {
+    if irq_bound {
+        (REG_INTMC, 0xffff_ffff)
+    } else {
+        (REG_INTMS, 0xffff_ffff)
+    }
+}
+
 /// Minimum BAR0 length required to cover Controller Registers + Admin/IO1 doorbells.
 pub const MIN_BAR0_BYTES: usize = 0x1010;
 
@@ -784,6 +795,8 @@ mod tests {
         );
 
         // DMA layout stays disjoint and exactly 6 pages (24 KiB).
+        assert_eq!(interrupt_mask_write(true), (REG_INTMC, 0xffff_ffff));
+        assert_eq!(interrupt_mask_write(false), (REG_INTMS, 0xffff_ffff));
         const {
             assert!(ADMIN_SQ_OFFSET + (QUEUE_ENTRIES as usize) * SQE_BYTES == ADMIN_CQ_OFFSET);
             assert!(ADMIN_CQ_OFFSET + (QUEUE_ENTRIES as usize) * CQE_BYTES <= IO_SQ_OFFSET);

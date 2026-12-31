@@ -96,6 +96,7 @@ mod guest {
     };
 
     const IDLE_WAIT_TICKS: u64 = 50;
+    const SEND_REPLY_TIMEOUT_TICKS: u64 = 200;
 
     fn send_reply(
         endpoint: &Endpoint,
@@ -103,16 +104,28 @@ mod guest {
         reply: Reply,
     ) -> Result<(), rustic_sdk::Error> {
         let message = Message::new(correlation, &reply.encode())?;
+        let deadline = sdk_runtime::clock().saturating_add(SEND_REPLY_TIMEOUT_TICKS);
         loop {
             match endpoint.send(&message) {
                 Ok(()) => return Ok(()),
                 Err(rustic_sdk::Error::Ipc(ipc_abi::Error::WouldBlock)) => {
-                    sdk_runtime::wait_set(&[endpoint.token()], 1)
-                        .map_err(|_| rustic_sdk::Error::Protocol)?;
+                    let now = sdk_runtime::clock();
+                    if now >= deadline {
+                        return Err(rustic_sdk::Error::Ipc(ipc_abi::Error::WouldBlock));
+                    }
+                    sdk_runtime::wait_set(&[endpoint.token()], 2)
+                        .map_err(|_| rustic_sdk::Error::Ipc(ipc_abi::Error::Closed))?;
+                    if sdk_runtime::clock() == now {
+                        core::hint::spin_loop();
+                    }
                 }
                 Err(err) => return Err(err),
             }
         }
+    }
+
+    fn is_fatal_send_err(res: Result<(), rustic_sdk::Error>) -> bool {
+        matches!(res, Err(err) if !matches!(err, rustic_sdk::Error::Ipc(ipc_abi::Error::WouldBlock)))
     }
 
     /// Ring-3 entry point for `nvme-drv`.
@@ -163,7 +176,11 @@ mod guest {
             let request = match Request::decode(msg.payload()) {
                 Ok(req) => req,
                 Err(_) => {
-                    if send_reply(&endpoint, correlation, Reply::error(STATUS_INVALID)).is_err() {
+                    if is_fatal_send_err(send_reply(
+                        &endpoint,
+                        correlation,
+                        Reply::error(STATUS_INVALID),
+                    )) {
                         break;
                     }
                     continue;
@@ -172,13 +189,11 @@ mod guest {
 
             match request {
                 Request::Geometry => {
-                    if send_reply(
+                    if is_fatal_send_err(send_reply(
                         &endpoint,
                         correlation,
                         Reply::geometry(nvme.sectors(), false),
-                    )
-                    .is_err()
-                    {
+                    )) {
                         break;
                     }
                 }
@@ -196,7 +211,7 @@ mod guest {
                             }
                         }
                     };
-                    if send_reply(&endpoint, correlation, reply).is_err() {
+                    if is_fatal_send_err(send_reply(&endpoint, correlation, reply)) {
                         break;
                     }
                 }
@@ -214,7 +229,7 @@ mod guest {
                             }
                         }
                     };
-                    if send_reply(&endpoint, correlation, reply).is_err() {
+                    if is_fatal_send_err(send_reply(&endpoint, correlation, reply)) {
                         break;
                     }
                 }
@@ -223,7 +238,7 @@ mod guest {
                         Ok(()) => Reply::ok(),
                         Err(status) => Reply::error(status),
                     };
-                    if send_reply(&endpoint, correlation, reply).is_err() {
+                    if is_fatal_send_err(send_reply(&endpoint, correlation, reply)) {
                         break;
                     }
                 }
@@ -232,7 +247,7 @@ mod guest {
                         Ok(trimmed) => Reply::ok_value(trimmed),
                         Err(status) => Reply::error(status),
                     };
-                    if send_reply(&endpoint, correlation, reply).is_err() {
+                    if is_fatal_send_err(send_reply(&endpoint, correlation, reply)) {
                         break;
                     }
                 }
@@ -252,7 +267,7 @@ mod guest {
                             Reply::error(STATUS_INVALID)
                         }
                     };
-                    if send_reply(&endpoint, correlation, reply).is_err() {
+                    if is_fatal_send_err(send_reply(&endpoint, correlation, reply)) {
                         break;
                     }
                 }

@@ -241,18 +241,18 @@ impl ShellConfig {
 type PaletteTable = [(u32, u32, u32); 6];
 
 const DARK_TABLE: PaletteTable = [
-    (0xFF0F1114, 0xFF1B1D21, 0xFF25282D),
-    (0xFF1B1D21, 0xFF454B54, 0xFF30343A),
-    (0x14FFFFFF, 0xDC1A1C20, 0x1CFFFFFF),
-    (0x00FFFFFF, 0x1EFFFFFF, 0xFFE8EAED),
-    (0xFFB4BAC3, 0xFF8A919C, 0xFF6FA8DC),
+    (0xFF0B0E14, 0xFF11151E, 0xFF1A202E),
+    (0xFF121620, 0xFF3B4861, 0xFF263042),
+    (0x22FFFFFF, 0xDC10141E, 0x28FFFFFF),
+    (0x16FFFFFF, 0x2CFFFFFF, 0xFFF1F5F9),
+    (0xFFB8C2D1, 0xFF8390A6, 0xFF38BDF8),
     (0xFF22C55E, 0xFFF59E0B, 0xFFEF4444),
 ];
 const LIGHT_TABLE: PaletteTable = [
     (0xFFE9EBEE, 0xFFFFFFFF, 0xFFF3F4F6),
     (0xFFFAFAFB, 0xFFB9BFC7, 0xFFD3D7DC),
     (0xD2FFFFFF, 0xD6F8FAFC, 0x1C0F172A),
-    (0x000F172A, 0x160F172A, 0xFF1B1D21),
+    (0x120F172A, 0x240F172A, 0xFF1B1D21),
     (0xFF334155, 0xFF64748B, 0xFF0284C7),
     (0xFF15803D, 0xFFB45309, 0xFFDC2626),
 ];
@@ -330,7 +330,7 @@ impl ShellPalette {
                 accent.primary(true),
                 accent.hover(true),
                 accent.subtle_tint(true),
-                40,
+                82,
             )
         } else {
             (
@@ -338,7 +338,7 @@ impl ShellPalette {
                 accent.primary(false),
                 accent.hover(false),
                 accent.subtle_tint(false),
-                40,
+                72,
             )
         };
         Self::build(t, a, h, s, mix)
@@ -358,6 +358,11 @@ impl ShellPalette {
             + self.window_bg.g as u32 * 587
             + self.window_bg.b as u32 * 114)
             >= 128_000
+    }
+
+    /// Returns `true` when this palette was constructed for High-Contrast accessibility mode.
+    pub const fn is_high_contrast(&self) -> bool {
+        self.glass_tint.a == 255
     }
 
     const fn build(

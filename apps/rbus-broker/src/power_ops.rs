@@ -49,6 +49,7 @@ pub(crate) struct PowerTelemetry {
     pub aml_objects: u64,
     pub power_mode: String,
     pub pending_power_mode: Option<String>,
+    pub pending_backlight_pct: Option<u64>,
 }
 
 impl Default for PowerTelemetry {
@@ -87,12 +88,18 @@ impl PowerTelemetry {
             aml_objects: 0,
             power_mode: String::from("balanced"),
             pending_power_mode: None,
+            pending_backlight_pct: None,
         }
     }
 
     #[allow(dead_code)] // Drained by `sys.poll_control` in `sys_ops.rs`.
     pub(crate) fn take_pending_power_mode(&mut self) -> Option<String> {
         self.pending_power_mode.take()
+    }
+
+    #[allow(dead_code)] // Drained by `sys.poll_control` in `sys_ops.rs`.
+    pub(crate) fn take_pending_backlight_pct(&mut self) -> Option<u64> {
+        self.pending_backlight_pct.take()
     }
 }
 
@@ -284,6 +291,19 @@ pub(crate) fn register_power_actions(actions: &mut Vec<ActionDesc>) {
                 "Readiness probe without cutting power (default true)",
             ),
         ],
+    });
+    actions.push(ActionDesc {
+        name: String::from("backlight"),
+        description: String::from(
+            "Query or set display brightness (15..=100%) via ACPI EC and compositor OLED luminance scaling",
+        ),
+        required_action: ActionMask::WRITE,
+        params: vec![p(
+            "level",
+            ParamType::U64,
+            false,
+            "Target brightness percentage (15..=100; omit to query)",
+        )],
     });
 }
 
@@ -491,6 +511,56 @@ impl<F: BrokerFs> BrokerEngine<F> {
             ),
             (String::from("dry_run"), Value::Bool(true)),
             (String::from("status"), Value::Str(String::from(status))),
+        ]);
+        Ok((None, payload, String::from("service:sys")))
+    }
+
+    pub(crate) fn exec_sys_backlight(
+        &mut self,
+        req: &CallRequest,
+    ) -> Result<ExecSuccess, ExecFailure> {
+        if let Some(raw) = req.arg("level") {
+            let level = raw
+                .as_u64()
+                .filter(|v| (15..=100).contains(v))
+                .ok_or_else(|| {
+                    ExecFailure::with_detail(RBusError::Invalid, "invalid_backlight_level")
+                })?;
+            self.power.backlight_pct = level;
+            self.power.pending_backlight_pct = Some(level);
+            let mut compositor_applied = false;
+            if let Some(ui) = self.ui.as_deref_mut() {
+                compositor_applied = ui
+                    .shell_control(crate::ui_client::SHELL_CTRL_SET_BRIGHTNESS, level, 0)
+                    .is_ok();
+            }
+            let payload = Value::Map(vec![
+                (String::from("backlight_pct"), Value::U64(level)),
+                (String::from("accepted"), Value::Bool(true)),
+                (
+                    String::from("has_backlight"),
+                    Value::Bool(self.power.has_backlight),
+                ),
+                (
+                    String::from("compositor_dimming"),
+                    Value::Bool(compositor_applied),
+                ),
+            ]);
+            return Ok((None, payload, String::from("service:sys")));
+        }
+        let payload = Value::Map(vec![
+            (
+                String::from("backlight_pct"),
+                Value::U64(self.power.backlight_pct),
+            ),
+            (
+                String::from("has_backlight"),
+                Value::Bool(self.power.has_backlight),
+            ),
+            (
+                String::from("compositor_dimming"),
+                Value::Bool(self.ui.is_some()),
+            ),
         ]);
         Ok((None, payload, String::from("service:sys")))
     }
@@ -747,5 +817,26 @@ mod tests {
             payload.get("status"),
             Some(&Value::Str(String::from("ready_dry_run")))
         );
+
+        // `sys.backlight` validates 15..=100, updates telemetry, and queues supervisor control.
+        let bl_req = CallRequest {
+            service: String::from("sys"),
+            action: String::from("backlight"),
+            resource: String::from("service:sys"),
+            args: vec![(String::from("level"), Value::U64(60))],
+            expected_version: None,
+            idempotency_key: None,
+            confirmed: false,
+        };
+        let (_, bl_p, _) = engine.exec_sys_backlight(&bl_req).ok().expect("backlight");
+        assert_eq!(bl_p.get("backlight_pct"), Some(&Value::U64(60)));
+        assert_eq!(engine.power.take_pending_backlight_pct(), Some(60));
+        assert_eq!(engine.power.take_pending_backlight_pct(), None);
+
+        let bl_bad = CallRequest {
+            args: vec![(String::from("level"), Value::U64(10))],
+            ..bl_req
+        };
+        assert!(engine.exec_sys_backlight(&bl_bad).is_err());
     }
 }

@@ -10,8 +10,12 @@
 
 extern crate alloc;
 
+pub mod dhcp_async;
 pub mod drivers;
+#[cfg(all(target_arch = "x86_64", target_os = "none"))]
+mod guest_loop;
 pub mod https_transport;
+mod ping;
 pub mod pool;
 pub mod service;
 pub mod sse_stream;

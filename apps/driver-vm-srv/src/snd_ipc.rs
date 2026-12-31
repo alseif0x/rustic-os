@@ -9,9 +9,10 @@ use alloc::{boxed::Box, vec};
 
 use crate::{
     dd_ctrl::{
-        DD_AUDIO_CAP_CMD_READ, DD_AUDIO_CAP_CMD_START, DD_AUDIO_CAP_CMD_STOP,
-        DD_AUDIO_CAP_FLAG_CAPTURING, DD_AUDIO_CAP_FLAG_HW_PRESENT, DD_AUDIO_CAP_FLAG_LOOPBACK,
-        DD_AUDIO_MAX_PCM_BYTES, DD_AUDIO_STATUS_INVALID, DD_AUDIO_STATUS_OK, DdCtrlMsg,
+        DD_AUDIO_CAP_CMD_INFO, DD_AUDIO_CAP_CMD_READ, DD_AUDIO_CAP_CMD_START,
+        DD_AUDIO_CAP_CMD_STOP, DD_AUDIO_CAP_FLAG_CAPTURING, DD_AUDIO_CAP_FLAG_HW_PRESENT,
+        DD_AUDIO_CAP_FLAG_LOOPBACK, DD_AUDIO_MAX_PCM_BYTES, DD_AUDIO_STATUS_INVALID,
+        DD_AUDIO_STATUS_OK, DdCtrlMsg,
     },
     guest_mem::GuestMem,
     runtime::{DriverDomainRuntime, PciIrqForwarder, RunSliceResult},
@@ -620,7 +621,62 @@ impl SndIpcCore {
                 if words[1..].iter().any(|&w| w != 0) {
                     return reply(status_reply(SND_STATUS_INVALID), false, false);
                 }
-                reply(self.capture_info_reply(), false, false)
+                let mut injected = false;
+                let mut vm_stopped = false;
+                if !self.hw_capture_present && rt.dd_agent_ready {
+                    injected = true;
+                    let seq = rt.send_dd_ctrl(&DdCtrlMsg::AudioCaptureReq {
+                        cmd: DD_AUDIO_CAP_CMD_INFO,
+                        loopback: false,
+                        max_bytes: 0,
+                    });
+                    rt.pump_dataplane(mem);
+                    rt.halted = false;
+                    for _ in 0..self.info_pump_rounds {
+                        if let Some(resp) = rt.pop_audio_resp(seq) {
+                            if let DdCtrlMsg::AudioCaptureResp {
+                                status: DD_AUDIO_STATUS_OK,
+                                flags,
+                                ..
+                            } = resp
+                            {
+                                self.sync_capture_flags(flags);
+                            }
+                            break;
+                        }
+                        match rt.run_slice_budget(
+                            runner,
+                            mem,
+                            forwarder,
+                            self.slice_steps,
+                            self.slice_ext_intr,
+                        ) {
+                            RunSliceResult::Stopped => {
+                                vm_stopped = true;
+                                break;
+                            }
+                            RunSliceResult::Halted { next_deadline_ns } => {
+                                rt.pump_dataplane(mem);
+                                if let Some(resp) = rt.pop_audio_resp(seq) {
+                                    if let DdCtrlMsg::AudioCaptureResp {
+                                        status: DD_AUDIO_STATUS_OK,
+                                        flags,
+                                        ..
+                                    } = resp
+                                    {
+                                        self.sync_capture_flags(flags);
+                                    }
+                                    break;
+                                }
+                                if !on_halted_wait(rt, forwarder, next_deadline_ns) {
+                                    break;
+                                }
+                            }
+                            RunSliceResult::BudgetExhausted => rt.pump_dataplane(mem),
+                        }
+                    }
+                }
+                reply(self.capture_info_reply(), injected, vm_stopped)
             }
             SND_OP_CAPTURE_START => {
                 if words[1] > 1 || words[2..].iter().any(|&w| w != 0) {
@@ -806,12 +862,13 @@ impl SndIpcCore {
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
 mod guest {
     use super::*;
+    use crate::ipc_reply::{OutboundReplyQueue, ReplyDelivery, try_send_endpoint};
     use crate::vmm::guest_hw::HardwareIrqForwarder;
     use alloc::vec::Vec;
     use rustic_sdk::{
         Error,
         abi::{ipc as ipc_abi, runtime as rt_abi},
-        ipc::{Endpoint, Message},
+        ipc::Endpoint,
         runtime as sdk_runtime, time,
         vmo::{Vmo, VmoMapping},
     };
@@ -834,21 +891,6 @@ mod guest {
                 .as_mut_slice()
                 .and_then(|buf| buf.get_mut(..len))
         }
-    }
-
-    fn send_reply(endpoint: &Endpoint, corr: u64, words: [u64; 8]) -> Result<(), Error> {
-        let encoded = rt_abi::encode(words);
-        let msg = Message::new(corr, &encoded)?;
-        for _ in 0..8 {
-            match endpoint.send(&msg) {
-                Ok(()) => return Ok(()),
-                Err(Error::Ipc(ipc_abi::Error::WouldBlock)) => {
-                    sdk_runtime::wait_set(&[endpoint.token()], 1).map_err(|_| Error::Protocol)?;
-                }
-                Err(err) => return Err(err),
-            }
-        }
-        Err(Error::Ipc(ipc_abi::Error::WouldBlock))
     }
 
     fn attach_vmo(slot: &mut Option<AttachedVmo>, handle: u64, vmo_bytes: u64) -> [u64; 8] {
@@ -893,6 +935,7 @@ mod guest {
         endpoint: Option<Endpoint>,
         vmo: Option<AttachedVmo>,
         core: SndIpcCore,
+        outbound: OutboundReplyQueue,
     }
 
     impl GuestSndIpcServer {
@@ -901,6 +944,7 @@ mod guest {
                 endpoint,
                 vmo: None,
                 core: SndIpcCore::new(),
+                outbound: OutboundReplyQueue::new(),
             }
         }
 
@@ -913,6 +957,36 @@ mod guest {
             self.endpoint.as_ref().map(Endpoint::token)
         }
 
+        pub fn pending_remaining_ticks(&self) -> Option<u64> {
+            self.outbound.pending_remaining_ticks()
+        }
+
+        fn flush_outbound(&mut self, now_tick: u64) {
+            let closed = if let Some(ep) = self.endpoint.as_ref() {
+                self.outbound
+                    .flush(now_tick, |c, w| try_send_endpoint(ep, c, w))
+                    == ReplyDelivery::PeerClosed
+            } else {
+                false
+            };
+            if closed {
+                self.close();
+            }
+        }
+
+        fn deliver_reply(&mut self, corr: u64, words: [u64; 8], now_tick: u64) {
+            let closed = if let Some(ep) = self.endpoint.as_ref() {
+                self.outbound
+                    .send_or_queue(corr, words, now_tick, |c, w| try_send_endpoint(ep, c, w))
+                    == ReplyDelivery::PeerClosed
+            } else {
+                false
+            };
+            if closed {
+                self.close();
+            }
+        }
+
         pub(crate) fn poll_requests(
             &mut self,
             rt: &mut DriverDomainRuntime,
@@ -920,6 +994,7 @@ mod guest {
             runner: &mut impl VcpuRunner,
             forwarder: &mut HardwareIrqForwarder<'_>,
         ) -> SndPollResult {
+            self.flush_outbound(sdk_runtime::clock());
             let mut result = SndPollResult::default();
             let mut wait_tokens = Vec::with_capacity(4);
             let mut last_ns = time::monotonic_ns();
@@ -940,11 +1015,11 @@ mod guest {
                 };
                 let corr = msg.correlation();
                 let Ok(words) = rt_abi::decode(msg.payload()) else {
-                    if let Some(ep) = self.endpoint.as_ref()
-                        && send_reply(ep, corr, status_reply(SND_STATUS_INVALID)).is_err()
-                    {
-                        self.close();
-                    }
+                    self.deliver_reply(
+                        corr,
+                        status_reply(SND_STATUS_INVALID),
+                        sdk_runtime::clock(),
+                    );
                     continue;
                 };
 
@@ -954,11 +1029,7 @@ mod guest {
                     } else {
                         attach_vmo(&mut self.vmo, words[1], words[2])
                     };
-                    if let Some(ep) = self.endpoint.as_ref()
-                        && send_reply(ep, corr, reply).is_err()
-                    {
-                        self.close();
-                    }
+                    self.deliver_reply(corr, reply, sdk_runtime::clock());
                     continue;
                 }
 
@@ -999,11 +1070,7 @@ mod guest {
                         if vm_stopped {
                             result.vm_stopped = true;
                         }
-                        if let Some(ep) = self.endpoint.as_ref()
-                            && send_reply(ep, corr, reply).is_err()
-                        {
-                            self.close();
-                        }
+                        self.deliver_reply(corr, reply, sdk_runtime::clock());
                         if result.vm_stopped {
                             break;
                         }
@@ -1012,11 +1079,7 @@ mod guest {
                         if let Some(attached) = self.vmo.take() {
                             attached.detach();
                         }
-                        if let Some(ep) = self.endpoint.as_ref()
-                            && send_reply(ep, corr, reply).is_err()
-                        {
-                            self.close();
-                        }
+                        self.deliver_reply(corr, reply, sdk_runtime::clock());
                     }
                 }
             }
@@ -1024,6 +1087,7 @@ mod guest {
         }
 
         pub fn close(&mut self) {
+            self.outbound.clear();
             if let Some(attached) = self.vmo.take() {
                 attached.detach();
             }
@@ -1177,6 +1241,11 @@ mod tests {
                                     pcm_s16le: chunk,
                                 }
                             }
+                            DD_AUDIO_CAP_CMD_INFO => DdCtrlMsg::AudioCaptureResp {
+                                status: DD_AUDIO_STATUS_OK,
+                                flags: *cap_flags | DD_AUDIO_CAP_FLAG_HW_PRESENT,
+                                pcm_s16le: Vec::new(),
+                            },
                             _ => {
                                 *cap_flags = 0;
                                 lb_buf.clear();
@@ -1362,5 +1431,25 @@ mod tests {
             exit,
             SndDispatchOutcome::DetachAndReply(status_reply(SND_STATUS_OK))
         );
+
+        // Fresh CaptureInfo queries DD_AUDIO_CAP_CMD_INFO and surfaces hw_capture_present.
+        let mut core2 = SndIpcCore::with_budgets(16, 4, 8, 8);
+        let cap_info = run_req(
+            &mut core2,
+            [SND_OP_CAPTURE_INFO, 0, 0, 0, 0, 0, 0, 0],
+            &mut rt,
+            &mut ram,
+            None,
+            &mut agent_loopback_buf,
+            &mut agent_cap_flags,
+        );
+        assert!(matches!(
+            cap_info,
+            SndDispatchOutcome::Reply {
+                words: [SND_STATUS_OK, w1, 48_000, 2, 0, 0, 0, 0],
+                injected_guest_work: true,
+                vm_stopped: false,
+            } if (w1 & CAPTURE_FLAG_HW_PRESENT) != 0
+        ));
     }
 }

@@ -27,6 +27,7 @@ use crate::{
 };
 
 const IDLE_WAIT_TICKS: u64 = 10;
+const SEND_REPLY_TIMEOUT_TICKS: u64 = 200;
 
 struct AttachedVmo {
     vmo: Vmo,
@@ -40,22 +41,42 @@ impl AttachedVmo {
     }
 }
 
+fn send_encoded_reply(
+    endpoint: &Endpoint,
+    correlation: u64,
+    payload: &[u8],
+) -> Result<(), rustic_sdk::Error> {
+    let message = Message::new(correlation, payload)?;
+    let deadline = sdk_runtime::clock().saturating_add(SEND_REPLY_TIMEOUT_TICKS);
+    loop {
+        match endpoint.send(&message) {
+            Ok(()) => return Ok(()),
+            Err(rustic_sdk::Error::Ipc(ipc_abi::Error::WouldBlock)) => {
+                let now = sdk_runtime::clock();
+                if now >= deadline {
+                    return Err(rustic_sdk::Error::Ipc(ipc_abi::Error::WouldBlock));
+                }
+                sdk_runtime::wait_set(&[endpoint.token()], 2)
+                    .map_err(|_| rustic_sdk::Error::Ipc(ipc_abi::Error::Closed))?;
+                if sdk_runtime::clock() == now {
+                    core::hint::spin_loop();
+                }
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
+
+fn is_fatal_send_err(res: Result<(), rustic_sdk::Error>) -> bool {
+    matches!(res, Err(err) if !matches!(err, rustic_sdk::Error::Ipc(ipc_abi::Error::WouldBlock)))
+}
+
 fn send_reply(
     endpoint: &Endpoint,
     correlation: u64,
     reply: Reply,
 ) -> Result<(), rustic_sdk::Error> {
-    let message = Message::new(correlation, &reply.encode())?;
-    loop {
-        match endpoint.send(&message) {
-            Ok(()) => return Ok(()),
-            Err(rustic_sdk::Error::Ipc(ipc_abi::Error::WouldBlock)) => {
-                sdk_runtime::wait_set(&[endpoint.token()], 1)
-                    .map_err(|_| rustic_sdk::Error::Protocol)?;
-            }
-            Err(err) => return Err(err),
-        }
-    }
+    send_encoded_reply(endpoint, correlation, &reply.encode())
 }
 
 fn send_block_reply(
@@ -63,17 +84,7 @@ fn send_block_reply(
     correlation: u64,
     reply: BlockReply,
 ) -> Result<(), rustic_sdk::Error> {
-    let message = Message::new(correlation, &reply.encode())?;
-    loop {
-        match endpoint.send(&message) {
-            Ok(()) => return Ok(()),
-            Err(rustic_sdk::Error::Ipc(ipc_abi::Error::WouldBlock)) => {
-                sdk_runtime::wait_set(&[endpoint.token()], 1)
-                    .map_err(|_| rustic_sdk::Error::Protocol)?;
-            }
-            Err(err) => return Err(err),
-        }
-    }
+    send_encoded_reply(endpoint, correlation, &reply.encode())
 }
 
 fn send_net_reply(
@@ -81,17 +92,7 @@ fn send_net_reply(
     correlation: u64,
     reply: NetReply,
 ) -> Result<(), rustic_sdk::Error> {
-    let message = Message::new(correlation, &reply.encode())?;
-    loop {
-        match endpoint.send(&message) {
-            Ok(()) => return Ok(()),
-            Err(rustic_sdk::Error::Ipc(ipc_abi::Error::WouldBlock)) => {
-                sdk_runtime::wait_set(&[endpoint.token()], 1)
-                    .map_err(|_| rustic_sdk::Error::Protocol)?;
-            }
-            Err(err) => return Err(err),
-        }
-    }
+    send_encoded_reply(endpoint, correlation, &reply.encode())
 }
 
 fn send_audio_reply(
@@ -99,17 +100,7 @@ fn send_audio_reply(
     correlation: u64,
     reply: AudioReply,
 ) -> Result<(), rustic_sdk::Error> {
-    let message = Message::new(correlation, &reply.encode())?;
-    loop {
-        match endpoint.send(&message) {
-            Ok(()) => return Ok(()),
-            Err(rustic_sdk::Error::Ipc(ipc_abi::Error::WouldBlock)) => {
-                sdk_runtime::wait_set(&[endpoint.token()], 1)
-                    .map_err(|_| rustic_sdk::Error::Protocol)?;
-            }
-            Err(err) => return Err(err),
-        }
-    }
+    send_encoded_reply(endpoint, correlation, &reply.encode())
 }
 
 pub fn run(client_channel: u64, client_pid: u64, aux_channels: u64) -> u64 {
@@ -168,12 +159,14 @@ pub fn run(client_channel: u64, client_pid: u64, aux_channels: u64) -> u64 {
                     progressed = true;
                     let correlation = msg.correlation();
                     let close_input = if client_pid != 0 && msg.sender() != client_pid {
-                        send_reply(ep, correlation, Reply::error(STATUS_INVALID)).is_err()
+                        is_fatal_send_err(send_reply(ep, correlation, Reply::error(STATUS_INVALID)))
                     } else {
                         match Request::decode(msg.payload()) {
-                            Err(_) => {
-                                send_reply(ep, correlation, Reply::error(STATUS_INVALID)).is_err()
-                            }
+                            Err(_) => is_fatal_send_err(send_reply(
+                                ep,
+                                correlation,
+                                Reply::error(STATUS_INVALID),
+                            )),
                             Ok(Request::Info) => {
                                 driver.poll_all();
                                 driver.poll_hotplug();
@@ -186,12 +179,15 @@ pub fn run(client_channel: u64, client_pid: u64, aux_channels: u64) -> u64 {
                                     driver.msc_lba0_hash,
                                     pack_usb_net_word(driver.usb_net_count, driver.usb_net_mac),
                                 );
-                                send_reply(ep, correlation, reply).is_err()
+                                is_fatal_send_err(send_reply(ep, correlation, reply))
                             }
                             Ok(Request::Poll) => {
                                 let (events, count) = driver.drain_events();
-                                send_reply(ep, correlation, Reply::events(&events[..count]))
-                                    .is_err()
+                                is_fatal_send_err(send_reply(
+                                    ep,
+                                    correlation,
+                                    Reply::events(&events[..count]),
+                                ))
                             }
                             Ok(Request::Exit) => {
                                 let _ = send_reply(ep, correlation, Reply::ok());
@@ -228,13 +224,11 @@ pub fn run(client_channel: u64, client_pid: u64, aux_channels: u64) -> u64 {
                     let req = match BlockRequest::decode(msg.payload()) {
                         Ok(r) => r,
                         Err(_) => {
-                            if send_block_reply(
+                            if is_fatal_send_err(send_block_reply(
                                 ep,
                                 correlation,
                                 BlockReply::error(BLK_STATUS_INVALID),
-                            )
-                            .is_err()
-                            {
+                            )) {
                                 if let Some(dead) = block_ep.take() {
                                     let _ = dead.close();
                                 }
@@ -349,7 +343,7 @@ pub fn run(client_channel: u64, client_pid: u64, aux_channels: u64) -> u64 {
                             BlockReply::ok()
                         }
                     };
-                    if send_block_reply(ep, correlation, reply).is_err() || close_block {
+                    if is_fatal_send_err(send_block_reply(ep, correlation, reply)) || close_block {
                         if let Some(done) = block_ep.take() {
                             let _ = done.close();
                         }
@@ -378,7 +372,11 @@ pub fn run(client_channel: u64, client_pid: u64, aux_channels: u64) -> u64 {
                     let req = match NetRequest::decode(msg.payload()) {
                         Ok(r) => r,
                         Err(st) => {
-                            if send_net_reply(ep, correlation, NetReply::error(st)).is_err() {
+                            if is_fatal_send_err(send_net_reply(
+                                ep,
+                                correlation,
+                                NetReply::error(st),
+                            )) {
                                 if let Some(dead) = net_ep.take() {
                                     let _ = dead.close();
                                 }
@@ -477,7 +475,7 @@ pub fn run(client_channel: u64, client_pid: u64, aux_channels: u64) -> u64 {
                             NetReply::ok()
                         }
                     };
-                    if send_net_reply(ep, correlation, reply).is_err() || close_net {
+                    if is_fatal_send_err(send_net_reply(ep, correlation, reply)) || close_net {
                         if let Some(done) = net_ep.take() {
                             let _ = done.close();
                         }
@@ -506,7 +504,11 @@ pub fn run(client_channel: u64, client_pid: u64, aux_channels: u64) -> u64 {
                     let req = match AudioRequest::decode(msg.payload()) {
                         Ok(r) => r,
                         Err(st) => {
-                            if send_audio_reply(ep, correlation, AudioReply::error(st)).is_err() {
+                            if is_fatal_send_err(send_audio_reply(
+                                ep,
+                                correlation,
+                                AudioReply::error(st),
+                            )) {
                                 if let Some(dead) = audio_ep.take() {
                                     let _ = dead.close();
                                 }
@@ -578,7 +580,7 @@ pub fn run(client_channel: u64, client_pid: u64, aux_channels: u64) -> u64 {
                             AudioReply::ok()
                         }
                     };
-                    if send_audio_reply(ep, correlation, reply).is_err() || close_audio {
+                    if is_fatal_send_err(send_audio_reply(ep, correlation, reply)) || close_audio {
                         if let Some(done) = audio_ep.take() {
                             let _ = done.close();
                         }

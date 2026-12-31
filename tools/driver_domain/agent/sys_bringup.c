@@ -10,14 +10,18 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <linux/random.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/auxv.h>
+#include <sys/ioctl.h>
 #include <sys/klog.h>
 #include <sys/mount.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/utsname.h>
+#include <time.h>
 #include <unistd.h>
 
 #ifndef MODULE_INIT_COMPRESSED_FILE
@@ -165,6 +169,92 @@ int sys_mount_filesystems(void) {
     return ok_count;
 }
 
+static int read_entropy_avail(void) {
+    int fd = open("/proc/sys/kernel/random/entropy_avail", O_RDONLY | O_CLOEXEC);
+    if (fd < 0) {
+        return -1;
+    }
+    char buf[32];
+    ssize_t n = read(fd, buf, sizeof(buf) - 1u);
+    close(fd);
+    if (n <= 0) {
+        return -1;
+    }
+    buf[n] = '\0';
+    return atoi(buf);
+}
+
+static uint64_t crng_splitmix64(uint64_t *state) {
+    uint64_t z = (*state += 0x9E3779B97F4A7C15ULL);
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+    return z ^ (z >> 31);
+}
+
+/*
+ * Belt-and-suspenders CRNG readiness check for minimal PID-1 driver domains:
+ * The VMM already seeds Linux at boot via `SETUP_RNG_SEED` + `RDRAND`, and if
+ * `entropy_avail < 256` we credit 512 bits via `RNDADDENTROPY` so `wpa_supplicant`'s
+ * `getrandom()` call can never block indefinitely waiting for interrupt jitter.
+ */
+int sys_seed_crng_if_needed(void) {
+    int before = read_entropy_avail();
+    int seeded = 0;
+    if (before >= 0 && before < 256) {
+        struct {
+            int entropy_count;
+            int buf_size;
+            uint8_t buf[64];
+        } pool;
+        pool.entropy_count = 512;
+        pool.buf_size = 64;
+
+        struct timespec rt = { 0, 0 };
+        struct timespec mono = { 0, 0 };
+        (void)clock_gettime(CLOCK_REALTIME, &rt);
+        (void)clock_gettime(CLOCK_MONOTONIC, &mono);
+        uint64_t s = ((uint64_t)rt.tv_sec << 32) ^ (uint64_t)rt.tv_nsec ^
+                     ((uint64_t)mono.tv_sec << 20) ^ (uint64_t)mono.tv_nsec ^
+                     (uint64_t)(uintptr_t)&pool ^ ((uint64_t)getpid() << 48);
+        const uint8_t *at_rand = (const uint8_t *)(uintptr_t)getauxval(AT_RANDOM);
+        if (at_rand) {
+            for (size_t i = 0u; i < 16u; i++) {
+                s ^= ((uint64_t)at_rand[i]) << ((i & 7u) * 8u);
+                (void)crng_splitmix64(&s);
+            }
+        }
+        for (size_t i = 0u; i < 8u; i++) {
+            uint64_t v = crng_splitmix64(&s);
+            memcpy(pool.buf + i * 8u, &v, 8u);
+        }
+
+        int ufd = open("/dev/urandom", O_WRONLY | O_CLOEXEC);
+        if (ufd >= 0) {
+            if (ioctl(ufd, RNDADDENTROPY, &pool) == 0) {
+                seeded = 1;
+            }
+            close(ufd);
+        }
+    }
+    int after = read_entropy_avail();
+    if (getpid() == 1) {
+        char msg[128];
+        int n = snprintf(msg, sizeof(msg),
+                         "RUSTIC-DD:CRNG avail=%d before=%d seeded=%d\n",
+                         after, before, seeded);
+        if (n > 0) {
+            size_t len = (size_t)n < sizeof(msg) ? (size_t)n : sizeof(msg) - 1u;
+            int kfd = open("/dev/kmsg", O_WRONLY | O_NOCTTY | O_CLOEXEC);
+            if (kfd >= 0) {
+                ssize_t w = write(kfd, msg, len);
+                (void)w;
+                close(kfd);
+            }
+        }
+    }
+    return after;
+}
+
 /* =========================================================================
  * Kernel module loader (SYS_finit_module with SYS_init_module fallback)
  * ========================================================================= */
@@ -172,6 +262,29 @@ static bool ends_with(const char *str, const char *suffix) {
     size_t slen = strlen(str);
     size_t suflen = strlen(suffix);
     return slen >= suflen && strcmp(str + slen - suflen, suffix) == 0;
+}
+
+static void sys_klog_mod_err(const char *path, int err) {
+    if (!path || getpid() != 1) {
+        return;
+    }
+    const char *base = strrchr(path, '/');
+    const char *name = base ? (base + 1) : path;
+    char msg[192];
+    int n = snprintf(msg, sizeof(msg), "RUSTIC-DD:MOD-ERR %s errno=%d\n", name, err);
+    if (n <= 0) {
+        return;
+    }
+    size_t len = (size_t)n < sizeof(msg) ? (size_t)n : sizeof(msg) - 1u;
+    int cfd = open("/dev/kmsg", O_WRONLY | O_NOCTTY | O_CLOEXEC);
+    if (cfd < 0) {
+        cfd = open("/dev/console", O_WRONLY | O_NOCTTY | O_NONBLOCK | O_CLOEXEC);
+    }
+    if (cfd >= 0) {
+        ssize_t w = write(cfd, msg, len);
+        (void)w;
+        close(cfd);
+    }
 }
 
 static int load_one_module_file(const char *path) {
@@ -186,13 +299,15 @@ static int load_one_module_file(const char *path) {
     int flags = compressed ? MODULE_INIT_COMPRESSED_FILE : 0;
 
     long rc = -1;
+    int last_err = 0;
 #ifdef SYS_finit_module
     rc = syscall(SYS_finit_module, fd, "", flags);
     if (rc == 0) {
         close(fd);
         return 1;
     }
-    if (errno == EEXIST) {
+    last_err = errno;
+    if (last_err == EEXIST) {
         close(fd);
         return 0;
     }
@@ -200,7 +315,7 @@ static int load_one_module_file(const char *path) {
 
     /* Fallback to SYS_init_module for uncompressed `.ko` on kernels lacking finit_module. */
 #ifdef SYS_init_module
-    if (!compressed && (rc < 0 && (errno == ENOSYS || errno == EINVAL))) {
+    if (!compressed && (rc < 0 && (last_err == ENOSYS || last_err == EINVAL))) {
         struct stat st;
         if (fstat(fd, &st) == 0 && st.st_size > 0 && st.st_size <= (32 * 1024 * 1024)) {
             size_t sz = (size_t)st.st_size;
@@ -221,12 +336,16 @@ static int load_one_module_file(const char *path) {
                         close(fd);
                         return 1;
                     }
+                    last_err = errno;
                 }
                 free(buf);
             }
         }
     }
 #endif
+    if (last_err != 0 && last_err != EEXIST) {
+        sys_klog_mod_err(path, last_err);
+    }
     close(fd);
     return 0;
 }
@@ -244,6 +363,129 @@ static int try_load_module_variants(const char *kernel_mod_dir, const char *rel_
         }
     }
     return 0;
+}
+
+typedef struct pci_class_mask {
+    bool probed;
+    bool has_storage;
+    bool has_sdhci;
+    bool has_wifi;
+    bool has_eth;
+    bool has_audio;
+    bool has_input;
+    bool has_usb;
+    bool has_bt;
+} pci_class_mask_t;
+
+static void detect_pci_classes(const sys_paths_t *paths, pci_class_mask_t *m) {
+    memset(m, 0, sizeof(*m));
+    if (!paths || !paths->sys_root) {
+        return;
+    }
+    char dir_path[PATH_MAX];
+    int n = snprintf(dir_path, sizeof(dir_path), "%s/bus/pci/devices", paths->sys_root);
+    if (n <= 0 || (size_t)n >= sizeof(dir_path)) {
+        return;
+    }
+    DIR *d = opendir(dir_path);
+    if (!d) {
+        return;
+    }
+    struct dirent *ent;
+    while ((ent = readdir(d)) != NULL) {
+        if (ent->d_name[0] == '.') {
+            continue;
+        }
+        char p[PATH_MAX];
+        char raw_cls[32];
+        if (!join_path(p, sizeof(p), dir_path, ent->d_name, "class") ||
+            !read_small_file(p, raw_cls, sizeof(raw_cls))) {
+            continue;
+        }
+        unsigned long cls = strtoul(raw_cls, NULL, 16);
+        unsigned long base = (cls >> 16) & 0xFFul;
+        unsigned long sub = (cls >> 8) & 0xFFul;
+        if (base == 0x06ul) {
+            /* Ignore host/PCI bridges when deciding if any passthrough endpoints exist. */
+            continue;
+        }
+        m->probed = true;
+        if (base == 0x01ul) {
+            m->has_storage = true;
+        } else if (base == 0x08ul && sub == 0x05ul) {
+            m->has_sdhci = true;
+        } else if (base == 0x02ul && sub == 0x80ul) {
+            m->has_wifi = true;
+        } else if (base == 0x02ul) {
+            m->has_eth = true;
+        } else if (base == 0x04ul) {
+            m->has_audio = true;
+        } else if (base == 0x0Cul && sub == 0x03ul) {
+            m->has_usb = true;
+            m->has_input = true;
+            m->has_bt = true;
+        } else if (base == 0x0Cul) {
+            m->has_input = true;
+        } else if (base == 0x0Dul || base == 0xE0ul) {
+            m->has_bt = true;
+        }
+    }
+    closedir(d);
+}
+
+static bool should_load_module_for_pci(const char *rel, const pci_class_mask_t *m) {
+    if (!m || !m->probed) {
+        /* No passthrough PCI endpoints detected: only load VirtIO + Wi-Fi/crypto core to boot fast. */
+        if (strstr(rel, "/sound/") || strstr(rel, "sound/") == rel ||
+            strstr(rel, "cirrus/") || strstr(rel, "soundwire/") ||
+            strstr(rel, "/nvme/") || strstr(rel, "vmd") ||
+            strstr(rel, "/mmc/") || strstr(rel, "sdhci") ||
+            strstr(rel, "/bluetooth/") || strstr(rel, "bluetooth/") ||
+            strstr(rel, "/usb/") || strstr(rel, "xhci") || strstr(rel, "usbhid") ||
+            strstr(rel, "/hid/") || strstr(rel, "intel-lpss") || strstr(rel, "i2c-designware")) {
+            return false;
+        }
+        return true;
+    }
+    if (strstr(rel, "/sound/") || strstr(rel, "sound/") == rel ||
+        strstr(rel, "cirrus/") || strstr(rel, "soundwire/") || strstr(rel, "crc8")) {
+        return m->has_audio;
+    }
+    if (strstr(rel, "/virtio/") || strstr(rel, "virtio_")) {
+        return true;
+    }
+    if (strstr(rel, "/nvme/") || strstr(rel, "vmd") || strstr(rel, "hkdf")) {
+        return m->has_storage;
+    }
+    if (strstr(rel, "/mmc/") || strstr(rel, "sdhci")) {
+        return m->has_sdhci || m->has_storage;
+    }
+    if (strstr(rel, "/bluetooth/") || strstr(rel, "bluetooth/")) {
+        return m->has_bt;
+    }
+    if (strstr(rel, "/usb/") || strstr(rel, "xhci") || strstr(rel, "usbhid")) {
+        return m->has_usb || m->has_input || m->has_bt;
+    }
+    if (strstr(rel, "/hid/hid.ko") != NULL) {
+        /* Linux 7.0 `snd-soc-sdca` (Intel SOF/SoundWire audio) depends on core `hid.ko`. */
+        return m->has_input || m->has_audio;
+    }
+    if (strstr(rel, "intel-lpss") || strstr(rel, "i2c-designware")) {
+        return m->has_input || m->has_audio;
+    }
+    if (strstr(rel, "/hid/") || strstr(rel, "i2c-ccgx")) {
+        return m->has_input;
+    }
+    if (strstr(rel, "rfkill") || strstr(rel, "/crypto/")) {
+        return m->has_wifi || m->has_bt;
+    }
+    if (strstr(rel, "/wireless/") || strstr(rel, "/mac80211/")) {
+        return m->has_wifi;
+    }
+    if (strstr(rel, "/ethernet/")) {
+        return m->has_eth;
+    }
+    return true;
 }
 
 int sys_load_modules(const sys_paths_t *paths) {
@@ -264,7 +506,44 @@ int sys_load_modules(const sys_paths_t *paths) {
         return 0;
     }
 
-    /* Ordered dependency sequence covering VirtIO, Wi-Fi, Ethernet, BT, Storage, Audio, Input. */
+    char kver_mod_dir[PATH_MAX];
+    int vn = snprintf(kver_mod_dir, sizeof(kver_mod_dir), "%s/%s", paths->modules_root, kver);
+    if (vn <= 0 || (size_t)vn >= sizeof(kver_mod_dir)) {
+        return 0;
+    }
+
+    pci_class_mask_t pci_mask;
+    detect_pci_classes(paths, &pci_mask);
+    int loaded = 0;
+
+    /* First load topological dependency order emitted by `build_driver_domain.py` from
+     * `modules.dep` (`/etc/rustic-dd-modules.order`) filtered to present PCI device classes. */
+    if (strcmp(paths->modules_root, "/lib/modules") == 0) {
+        FILE *fp = fopen("/etc/rustic-dd-modules.order", "r");
+        if (fp) {
+            char line[PATH_MAX];
+            while (fgets(line, sizeof(line), fp)) {
+                trim_whitespace(line);
+                if (line[0] == '\0' || line[0] == '#' || strstr(line, "..") != NULL) {
+                    continue;
+                }
+                if (!should_load_module_for_pci(line, &pci_mask)) {
+                    continue;
+                }
+                char full[PATH_MAX];
+                int mn = snprintf(full, sizeof(full), "%s/%s", kver_mod_dir, line);
+                if (mn > 0 && (size_t)mn < sizeof(full) && access(full, R_OK) == 0) {
+                    int r = load_one_module_file(full);
+                    if (r > 0) {
+                        loaded += r;
+                    }
+                }
+            }
+            fclose(fp);
+        }
+    }
+
+    /* Ordered dependency fallback sequence covering VirtIO, Wi-Fi, Ethernet, BT, Storage, Audio, Input. */
     static const char *const ordered_mods[] = {
         "drivers/virtio/virtio",
         "drivers/virtio/virtio_ring",
@@ -274,6 +553,12 @@ int sys_load_modules(const sys_paths_t *paths) {
         "drivers/block/virtio_blk",
         "drivers/virtio/virtio_input",
         "sound/virtio/virtio_snd",
+        "crypto/ccm",
+        "crypto/cmac",
+        "crypto/michael_mic",
+        "arch/x86/crypto/aesni-intel",
+        "arch/x86/crypto/ghash-clmulni-intel",
+        "lib/crypto/libarc4",
         "net/rfkill/rfkill",
         "net/wireless/cfg80211",
         "net/mac80211/mac80211",
@@ -291,27 +576,47 @@ int sys_load_modules(const sys_paths_t *paths) {
         "drivers/net/wireless/ath/ath11k/ath11k_pci",
         "drivers/net/ethernet/intel/e1000e/e1000e",
         "drivers/net/ethernet/realtek/r8169",
+        "drivers/usb/host/xhci-hcd",
+        "drivers/usb/host/xhci-pci",
+        "drivers/usb/storage/usb-storage",
+        "drivers/usb/storage/uas",
+        "drivers/hid/usbhid/usbhid",
         "net/bluetooth/bluetooth",
         "drivers/bluetooth/btintel",
         "drivers/bluetooth/btintel_pcie",
+        "drivers/bluetooth/btrtl",
+        "drivers/bluetooth/btbcm",
         "drivers/bluetooth/btusb",
         "drivers/pci/controller/vmd",
         "drivers/nvme/host/nvme-core",
         "drivers/nvme/host/nvme",
+        "drivers/mmc/core/mmc_core",
+        "drivers/mmc/host/sdhci",
+        "drivers/mmc/host/sdhci-pci",
+        "drivers/mmc/core/mmc_block",
+        "drivers/mfd/intel-lpss",
+        "drivers/mfd/intel-lpss-pci",
+        "drivers/i2c/busses/i2c-designware-core",
+        "drivers/i2c/busses/i2c-designware-pci",
         "sound/core/snd",
         "sound/pci/hda/snd-hda-intel",
+        "sound/hda/controllers/snd-hda-intel",
+        "sound/pci/hda/snd-hda-scodec-cs35l41",
+        "sound/pci/hda/snd-hda-scodec-cs35l41-i2c",
+        "sound/hda/codecs/side-codecs/snd-hda-scodec-cs35l41",
+        "sound/hda/codecs/side-codecs/snd-hda-scodec-cs35l41-i2c",
         "sound/soc/sof/snd-sof",
         "sound/soc/sof/snd-sof-pci",
         "sound/soc/sof/intel/snd-sof-pci-intel-tgl",
-        "drivers/i2c/busses/i2c-designware-core",
-        "drivers/i2c/busses/i2c-designware-pci",
+        "drivers/hid/hid-multitouch",
         "drivers/hid/i2c-hid/i2c-hid",
         "drivers/hid/i2c-hid/i2c-hid-acpi",
-        "drivers/usb/host/xhci-pci",
     };
 
-    int loaded = 0;
     for (size_t i = 0; i < sizeof(ordered_mods) / sizeof(ordered_mods[0]); i++) {
+        if (!should_load_module_for_pci(ordered_mods[i], &pci_mask)) {
+            continue;
+        }
         int r = try_load_module_variants(kernel_mod_dir, ordered_mods[i]);
         if (r > 0) {
             loaded += r;

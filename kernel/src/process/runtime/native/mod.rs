@@ -2,7 +2,7 @@
 //! Boot capability root and bounded runtime mechanisms. No filesystem/session policy.
 pub(in super::super) mod catalog;
 pub(super) mod console;
-mod control;
+pub(super) mod control;
 mod session;
 pub(super) mod wait;
 
@@ -44,6 +44,7 @@ pub(crate) fn run(
     // mappings in PML4 slot 480 do not pollute session frame accounting.
     let pci_devices = pcie::enumerate(memory, &mcfg);
     let before = memory.free_frames();
+    let kheap_cap_before = memory.kernel_heap_stats().capacity;
     let mut manager = Manager::new();
     manager.attach_pci(pci_devices, mcfg);
     manager.attach_framebuffer(framebuffer);
@@ -81,7 +82,13 @@ pub(crate) fn run(
     assert_eq!(manager.vmos.live_counts(), (0, 0, 0));
     assert_eq!(manager.text_cache.live_counts(), (0, 0));
     assert!(manager.processes.iter().all(Option::is_none));
-    assert_eq!(memory.free_frames(), before);
+    let kheap_grown_frames = memory
+        .kernel_heap_stats()
+        .capacity
+        .saturating_sub(kheap_cap_before)
+        / rustic_kernel::memory::PAGE_SIZE as usize;
+    let expected_free = before.saturating_sub(kheap_grown_frames);
+    assert_eq!(memory.free_frames(), expected_free);
     use core::fmt::Write;
     if let Some(mut serial) = crate::arch::Serial::take() {
         writeln!(

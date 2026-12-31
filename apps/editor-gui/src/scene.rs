@@ -348,7 +348,7 @@ fn render_tab_strip(
             &format!("Tab_{idx}"),
             &tab_label,
             &t.path,
-            is_active,
+            false,
             (cur_x, tab_y + 3, body_w, 22),
             &["focus", "click"],
         );

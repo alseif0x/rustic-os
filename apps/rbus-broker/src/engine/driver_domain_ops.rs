@@ -751,6 +751,22 @@ impl<F: BrokerFs> BrokerEngine<F> {
             self.wifi.l2_bridged_tx = live.l2_bridged_tx;
             self.wifi.l2_bridged_rx = live.l2_bridged_rx;
             self.wifi.vmresume_count = live.vmresume_count;
+            if live.guest_exits > 0 {
+                self.wifi.guest_exits = live.guest_exits;
+            }
+            if live.virtio_mmio_exits > 0 {
+                self.wifi.virtio_mmio_exits = live.virtio_mmio_exits;
+            }
+            if let Some(log) = live.guest_log
+                && !log.is_empty()
+            {
+                self.wifi.guest_log = log;
+            }
+            if let Some(kver) = live.dd_kernel_ver
+                && !kver.is_empty()
+            {
+                self.wifi.dd_kernel_ver = kver;
+            }
         }
     }
 

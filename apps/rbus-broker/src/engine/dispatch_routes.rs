@@ -53,6 +53,8 @@ impl<F: BrokerFs> BrokerEngine<F> {
     /// Attaches (or replaces) the isolated Ring-3 `net-srv` backend.
     pub fn attach_net(&mut self, backend: Box<dyn NetBackend>) {
         self.net = Some(backend);
+        self.net_info_backoff.record_success();
+        self.cached_net_info = None;
     }
 
     /// Attaches (or replaces) the isolated Ring-3 `compositor` backend.
@@ -168,23 +170,30 @@ impl<F: BrokerFs> BrokerEngine<F> {
             ("pkg", "slot_rollback") => self.exec_pkg_slot_rollback(),
             ("pkg", "check_update") => self.exec_pkg_check_update(caller, req, tick),
             ("pkg", "sys_upgrade") => self.exec_pkg_sys_upgrade(caller, req, tick),
+            ("pkg", "ota_start") => self.exec_pkg_ota_start(caller, req, tick),
+            ("pkg", "ota_poll") => self.exec_pkg_ota_poll(tick),
+            ("pkg", "ota_cancel") => self.exec_pkg_ota_cancel(),
             ("pkg", "remove") => self.exec_pkg_remove(req),
             ("pkg", "inspect") => self.exec_pkg_inspect(req),
             ("pkg", "upgrade_diff") => self.exec_pkg_upgrade_diff(req),
             ("net", "info") => self.exec_net_info(),
             ("net", "load_trust") => self.exec_net_load_trust(req),
             ("net", "allow_egress") => self.exec_net_allow_egress(req),
+            ("net", "remove_egress") => self.exec_net_remove_egress(req),
             ("net", "clear_egress") => self.exec_net_clear_egress(),
             ("net", "list_egress") => self.exec_net_list_egress(),
             ("net", "set_profile") => self.exec_net_set_profile(req),
             ("net", "set_static") => self.exec_net_set_static(req),
             ("net", "dhcp") => self.exec_net_dhcp(),
+            ("net", "dhcp_start") => self.exec_net_dhcp_start(req),
+            ("net", "dhcp_poll") => self.exec_net_dhcp_poll(),
             ("net", "dns") => self.exec_net_dns(caller, req, tick),
             ("net", "https_get") => self.exec_net_https(caller, HttpMethod::Get, req, tick),
             ("net", "https_post") => self.exec_net_https(caller, HttpMethod::Post, req, tick),
             ("net", "ntp") => self.exec_net_ntp(caller, req, tick),
             ("net", "dns_aaaa") => self.exec_net_dns_aaaa(caller, req, tick),
             ("net", "ws_send") => self.exec_net_ws_send(caller, req, tick),
+            ("net", "ping") => self.exec_net_ping(caller, req, tick),
             ("net", "ping6") => self.exec_net_ping6(caller, req, tick),
             ("net", "https6") => self.exec_net_https6(caller, req, tick),
             ("net", "set_app_policy") => self.exec_net_set_app_policy(caller, req, tick),
@@ -194,13 +203,20 @@ impl<F: BrokerFs> BrokerEngine<F> {
             ("net", "https_stream_start") => self.exec_net_https_stream_start(caller, req, tick),
             ("net", "https_stream_poll") => self.exec_net_https_stream_poll(caller, req),
             ("net", "wifi_status") => self.exec_net_wifi_status(),
-            ("net", "wifi_scan") => self.exec_net_wifi_scan(),
+            ("net", "wifi_scan") => self.exec_net_wifi_scan(req),
+            ("net", "wifi_scan_start") => self.exec_net_wifi_scan_start(),
+            ("net", "wifi_scan_poll") => self.exec_net_wifi_scan_poll(),
             ("net", "wifi_connect") => self.exec_net_wifi_connect(req),
+            ("net", "wifi_connect_start") => self.exec_net_wifi_connect_start(req),
+            ("net", "wifi_connect_poll") => self.exec_net_wifi_connect_poll(),
+            ("net", "wifi_connect_cancel") => self.exec_net_wifi_connect_cancel(),
             ("net", "wifi_disconnect") => self.exec_net_wifi_disconnect(),
             ("net", "wifi_restart") => self.exec_net_wifi_restart(),
             ("net", "set_wifi_domain") => self.exec_net_set_wifi_domain(req),
             ("net", "bt_status") => self.exec_net_bt_status(),
-            ("net", "bt_scan") => self.exec_net_bt_scan(),
+            ("net", "bt_scan") => self.exec_net_bt_scan(req),
+            ("net", "bt_scan_start") => self.exec_net_bt_scan_start(),
+            ("net", "bt_scan_poll") => self.exec_net_bt_scan_poll(),
             ("net", "bt_pair") => self.exec_net_bt_pair(req),
             ("net", "bt_disconnect") => self.exec_net_bt_disconnect(req),
             ("net", "set_bt_domain") => self.exec_net_set_bt_domain(req),
@@ -288,6 +304,7 @@ impl<F: BrokerFs> BrokerEngine<F> {
             ("sys", "set_power_info") => self.exec_sys_set_power_info(caller, req),
             ("sys", "power_mode") => self.exec_sys_power_mode(req),
             ("sys", "power_sleep") => self.exec_sys_power_sleep(req),
+            ("sys", "backlight") => self.exec_sys_backlight(req),
             ("sys", "tpm_info") => self.exec_sys_tpm_info(),
             ("sys", "set_tpm_info") => self.exec_sys_set_tpm_info(caller, req),
             ("sys", "tpm_seal_check") => self.exec_sys_tpm_seal_check(req),
@@ -591,6 +608,7 @@ pub(super) fn should_skip_idle_audit(
             ("ui", "trusted_prompt_poll") => {
                 payload.get("has_decision").and_then(Value::as_bool) != Some(true)
             }
+            ("ui", "theme") => matches!(req.arg("mode"), None | Some(Value::Null)),
             ("pty", "read") => match payload.get("data") {
                 Some(Value::Bytes(b)) => b.is_empty(),
                 _ => true,
@@ -617,21 +635,15 @@ pub(super) fn should_skip_idle_audit(
                     .is_none_or(str::is_empty)
                     && payload.get("done").and_then(Value::as_bool) != Some(true)
             }
+            ("net", "wifi_scan_poll") | ("net", "bt_scan_poll") | ("net", "dhcp_poll") => {
+                payload.get("done").and_then(Value::as_bool) != Some(true)
+            }
+            ("net", "wifi_connect_poll") => !matches!(
+                payload.get("stage").and_then(Value::as_str),
+                Some("connected" | "failed")
+            ),
             ("net", "tcp_accept") => {
                 payload.get("conn_id").and_then(Value::as_u64).unwrap_or(0) == 0
-            }
-            ("net", "tcp_io") => {
-                payload.get("rx_len").and_then(Value::as_u64).unwrap_or(0) == 0
-                    && payload
-                        .get("tx_accepted")
-                        .and_then(Value::as_u64)
-                        .unwrap_or(0)
-                        == 0
-                    && payload
-                        .get("state_code")
-                        .and_then(Value::as_u64)
-                        .unwrap_or(3)
-                        == 0
             }
             ("ssh", "poll_control") => payload
                 .get("action")
@@ -651,6 +663,11 @@ pub(super) fn should_skip_idle_audit(
                         .unwrap_or("")
                         .is_empty()
                     && payload
+                        .get("backlight_pct")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0)
+                        == 0
+                    && payload
                         .get("session_event")
                         .and_then(Value::as_str)
                         .unwrap_or("")
@@ -668,7 +685,14 @@ pub(super) fn should_skip_idle_audit(
                         .unwrap_or(0)
                         == 0
             }
-            ("sys", "install_status")
+            ("approval", "list")
+            | ("apps", "status" | "set_state" | "list")
+            | ("net", "tcp_io")
+            | ("net", "info")
+            | ("net", "wifi_status")
+            | ("net", "bt_status")
+            | ("pkg", "ota_poll")
+            | ("sys", "install_status")
             | ("sys", "telemetry")
             | ("sys", "set_telemetry")
             | ("sys", "power_info")
@@ -692,4 +716,257 @@ pub(super) fn should_skip_idle_audit(
             | ("session", "status") => true,
             _ => false,
         }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloc::vec;
+    use alloc::vec::Vec;
+
+    use super::super::mock_fs::MockFs;
+    use super::super::tests_core::ADMIN;
+    use super::super::{AUDIT_LOG_PATH, AUDIT_LOG_ROTATED_PATH};
+
+    fn req(service: &str, action: &str, resource: &str) -> CallRequest {
+        CallRequest {
+            service: String::from(service),
+            action: String::from(action),
+            resource: String::from(resource),
+            args: Vec::new(),
+            expected_version: None,
+            idempotency_key: None,
+            confirmed: false,
+        }
+    }
+
+    #[test]
+    fn skips_audit_for_approval_list_and_steady_state_tcp_io_but_audits_lifecycle() {
+        let approval_list = req("approval", "list", "service:approval");
+        let empty_list = Value::Map(vec![(String::from("entries"), Value::List(Vec::new()))]);
+        assert!(should_skip_idle_audit(None, &approval_list, &empty_list));
+        assert!(!should_skip_idle_audit(
+            Some(42),
+            &approval_list,
+            &empty_list
+        ));
+
+        let tcp_io = req("net", "tcp_io", "service:net_listen");
+        let active_io_payload = Value::Map(vec![
+            (String::from("rx_len"), Value::U64(128)),
+            (String::from("tx_accepted"), Value::U64(64)),
+            (String::from("state_code"), Value::U64(0)),
+        ]);
+        assert!(should_skip_idle_audit(None, &tcp_io, &active_io_payload));
+
+        let tcp_accept = req("net", "tcp_accept", "service:net_listen");
+        assert!(should_skip_idle_audit(
+            None,
+            &tcp_accept,
+            &Value::Map(vec![(String::from("conn_id"), Value::U64(0))])
+        ));
+        assert!(!should_skip_idle_audit(
+            None,
+            &tcp_accept,
+            &Value::Map(vec![(String::from("conn_id"), Value::U64(7))])
+        ));
+
+        let tcp_listen = req("net", "tcp_listen", "service:net_listen");
+        let tcp_close = req("net", "tcp_close", "service:net_listen");
+        assert!(!should_skip_idle_audit(None, &tcp_listen, &Value::Null));
+        assert!(!should_skip_idle_audit(None, &tcp_close, &Value::Null));
+
+        // End-to-end check: `approval.list` never writes an audit entry.
+        let mut engine = BrokerEngine::new(MockFs::new());
+        let before = engine.audit_log().entries().len();
+        let resp = engine.handle_call(ADMIN, &approval_list, 5);
+        assert_eq!(resp.status, Ok(()));
+        assert_eq!(resp.audit_seq, 0);
+        assert_eq!(engine.audit_log().entries().len(), before);
+
+        // `apps.{status,set_state,list}` skip idle audit persistence, while `apps.launch` is audited.
+        for action in ["status", "set_state", "list"] {
+            let call = req("apps", action, "service:apps");
+            assert!(should_skip_idle_audit(None, &call, &Value::Null));
+            assert!(!should_skip_idle_audit(Some(9), &call, &Value::Null));
+        }
+        assert!(!should_skip_idle_audit(
+            None,
+            &req("apps", "launch", "service:apps"),
+            &Value::Null
+        ));
+
+        // Read-only `ui.theme` queries skip idle audit persistence unless an approval was consumed,
+        // while mutating `ui.theme(mode=...)` admin calls remain audited.
+        let ui_theme_read = req("ui", "theme", "service:ui");
+        assert!(should_skip_idle_audit(None, &ui_theme_read, &Value::Null));
+        assert!(!should_skip_idle_audit(
+            Some(9),
+            &ui_theme_read,
+            &Value::Null
+        ));
+        let mut ui_theme_write = req("ui", "theme", "service:ui");
+        ui_theme_write
+            .args
+            .push((String::from("mode"), Value::Str(String::from("light"))));
+        assert!(!should_skip_idle_audit(None, &ui_theme_write, &Value::Null));
+
+        let before_theme = engine.audit_log().entries().len();
+        let theme_read_resp = engine.handle_call(ADMIN, &ui_theme_read, 6);
+        assert_eq!(theme_read_resp.status, Ok(()));
+        assert_eq!(theme_read_resp.audit_seq, 0);
+        assert_eq!(engine.audit_log().entries().len(), before_theme);
+
+        let theme_write_resp = engine.handle_call(ADMIN, &ui_theme_write, 7);
+        assert_eq!(theme_write_resp.status, Ok(()));
+        assert!(theme_write_resp.audit_seq > 0);
+        assert_eq!(engine.audit_log().entries().len(), before_theme + 1);
+    }
+
+    #[test]
+    fn audit_log_rotates_to_dot_1_when_exceeding_byte_cap() {
+        let mut engine = BrokerEngine::new(MockFs::new());
+        engine.set_audit_log_max_bytes(512);
+        for tick in 1u64..=12 {
+            let _ = engine.record_audit(
+                tick,
+                ADMIN.subject,
+                None,
+                "fs",
+                "write",
+                "/work/test.txt",
+                AuditOutcome::Allowed,
+                "ok",
+            );
+        }
+        let active = engine
+            .fs
+            .read_file(AUDIT_LOG_PATH)
+            .expect("active /var/audit.log exists");
+        let rotated = engine
+            .fs
+            .read_file(AUDIT_LOG_ROTATED_PATH)
+            .expect("rotated /var/audit.log.1 exists");
+        assert!(!active.is_empty());
+        assert!(!rotated.is_empty());
+        assert!(active.len() <= 512);
+        assert!(rotated.len() <= 512);
+    }
+
+    #[test]
+    fn passive_telemetry_backs_off_after_backend_timeout_and_recovers() {
+        use alloc::sync::Arc;
+        use core::sync::atomic::{AtomicUsize, Ordering};
+
+        struct FlakyTelemetryNet {
+            calls: Arc<AtomicUsize>,
+            fail: Arc<core::sync::atomic::AtomicBool>,
+        }
+
+        impl crate::net_client::NetBackend for FlakyTelemetryNet {
+            fn info(
+                &mut self,
+            ) -> Result<crate::net_client::NetInfo, crate::net_client::NetCallError> {
+                self.calls.fetch_add(1, Ordering::Relaxed);
+                if self.fail.load(Ordering::Relaxed) {
+                    return Err(crate::net_client::NetCallError::new(
+                        RBusError::Io,
+                        "timeout",
+                    ));
+                }
+                Ok(crate::net_client::NetInfo {
+                    mac: [0x52, 0x54, 0x00, 0x11, 0x22, 0x33],
+                    ip: [192, 168, 1, 50],
+                    netmask: [255, 255, 255, 0],
+                    gateway: [192, 168, 1, 1],
+                    dns_server: [1, 1, 1, 1],
+                    rules: 2,
+                    anchors: 1,
+                    dhcp_acquired: true,
+                })
+            }
+            fn set_trust(
+                &mut self,
+                _: &[u8],
+                _: u64,
+            ) -> Result<(u64, u64), crate::net_client::NetCallError> {
+                Ok((0, 0))
+            }
+            fn allow_egress(
+                &mut self,
+                _: Option<&str>,
+                _: rustic_net::Protocol,
+                _: u16,
+                _: Option<[u8; 4]>,
+            ) -> Result<u64, crate::net_client::NetCallError> {
+                Ok(0)
+            }
+            fn clear_egress(&mut self) -> Result<(), crate::net_client::NetCallError> {
+                Ok(())
+            }
+            fn dns_resolve(
+                &mut self,
+                _: &str,
+                _: [u8; 4],
+                _: u16,
+            ) -> Result<[u8; 4], crate::net_client::NetCallError> {
+                Ok([1, 1, 1, 1])
+            }
+            fn https_request(
+                &mut self,
+                _: rustic_net::HttpMethod,
+                _: &str,
+                _: Option<[u8; 4]>,
+                _: u16,
+                _: &str,
+                _: &[u8],
+            ) -> Result<crate::net_client::HttpsResult, crate::net_client::NetCallError>
+            {
+                Err(crate::net_client::NetCallError::new(
+                    RBusError::Unsupported,
+                    "unused",
+                ))
+            }
+        }
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let fail = Arc::new(core::sync::atomic::AtomicBool::new(false));
+        let mut engine = BrokerEngine::new(MockFs::new());
+        engine.attach_net(alloc::boxed::Box::new(FlakyTelemetryNet {
+            calls: calls.clone(),
+            fail: fail.clone(),
+        }));
+
+        let net_info = req("net", "info", "service:net");
+        let r1 = engine.handle_call(ADMIN, &net_info, 10);
+        assert_eq!(r1.status, Ok(()));
+        assert_eq!(
+            r1.payload.get("ip"),
+            Some(&Value::Str(String::from("192.168.1.50")))
+        );
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+
+        // Backend times out at tick 20 -> returns cached NetInfo and activates backoff until tick 220.
+        fail.store(true, Ordering::Relaxed);
+        let r2 = engine.handle_call(ADMIN, &net_info, 20);
+        assert_eq!(r2.status, Ok(()));
+        assert_eq!(
+            r2.payload.get("ip"),
+            Some(&Value::Str(String::from("192.168.1.50")))
+        );
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
+
+        // Rapid polls during backoff (ticks 25..215) do NOT touch the slow backend at all.
+        for t in [25u64, 50, 100, 215] {
+            let r = engine.handle_call(ADMIN, &net_info, t);
+            assert_eq!(r.status, Ok(()));
+        }
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
+
+        // Once backoff expires at tick 220 and backend recovers, live query runs again.
+        fail.store(false, Ordering::Relaxed);
+        let r3 = engine.handle_call(ADMIN, &net_info, 220);
+        assert_eq!(r3.status, Ok(()));
+        assert_eq!(calls.load(Ordering::Relaxed), 3);
+    }
 }

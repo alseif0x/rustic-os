@@ -16,10 +16,10 @@ use crate::{
         NODE_BTN_BACK, NODE_BTN_NEXT, NODE_BTN_TRY_LIVE, NODE_HEADING, NODE_STATUS, WizardState,
     },
     i18n::{step_labels, tr},
+    scene_network::render_step_network,
     scene_steps::{
         render_step_disk_account, render_step_hardware_apps, render_step_keyboard_theme,
-        render_step_language, render_step_network, render_step_summary_install,
-        render_step_timezone,
+        render_step_language, render_step_summary_install, render_step_timezone,
     },
 };
 
@@ -416,6 +416,84 @@ mod tests {
                     "step {step} ({theme}) emitted {} cmds >= 160",
                     cmds.len()
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn step4_wifi_ethernet_and_offline_tabs_never_overlap_across_sizes() {
+        use crate::app::{InstallerWifiAp, NetTab};
+        for (w, h) in [(860u64, 560u64), (700, 460)] {
+            for lang in [Lang::Es, Lang::En] {
+                for (tab, with_aps, static_mode) in [
+                    (NetTab::Wifi, false, false),
+                    (NetTab::Wifi, true, false),
+                    (NetTab::Ethernet, false, false),
+                    (NetTab::Ethernet, false, true),
+                    (NetTab::Offline, false, false),
+                ] {
+                    let mut state = WizardState {
+                        step: 3,
+                        lang,
+                        net_tab: tab,
+                        net_mode: String::from(if static_mode { "static" } else { "dhcp" }),
+                        wifi_dd_agent_ready: true,
+                        wifi_connected: with_aps,
+                        wifi_ssid: if with_aps {
+                            String::from("Casa-5G")
+                        } else {
+                            String::new()
+                        },
+                        ..WizardState::default()
+                    };
+                    if with_aps {
+                        state.wifi_aps = alloc::vec![
+                            InstallerWifiAp {
+                                ssid: String::from("Casa-5G"),
+                                bssid: String::from("aa:bb:cc:dd:ee:01"),
+                                channel: 36,
+                                rssi_dbm: String::from("-48"),
+                                security: String::from("WPA3-SAE"),
+                            },
+                            InstallerWifiAp {
+                                ssid: String::from("Movistar_2G"),
+                                bssid: String::from("aa:bb:cc:dd:ee:02"),
+                                channel: 6,
+                                rssi_dbm: String::from("-62"),
+                                security: String::from("WPA2-PSK"),
+                            },
+                            InstallerWifiAp {
+                                ssid: String::from("Invitados"),
+                                bssid: String::from("aa:bb:cc:dd:ee:03"),
+                                channel: 11,
+                                rssi_dbm: String::from("-75"),
+                                security: String::from("Open"),
+                            },
+                        ];
+                    }
+                    let (nodes, cmds) = build_scene(&state, w, h);
+                    assert!(
+                        cmds.len() < 160,
+                        "step 4 ({tab:?}, aps={with_aps}, static={static_mode}) cmds={} >= 160",
+                        cmds.len()
+                    );
+                    let children: Vec<&Value> = nodes
+                        .iter()
+                        .filter(|n| n.get("id").and_then(Value::as_u64) != Some(NODE_WINDOW))
+                        .collect();
+                    for i in 0..children.len() {
+                        let bi = node_bounds(children[i]);
+                        for j in (i + 1)..children.len() {
+                            let bj = node_bounds(children[j]);
+                            assert!(
+                                !rects_overlap(bi, bj),
+                                "Step 4 nodes {:?} ({bi:?}) and {:?} ({bj:?}) overlap at {w}x{h} ({tab:?}, static={static_mode})",
+                                children[i].get("name"),
+                                children[j].get("name"),
+                            );
+                        }
+                    }
+                }
             }
         }
     }

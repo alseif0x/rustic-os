@@ -358,19 +358,7 @@ impl Manager {
                 r[1] = g.read_only as u64;
             }
             CPU_INFO => {
-                let online = crate::arch::smp::online_cpus().max(1) as u64;
-                let entropy_src = crate::arch::entropy::source_code();
-                let migrations = super::super::smp_sched::load_balance_migrations();
-                r = [
-                    online,
-                    (entropy_src & 0xFF) | (migrations << 8),
-                    super::super::smp_sched::cpu_busy_for(0),
-                    super::super::smp_sched::cpu_busy_for(1),
-                    super::super::smp_sched::cpu_busy_for(2),
-                    super::super::smp_sched::cpu_busy_for(3),
-                    super::super::smp_sched::cpu_busy_for(4),
-                    super::super::smp_sched::cpu_busy_for(5),
-                ];
+                r = cpu_info_words();
             }
             PROC_MEM => {
                 if w[1] >= CAPACITY as u64 {
@@ -467,6 +455,40 @@ impl Manager {
         }
         Ok(r)
     }
+}
+
+/// Returns `true` for read-only / hardware-only `CONTROL` ops that never touch
+/// `SCHED`, `IPC`, `VMO`, `HW`, or `MEM` state and can execute with `IF=1` outside
+/// the 5 global kernel locks.
+pub(in super::super) const fn is_lockfree_hw_op(op: u64) -> bool {
+    matches!(op, CPU_INFO | POWER_INFO | POWER_CONTROL | TPM_INFO)
+}
+
+/// Executes a validated hardware-only `CONTROL` op outside the 5 global locks (`IF=1`).
+pub(in super::super) fn execute_lockfree_hw_op(w: [u64; 8]) -> Result<[u64; 8], Error> {
+    match w[0] {
+        CPU_INFO => Ok(cpu_info_words()),
+        POWER_INFO => Ok(crate::arch::power::power_info_words()),
+        POWER_CONTROL => crate::arch::power::power_control_words(w[1], w[2]).ok_or(Error::Invalid),
+        TPM_INFO => Ok(crate::arch::tpm2::tpm_info_words()),
+        _ => Err(Error::Invalid),
+    }
+}
+
+pub(in super::super) fn cpu_info_words() -> [u64; 8] {
+    let online = crate::arch::smp::online_cpus().max(1) as u64;
+    let entropy_src = crate::arch::entropy::source_code();
+    let migrations = super::super::smp_sched::load_balance_migrations();
+    [
+        online,
+        (entropy_src & 0xFF) | (migrations << 8),
+        super::super::smp_sched::cpu_busy_for(0),
+        super::super::smp_sched::cpu_busy_for(1),
+        super::super::smp_sched::cpu_busy_for(2),
+        super::super::smp_sched::cpu_busy_for(3),
+        super::super::smp_sched::cpu_busy_for(4),
+        super::super::smp_sched::cpu_busy_for(5),
+    ]
 }
 
 fn exit_words(exit: Exit) -> (u64, u64) {

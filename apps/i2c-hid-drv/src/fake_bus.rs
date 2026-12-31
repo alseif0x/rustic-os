@@ -55,6 +55,8 @@ pub(crate) struct FakeDevice {
     pub max_input: u16,
     /// Address NACKs before the device wakes for the first time.
     pub sleepy_nacks: u32,
+    /// When `true`, input reads NACK until `SET_POWER(ON)` wakes the device (models idle sleep).
+    pub asleep_until_power_on: bool,
     /// How long the device refuses its address after `RESET`.
     pub reset_nack_us: u64,
     pub refuse_set_report: bool,
@@ -73,6 +75,7 @@ impl FakeDevice {
             report_desc: report_desc.to_vec(),
             max_input: 10,
             sleepy_nacks: 0,
+            asleep_until_power_on: false,
             reset_nack_us: 0,
             refuse_set_report: false,
             input: VecDeque::new(),
@@ -115,6 +118,9 @@ impl FakeDevice {
 
     fn command(&mut self, written: &[u8], now_us: u64) {
         self.commands.push(written.to_vec());
+        if written.len() == 4 && written[3] == 0x08 && written[2] == 0x00 {
+            self.asleep_until_power_on = false;
+        }
         if written.len() == 4 && written[3] == 0x01 {
             self.busy_until_us = now_us + self.reset_nack_us;
         }
@@ -135,6 +141,7 @@ struct State {
     abort_source: u32,
     aborted: bool,
     transfers: u32,
+    resets: u32,
 }
 
 /// Cloning shares the bus, so tests can keep a handle after the driver takes ownership.
@@ -173,6 +180,10 @@ impl FakeBus {
         self.state.borrow().transfers
     }
 
+    pub(crate) fn resets(&self) -> u32 {
+        self.state.borrow().resets
+    }
+
     fn data_command(&self, state: &mut State, value: u32) {
         if state.aborted || *self.hung.borrow() {
             return;
@@ -180,7 +191,10 @@ impl FakeBus {
         let now = *self.clock.borrow();
         let mut devices = self.devices.borrow_mut();
         let device = devices.iter_mut().find(|d| d.addr == state.target);
-        let asleep = |d: &FakeDevice| d.sleepy_nacks > 0 || now < d.busy_until_us;
+        let is_pure_read = (value & IC_DATA_CMD_READ != 0) && state.written.is_empty();
+        let asleep = |d: &FakeDevice| {
+            d.sleepy_nacks > 0 || now < d.busy_until_us || (is_pure_read && d.asleep_until_power_on)
+        };
         let Some(device) = device.filter(|d| !asleep(d)) else {
             if let Some(d) = devices.iter_mut().find(|d| d.addr == state.target) {
                 d.sleepy_nacks = d.sleepy_nacks.saturating_sub(1);
@@ -247,6 +261,9 @@ impl I2cMmio for FakeBus {
                 state.rx.clear();
                 state.aborted = false;
                 state.transfers += value & 1;
+            }
+            LPSS_PRIV_RESETS if (value & LPSS_RESETS_FUNC) != 0 => {
+                state.resets += 1;
             }
             IC_TAR => state.target = value as u8,
             IC_DATA_CMD => {

@@ -692,6 +692,7 @@ mod guest {
             pid: child_pid,
             auto_reap: true,
             name: String::from(job_name),
+            launched_tick: runtime::clock(),
         });
         true
     }

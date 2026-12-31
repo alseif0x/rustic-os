@@ -97,9 +97,19 @@ impl Heap {
     /// Unmaps whole trailing pages that hold no live block, and reports how
     /// many pages were released.
     pub fn shrink_trailing(&mut self) -> Result<u64, Error> {
+        self.shrink_trailing_with_hysteresis(0)
+    }
+
+    /// Unmaps whole trailing free pages once at least `min_reclaim_bytes` can be
+    /// released (or when the heap becomes completely empty), reporting how many
+    /// pages were released.
+    pub fn shrink_trailing_with_hysteresis(
+        &mut self,
+        min_reclaim_bytes: usize,
+    ) -> Result<u64, Error> {
         let allocator = self.allocator.as_mut().ok_or(Error::ReadOnly)?;
         let capacity = allocator.capacity();
-        let target = allocator.truncation_target(PAGE as usize);
+        let target = allocator.truncation_target_with_hysteresis(PAGE as usize, min_reclaim_bytes);
         if target == capacity {
             return Ok(0);
         }

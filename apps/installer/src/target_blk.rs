@@ -52,6 +52,7 @@ impl CacheEntry {
 struct CacheState<T: RawBlockTarget> {
     raw: T,
     slots: Vec<CacheEntry>,
+    defer_device_flush: bool,
 }
 
 impl<T: RawBlockTarget> CacheState<T> {
@@ -60,7 +61,11 @@ impl<T: RawBlockTarget> CacheState<T> {
         for _ in 0..CACHE_SLOTS {
             slots.push(CacheEntry::empty());
         }
-        Self { raw, slots }
+        Self {
+            raw,
+            slots,
+            defer_device_flush: false,
+        }
     }
 
     fn total_blocks(&self) -> u64 {
@@ -189,6 +194,18 @@ impl<T: RawBlockTarget> CachedTargetDisk<T> {
         self.inner.borrow_mut().flush_all(false)
     }
 
+    /// Defers intermediate partition-level `flush()` barriers during bulk fresh-partition
+    /// population (keeping all reads/writes coherent through the write-back cache) until
+    /// an explicit [`Self::flush_all`] or [`Self::flush_and_invalidate`] commits to hardware.
+    pub fn set_defer_device_flush(&mut self, defer: bool) {
+        self.inner.borrow_mut().defer_device_flush = defer;
+    }
+
+    /// Consumes the cache wrapper and returns the underlying raw target device (for tests).
+    pub fn into_raw(self) -> T {
+        self.inner.into_inner().raw
+    }
+
     /// Flushes all dirty blocks to hardware and invalidates RAM cache entries so
     /// subsequent verification reads come directly from the physical/virtual disk.
     pub fn flush_and_invalidate(&mut self) -> Result<(), TargetError> {
@@ -275,11 +292,11 @@ impl<T: RawBlockTarget> SectorDevice for PartitionSectorView<'_, T> {
     }
 
     fn flush(&mut self) -> Result<(), FatError> {
-        self.disk
-            .inner
-            .borrow_mut()
-            .flush_all(false)
-            .map_err(|_| FatError::Io)
+        let mut state = self.disk.inner.borrow_mut();
+        if state.defer_device_flush {
+            return Ok(());
+        }
+        state.flush_all(false).map_err(|_| FatError::Io)
     }
 }
 
@@ -320,11 +337,11 @@ impl<T: RawBlockTarget> BlockDevice for PartitionBlockView<'_, T> {
     }
 
     fn flush(&mut self) -> Result<(), RfsError> {
-        self.disk
-            .inner
-            .borrow_mut()
-            .flush_all(false)
-            .map_err(|_| RfsError::Io)
+        let mut state = self.disk.inner.borrow_mut();
+        if state.defer_device_flush {
+            return Ok(());
+        }
+        state.flush_all(false).map_err(|_| RfsError::Io)
     }
 }
 

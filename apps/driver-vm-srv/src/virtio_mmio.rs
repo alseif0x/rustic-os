@@ -473,6 +473,8 @@ pub struct VirtioMmioBus {
     pub input: VirtioMmioInput,
     pub fs: Option<VirtioMmioFs>,
     pub vsock: Option<VirtioMmioVsock>,
+    net_irq_edge: bool,
+    console_irq_edge: bool,
     mmio_reads: u64,
     mmio_writes: u64,
 }
@@ -514,6 +516,16 @@ impl VirtioMmioBus {
 
     pub const fn console_irq_pending(&self) -> bool {
         self.console.interrupt_pending()
+    }
+
+    /// Consumes a recorded `false -> true` transition of `net_irq_pending()` during `mmio_write`.
+    pub fn take_net_irq_edge(&mut self) -> bool {
+        core::mem::take(&mut self.net_irq_edge)
+    }
+
+    /// Consumes a recorded `false -> true` transition of `console_irq_pending()` during `mmio_write`.
+    pub fn take_console_irq_edge(&mut self) -> bool {
+        core::mem::take(&mut self.console_irq_edge)
     }
 
     pub const fn blk_irq_pending(&self) -> bool {
@@ -589,6 +601,8 @@ impl VirtioMmioBus {
         let Some(rel) = gpa.checked_sub(VIRTIO_MMIO_NET_BASE) else {
             return false;
         };
+        let net_before = self.net_irq_pending();
+        let console_before = self.console_irq_pending();
         let off = rel % VIRTIO_MMIO_SLOT_SIZE;
         match rel / VIRTIO_MMIO_SLOT_SIZE {
             0 => self.net.mmio_write(off, size, val, mem),
@@ -609,6 +623,12 @@ impl VirtioMmioBus {
                 vsock.mmio_write(off, size, val, mem);
             }
             _ => return false,
+        }
+        if !net_before && self.net_irq_pending() {
+            self.net_irq_edge = true;
+        }
+        if !console_before && self.console_irq_pending() {
+            self.console_irq_edge = true;
         }
         self.mmio_writes = self.mmio_writes.saturating_add(1);
         true
@@ -923,7 +943,13 @@ mod tests {
         assert!(mem.write_bytes(0x1_1000, b"tx-ok"));
         set_desc(&mut mem, 0x8000, 0x1_1000, 5, 0);
         assert!(mem.write_u16(0x9002, 1));
+        assert!(bus.mmio_write(cb + 0x64, 4, 1, &mut mem));
+        assert!(!bus.console_irq_pending());
+        let _ = bus.take_console_irq_edge();
         assert!(bus.mmio_write(cb + 0x50, 4, 1, &mut mem));
+        assert!(bus.console_irq_pending());
+        assert!(bus.take_console_irq_edge());
+        assert!(!bus.take_console_irq_edge());
         assert_eq!(bus.take_console_tx(), b"tx-ok");
     }
 }

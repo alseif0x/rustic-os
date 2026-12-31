@@ -141,8 +141,15 @@ struct IrqBinding {
 /// Interrupt delivery mode selected by [`HwTable::prepare_irq_bind`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum IrqMode {
-    Msix { cap_offset: u8, entry_phys: u64 },
-    Msi { cap_offset: u8, is_64bit: bool },
+    Msix {
+        cap_offset: u8,
+        entry_phys: u64,
+    },
+    Msi {
+        cap_offset: u8,
+        is_64bit: bool,
+        msix_cap_offset: Option<u8>,
+    },
 }
 
 /// Hardware parameters returned by [`HwTable::prepare_irq_bind`] for the arch layer
@@ -446,6 +453,10 @@ impl HwTable {
             function: dev.bdf.function,
             vendor_id: dev.vendor_id,
             device_id: dev.device_id,
+            subsys_vendor_id: dev.subsys_vendor_id,
+            subsys_device_id: dev.subsys_device_id,
+            prog_if: dev.prog_if,
+            revision: dev.revision,
             bars,
             virtio_caps,
             virtio_cap_count: cap_count as u8,
@@ -467,10 +478,53 @@ impl HwTable {
         dev_handle: u64,
         entry_index: u16,
     ) -> Result<IrqBindPlan, HwError> {
+        self.prepare_irq_bind_with_flags(owner, dev_handle, entry_index, false)
+    }
+
+    /// Like [`Self::prepare_irq_bind`], with `prefer_msi = true` choosing single-vector
+    /// PCI MSI when the device supports it (while recording any MSI-X cap offset to disable
+    /// hardware MSI-X cleanly before enabling MSI).
+    pub fn prepare_irq_bind_with_flags(
+        &mut self,
+        owner: u64,
+        dev_handle: u64,
+        entry_index: u16,
+        prefer_msi: bool,
+    ) -> Result<IrqBindPlan, HwError> {
         let dev_index = self.handles.resolve(owner, dev_handle, RIGHT_DEVICE)?;
         let dev = &self.devices[dev_index];
+        let use_msi = prefer_msi && dev.msi.is_some();
         let (mode, cap_offset, is_msi) =
-            if let Some(msix) = dev.msix {
+            if use_msi {
+                let msi = dev.msi.ok_or(HwError::NotFound)?;
+                if entry_index != 0 {
+                    return Err(HwError::Invalid);
+                }
+                let min_len = if msi.is_64bit { 14u16 } else { 10u16 };
+                if msi.cap_offset < 0x40
+                    || !msi.cap_offset.is_multiple_of(4)
+                    || u16::from(msi.cap_offset) + min_len > 256
+                {
+                    return Err(HwError::Invalid);
+                }
+                if self
+                    .irqs
+                    .iter()
+                    .flatten()
+                    .any(|binding| binding.dev_index == dev_index && binding.entry_index == 0)
+                {
+                    return Err(HwError::Busy);
+                }
+                (
+                    IrqMode::Msi {
+                        cap_offset: msi.cap_offset,
+                        is_64bit: msi.is_64bit,
+                        msix_cap_offset: dev.msix.map(|m| m.cap_offset),
+                    },
+                    msi.cap_offset,
+                    true,
+                )
+            } else if let Some(msix) = dev.msix {
                 if entry_index >= msix.table_size {
                     return Err(HwError::Invalid);
                 }
@@ -527,6 +581,7 @@ impl HwTable {
                     IrqMode::Msi {
                         cap_offset: msi.cap_offset,
                         is_64bit: msi.is_64bit,
+                        msix_cap_offset: None,
                     },
                     msi.cap_offset,
                     true,
@@ -933,6 +988,8 @@ mod tests {
             bdf,
             vendor_id,
             device_id,
+            subsys_vendor_id: vendor_id,
+            subsys_device_id: device_id,
             class,
             subclass,
             prog_if: 0x02,
@@ -1105,7 +1162,8 @@ mod tests {
             plan_wifi.mode,
             IrqMode::Msi {
                 cap_offset: 0x80,
-                is_64bit: true
+                is_64bit: true,
+                msix_cap_offset: None,
             }
         );
         assert_eq!(plan_wifi.vector, VECTOR_MSIX_BASE);
@@ -1127,10 +1185,25 @@ mod tests {
             plan_audio.mode,
             IrqMode::Msi {
                 cap_offset: 0x60,
-                is_64bit: false
+                is_64bit: false,
+                msix_cap_offset: None,
             }
         );
         assert_eq!(plan_audio.vector_slot, 1);
+
+        // prefer_msi selects MSI on dual-capability devices while reporting msix_cap_offset to disable.
+        let plan_both_msi = table
+            .prepare_irq_bind_with_flags(10, h_both, 0, true)
+            .unwrap();
+        assert_eq!(
+            plan_both_msi.mode,
+            IrqMode::Msi {
+                cap_offset: 0x50,
+                is_64bit: true,
+                msix_cap_offset: Some(0xb0),
+            }
+        );
+        table.rollback_irq_bind(10, plan_both_msi.irq_handle);
 
         let plan_both = table.prepare_irq_bind(10, h_both, 0).unwrap();
         assert_eq!(

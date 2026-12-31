@@ -466,6 +466,7 @@ pub fn default_schema_registry() -> SchemaRegistry {
         },
     ];
     super::ota_ops::register_ota_actions(&mut pkg_actions);
+    super::ota_async::register_ota_async_actions(&mut pkg_actions);
     pkg_actions.extend(super::pkg_v2_ops::pkg_v2_actions());
     registry.register(ServiceDesc {
         name: String::from("pkg"),
@@ -660,6 +661,12 @@ pub fn default_schema_registry() -> SchemaRegistry {
                     "Optional NTP server IPv4 address (defaults to configured ntp_server or gateway)",
                 ),
                 param(
+                    "server_host",
+                    ParamType::Str,
+                    false,
+                    "Optional NTP server hostname resolved via DNS (e.g. time.cloudflare.com)",
+                ),
+                param(
                     "server_port",
                     ParamType::U64,
                     false,
@@ -710,6 +717,19 @@ pub fn default_schema_registry() -> SchemaRegistry {
                 ),
                 param("ip", ParamType::Str, false, "Optional target IPv4 address"),
             ],
+        },
+        ActionDesc {
+            name: String::from("ping"),
+            description: String::from(
+                "Send an ICMPv4/ICMPv6 Echo Request (RFC 792/4443) to an IP or hostname",
+            ),
+            required_action: ActionMask::READ,
+            params: vec![param(
+                "target",
+                ParamType::Str,
+                true,
+                "Target IPv4, IPv6, or hostname",
+            )],
         },
         ActionDesc {
             name: String::from("ping6"),
@@ -849,7 +869,7 @@ pub fn default_schema_registry() -> SchemaRegistry {
         ActionDesc {
             name: String::from("https_stream_start"),
             description: String::from(
-                "Open a capability-scoped incremental TLS 1.3 HTTP/2 or chunked HTTP/1.1 streaming HTTPS POST",
+                "Open a capability-scoped incremental TLS 1.3 HTTP/2 or chunked HTTP/1.1 streaming HTTPS POST or GET",
             ),
             required_action: ActionMask::WRITE,
             params: vec![
@@ -860,6 +880,12 @@ pub fn default_schema_registry() -> SchemaRegistry {
                     ParamType::Str,
                     true,
                     "Request path (e.g. /v1/chat/completions)",
+                ),
+                param(
+                    "method",
+                    ParamType::Str,
+                    false,
+                    "Optional HTTP method ('POST' default or 'GET')",
                 ),
                 param(
                     "body",
@@ -902,6 +928,8 @@ pub fn default_schema_registry() -> SchemaRegistry {
         },
     ];
     net_actions.extend(super::wifi_ops::wifi_action_descs());
+    net_actions.extend(super::wifi_async::wifi_async_action_descs());
+    net_actions.push(super::net_autoconfig::remove_egress_action_desc());
     net_actions.extend(super::bt_ops::bt_action_descs());
     net_actions.extend(super::ssh_ops::net_listen_action_descs());
     net_actions.extend(crate::trust_center_ops::net_isolation_action_descs());

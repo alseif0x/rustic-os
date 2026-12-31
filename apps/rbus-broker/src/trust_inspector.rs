@@ -385,7 +385,11 @@ fn parse_target_spec(req: &CallRequest) -> Result<TargetSpec, ExecFailure> {
 }
 
 fn is_vault_path(path: &str) -> bool {
-    path == "/vault" || path.starts_with("/vault/") || path == "/var/vault.rfsenc"
+    path == "/vault"
+        || path.starts_with("/vault/")
+        || path == "/var/vault.rfsenc"
+        || path == "/var/wifi-system.rfsenc"
+        || path == "/var/wifi-system.key"
 }
 
 fn grant_touches_vault(scope: &ResourceScope) -> bool {
@@ -639,5 +643,12 @@ mod tests {
             sf(&r_vault, "unavailable_evidence_label"),
             Some(REDACTED_LABEL)
         );
+        for protected in ["/var/wifi-system.rfsenc", "/var/wifi-system.key"] {
+            let r_wifi = inspect(&mut e, RESTRICTED, "path", protected, None, 213);
+            assert_eq!(
+                sf(&r_wifi, "unavailable_evidence_label"),
+                Some(REDACTED_LABEL)
+            );
+        }
     }
 }

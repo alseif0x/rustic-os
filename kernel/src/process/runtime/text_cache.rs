@@ -93,7 +93,11 @@ impl SharedTextCache {
                     return Err(err);
                 }
                 reused += raw_frames.len();
-                ranges.push((seg.base_va, raw_frames.len() as u64));
+                rustic_kernel::memory::insert_coalesced_page_range(
+                    &mut ranges,
+                    seg.base_va,
+                    raw_frames.len() as u64,
+                );
             }
             self.entries[entry_idx].refcount += 1;
             return Ok(Some(AcquiredText {
@@ -168,7 +172,11 @@ impl SharedTextCache {
                     memory.release_vmo_frames(&raw_frames);
                     return Err(err);
                 }
-                ranges.push((segment.start_page(), raw_frames.len() as u64));
+                rustic_kernel::memory::insert_coalesced_page_range(
+                    &mut ranges,
+                    segment.start_page(),
+                    raw_frames.len() as u64,
+                );
                 built.push(CachedRoSegment {
                     base_va: segment.start_page(),
                     seg_vaddr: segment.address,

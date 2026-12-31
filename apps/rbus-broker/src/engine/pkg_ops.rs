@@ -484,7 +484,10 @@ impl<F: BrokerFs> PkgFs for BrokerPkgFs<'_, F> {
         self.0
             .snap_create("/", name)
             .map(|_| ())
-            .map_err(|_| PkgError::FsError)
+            .map_err(|err| match err {
+                VfsError::AlreadyExists => PkgError::SnapshotExists,
+                _ => PkgError::FsError,
+            })
     }
 
     fn snap_rollback(&mut self, name: &str) -> Result<(), PkgError> {
@@ -531,8 +534,9 @@ pub(super) fn map_pkg_error(err: PkgError) -> ExecFailure {
         PkgError::CleanEditionAiBlocked => {
             ExecFailure::with_detail(RBusError::Denied, "clean_edition_ai_blocked")
         }
-        PkgError::FsError | PkgError::RollbackFailed | PkgError::Crypto(_) => {
-            ExecFailure::with_detail(RBusError::Io, "install_failed")
-        }
+        PkgError::FsError
+        | PkgError::SnapshotExists
+        | PkgError::RollbackFailed
+        | PkgError::Crypto(_) => ExecFailure::with_detail(RBusError::Io, "install_failed"),
     }
 }

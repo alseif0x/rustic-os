@@ -21,6 +21,7 @@ pub mod protocol;
 pub mod scratchpad;
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
 pub mod server;
+pub mod slot_pool;
 pub mod uac;
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
 mod uac_io;

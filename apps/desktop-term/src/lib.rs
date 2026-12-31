@@ -42,7 +42,7 @@ mod guest {
     use super::decode_arg_vmo;
     use crate::term::{TermBus, TermConfig, TermFailure, execute};
 
-    const IDLE_POLL_SLEEP_TICKS: u64 = 3;
+    const IDLE_POLL_SLEEP_TICKS: u64 = 1;
 
     struct GuestTermBus {
         client: RBusClient,

@@ -19,8 +19,11 @@ mod dispatch_routes;
 pub(crate) mod driver_domain_ops;
 #[cfg(feature = "ai-local")]
 mod local_ai_ops;
+mod net_autoconfig;
 mod net_ops;
 mod net_policy;
+mod net_stream_ntp;
+mod ota_async;
 mod ota_ops;
 mod pkg_ops;
 mod pkg_v2_ops;
@@ -31,7 +34,9 @@ mod ui_ops;
 mod ui_shell_ops;
 mod ui_surface_ops;
 mod vfs_ops;
+mod wifi_async;
 mod wifi_ops;
+pub(crate) mod wifi_system_store;
 
 #[cfg(test)]
 pub(crate) mod mock_fs;
@@ -65,6 +70,8 @@ mod tests_security_review;
 mod tests_security_round3;
 #[cfg(test)]
 mod tests_ui;
+#[cfg(test)]
+mod tests_wifi_async;
 
 pub(crate) use call_requirements::sandbox_scope_arg;
 pub use schema::default_schema_registry;
@@ -115,6 +122,46 @@ pub const BOOT_GEN: u64 = 1;
 pub const AUDIT_LOG_DIR: &str = "/var";
 /// On-disk JSONL audit trail path persisted on `RusticFS`.
 pub const AUDIT_LOG_PATH: &str = "/var/audit.log";
+/// Rotated previous segment of `/var/audit.log`.
+pub const AUDIT_LOG_ROTATED_PATH: &str = "/var/audit.log.1";
+/// Byte cap on `/var/audit.log` before rotating to `/var/audit.log.1` (256 KiB).
+pub const AUDIT_LOG_MAX_BYTES: usize = crate::audit_chain::DEFAULT_ROTATE_MAX_BYTES;
+/// Initial cooldown (2 s) after a passive backend telemetry timeout before re-querying.
+pub(crate) const TELEMETRY_BACKOFF_BASE_TICKS: u64 = 200;
+/// Maximum cooldown (15 s) on consecutive passive backend telemetry timeouts.
+pub(crate) const TELEMETRY_BACKOFF_MAX_TICKS: u64 = 1_500;
+
+/// Exponential backoff tracker for passive telemetry reads (`wifi_status`, `bt_status`, `net.info`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct TelemetryBackoff {
+    backoff_until_tick: u64,
+    consecutive_timeouts: u32,
+}
+
+impl TelemetryBackoff {
+    pub(crate) const fn new() -> Self {
+        Self {
+            backoff_until_tick: 0,
+            consecutive_timeouts: 0,
+        }
+    }
+
+    pub(crate) fn in_backoff(&self, now_tick: u64) -> bool {
+        now_tick < self.backoff_until_tick
+    }
+
+    pub(crate) fn record_success(&mut self) {
+        self.backoff_until_tick = 0;
+        self.consecutive_timeouts = 0;
+    }
+
+    pub(crate) fn record_timeout(&mut self, now_tick: u64) {
+        let shift = self.consecutive_timeouts.min(3);
+        let delay = (TELEMETRY_BACKOFF_BASE_TICKS << shift).min(TELEMETRY_BACKOFF_MAX_TICKS);
+        self.consecutive_timeouts = self.consecutive_timeouts.saturating_add(1);
+        self.backoff_until_tick = now_tick.saturating_add(delay);
+    }
+}
 /// Maximum cached `(SubjectId, idempotency_key)` responses retained in memory.
 pub const MAX_IDEMPOTENCY_ENTRIES: usize = 256;
 /// Maximum pending/recent human-in-the-loop approval tickets retained in memory.
@@ -317,6 +364,11 @@ pub struct BrokerEngine<F: BrokerFs> {
     /// PIDs of connected administrator clients; their windows are off limits to other clients.
     pub(super) admin_pids: BTreeSet<u64>,
     pub(super) audit_dir_ready: bool,
+    pub(super) audit_log_bytes: usize,
+    pub(super) audit_log_max_bytes: usize,
+    pub(crate) driver_vm_telemetry_backoff: TelemetryBackoff,
+    pub(crate) net_info_backoff: TelemetryBackoff,
+    pub(crate) cached_net_info: Option<(crate::net_client::NetInfo, crate::net_client::Ipv6Info)>,
     pub(super) pkg_manager: PkgManager,
     pub(super) net: Option<Box<dyn NetBackend>>,
     pub(crate) ui: Option<Box<dyn UiBackend>>,
@@ -353,6 +405,8 @@ pub struct BrokerEngine<F: BrokerFs> {
     pub(crate) last_tick: u64,
     pub(crate) net_stream_owners: BTreeMap<u64, SubjectId>,
     pub(crate) wifi: wifi_ops::WifiDomainState,
+    pub(crate) wifi_async: wifi_async::WifiAsyncState,
+    pub(crate) ota_async: ota_async::OtaAsyncState,
     pub(crate) bt: bt_ops::BtDomainState,
     #[cfg(feature = "ai-local")]
     pub(crate) ai_stats: local_ai_ops::LocalAiStats,
@@ -372,6 +426,11 @@ impl<F: BrokerFs> BrokerEngine<F> {
             fs.mkdir(AUDIT_LOG_DIR),
             Ok(_) | Err(VfsError::AlreadyExists)
         );
+        let audit_log_bytes = fs
+            .stat(AUDIT_LOG_PATH)
+            .ok()
+            .and_then(|s| usize::try_from(s.size).ok())
+            .unwrap_or(0);
         let (audit_chain, resume_audit_seq) = AuditChain::load_from_fs(&mut fs);
         let mut audit = AuditLog::new();
         if resume_audit_seq > 0 {
@@ -379,7 +438,7 @@ impl<F: BrokerFs> BrokerEngine<F> {
         }
         let mut missions = MissionRegistry::new();
         let _ = missions.load_and_reconcile(&mut fs, ReconcileTrigger::Boot, 0);
-        Self {
+        let mut engine = Self {
             fs,
             schema: default_schema_registry(),
             dynamic_services: DynamicServiceRegistry::new(),
@@ -391,6 +450,11 @@ impl<F: BrokerFs> BrokerEngine<F> {
             next_approval_id: 1,
             admin_pids: BTreeSet::new(),
             audit_dir_ready,
+            audit_log_bytes,
+            audit_log_max_bytes: AUDIT_LOG_MAX_BYTES,
+            driver_vm_telemetry_backoff: TelemetryBackoff::new(),
+            net_info_backoff: TelemetryBackoff::new(),
+            cached_net_info: None,
             pkg_manager: PkgManager::new(),
             net: None,
             ui: None,
@@ -427,6 +491,8 @@ impl<F: BrokerFs> BrokerEngine<F> {
             last_tick: 0,
             net_stream_owners: BTreeMap::new(),
             wifi: wifi_ops::WifiDomainState::new(),
+            wifi_async: wifi_async::WifiAsyncState::new(),
+            ota_async: ota_async::OtaAsyncState::new(),
             bt: bt_ops::BtDomainState::new(),
             #[cfg(feature = "ai-local")]
             ai_stats: local_ai_ops::LocalAiStats::new(),
@@ -439,7 +505,9 @@ impl<F: BrokerFs> BrokerEngine<F> {
             ),
             trust_center: crate::trust_center_ops::TrustCenterState::new(),
             contracts: crate::contract_schema::ContractRuntimeState::new(),
-        }
+        };
+        engine.load_wifi_profiles_from_fs();
+        engine
     }
 
     /// Borrows the underlying filesystem backend (primarily for host tests).
@@ -467,6 +535,11 @@ impl<F: BrokerFs> BrokerEngine<F> {
     #[cfg(test)]
     pub fn net_is_none(&self) -> bool {
         self.net.is_none()
+    }
+
+    /// Configures the byte cap for `/var/audit.log` rotation (primarily for unit tests).
+    pub fn set_audit_log_max_bytes(&mut self, max_bytes: usize) {
+        self.audit_log_max_bytes = max_bytes.max(256);
     }
 
     /// Borrows the in-memory append-only [`AuditLog`].
@@ -922,6 +995,23 @@ impl<F: BrokerFs> BrokerEngine<F> {
         seq
     }
 
+    fn rotate_audit_log(&mut self) {
+        let _ = self.fs.unlink(AUDIT_LOG_ROTATED_PATH);
+        let renamed = self
+            .fs
+            .rename(AUDIT_LOG_PATH, AUDIT_LOG_ROTATED_PATH)
+            .is_ok();
+        if !renamed {
+            if let Ok(old_bytes) = self.fs.read_file(AUDIT_LOG_PATH) {
+                let _ = self
+                    .fs
+                    .write_file(AUDIT_LOG_ROTATED_PATH, &old_bytes, false);
+            }
+            let _ = self.fs.unlink(AUDIT_LOG_PATH);
+        }
+        self.audit_log_bytes = 0;
+    }
+
     pub(super) fn persist_audit_line(&mut self, line: &[u8]) {
         if !self.audit_dir_ready {
             self.audit_dir_ready = matches!(
@@ -929,14 +1019,24 @@ impl<F: BrokerFs> BrokerEngine<F> {
                 Ok(_) | Err(VfsError::AlreadyExists)
             );
         }
-        if self.fs.write_file(AUDIT_LOG_PATH, line, true).is_err()
-            && matches!(
-                self.fs.mkdir(AUDIT_LOG_DIR),
-                Ok(_) | Err(VfsError::AlreadyExists)
-            )
+        if self.audit_log_bytes > 0
+            && self.audit_log_bytes.saturating_add(line.len()) > self.audit_log_max_bytes
         {
+            self.rotate_audit_log();
+        }
+        let written = if self.fs.write_file(AUDIT_LOG_PATH, line, true).is_ok() {
+            true
+        } else if matches!(
+            self.fs.mkdir(AUDIT_LOG_DIR),
+            Ok(_) | Err(VfsError::AlreadyExists)
+        ) {
             self.audit_dir_ready = true;
-            let _ = self.fs.write_file(AUDIT_LOG_PATH, line, true);
+            self.fs.write_file(AUDIT_LOG_PATH, line, true).is_ok()
+        } else {
+            false
+        };
+        if written {
+            self.audit_log_bytes = self.audit_log_bytes.saturating_add(line.len());
         }
     }
 }

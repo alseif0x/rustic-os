@@ -5,7 +5,14 @@ use alloc::{format, string::String, vec, vec::Vec};
 use rustic_sdk::rbus::{CallRequest, CallResponse, RBusError, Value};
 use rustic_sdk::ui_kit::{ShellThemeSnapshot, parse_shell_config, query_shell_config_request};
 
-use crate::scene::build_scene;
+use crate::scene::{STORE_CHROME_H, STORE_CHROME_W, build_scene_client};
+
+#[path = "ota_config.rs"]
+pub mod ota_config;
+
+pub use ota_config::{
+    DEFAULT_LAN_REPO_URL, DEFAULT_PUBLIC_REPO_URL, OTA_CONF_PATH, OtaConfig, OtaJobProgress,
+};
 
 pub const NODE_WINDOW: u64 = 0;
 pub const NODE_HEADING: u64 = 1;
@@ -22,9 +29,14 @@ pub const NODE_BTN_CHECK_OTA: u64 = 11;
 pub const NODE_BTN_SYS_UPGRADE: u64 = 12;
 pub const NODE_BTN_TAB_INSTALLED: u64 = 13;
 pub const NODE_BTN_TAB_REPOS: u64 = 14;
+pub const NODE_BTN_CHANNEL_TOGGLE: u64 = 15;
+pub const NODE_BTN_REBOOT_NOW: u64 = 16;
+pub const NODE_BTN_CANCEL_OTA: u64 = 17;
 pub const NODE_ROW_ACTION_BASE: u64 = 40;
 pub const NODE_ROW_LAUNCH_BASE: u64 = 80;
 pub const MAX_VISIBLE_ROWS: usize = 6;
+/// Poll `pkg.ota_poll` every 6 idle iterations (~18 ticks / ~180 ms) while an OTA job runs.
+const OTA_POLL_INTERVAL_LOOPS: u64 = 6;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StoreTab {
@@ -65,6 +77,8 @@ pub struct SlotInfo {
     pub esp_mounted: bool,
     pub boot_active_slot: String,
     pub boot_healthy_slot: String,
+    pub boot_pending_slot: String,
+    pub reboot_required: bool,
     pub os_version: String,
     pub available_version: String,
     pub update_available: bool,
@@ -82,6 +96,8 @@ impl Default for SlotInfo {
             esp_mounted: false,
             boot_active_slot: String::from("A"),
             boot_healthy_slot: String::from("A"),
+            boot_pending_slot: String::from("-"),
+            reboot_required: false,
             os_version: String::from("0.1.0"),
             available_version: String::new(),
             update_available: false,
@@ -97,6 +113,7 @@ pub struct StoreConfig {
     pub h: u64,
     pub repo_url: String,
     pub repo_ip: String,
+    pub repo_overridden: bool,
     pub initial_pkg: Option<String>,
     pub max_idle_polls: u64,
 }
@@ -108,8 +125,9 @@ impl Default for StoreConfig {
             y: 68,
             w: 680,
             h: 480,
-            repo_url: String::from("https://repo.rustic.test:443/repo/index.sig"),
+            repo_url: String::from(DEFAULT_PUBLIC_REPO_URL),
             repo_ip: String::new(),
+            repo_overridden: false,
             initial_pkg: None,
             max_idle_polls: 0,
         }
@@ -122,8 +140,14 @@ impl StoreConfig {
         for tok in raw.split_whitespace() {
             if let Some((k, v)) = tok.split_once('=') {
                 match k {
-                    "repo" if !v.is_empty() => cfg.repo_url = String::from(v),
-                    "ip" if !v.is_empty() => cfg.repo_ip = String::from(v),
+                    "repo" if !v.is_empty() => {
+                        cfg.repo_url = String::from(v);
+                        cfg.repo_overridden = true;
+                    }
+                    "ip" if !v.is_empty() => {
+                        cfg.repo_ip = String::from(v);
+                        cfg.repo_overridden = true;
+                    }
                     "pkg" if !v.is_empty() => cfg.initial_pkg = Some(String::from(v)),
                     _ => {
                         if let Ok(n) = v.parse::<u64>() {
@@ -155,10 +179,18 @@ pub struct StoreState {
     pub tab: StoreTab,
     pub repo_url: String,
     pub repo_ip: String,
+    pub ota_channel: String,
+    pub public_repo_url: String,
+    pub lan_repo_url: String,
+    pub lan_repo_ip: String,
+    pub auto_check: bool,
+    pub auto_confirm: bool,
     pub upgrade_path: String,
     pub focused_input: u64,
+    pub list_scroll: usize,
     pub items: Vec<StoreItem>,
     pub slots: SlotInfo,
+    pub ota_job: OtaJobProgress,
     pub status_line: String,
     pub status_is_error: bool,
 }
@@ -169,22 +201,63 @@ impl StoreState {
             .initial_pkg
             .clone()
             .unwrap_or_else(|| String::from("/packages/sys-update.rpkg"));
+        let explicit_repo = cfg.repo_overridden
+            || cfg.repo_url != DEFAULT_PUBLIC_REPO_URL
+            || !cfg.repo_ip.is_empty();
+        let mut ota_channel = String::from("public");
+        let mut public_repo_url = String::from(DEFAULT_PUBLIC_REPO_URL);
+        let mut lan_repo_url = String::from(DEFAULT_LAN_REPO_URL);
+        let mut lan_repo_ip = String::new();
+        if explicit_repo {
+            let inferred = ota_config::infer_channel_for_explicit_repo(&cfg.repo_url, &cfg.repo_ip);
+            ota_channel = String::from(inferred);
+            if inferred == "lan" {
+                lan_repo_url = cfg.repo_url.clone();
+                lan_repo_ip = cfg.repo_ip.clone();
+            } else {
+                public_repo_url = cfg.repo_url.clone();
+            }
+        }
         Self {
             theme: ShellThemeSnapshot::default(),
             tab: StoreTab::Apps,
             repo_url: cfg.repo_url.clone(),
             repo_ip: cfg.repo_ip.clone(),
+            ota_channel,
+            public_repo_url,
+            lan_repo_url,
+            lan_repo_ip,
+            auto_check: false,
+            auto_confirm: false,
             upgrade_path,
             focused_input: 0,
+            list_scroll: 0,
             items: Vec::new(),
             slots: SlotInfo::default(),
+            ota_job: OtaJobProgress::default(),
             status_line: String::from("Ready — Ed25519 package store & A/B updater"),
             status_is_error: false,
         }
     }
+
+    fn apply_ota_config(&mut self, ota: OtaConfig) {
+        self.ota_channel = ota.channel;
+        self.public_repo_url = ota.public_repo_url;
+        self.lan_repo_url = ota.lan_repo_url;
+        self.lan_repo_ip = ota.lan_repo_ip;
+        self.auto_check = ota.auto_check;
+        self.auto_confirm = ota.auto_confirm;
+        if self.ota_channel == "lan" {
+            self.repo_url = self.lan_repo_url.clone();
+            self.repo_ip = self.lan_repo_ip.clone();
+        } else {
+            self.repo_url = self.public_repo_url.clone();
+            self.repo_ip.clear();
+        }
+    }
 }
 
-fn rbus_req(
+pub(crate) fn rbus_req(
     service: &str,
     action: &str,
     resource: &str,
@@ -201,7 +274,7 @@ fn rbus_req(
     }
 }
 
-fn err_detail(resp: &CallResponse, fallback: RBusError) -> &str {
+pub(crate) fn err_detail(resp: &CallResponse, fallback: RBusError) -> &str {
     resp.payload
         .get("error")
         .and_then(Value::as_str)
@@ -333,7 +406,7 @@ fn refresh_theme(bus: &mut impl StoreBus, state: &mut StoreState) -> bool {
     }
 }
 
-fn refresh_slots(bus: &mut impl StoreBus, state: &mut StoreState) {
+pub(crate) fn refresh_slots(bus: &mut impl StoreBus, state: &mut StoreState) {
     if let Ok(resp) = bus.call(&rbus_req("pkg", "slots", "service:pkg", Vec::new()))
         && resp.status.is_ok()
     {
@@ -341,7 +414,7 @@ fn refresh_slots(bus: &mut impl StoreBus, state: &mut StoreState) {
     }
 }
 
-fn apply_slots_payload(payload: &Value, slots: &mut SlotInfo) {
+pub(crate) fn apply_slots_payload(payload: &Value, slots: &mut SlotInfo) {
     if let Some(s) = payload.get("active_slot").and_then(Value::as_str) {
         slots.active_slot = String::from(s);
     }
@@ -376,6 +449,16 @@ fn apply_slots_payload(payload: &Value, slots: &mut SlotInfo) {
         .filter(|s| !s.is_empty())
     {
         slots.boot_healthy_slot = String::from(bh);
+    }
+    if let Some(bp) = payload
+        .get("boot_pending_slot")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        slots.boot_pending_slot = String::from(bp);
+    }
+    if let Some(rr) = payload.get("reboot_required").and_then(Value::as_bool) {
+        slots.reboot_required = rr;
     }
     if let Some(ov) = payload
         .get("os_version")
@@ -679,6 +762,11 @@ fn install_local_rpkg(bus: &mut impl StoreBus, state: &mut StoreState, path: &st
 }
 
 fn apply_ab_upgrade(bus: &mut impl StoreBus, state: &mut StoreState) {
+    if state.ota_job.active {
+        state.status_is_error = false;
+        state.status_line = String::from("OTA update already in progress");
+        return;
+    }
     let path = state.upgrade_path.trim();
     if path.is_empty() || !path.starts_with('/') {
         state.status_is_error = true;
@@ -686,12 +774,14 @@ fn apply_ab_upgrade(bus: &mut impl StoreBus, state: &mut StoreState) {
             String::from("Enter an absolute .rpkg path (e.g. /packages/sys-update.rpkg)");
         return;
     }
-    match bus.call(&rbus_req(
-        "pkg",
-        "upgrade",
-        "service:pkg",
-        vec![(String::from("path"), Value::Str(String::from(path)))],
-    )) {
+    let args = vec![(String::from("path"), Value::Str(String::from(path)))];
+    if !matches!(
+        ota_config::try_start_async_ota(bus, state, args.clone()),
+        ota_config::AsyncOtaStart::Unsupported
+    ) {
+        return;
+    }
+    match bus.call(&rbus_req("pkg", "upgrade", "service:pkg", args)) {
         Ok(resp) if resp.status.is_ok() => {
             apply_slots_payload(&resp.payload, &mut state.slots);
             state.status_is_error = false;
@@ -777,12 +867,62 @@ fn build_ota_args(state: &StoreState) -> Option<Vec<(String, Value)>> {
     Some(args)
 }
 
+fn toggle_ota_channel(state: &mut StoreState) {
+    if state.ota_channel == "lan" {
+        state.ota_channel = String::from("public");
+        state.repo_url = state.public_repo_url.clone();
+        state.repo_ip.clear();
+        state.status_line = format!("OTA channel: Public ({})", state.repo_url);
+    } else {
+        state.ota_channel = String::from("lan");
+        state.repo_url = state.lan_repo_url.clone();
+        state.repo_ip = state.lan_repo_ip.clone();
+        state.status_line = if state.repo_ip.is_empty() {
+            format!("OTA channel: LAN Dev ({})", state.repo_url)
+        } else {
+            format!(
+                "OTA channel: LAN Dev ({} @ {})",
+                state.repo_url, state.repo_ip
+            )
+        };
+    }
+    state.slots.update_available = false;
+    state.slots.available_version.clear();
+    state.status_is_error = false;
+}
+
+fn request_system_reboot(bus: &mut impl StoreBus, state: &mut StoreState) {
+    match bus.call(&rbus_req(
+        "sys",
+        "power",
+        "service:sys",
+        vec![(String::from("action"), Value::Str(String::from("reboot")))],
+    )) {
+        Ok(resp) if resp.status.is_ok() => {
+            state.status_is_error = false;
+            state.status_line = String::from("Rebooting into updated A/B slot...");
+        }
+        Ok(resp) => {
+            state.status_is_error = true;
+            state.status_line = format!(
+                "Reboot failed: {}",
+                err_detail(&resp, resp.status.err().unwrap_or(RBusError::Denied))
+            );
+        }
+        Err(_) => {
+            state.status_is_error = true;
+            state.status_line = String::from("Reboot IPC error");
+        }
+    }
+}
+
 fn check_ota_update(bus: &mut impl StoreBus, state: &mut StoreState) {
     let Some(args) = build_ota_args(state) else {
         state.status_is_error = true;
         state.status_line = String::from("Invalid HTTPS OTA repository URL");
         return;
     };
+    ota_config::ensure_custom_ota_egress(bus, &state.repo_url, &state.repo_ip);
     match bus.call(&rbus_req("pkg", "check_update", "service:pkg", args)) {
         Ok(resp) if resp.status.is_ok() => {
             let update_available = resp
@@ -843,11 +983,24 @@ fn install_ota_upgrade(
     h: u64,
     state: &mut StoreState,
 ) {
+    if state.ota_job.active {
+        state.status_is_error = false;
+        state.status_line = String::from("OTA update already in progress");
+        return;
+    }
     let Some(args) = build_ota_args(state) else {
         state.status_is_error = true;
         state.status_line = String::from("Invalid HTTPS OTA repository URL");
         return;
     };
+    ota_config::ensure_custom_ota_egress(bus, &state.repo_url, &state.repo_ip);
+    if !matches!(
+        ota_config::try_start_async_ota(bus, state, args.clone()),
+        ota_config::AsyncOtaStart::Unsupported
+    ) {
+        return;
+    }
+
     state.status_is_error = false;
     state.status_line = String::from("Installing signed OTA update over TLS 1.3...");
     let _ = push_scene(bus, window_id, state, w, h);
@@ -879,6 +1032,9 @@ fn install_ota_upgrade(
                 .map(String::from)
                 .unwrap_or_else(|| state.slots.active_slot.clone());
             refresh_slots(bus, state);
+            if reboot_required || esp_flashed {
+                state.slots.reboot_required = true;
+            }
             state.slots.update_available = false;
             state.status_is_error = false;
             if reboot_required || esp_flashed {
@@ -911,10 +1067,10 @@ fn push_scene(
     bus: &mut impl StoreBus,
     window_id: u64,
     state: &StoreState,
-    w: u64,
-    h: u64,
+    client_w: u64,
+    client_h: u64,
 ) -> Result<(), &'static str> {
-    let (nodes, cmds) = build_scene(state, w, h);
+    let (nodes, cmds) = build_scene_client(state, client_w, client_h);
     let resp = bus
         .call(&rbus_req(
             "ui",
@@ -936,8 +1092,14 @@ fn push_scene(
 /// Runs the interactive RusticOS Graphical App Store & A/B System Updater loop.
 pub fn execute(bus: &mut impl StoreBus, cfg: &StoreConfig) -> Result<(), &'static str> {
     let mut state = StoreState::new(cfg);
+    let explicit_repo =
+        cfg.repo_overridden || cfg.repo_url != DEFAULT_PUBLIC_REPO_URL || !cfg.repo_ip.is_empty();
+    if !explicit_repo && let Some(ota) = ota_config::load_ota_conf(bus) {
+        state.apply_ota_config(ota);
+    }
     refresh_theme(bus, &mut state);
     refresh_slots(bus, &mut state);
+    ota_config::sync_existing_ota_job(bus, &mut state);
     refresh_catalog(bus, &mut state, false);
 
     let open = bus
@@ -966,15 +1128,18 @@ pub fn execute(bus: &mut impl StoreBus, cfg: &StoreConfig) -> Result<(), &'stati
         .and_then(Value::as_u64)
         .ok_or("missing_window_id")?;
 
-    let mut w = cfg.w;
-    let mut h = cfg.h;
-    push_scene(bus, window_id, &state, w, h)?;
+    // Track client-area dimensions directly: subtract v5 window chrome ONCE on initial open;
+    // compositor `"resize"` events already deliver client-area `WxH`.
+    let mut client_w = cfg.w.saturating_sub(STORE_CHROME_W).max(480);
+    let mut client_h = cfg.h.saturating_sub(STORE_CHROME_H).max(360);
+    push_scene(bus, window_id, &state, client_w, client_h)?;
 
     let mut idle_polls = 0u64;
+    let mut ota_poll_ticks = 0u64;
     loop {
         let mut handled_any = false;
         let mut closed = false;
-        for _ in 0..32 {
+        for _ in 0..16 {
             let poll = bus
                 .call(&rbus_req(
                     "ui",
@@ -1022,8 +1187,38 @@ pub fn execute(bus: &mut impl StoreBus, cfg: &StoreConfig) -> Result<(), &'stati
                 if let Some((rw, rh)) = arg.split_once('x')
                     && let (Ok(nw), Ok(nh)) = (rw.parse::<u64>(), rh.parse::<u64>())
                 {
-                    w = nw.clamp(480, 3840);
-                    h = nh.clamp(360, 2160);
+                    client_w = nw.clamp(480, 3840);
+                    client_h = nh.clamp(360, 2160);
+                }
+                continue;
+            }
+            if action == "window_blur" {
+                state.focused_input = 0;
+                continue;
+            }
+            if action == "focus_changed" {
+                let fid = arg.trim().parse::<u64>().unwrap_or(0);
+                state.focused_input = match fid {
+                    NODE_INPUT_REPO_URL | NODE_INPUT_UPGRADE_PATH => fid,
+                    _ => 0,
+                };
+                continue;
+            }
+            if action == "scroll" {
+                if matches!(state.tab, StoreTab::Apps | StoreTab::Installed) {
+                    let delta = arg.trim().parse::<i64>().unwrap_or(0);
+                    let installed_only = state.tab == StoreTab::Installed;
+                    let total = state
+                        .items
+                        .iter()
+                        .filter(|it| !installed_only || it.kind == PkgKind::Installed)
+                        .count();
+                    let max_scroll = total.saturating_sub(MAX_VISIBLE_ROWS);
+                    if delta < 0 {
+                        state.list_scroll = (state.list_scroll + 1).min(max_scroll);
+                    } else if delta > 0 {
+                        state.list_scroll = state.list_scroll.saturating_sub(1);
+                    }
                 }
                 continue;
             }
@@ -1031,18 +1226,24 @@ pub fn execute(bus: &mut impl StoreBus, cfg: &StoreConfig) -> Result<(), &'stati
             match (node_id, action) {
                 (NODE_BTN_TAB_APPS, "click") => {
                     state.tab = StoreTab::Apps;
+                    state.list_scroll = 0;
+                    state.focused_input = 0;
                     refresh_catalog(bus, &mut state, false);
                 }
                 (NODE_BTN_TAB_INSTALLED, "click") => {
                     state.tab = StoreTab::Installed;
+                    state.list_scroll = 0;
+                    state.focused_input = 0;
                     refresh_catalog(bus, &mut state, false);
                 }
                 (NODE_BTN_TAB_SYSTEM, "click") => {
                     state.tab = StoreTab::SystemAb;
+                    state.focused_input = 0;
                     refresh_slots(bus, &mut state);
                 }
                 (NODE_BTN_TAB_REPOS, "click") => {
                     state.tab = StoreTab::Repos;
+                    state.focused_input = 0;
                 }
                 (NODE_BTN_REFRESH, "click") => {
                     refresh_theme(bus, &mut state);
@@ -1068,6 +1269,7 @@ pub fn execute(bus: &mut impl StoreBus, cfg: &StoreConfig) -> Result<(), &'stati
                 }
                 (NODE_INPUT_UPGRADE_PATH, "submit") | (NODE_BTN_APPLY_UPGRADE, "click") => {
                     apply_ab_upgrade(bus, &mut state);
+                    ota_poll_ticks = 0;
                 }
                 (NODE_BTN_CONFIRM_HEALTH, "click") => {
                     confirm_slot_health(bus, &mut state);
@@ -1079,24 +1281,31 @@ pub fn execute(bus: &mut impl StoreBus, cfg: &StoreConfig) -> Result<(), &'stati
                     check_ota_update(bus, &mut state);
                 }
                 (NODE_BTN_SYS_UPGRADE, "click") => {
-                    install_ota_upgrade(bus, window_id, w, h, &mut state);
+                    install_ota_upgrade(bus, window_id, client_w, client_h, &mut state);
+                    ota_poll_ticks = 0;
                 }
-                (id, "click")
-                    if (NODE_ROW_ACTION_BASE..NODE_ROW_ACTION_BASE + MAX_VISIBLE_ROWS as u64)
-                        .contains(&id) =>
-                {
+                (NODE_BTN_CANCEL_OTA, "click") => {
+                    ota_config::cancel_ota_upgrade(bus, &mut state);
+                    ota_poll_ticks = 0;
+                }
+                (NODE_BTN_CHANNEL_TOGGLE, "click") => {
+                    toggle_ota_channel(&mut state);
+                }
+                (NODE_BTN_REBOOT_NOW, "click") => {
+                    request_system_reboot(bus, &mut state);
+                }
+                (id, "click") if (NODE_ROW_ACTION_BASE..NODE_ROW_LAUNCH_BASE).contains(&id) => {
                     handle_row_action(
                         bus,
                         window_id,
-                        w,
-                        h,
+                        client_w,
+                        client_h,
                         &mut state,
                         (id - NODE_ROW_ACTION_BASE) as usize,
                     );
                 }
                 (id, "click")
-                    if (NODE_ROW_LAUNCH_BASE..NODE_ROW_LAUNCH_BASE + MAX_VISIBLE_ROWS as u64)
-                        .contains(&id) =>
+                    if (NODE_ROW_LAUNCH_BASE..NODE_ROW_LAUNCH_BASE + 40).contains(&id) =>
                 {
                     handle_row_launch(bus, &mut state, (id - NODE_ROW_LAUNCH_BASE) as usize);
                 }
@@ -1108,13 +1317,35 @@ pub fn execute(bus: &mut impl StoreBus, cfg: &StoreConfig) -> Result<(), &'stati
             break;
         }
         if handled_any {
-            push_scene(bus, window_id, &state, w, h)?;
+            if state.ota_job.active {
+                ota_poll_ticks += 1;
+                if ota_poll_ticks >= OTA_POLL_INTERVAL_LOOPS {
+                    ota_poll_ticks = 0;
+                    let _ = ota_config::poll_active_ota_job(bus, &mut state);
+                }
+            }
+            push_scene(bus, window_id, &state, client_w, client_h)?;
             continue;
         }
 
         idle_polls += 1;
+        let mut needs_redraw = false;
+        if state.ota_job.active {
+            ota_poll_ticks += 1;
+            if ota_poll_ticks >= OTA_POLL_INTERVAL_LOOPS {
+                ota_poll_ticks = 0;
+                if ota_config::poll_active_ota_job(bus, &mut state) {
+                    needs_redraw = true;
+                }
+            }
+        } else {
+            ota_poll_ticks = 0;
+        }
         if idle_polls.is_multiple_of(24) && refresh_theme(bus, &mut state) {
-            push_scene(bus, window_id, &state, w, h)?;
+            needs_redraw = true;
+        }
+        if needs_redraw {
+            push_scene(bus, window_id, &state, client_w, client_h)?;
         }
         if cfg.max_idle_polls > 0 && idle_polls >= cfg.max_idle_polls {
             let _ = bus.call(&rbus_req(

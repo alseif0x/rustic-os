@@ -554,9 +554,7 @@ pub(super) fn try_demand_page_parts(
     let Some(digest) = process.text_digest else {
         return false;
     };
-    if process.shared_ro_ranges.iter().any(|&(base, pages)| {
-        page_va >= base && page_va < base + pages * rustic_kernel::memory::PAGE_SIZE
-    }) {
+    if rustic_kernel::memory::page_ranges_contain(&process.shared_ro_ranges, page_va) {
         return true;
     }
     let Some(Ok((frame, executable, reused))) =
@@ -570,7 +568,7 @@ pub(super) fn try_demand_page_parts(
     {
         return false;
     }
-    process.shared_ro_ranges.push((page_va, 1));
+    rustic_kernel::memory::insert_coalesced_page_range(&mut process.shared_ro_ranges, page_va, 1);
     process.demand_faults += 1;
     if reused {
         process.shared_text_reused += 1;

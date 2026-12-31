@@ -293,13 +293,14 @@ fn irq_bind(
     mcfg: &[McfgEntry],
     memory: &mut Memory,
 ) -> Result<u64, Error> {
-    let [dev_handle, entry_raw, reserved] = args;
-    if reserved != 0 {
+    let [dev_handle, entry_raw, flags] = args;
+    if !abi::irq_bind_flags_valid(flags) {
         return Err(Error::Invalid);
     }
     let entry_index = u16::try_from(entry_raw).map_err(|_| Error::Invalid)?;
+    let prefer_msi = (flags & abi::IRQ_BIND_PREFER_MSI) != 0;
     let plan = hw
-        .prepare_irq_bind(owner, dev_handle, entry_index)
+        .prepare_irq_bind_with_flags(owner, dev_handle, entry_index, prefer_msi)
         .map_err(Error::from)?;
     irq_dispatch::reset_msix_slot(plan.vector_slot);
     let dest_apic = apic::lapic_id();
@@ -319,15 +320,21 @@ fn irq_bind(
         IrqMode::Msi {
             cap_offset,
             is_64bit,
-        } => pcie::program_msi(
-            memory,
-            mcfg,
-            plan.bdf,
-            cap_offset,
-            is_64bit,
-            dest_apic,
-            plan.vector,
-        ),
+            msix_cap_offset,
+        } => {
+            if let Some(msix_off) = msix_cap_offset {
+                pcie::disable_msix(memory, mcfg, plan.bdf, msix_off);
+            }
+            pcie::program_msi(
+                memory,
+                mcfg,
+                plan.bdf,
+                cap_offset,
+                is_64bit,
+                dest_apic,
+                plan.vector,
+            )
+        }
     };
     if programmed.is_err() {
         hw.rollback_irq_bind(owner, plan.irq_handle);

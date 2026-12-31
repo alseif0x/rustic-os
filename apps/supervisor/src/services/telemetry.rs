@@ -232,7 +232,8 @@ pub(super) fn run_installer_process(
         return Err(ControlError::Failed);
     }
 
-    let mut last_pct = 0u64;
+    let mut last_pct = u64::MAX;
+    let mut last_msg = String::new();
     let (exit_kind, exit_code) = loop {
         match runtime::control([abi::REAP, child_pid, 0, 0, 0, 0, 0, 0]) {
             Ok(reaped) => break (reaped[0], reaped[1]),
@@ -242,13 +243,14 @@ pub(super) fn run_installer_process(
                     && let Ok(raw) = vfs.client.read_to_vec("/tmp/install-progress.txt")
                     && let Ok(text) = core::str::from_utf8(&raw)
                     && let Some((pct, msg)) = parse_progress_line(text)
-                    && pct > last_pct
+                    && (pct != last_pct || msg != last_msg)
                 {
                     last_pct = pct;
+                    last_msg = msg.clone();
                     report_sys_progress(broker, "running", pct, &msg);
                 }
                 if matches!(
-                    runtime::wait_set(&[shell_channel_token], 8),
+                    runtime::wait_set(&[shell_channel_token], 5),
                     Err(abi::Error::Closed)
                 ) {
                     kill_and_reap(child_pid);
@@ -421,6 +423,7 @@ pub(super) fn poll_driver_watchdog(
     rbus: Option<&mut RBusStack>,
     net: &mut Option<NetStack>,
     usb_storage: &mut Option<UsbStorageHandle>,
+    driver_vm: &mut Option<driver_vm::DriverVmHandle>,
     audio_drv_pid: &mut Option<u64>,
     audio_drv_id: &mut Option<u64>,
     services: &mut ServiceEndpoints,
@@ -440,9 +443,7 @@ pub(super) fn poll_driver_watchdog(
     {
         let prev_name = audio_drv_id.map_or("audio-drv", driver_short_name);
         *audio_drv_pid = None;
-        let mut no_driver_vm = None;
-        if let Some((new_pid, new_id)) =
-            start_audio_driver(me, rbus_stack, usb_storage, &mut no_driver_vm)
+        if let Some((new_pid, new_id)) = start_audio_driver(me, rbus_stack, usb_storage, driver_vm)
         {
             *audio_drv_pid = Some(new_pid);
             *audio_drv_id = Some(new_id);
@@ -490,11 +491,11 @@ pub(super) fn poll_driver_watchdog(
             kill_and_reap(old_rng_pid);
         }
 
-        let mut no_driver_vm = None;
-        if let Some(new_stack) = start_net_stack(me, rbus_stack, usb_storage, &mut no_driver_vm) {
+        if let Some(new_stack) = start_net_stack(me, rbus_stack, usb_storage, driver_vm) {
             let new_drv_pid = new_stack.net_drv_pid;
             let new_name = driver_short_name(new_stack.net_drv_id);
             desktop_session.nic_driver_label = new_stack.net_drv_label;
+            desktop_session.net_poll.invalidate();
             services.net_srv_pid = new_stack.net_srv_pid;
             *net = Some(new_stack);
             if let Some(vfs_stack) = vfs {
@@ -793,10 +794,129 @@ fn count_pending_approvals(rbus: &mut RBusStack) -> u64 {
     (count as u64).min(255)
 }
 
+fn query_shell_net_telemetry(
+    rbus: &mut RBusStack,
+    desktop_session: &DesktopSessionState,
+) -> (watchdog::NetTelemetrySnapshot, bool) {
+    let mut wifi_connected = false;
+    let mut wifi_rssi: i8 = 0;
+    let mut bt_enabled = false;
+    let mut wifi_active_nic = false;
+    let mut any_ok = false;
+
+    // Query cached status ONLY — never trigger live Wi-Fi or Bluetooth scans.
+    if let Ok(resp) = rbus.client.call(&CallRequest {
+        service: String::from("net"),
+        action: String::from("wifi_status"),
+        resource: String::from("service:net"),
+        args: Vec::new(),
+        expected_version: None,
+        idempotency_key: None,
+        confirmed: false,
+    }) && resp.status.is_ok()
+    {
+        any_ok = true;
+        wifi_connected = resp
+            .payload
+            .get("connected")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        if let Some(raw_rssi) = resp.payload.get("rssi_dbm").and_then(Value::as_str)
+            && let Ok(parsed) = raw_rssi.trim().parse::<i64>()
+        {
+            wifi_rssi = parsed.clamp(-127, 0) as i8;
+        }
+        bt_enabled = resp
+            .payload
+            .get("bt_enabled")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let vm_running = resp
+            .payload
+            .get("vm_running")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let net_kind = resp
+            .payload
+            .get("net_kind")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        wifi_active_nic = vm_running || net_kind == "wifi";
+    }
+
+    if !bt_enabled
+        && let Ok(resp) = rbus.client.call(&CallRequest {
+            service: String::from("net"),
+            action: String::from("bt_status"),
+            resource: String::from("service:net"),
+            args: Vec::new(),
+            expected_version: None,
+            idempotency_key: None,
+            confirmed: false,
+        })
+        && resp.status.is_ok()
+    {
+        any_ok = true;
+        bt_enabled = resp
+            .payload
+            .get("enabled")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+    }
+
+    let has_nic =
+        !desktop_session.nic_driver_label.is_empty() && desktop_session.nic_driver_label != "none";
+    let mut net_online = false;
+    if let Ok(resp) = rbus.client.call(&CallRequest {
+        service: String::from("net"),
+        action: String::from("info"),
+        resource: String::from("service:net"),
+        args: Vec::new(),
+        expected_version: None,
+        idempotency_key: None,
+        confirmed: false,
+    }) && resp.status.is_ok()
+    {
+        any_ok = true;
+        let profile = resp
+            .payload
+            .get("profile")
+            .and_then(Value::as_str)
+            .unwrap_or("offline");
+        let dhcp = resp
+            .payload
+            .get("dhcp")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let ip = resp
+            .payload
+            .get("ip")
+            .and_then(Value::as_str)
+            .unwrap_or("0.0.0.0");
+        let has_ip = dhcp || (!ip.is_empty() && ip != "0.0.0.0" && ip != "10.0.2.15");
+        let link_up = if wifi_active_nic {
+            wifi_connected
+        } else {
+            has_nic
+        };
+        net_online = link_up && has_ip && profile != "offline";
+    }
+
+    (
+        watchdog::NetTelemetrySnapshot {
+            net_online,
+            bt_enabled,
+            wifi_connected,
+            wifi_rssi,
+        },
+        any_ok,
+    )
+}
+
 fn publish_ui_shell_telemetry(
     rbus: &mut RBusStack,
     jobs: &[TrackedJob],
-    desktop_session: &DesktopSessionState,
+    desktop_session: &mut DesktopSessionState,
     ram_pct: u64,
 ) {
     let ssh_active = jobs.iter().any(|j| j.name == "sshd");
@@ -806,8 +926,19 @@ fn publish_ui_shell_telemetry(
         desktop_session.power_profile
     };
     let pending_approvals = count_pending_approvals(rbus);
-    let net_online =
-        !desktop_session.nic_driver_label.is_empty() && desktop_session.nic_driver_label != "none";
+    let now = runtime::clock();
+    let net_snap = if desktop_session.net_poll.should_query(now, false) {
+        let (snap, ok) = query_shell_net_telemetry(rbus, desktop_session);
+        if ok {
+            desktop_session.net_poll.record_success(now, snap);
+            snap
+        } else {
+            desktop_session.net_poll.record_failure(now);
+            desktop_session.net_poll.cached()
+        }
+    } else {
+        desktop_session.net_poll.cached()
+    };
     let _ = rbus.client.call(&CallRequest {
         service: String::from("ui"),
         action: String::from("set_telemetry"),
@@ -829,8 +960,16 @@ fn publish_ui_shell_telemetry(
             ),
             (String::from("ssh_active"), Value::Bool(ssh_active)),
             (String::from("cow_healthy"), Value::Bool(true)),
-            (String::from("net_online"), Value::Bool(net_online)),
-            (String::from("bt_enabled"), Value::Bool(false)),
+            (String::from("net_online"), Value::Bool(net_snap.net_online)),
+            (String::from("bt_enabled"), Value::Bool(net_snap.bt_enabled)),
+            (
+                String::from("wifi_connected"),
+                Value::Bool(net_snap.wifi_connected),
+            ),
+            (
+                String::from("wifi_rssi"),
+                Value::Str(format!("{}", net_snap.wifi_rssi)),
+            ),
         ],
         expected_version: None,
         idempotency_key: None,
@@ -846,7 +985,8 @@ pub(super) fn publish_power_telemetry(
     let now = runtime::clock();
     if !force
         && desktop_session.last_power_tick != 0
-        && now.saturating_sub(desktop_session.last_power_tick) < 300
+        && now.saturating_sub(desktop_session.last_power_tick)
+            < watchdog::POWER_TELEMETRY_IDLE_TICKS
     {
         return;
     }

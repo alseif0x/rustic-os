@@ -600,6 +600,21 @@ pub fn fill_hexagon(
     }
 }
 
+/// Branchless 4-wide opacity check returning `true` when every `0xAARRGGBB` pixel in `span`
+/// has `alpha == 0xFF`, enabling direct `copy_from_slice` blits without per-pixel branching.
+#[inline]
+pub(crate) fn span_all_opaque(span: &[u32]) -> bool {
+    let mut acc = 0xFF00_0000u32;
+    let (chunks, rem) = span.as_chunks::<4>();
+    for &[a, b, c, d] in chunks {
+        acc &= a & b & c & d;
+    }
+    for &p in rem {
+        acc &= p;
+    }
+    (acc >> 24) == 0xFF
+}
+
 /// Blits `src` onto `dst` at `(dst_x, dst_y)` clipping cleanly to rounded corners without allocating.
 pub fn blit_rounded(
     dst: &mut Surface,
@@ -625,8 +640,17 @@ pub fn blit_rounded(
         |dst_span, lx0, ly, _, _| {
             let n = dst_span.len();
             let s0 = (ly as usize) * src_stride + lx0 as usize;
-            for (d, &s) in dst_span.iter_mut().zip(&src_px[s0..s0 + n]) {
-                *d = blend_argb(s, *d);
+            let src_span = &src_px[s0..s0 + n];
+            if span_all_opaque(src_span) {
+                dst_span.copy_from_slice(src_span);
+            } else {
+                for (d, &s) in dst_span.iter_mut().zip(src_span) {
+                    if (s >> 24) == 0xFF {
+                        *d = s;
+                    } else if (s >> 24) != 0 {
+                        *d = blend_argb(s, *d);
+                    }
+                }
             }
         },
         |dst_px, lx, ly, _, _, cov| {

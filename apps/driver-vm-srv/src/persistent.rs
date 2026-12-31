@@ -8,6 +8,53 @@ const MIN_IDLE_SLEEP_NS: u64 = 1_000_000;
 const MAX_IDLE_SLEEP_NS: u64 = 50_000_000;
 const TICK_NS: u64 = 10_000_000;
 
+/// Maximum consecutive unexpected VM stops (`RunSliceResult::Stopped`) retried in place
+/// before giving up cleanly.
+pub const MAX_CRASH_RESTARTS: u32 = 5;
+/// Initial crash-restart backoff delay (50 ticks @ 100 Hz = 500 ms).
+pub const CRASH_BACKOFF_BASE_TICKS: u64 = 50;
+/// Ceiling on exponential crash-restart backoff delay (800 ticks @ 100 Hz = 8 s).
+pub const CRASH_BACKOFF_MAX_TICKS: u64 = 800;
+/// Continuous healthy uptime (30 s) after which consecutive crash count resets to zero.
+pub const HEALTHY_UPTIME_TICKS: u64 = 3_000;
+
+/// Bounded exponential-backoff restart policy for unexpected guest VM exits.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CrashRestartPolicy {
+    consecutive_crashes: u32,
+}
+
+impl CrashRestartPolicy {
+    pub const fn new() -> Self {
+        Self {
+            consecutive_crashes: 0,
+        }
+    }
+
+    pub const fn consecutive_crashes(&self) -> u32 {
+        self.consecutive_crashes
+    }
+
+    pub fn reset(&mut self) {
+        self.consecutive_crashes = 0;
+    }
+
+    /// Records an unexpected VM exit after `epoch_uptime_ticks`, returning `Some(backoff_ticks)`
+    /// to wait before an in-place FLR restart, or `None` once the bounded budget is exhausted.
+    pub fn on_crash(&mut self, epoch_uptime_ticks: u64) -> Option<u64> {
+        if epoch_uptime_ticks >= HEALTHY_UPTIME_TICKS {
+            self.consecutive_crashes = 0;
+        }
+        if self.consecutive_crashes >= MAX_CRASH_RESTARTS {
+            return None;
+        }
+        let shift = self.consecutive_crashes.min(4);
+        let backoff = (CRASH_BACKOFF_BASE_TICKS << shift).min(CRASH_BACKOFF_MAX_TICKS);
+        self.consecutive_crashes = self.consecutive_crashes.saturating_add(1);
+        Some(backoff)
+    }
+}
+
 /// Computes bounded `wait_set` sleep ticks honoring both the emulated Local APIC
 /// next timer deadline and any deferred `NET_OP_RECV_FRAME` timeout deadline.
 pub const fn compute_idle_wait_ticks(
@@ -42,7 +89,7 @@ pub const fn compute_idle_wait_ticks(
 
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
 mod guest {
-    use super::compute_idle_wait_ticks;
+    use super::{CrashRestartPolicy, compute_idle_wait_ticks};
     use crate::{
         blk_ipc::GuestBlkIpcServer,
         devices::PlatformDevices,
@@ -76,10 +123,10 @@ mod guest {
         vm::{CAP_UNRESTRICTED_GUEST, EPT_RWX, Vm},
     };
 
-    const INITIAL_BOOT_SLICE_STEPS: u32 = 8_192;
-    const INITIAL_BOOT_SLICE_EXT_INTR: u32 = 1_024;
-    const PERSISTENT_SLICE_MAX_STEPS: u32 = 1_024;
-    const PERSISTENT_SLICE_MAX_EXT_INTR: u32 = 256;
+    const INITIAL_BOOT_SLICE_STEPS: u32 = 256;
+    const INITIAL_BOOT_SLICE_EXT_INTR: u32 = 15;
+    const PERSISTENT_SLICE_MAX_STEPS: u32 = 2_048;
+    const PERSISTENT_SLICE_MAX_EXT_INTR: u32 = 32;
     const GRACEFUL_SHUTDOWN_STEPS: u32 = 64;
 
     /// Live bootstrap IPC endpoints owned by persistent `driver-vm-srv`.
@@ -521,7 +568,38 @@ mod guest {
 
     enum EpochExit {
         Done,
-        Restart { rpc_corr: u64 },
+        Restart { rpc_corr: Option<u64> },
+    }
+
+    /// Waits for `backoff_ticks` before an automatic crash restart while still
+    /// honoring `DRV_VM_OP_EXIT` or `ctrl_ep` closure immediately.
+    ///
+    /// Returns `true` if shutdown was requested during the backoff window.
+    fn wait_backoff_or_exit(ctrl_ep: &Endpoint, backoff_ticks: u64) -> bool {
+        let deadline = sdk_runtime::clock().saturating_add(backoff_ticks);
+        loop {
+            loop {
+                match ctrl_ep.receive() {
+                    Ok(msg) => {
+                        if let Ok(words) = abi::decode(msg.payload())
+                            && words[0] == DRV_VM_OP_EXIT
+                        {
+                            return true;
+                        }
+                    }
+                    Err(Error::Ipc(ipc::Error::WouldBlock)) => break,
+                    Err(_) => return true,
+                }
+            }
+            let now = sdk_runtime::clock();
+            if now >= deadline {
+                return false;
+            }
+            let step = (deadline - now).min(10);
+            if sdk_runtime::wait_set(&[ctrl_ep.token()], step).is_err() {
+                return true;
+            }
+        }
     }
 
     fn reset_report_for_restart(report: &mut DriverDomainReport, restart_count: u64) {
@@ -540,6 +618,12 @@ mod guest {
         report.storage_model = String::from("none");
         report.audio_streams = 0;
         report.input_devices = 0;
+        report.bt_enabled = false;
+        report.bt_backend = String::from("hci-standby");
+        report.bt_controller_addr = String::from("00:00:00:00:00:00");
+        report.bt_hci_cmds = 0;
+        report.bt_hci_events = 0;
+        report.bt_devices_encoded.clear();
         report.restart_count = restart_count;
     }
 
@@ -562,8 +646,10 @@ mod guest {
         let mut ready_signaled = false;
         let mut current_prep = Some(initial_prep);
         let mut pending_restart_reply: Option<(u64, bool)> = None;
+        let mut crash_policy = CrashRestartPolicy::new();
 
         while let Some(mut prep) = current_prep.take() {
+            let epoch_start_tick = sdk_runtime::clock();
             let mut rt =
                 DriverDomainRuntime::new(prep.vcpu, prep.bus, prep.devices, hw.report.clone());
             rt.report.restart_count = restart_count;
@@ -599,6 +685,20 @@ mod guest {
             match exit_kind {
                 EpochExit::Done => break,
                 EpochExit::Restart { rpc_corr } => {
+                    if rpc_corr.is_none() {
+                        let uptime = sdk_runtime::clock().saturating_sub(epoch_start_tick);
+                        let Some(backoff_ticks) = crash_policy.on_crash(uptime) else {
+                            break;
+                        };
+                        if wait_backoff_or_exit(&ctrl_ep, backoff_ticks) {
+                            break;
+                        }
+                    } else {
+                        crash_policy.reset();
+                    }
+
+                    rpc_server.cancel_pending_for_restart();
+                    net_server.cancel_pending_for_restart();
                     let flr_done = hw.flr_and_reclaim_all();
                     if flr_done {
                         flr_supported = true;
@@ -607,10 +707,12 @@ mod guest {
                     reset_report_for_restart(&mut hw.report, restart_count);
 
                     if let Some(next_prep) = reload_vm(&mut hw) {
-                        pending_restart_reply = Some((rpc_corr, flr_done));
+                        pending_restart_reply = rpc_corr.map(|corr| (corr, flr_done));
                         current_prep = Some(next_prep);
                     } else {
-                        rpc_server.send_restart_reply(rpc_corr, false, restart_count, flr_done);
+                        if let Some(corr) = rpc_corr {
+                            rpc_server.send_restart_reply(corr, false, restart_count, flr_done);
+                        }
                         break;
                     }
                 }
@@ -678,11 +780,15 @@ mod guest {
             on_report(&rt.report);
         }
 
+        let had_restart_reply = pending_restart_reply.is_some();
         if let Some((corr, flr_done)) = pending_restart_reply {
             rpc_server.send_restart_reply(corr, boot_ok, rt.report.restart_count, flr_done);
         }
 
         if !boot_ok {
+            if *ready_signaled && !had_restart_reply {
+                return EpochExit::Restart { rpc_corr: None };
+            }
             return EpochExit::Done;
         }
         if !*ready_signaled {
@@ -694,6 +800,7 @@ mod guest {
 
         let mut last_ns = time::monotonic_ns();
         let mut wait_tokens = Vec::with_capacity(12);
+        let mut busy_slices = 0u32;
 
         loop {
             if poll_ctrl_runtime(ctrl_ep, snd_server, input_server, rt) {
@@ -714,8 +821,7 @@ mod guest {
             rt.pump_dataplane(&mut mem);
 
             let net_injected = net_server.poll_requests(rt, &mut mem, now_tick);
-            let rpc_poll =
-                rpc_server.poll_requests(rt, &mut mem, &mut runner, forwarder, rpc_flags);
+            let rpc_poll = rpc_server.poll_requests(rt, &mut mem, rpc_flags, now_tick);
             if let Some(corr) = rpc_poll.restart_corr {
                 let _ = rt.request_graceful_shutdown(
                     &mut runner,
@@ -723,13 +829,9 @@ mod guest {
                     forwarder,
                     GRACEFUL_SHUTDOWN_STEPS,
                 );
-                return EpochExit::Restart { rpc_corr: corr };
-            }
-            if rpc_poll.vm_stopped {
-                rt.sync_report_snapshot();
-                rt.report.vm_running = false;
-                rt.report.backend = String::from("vtx-exit-error");
-                return EpochExit::Done;
+                return EpochExit::Restart {
+                    rpc_corr: Some(corr),
+                };
             }
 
             let blk_poll = blk_server.poll_requests(rt, &mut mem, &mut runner, forwarder);
@@ -737,7 +839,7 @@ mod guest {
                 rt.sync_report_snapshot();
                 rt.report.vm_running = false;
                 rt.report.backend = String::from("vtx-exit-error");
-                return EpochExit::Done;
+                return EpochExit::Restart { rpc_corr: None };
             }
 
             let snd_poll = snd_server.poll_requests(rt, &mut mem, &mut runner, forwarder);
@@ -745,7 +847,7 @@ mod guest {
                 rt.sync_report_snapshot();
                 rt.report.vm_running = false;
                 rt.report.backend = String::from("vtx-exit-error");
-                return EpochExit::Done;
+                return EpochExit::Restart { rpc_corr: None };
             }
 
             let input_poll = input_server.poll_requests(rt, &mut mem, &mut runner, forwarder);
@@ -753,7 +855,7 @@ mod guest {
                 rt.sync_report_snapshot();
                 rt.report.vm_running = false;
                 rt.report.backend = String::from("vtx-exit-error");
-                return EpochExit::Done;
+                return EpochExit::Restart { rpc_corr: None };
             }
 
             let has_lapic_irq = rt.inject_pending_lapic_irq();
@@ -768,10 +870,18 @@ mod guest {
                 rt.halted = false;
             }
             if rt.halted && !has_lapic_irq && !has_hw_irq {
-                let wait_ticks = compute_idle_wait_ticks(
-                    rt.devices.lapic.next_deadline_ns(),
+                let pending_rem = [
                     net_server.pending_remaining_ticks(now_tick),
-                );
+                    rpc_server.pending_remaining_ticks(now_tick),
+                    blk_server.pending_remaining_ticks(),
+                    snd_server.pending_remaining_ticks(),
+                    input_server.pending_remaining_ticks(),
+                ]
+                .into_iter()
+                .flatten()
+                .min();
+                let wait_ticks =
+                    compute_idle_wait_ticks(rt.devices.lapic.next_deadline_ns(), pending_rem);
                 wait_tokens.clear();
                 wait_tokens.push(ctrl_ep.token());
                 if let Some(tok) = net_server.token() {
@@ -808,14 +918,45 @@ mod guest {
                     rt.sync_report_snapshot();
                     rt.report.vm_running = false;
                     rt.report.backend = String::from("vtx-exit-error");
-                    return EpochExit::Done;
+                    return EpochExit::Restart { rpc_corr: None };
                 }
-                RunSliceResult::Halted { .. } | RunSliceResult::BudgetExhausted => {}
+                RunSliceResult::Halted { .. } => {
+                    busy_slices = 0;
+                }
+                RunSliceResult::BudgetExhausted => {
+                    busy_slices = busy_slices.wrapping_add(1);
+                }
             }
 
-            // Deliver any guest L2 frame produced during this vCPU slice without waiting.
-            net_server.poll_pending(rt, sdk_runtime::clock());
-            rt.sync_report_snapshot();
+            // Deliver any guest L2 frame or deferred RPC reply produced during this vCPU slice.
+            let post_tick = sdk_runtime::clock();
+            net_server.poll_pending(rt, post_tick);
+            rpc_server.poll_pending(rt, post_tick);
+
+            // Periodically yield 1 tick when guest runs continuously unhalted so single-core
+            // systems keep supervisor/compositor/IPC crisp while waking immediately on any IPC.
+            if !rt.halted && busy_slices >= 64 {
+                busy_slices = 0;
+                wait_tokens.clear();
+                wait_tokens.push(ctrl_ep.token());
+                if let Some(tok) = net_server.token() {
+                    wait_tokens.push(tok);
+                }
+                if let Some(tok) = rpc_server.token() {
+                    wait_tokens.push(tok);
+                }
+                if let Some(tok) = blk_server.token() {
+                    wait_tokens.push(tok);
+                }
+                if let Some(tok) = snd_server.token() {
+                    wait_tokens.push(tok);
+                }
+                if let Some(tok) = input_server.token() {
+                    wait_tokens.push(tok);
+                }
+                forwarder.append_wait_tokens(&mut wait_tokens);
+                let _ = sdk_runtime::wait_set(&wait_tokens, 1);
+            }
         }
     }
 }
@@ -840,5 +981,22 @@ mod tests {
         assert_eq!(compute_idle_wait_ticks(None, Some(2)), 2);
         assert_eq!(compute_idle_wait_ticks(None, Some(0)), 1);
         assert_eq!(compute_idle_wait_ticks(Some(10_000_000), Some(4)), 1);
+    }
+
+    #[test]
+    fn crash_restart_policy_backs_off_caps_and_resets_after_healthy_uptime() {
+        let mut policy = CrashRestartPolicy::new();
+        assert_eq!(policy.on_crash(10), Some(50));
+        assert_eq!(policy.on_crash(10), Some(100));
+        assert_eq!(policy.on_crash(10), Some(200));
+        assert_eq!(policy.on_crash(10), Some(400));
+        assert_eq!(policy.on_crash(10), Some(800));
+        // Exhausted after MAX_CRASH_RESTARTS consecutive quick crashes.
+        assert_eq!(policy.on_crash(10), None);
+        assert_eq!(policy.consecutive_crashes(), MAX_CRASH_RESTARTS);
+
+        // Long healthy uptime clears consecutive crash counter so isolated faults recover.
+        assert_eq!(policy.on_crash(HEALTHY_UPTIME_TICKS), Some(50));
+        assert_eq!(policy.consecutive_crashes(), 1);
     }
 }

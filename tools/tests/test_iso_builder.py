@@ -156,6 +156,58 @@ class IsoBuilderTests(unittest.TestCase):
             with self.assertRaises(FileNotFoundError):
                 iso_builder._stage_wifi_domain_bundle(empty_bundle, staging)
 
+    def test_seed_ota_trust_and_config_stages_pub_conf_and_ca_without_private_keys(self):
+        import image_profiles
+        import ota_server
+
+        with tempfile.TemporaryDirectory(prefix="rustic-iso-ota-") as tmp:
+            root = Path(tmp)
+            keys_dir = root / "ota-keys"
+            ota_server.init_ota_keys(keys_dir, bind_ip="192.168.1.77")
+
+            staging = root / "staging"
+            staging.mkdir()
+            base_ca = (
+                "-----BEGIN CERTIFICATE-----\n"
+                "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAtestbasecert\n"
+                "-----END CERTIFICATE-----\n"
+            )
+            meta = iso_builder._seed_ota_trust_and_config(
+                staging,
+                base_ca,
+                ota_keys_dir=keys_dir,
+                lan_ip="192.168.1.77",
+            )
+            self.assertTrue(meta["trusted_pub_seeded"])
+            self.assertTrue(meta["ota_ca_appended"])
+            self.assertLessEqual(meta["ca_bundle_bytes"], iso_builder.MAX_OTA_CA_BUNDLE_BYTES)
+
+            trusted_pub = staging / "etc/pkg/trusted.pub"
+            self.assertTrue(trusted_pub.is_file())
+            self.assertEqual(trusted_pub.read_bytes(), (keys_dir / "ota-trusted.pub").read_bytes())
+
+            ota_conf = (staging / "etc/pkg/ota.conf").read_text(encoding="utf-8")
+            self.assertIn("channel=public\n", ota_conf)
+            self.assertIn(
+                "repo_url=https://github.com/alseif0x/rustic-os/releases/latest/download/index.sig\n",
+                ota_conf,
+            )
+            self.assertIn("lan_url=https://ota.rustic.local:8443/repo/index.sig\n", ota_conf)
+            self.assertIn("lan_ip=192.168.1.77\n", ota_conf)
+            self.assertIn("auto_check=1\n", ota_conf)
+            self.assertIn("auto_confirm=1\n", ota_conf)
+
+            ca_bundle = (staging / "etc/ssl/ca-bundle.pem").read_text(encoding="utf-8")
+            self.assertIn("MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAtestbasecert", ca_bundle)
+            self.assertIn((keys_dir / "ota-ca.pem").read_text(encoding="utf-8").strip(), ca_bundle)
+            self.assertLessEqual(len(ca_bundle.encode("utf-8")), 120_000)
+
+            # No private key files may ever be staged, and secret hygiene scanner must pass clean.
+            staged_names = [p.name for p in staging.rglob("*") if p.is_file()]
+            self.assertFalse(any(name.endswith(".key") for name in staged_names))
+            scan = image_profiles.scan_staging_for_secrets(staging, strict=True)
+            self.assertTrue(scan["clean"])
+
 
 if __name__ == "__main__":
     unittest.main()

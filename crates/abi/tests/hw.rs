@@ -121,7 +121,10 @@ fn flags_dma_bounds_and_vendor_device_packing_validate_strictly() {
 fn pci_device_info_round_trips_and_rejects_malformed_wire_bytes() {
     assert_eq!(PciBarInfo::ENCODED_LEN, 24);
     assert_eq!(VirtioCapInfo::ENCODED_LEN, 16);
-    assert_eq!(PciDeviceInfo::ENCODED_LEN, 248);
+    assert_eq!(PciDeviceInfo::ENCODED_LEN, 256);
+    assert!(irq_bind_flags_valid(0));
+    assert!(irq_bind_flags_valid(IRQ_BIND_PREFER_MSI));
+    assert!(!irq_bind_flags_valid(2));
 
     let mut info = PciDeviceInfo {
         bus: 0,
@@ -129,6 +132,10 @@ fn pci_device_info_round_trips_and_rejects_malformed_wire_bytes() {
         function: 0,
         vendor_id: 0x1af4,
         device_id: 0x1042,
+        subsys_vendor_id: 0x8086,
+        subsys_device_id: 0x0094,
+        prog_if: 0x00,
+        revision: 0x01,
         bars: [PciBarInfo::default(); MAX_BARS],
         virtio_caps: [VirtioCapInfo::default(); MAX_VIRTIO_CAPS],
         virtio_cap_count: 3,

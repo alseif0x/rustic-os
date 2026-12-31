@@ -29,8 +29,8 @@ const ARCH: &str = "x86_64";
 const ABI: &str = "rusticos-abi-v1";
 const MAX_UNPACK: u64 = 64 * 1024 * 1024;
 const LICENSES: &str = "Apache-2.0|MIT|BSD-2-Clause|BSD-3-Clause|ISC|MPL-2.0|CC0-1.0|CC-BY-4.0";
-const SECRETS: &str = "sk-|ghp_|gho_|github_pat_|bearer |password=|begin private key|begin rsa private key|begin ec private key|begin openssh private key|active_grants|source_grants|/vault|.pem|.key|id_rsa|id_ed25519";
-const SENS_SEG: &str = "vault|shadow.cfg|keyring|.env|id_rsa|id_ed25519";
+const SECRETS: &str = "sk-|ghp_|gho_|github_pat_|bearer |password=|begin private key|begin rsa private key|begin ec private key|begin openssh private key|active_grants|source_grants|/vault|vault.rfsenc|wifi-system.rfsenc|.pem|.key|id_rsa|id_ed25519";
+const SENS_SEG: &str = "vault|vault.rfsenc|wifi-system.rfsenc|wifi-system.key|shadow.cfg|keyring|.env|id_rsa|id_ed25519";
 
 fn ks(k: &str, v: &str) -> (String, Value) {
     (String::from(k), Value::Str(String::from(v)))
@@ -75,6 +75,9 @@ fn bad_abs(path: &str) -> bool {
     p.is_empty()
         || !p.starts_with('/')
         || has_trav(p)
+        || lo == "/var/vault.rfsenc"
+        || lo == "/var/wifi-system.rfsenc"
+        || lo == "/var/wifi-system.key"
         || "/|/vault|/etc|/boot|/efi|/bin|/lib"
             .split('|')
             .any(|r| lo == r || (r != "/" && lo.starts_with(&format!("{r}/"))))
@@ -89,6 +92,7 @@ fn bad_rel(path: &str) -> bool {
         || has_trav(p)
         || lo.ends_with(".pem")
         || lo.ends_with(".key")
+        || lo.ends_with(".rfsenc")
         || lo.split('/').any(|s| SENS_SEG.split('|').any(|k| s == k))
 }
 
@@ -489,6 +493,11 @@ mod tests {
             "r|exit_export_run||D",
             "r|rcapsule_pack|app_id=demo|D",
             "r|exit_export_preview|workspace=/vault/k|D",
+            "r|exit_export_preview|workspace=/var/wifi-system.rfsenc|D",
+            "r|exit_export_preview|target_path=/var/wifi-system.key|D",
+            "r|rcapsule_inspect|entry_paths=var/wifi-system.rfsenc|D",
+            "r|rcapsule_inspect|entry_paths=var/wifi-system.key|D",
+            "r|rcapsule_inspect|payload_sample=/var/wifi-system.rfsenc|D",
             "r|exit_export_preview|target_path=/work/../etc/x|D",
             "r|exit_export_preview|include_credentials=b:true|D",
             "w|exit_export_run|copy_source_grants=b:true|D",

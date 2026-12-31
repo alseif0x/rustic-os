@@ -7,6 +7,8 @@ use rustic_rbus::{ActionDesc, ActionMask, CallRequest, ParamDesc, ParamType, RBu
 use super::{BrokerEngine, BrokerFs, ExecFailure, ExecSuccess, require_str_arg};
 
 const STANDBY_PROFILE: &str = "standby";
+const DRIVER_VM_BT_BACKEND: &str = "driver-vm-hci";
+const ZERO_BD_ADDR: &str = "00:00:00:00:00:00";
 
 /// One discovered Bluetooth LE / Audio peripheral reported by `driver-vm-srv`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -118,7 +120,17 @@ pub(super) fn bt_action_descs() -> Vec<ActionDesc> {
     use ParamType::{Bool, Str, U64};
     vec![
         act("bt_status", "Query BT HCI status", M::READ, &[]),
-        act("bt_scan", "List BT LE/Audio devices", M::READ, &[]),
+        act(
+            "bt_scan",
+            "List BT LE/Audio devices",
+            M::READ,
+            &[(
+                "cached",
+                Bool,
+                false,
+                "Return cached BT rows without triggering a live scan (default true)",
+            )],
+        ),
         act(
             "bt_pair",
             "Pair BT device by BD_ADDR",
@@ -167,7 +179,7 @@ fn bounded_str<'a>(req: &'a CallRequest, key: &str, max: usize) -> Option<&'a st
         .filter(|s| !s.is_empty() && s.len() <= max)
 }
 
-fn parse_bt_device_lines(raw: &str, paired_addr: &str) -> Vec<BtDevice> {
+pub(super) fn parse_bt_device_lines(raw: &str, paired_addr: &str) -> Vec<BtDevice> {
     let mut out = Vec::new();
     for line in raw.lines().map(str::trim).filter(|l| !l.is_empty()) {
         let mut p = line.split('|');
@@ -195,19 +207,126 @@ fn parse_bt_device_lines(raw: &str, paired_addr: &str) -> Vec<BtDevice> {
     out
 }
 
+pub(super) fn parse_bt_ready_log(log: &str) -> Option<Option<String>> {
+    let mut found: Option<Option<String>> = None;
+    for line in log.lines() {
+        let Some(idx) = line.find("RUSTIC-DD:BT-READY") else {
+            continue;
+        };
+        let mut addr = None;
+        for tok in line[idx..].split_whitespace() {
+            if let Some(raw_addr) = tok.strip_prefix("addr=")
+                && let Ok(valid) = validate_bd_addr(raw_addr)
+                && valid != ZERO_BD_ADDR
+            {
+                addr = Some(valid);
+            }
+        }
+        found = Some(addr);
+    }
+    found
+}
+
 impl<F: BrokerFs> BrokerEngine<F> {
-    pub(super) fn exec_net_bt_status(&self) -> Result<ExecSuccess, ExecFailure> {
+    pub(super) fn mark_bt_driver_vm_ready(&mut self, controller_addr: Option<&str>) {
+        self.bt.enabled = true;
+        self.wifi.bt_enabled = true;
+        if self.bt.backend.is_empty() || self.bt.backend == "hci-standby" {
+            self.bt.backend = String::from(DRIVER_VM_BT_BACKEND);
+        }
+        if let Some(raw) = controller_addr
+            && let Ok(valid) = validate_bd_addr(raw)
+            && valid != ZERO_BD_ADDR
+        {
+            self.bt.controller_addr = valid;
+        }
+    }
+
+    fn sync_bt_from_driver_vm(&mut self) {
+        if let Some(addr_opt) = parse_bt_ready_log(&self.wifi.guest_log) {
+            self.mark_bt_driver_vm_ready(addr_opt.as_deref());
+        } else if self.wifi.bt_enabled {
+            self.mark_bt_driver_vm_ready(None);
+        }
+
+        let now_tick = self.last_tick;
+        if self.driver_vm_telemetry_backoff.in_backoff(now_tick) {
+            return;
+        }
+
+        let live_res = self.driver_vm.as_mut().map(|vm| vm.live_status());
+        match live_res {
+            Some(Ok(live)) => {
+                self.driver_vm_telemetry_backoff.record_success();
+                self.wifi.vm_running = live.vm_running;
+                self.wifi.dd_agent_ready = live.dd_agent_ready;
+                if live.bt_ready {
+                    self.mark_bt_driver_vm_ready(live.bt_controller_addr.as_deref());
+                }
+                if let Some(log) = live.guest_log
+                    && !log.is_empty()
+                {
+                    if let Some(addr_opt) = parse_bt_ready_log(&log) {
+                        self.mark_bt_driver_vm_ready(addr_opt.as_deref());
+                    }
+                    self.wifi.guest_log = log;
+                }
+            }
+            Some(Err(err)) if err.rbus_error == RBusError::Io || err.detail.contains("timeout") => {
+                self.driver_vm_telemetry_backoff.record_timeout(now_tick);
+                return;
+            }
+            _ => {}
+        }
+
+        if !self.bt.enabled || self.bt.devices.is_empty() {
+            match self.driver_vm.as_mut().map(|vm| vm.bt_scan_cached()) {
+                Some(Ok(raw)) => {
+                    let parsed = parse_bt_device_lines(&raw, &self.bt.paired_addr);
+                    if !parsed.is_empty() {
+                        self.bt.devices = parsed;
+                        self.mark_bt_driver_vm_ready(None);
+                    }
+                }
+                Some(Err(err))
+                    if err.rbus_error == RBusError::Io || err.detail.contains("timeout") =>
+                {
+                    self.driver_vm_telemetry_backoff.record_timeout(now_tick);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    pub(super) fn exec_net_bt_status(&mut self) -> Result<ExecSuccess, ExecFailure> {
+        self.sync_bt_from_driver_vm();
         ok_net(self.bt.status_payload())
     }
 
-    pub(super) fn exec_net_bt_scan(&mut self) -> Result<ExecSuccess, ExecFailure> {
-        if let Some(vm) = self.driver_vm.as_mut()
-            && let Ok(raw) = vm.bt_scan()
-        {
-            let parsed = parse_bt_device_lines(&raw, &self.bt.paired_addr);
-            if !parsed.is_empty() {
-                self.bt.devices = parsed;
+    pub(super) fn exec_net_bt_scan(
+        &mut self,
+        req: &CallRequest,
+    ) -> Result<ExecSuccess, ExecFailure> {
+        let cached_only = req.arg("cached").and_then(Value::as_bool).unwrap_or(true);
+        let mut discovered = false;
+        if let Some(vm) = self.driver_vm.as_mut() {
+            let scan_res = if cached_only {
+                vm.bt_scan_cached()
+            } else {
+                vm.bt_scan()
+            };
+            if let Ok(raw) = scan_res {
+                let parsed = parse_bt_device_lines(&raw, &self.bt.paired_addr);
+                if !parsed.is_empty() {
+                    self.bt.devices = parsed;
+                    discovered = true;
+                }
             }
+        }
+        if discovered {
+            self.mark_bt_driver_vm_ready(None);
+        } else if !self.bt.enabled {
+            self.sync_bt_from_driver_vm();
         }
         ok_net(Value::Map(vec![
             kv("enabled", Value::Bool(self.bt.enabled)),
@@ -298,6 +417,7 @@ impl<F: BrokerFs> BrokerEngine<F> {
     ) -> Result<ExecSuccess, ExecFailure> {
         if let Some(v) = req.arg("enabled").and_then(Value::as_bool) {
             self.bt.enabled = v;
+            self.wifi.bt_enabled = v;
         }
         if let Some(s) = bounded_str(req, "backend", 64) {
             self.bt.backend = String::from(s);
@@ -431,5 +551,273 @@ mod tests {
         assert_eq!(r.status, Ok(()));
         assert_eq!(sf(&r.payload, "paired_addr"), Some(""));
         assert_eq!(sf(&r.payload, "audio_profile"), Some("standby"));
+    }
+
+    struct MockBtDriverVm {
+        guest_log: Option<String>,
+        bt_rows: String,
+    }
+
+    impl crate::driver_vm_client::DriverVmBackend for MockBtDriverVm {
+        fn wifi_scan(&mut self) -> Result<String, crate::driver_vm_client::DriverVmCallError> {
+            Ok(String::new())
+        }
+        fn wifi_connect(
+            &mut self,
+            _ssid: &str,
+            _passphrase: &str,
+        ) -> Result<(), crate::driver_vm_client::DriverVmCallError> {
+            Ok(())
+        }
+        fn wifi_disconnect(&mut self) -> Result<(), crate::driver_vm_client::DriverVmCallError> {
+            Ok(())
+        }
+        fn bt_scan(&mut self) -> Result<String, crate::driver_vm_client::DriverVmCallError> {
+            Ok(self.bt_rows.clone())
+        }
+        fn bt_pair(
+            &mut self,
+            _addr: &str,
+        ) -> Result<(), crate::driver_vm_client::DriverVmCallError> {
+            Ok(())
+        }
+        fn bt_disconnect(
+            &mut self,
+            _addr: Option<&str>,
+        ) -> Result<(), crate::driver_vm_client::DriverVmCallError> {
+            Ok(())
+        }
+        fn restart_domain(
+            &mut self,
+        ) -> Result<(u64, bool), crate::driver_vm_client::DriverVmCallError> {
+            Ok((1, false))
+        }
+        fn live_status(
+            &mut self,
+        ) -> Result<
+            crate::driver_vm_client::DriverVmLiveStatus,
+            crate::driver_vm_client::DriverVmCallError,
+        > {
+            Ok(crate::driver_vm_client::DriverVmLiveStatus {
+                vm_running: true,
+                dd_agent_ready: true,
+                guest_log: self.guest_log.clone(),
+                ..Default::default()
+            })
+        }
+    }
+
+    #[test]
+    fn bt_status_surfaces_async_driver_vm_hci_ready_and_cached_devices() {
+        let mut e = BrokerEngine::new(MockFs::new());
+        // 1. Standby when Driver Domain reports neither BT-READY nor cached devices.
+        e.attach_driver_vm(alloc::boxed::Box::new(MockBtDriverVm {
+            guest_log: Some(String::from("RUSTIC-DD:READY kernel=6.12\n")),
+            bt_rows: String::new(),
+        }));
+        let standby = call(&mut e, ADMIN, "bt_status", Vec::new());
+        assert_eq!(standby.status, Ok(()));
+        assert_eq!(standby.payload.get("enabled"), Some(&Value::Bool(false)));
+        assert_eq!(sf(&standby.payload, "backend"), Some("hci-standby"));
+
+        // 2. Async `hci0` bring-up logged by `dd-agent` promotes `bt_status` to `driver-vm-hci`
+        //    with controller BD_ADDR automatically.
+        e.attach_driver_vm(alloc::boxed::Box::new(MockBtDriverVm {
+            guest_log: Some(String::from(
+                "RUSTIC-DD:READY kernel=6.12\nRUSTIC-DD:BT-READY dev=hci0 addr=40:ec:99:11:22:33\n",
+            )),
+            bt_rows: String::new(),
+        }));
+        let ready = call(&mut e, ADMIN, "bt_status", Vec::new());
+        assert_eq!(ready.status, Ok(()));
+        assert_eq!(ready.payload.get("enabled"), Some(&Value::Bool(true)));
+        assert_eq!(sf(&ready.payload, "backend"), Some("driver-vm-hci"));
+        assert_eq!(
+            sf(&ready.payload, "controller_addr"),
+            Some("40:EC:99:11:22:33")
+        );
+
+        // 3. Cached BT scan rows alone also promote `enabled=true` + `backend="driver-vm-hci"`.
+        let mut e2 = BrokerEngine::new(MockFs::new());
+        e2.attach_driver_vm(alloc::boxed::Box::new(MockBtDriverVm {
+            guest_log: None,
+            bt_rows: String::from("11:22:33:44:55:66|Headphones|-42|Audio\n"),
+        }));
+        let from_scan = call(&mut e2, ADMIN, "bt_status", Vec::new());
+        assert_eq!(from_scan.status, Ok(()));
+        assert_eq!(from_scan.payload.get("enabled"), Some(&Value::Bool(true)));
+        assert_eq!(sf(&from_scan.payload, "backend"), Some("driver-vm-hci"));
+        assert_eq!(from_scan.payload.get("devices_count"), Some(&Value::U64(1)));
+
+        // 4. Direct `bt_ready` + `bt_controller_addr` in `live_status()` promotes `bt_status`
+        //    even after serial logs have scrolled past `RUSTIC-DD:BT-READY`.
+        use crate::driver_vm_client::{DriverVmBackend, DriverVmCallError, DriverVmLiveStatus};
+        struct MockDirectBtStatusVm;
+        impl DriverVmBackend for MockDirectBtStatusVm {
+            fn wifi_scan(&mut self) -> Result<String, DriverVmCallError> {
+                Ok(String::new())
+            }
+            fn wifi_connect(&mut self, _: &str, _: &str) -> Result<(), DriverVmCallError> {
+                Ok(())
+            }
+            fn wifi_disconnect(&mut self) -> Result<(), DriverVmCallError> {
+                Ok(())
+            }
+            fn bt_scan(&mut self) -> Result<String, DriverVmCallError> {
+                Ok(String::new())
+            }
+            fn bt_pair(&mut self, _: &str) -> Result<(), DriverVmCallError> {
+                Ok(())
+            }
+            fn bt_disconnect(&mut self, _: Option<&str>) -> Result<(), DriverVmCallError> {
+                Ok(())
+            }
+            fn restart_domain(&mut self) -> Result<(u64, bool), DriverVmCallError> {
+                Ok((0, false))
+            }
+            fn live_status(&mut self) -> Result<DriverVmLiveStatus, DriverVmCallError> {
+                Ok(DriverVmLiveStatus {
+                    vm_running: true,
+                    dd_agent_ready: true,
+                    bt_ready: true,
+                    bt_controller_addr: Some(String::from("B0:3C:DC:89:C7:3F")),
+                    guest_log: Some(String::from("RUSTIC-DD:DHCP RX type=ACK\n")),
+                    ..Default::default()
+                })
+            }
+        }
+        let mut e3 = BrokerEngine::new(MockFs::new());
+        e3.attach_driver_vm(alloc::boxed::Box::new(MockDirectBtStatusVm));
+        let direct = call(&mut e3, ADMIN, "bt_status", Vec::new());
+        assert_eq!(direct.status, Ok(()));
+        assert_eq!(direct.payload.get("enabled"), Some(&Value::Bool(true)));
+        assert_eq!(sf(&direct.payload, "backend"), Some("driver-vm-hci"));
+        assert_eq!(
+            sf(&direct.payload, "controller_addr"),
+            Some("B0:3C:DC:89:C7:3F")
+        );
+    }
+
+    #[test]
+    fn driver_vm_passive_telemetry_backs_off_across_wifi_and_bt_status_after_timeout() {
+        use alloc::sync::Arc;
+        use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        struct SlowDriverVm {
+            live_calls: Arc<AtomicUsize>,
+            link_calls: Arc<AtomicUsize>,
+            fail: Arc<AtomicBool>,
+        }
+
+        impl crate::driver_vm_client::DriverVmBackend for SlowDriverVm {
+            fn wifi_scan(&mut self) -> Result<String, crate::driver_vm_client::DriverVmCallError> {
+                Ok(String::new())
+            }
+            fn wifi_connect(
+                &mut self,
+                _: &str,
+                _: &str,
+            ) -> Result<(), crate::driver_vm_client::DriverVmCallError> {
+                Ok(())
+            }
+            fn wifi_disconnect(
+                &mut self,
+            ) -> Result<(), crate::driver_vm_client::DriverVmCallError> {
+                Ok(())
+            }
+            fn bt_scan(&mut self) -> Result<String, crate::driver_vm_client::DriverVmCallError> {
+                Ok(String::new())
+            }
+            fn bt_pair(
+                &mut self,
+                _: &str,
+            ) -> Result<(), crate::driver_vm_client::DriverVmCallError> {
+                Ok(())
+            }
+            fn bt_disconnect(
+                &mut self,
+                _: Option<&str>,
+            ) -> Result<(), crate::driver_vm_client::DriverVmCallError> {
+                Ok(())
+            }
+            fn restart_domain(
+                &mut self,
+            ) -> Result<(u64, bool), crate::driver_vm_client::DriverVmCallError> {
+                Ok((1, false))
+            }
+            fn live_status(
+                &mut self,
+            ) -> Result<
+                crate::driver_vm_client::DriverVmLiveStatus,
+                crate::driver_vm_client::DriverVmCallError,
+            > {
+                self.live_calls.fetch_add(1, Ordering::Relaxed);
+                if self.fail.load(Ordering::Relaxed) {
+                    return Err(crate::driver_vm_client::DriverVmCallError::new(
+                        RBusError::Io,
+                        "driver_vm_rpc_timeout",
+                    ));
+                }
+                Ok(crate::driver_vm_client::DriverVmLiveStatus {
+                    vm_running: true,
+                    dd_agent_ready: true,
+                    ..Default::default()
+                })
+            }
+            fn wifi_link_status(
+                &mut self,
+            ) -> Result<
+                crate::driver_vm_client::DriverVmWifiLinkStatus,
+                crate::driver_vm_client::DriverVmCallError,
+            > {
+                self.link_calls.fetch_add(1, Ordering::Relaxed);
+                Ok(crate::driver_vm_client::DriverVmWifiLinkStatus::default())
+            }
+        }
+
+        let live_calls = Arc::new(AtomicUsize::new(0));
+        let link_calls = Arc::new(AtomicUsize::new(0));
+        let fail = Arc::new(AtomicBool::new(true));
+        let mut e = BrokerEngine::new(MockFs::new());
+        e.attach_driver_vm(alloc::boxed::Box::new(SlowDriverVm {
+            live_calls: live_calls.clone(),
+            link_calls: link_calls.clone(),
+            fail: fail.clone(),
+        }));
+
+        let wifi_req = CallRequest {
+            service: String::from("net"),
+            action: String::from("wifi_status"),
+            resource: String::from("service:net"),
+            args: Vec::new(),
+            expected_version: None,
+            idempotency_key: None,
+            confirmed: false,
+        };
+        let bt_req = CallRequest {
+            service: String::from("net"),
+            action: String::from("bt_status"),
+            resource: String::from("service:net"),
+            args: Vec::new(),
+            expected_version: None,
+            idempotency_key: None,
+            confirmed: false,
+        };
+
+        // First timeout at tick 10 skips wifi_link_status and engages backoff until tick 210.
+        assert_eq!(e.handle_call(ADMIN, &wifi_req, 10).status, Ok(()));
+        assert_eq!(live_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(link_calls.load(Ordering::Relaxed), 0);
+
+        // Subsequent wifi_status and bt_status polls during backoff return cached immediately.
+        assert_eq!(e.handle_call(ADMIN, &wifi_req, 50).status, Ok(()));
+        assert_eq!(e.handle_call(ADMIN, &bt_req, 100).status, Ok(()));
+        assert_eq!(live_calls.load(Ordering::Relaxed), 1);
+
+        // After backoff expires at tick 210 and backend recovers, live status + link status run.
+        fail.store(false, Ordering::Relaxed);
+        assert_eq!(e.handle_call(ADMIN, &wifi_req, 210).status, Ok(()));
+        assert_eq!(live_calls.load(Ordering::Relaxed), 2);
+        assert_eq!(link_calls.load(Ordering::Relaxed), 1);
     }
 }

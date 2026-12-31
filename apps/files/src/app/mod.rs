@@ -49,22 +49,22 @@ pub const MAX_PREVIEW_LINES: usize = 12;
 /// Maximum CoW snapshot rollback buttons displayed in the bottom pane.
 pub const MAX_VISIBLE_SNAPS: usize = 4;
 
-/// Dark slate surface palette (ARGB8888).
-pub const BG_COLOR: u32 = 0xFF1B_1D21;
-pub const TOOLBAR_BG_COLOR: u32 = 0xFF22_252A;
-pub const PANE_BG_COLOR: u32 = 0xFF17_191C;
-pub const BORDER_COLOR: u32 = 0xFF30_343A;
-pub const BTN_BG_COLOR: u32 = 0xFF2C_3036;
+/// Obsidian Slate surface palette (ARGB8888, lockstep with `ThemePalette::dark()`).
+pub const BG_COLOR: u32 = 0xFF11_151E;
+pub const TOOLBAR_BG_COLOR: u32 = 0xFF17_1C28;
+pub const PANE_BG_COLOR: u32 = 0xFF0D_1017;
+pub const BORDER_COLOR: u32 = 0xFF26_3042;
+pub const BTN_BG_COLOR: u32 = 0xFF20_2736;
 pub const BTN_PRIMARY_BG_COLOR: u32 = 0xFF3B_7AD6;
 pub const BTN_SNAP_BG_COLOR: u32 = 0xFF2B_66BF;
-pub const ROW_BG_COLOR: u32 = 0xFF1F_2226;
+pub const ROW_BG_COLOR: u32 = 0xFF14_1924;
 pub const ROW_SELECTED_BG_COLOR: u32 = 0xFF26_3A55;
-pub const TEXT_PRIMARY_COLOR: u32 = 0xFFE8_EAED;
-pub const TEXT_MUTED_COLOR: u32 = 0xFF8A_919C;
+pub const TEXT_PRIMARY_COLOR: u32 = 0xFFF1_F5F9;
+pub const TEXT_MUTED_COLOR: u32 = 0xFF83_90A6;
 pub const TEXT_DIR_COLOR: u32 = 0xFF60_A5FA;
 pub const TEXT_ACCENT_COLOR: u32 = 0xFF38_BDF8;
 pub const TEXT_STATUS_COLOR: u32 = 0xFF4A_DE80;
-pub const CTX_MENU_BG_COLOR: u32 = 0xFF22_252A;
+pub const CTX_MENU_BG_COLOR: u32 = 0xFF20_2736;
 pub const CTX_DANGER_BG_COLOR: u32 = 0xFF99_1B1B;
 pub const BADGE_DIR_COLOR: u32 = 0xFFF5_9E0B;
 pub const BADGE_IMG_COLOR: u32 = 0xFFA8_55F7;
@@ -72,6 +72,10 @@ pub const BADGE_AUDIO_COLOR: u32 = 0xFF10_B981;
 pub const BADGE_CODE_COLOR: u32 = 0xFF38_BDF8;
 pub const BADGE_PKG_COLOR: u32 = 0xFFFB_923C;
 pub const BADGE_BIN_COLOR: u32 = 0xFF94_A3B8;
+
+/// Minimum client width required to display the right-hand Preview split pane.
+/// Below this threshold the File List expands cleanly to 100% of the main area.
+pub const PREVIEW_MIN_CLIENT_W: u32 = 680;
 
 const MIN_WIN_DIM: u64 = 48;
 const TOOLBAR_HEIGHT: u32 = 44;
@@ -82,7 +86,7 @@ const CHAR_WIDTH: u32 = 7;
 const ROW_HEIGHT: u32 = 24;
 const ROW_STRIDE: u32 = 26;
 const MAX_VISIBLE_ENTRIES: usize = 20;
-const THEME_POLL_INTERVAL: u32 = 24;
+const THEME_POLL_INTERVAL: u32 = 120;
 
 /// Parsed optional `key=value` configuration for `/bin/files.elf`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -355,6 +359,11 @@ impl FilesState {
         self.client_w = client_w.max(160);
         self.client_h = client_h.max(140);
         self.context_menu = None;
+        let max_off = self
+            .entries
+            .len()
+            .saturating_sub(self.max_visible_entries());
+        self.dir_scroll = self.dir_scroll.min(max_off);
     }
 
     /// Loads both the current directory listing and snapshot list over `bus`.
@@ -472,11 +481,16 @@ impl FilesState {
     pub(super) fn sidebar_width(&self) -> u32 {
         if self.client_w >= 480 {
             SIDEBAR_WIDTH_WIDE
-        } else if self.client_w >= 340 {
+        } else if self.client_w >= 400 {
             SIDEBAR_WIDTH_COMPACT
         } else {
             0
         }
+    }
+
+    /// Returns `true` when the client area is wide enough for the split File List + Preview view.
+    pub fn shows_preview_pane(&self) -> bool {
+        self.client_w >= PREVIEW_MIN_CLIENT_W
     }
 
     pub(super) fn split_metrics(&self) -> (u32, u32, u32, u32) {
@@ -492,6 +506,9 @@ impl FilesState {
             .client_w
             .saturating_sub(sidebar_w.saturating_add(20))
             .max(120);
+        if !self.shows_preview_pane() {
+            return (split_y, main_w, main_x.saturating_add(main_w), 0);
+        }
         let avail_w = main_w.saturating_sub(10);
         let left_w = ((avail_w * 52) / 100)
             .max(110)
@@ -629,96 +646,138 @@ pub fn execute(config: &FilesConfig, bus: &mut impl FilesBus) -> Result<FilesRep
             break;
         }
 
-        let poll_req = ui_request(
-            "poll_event",
-            vec![(String::from("window_id"), Value::U64(window_id))],
-        );
-        let poll_resp = match bus.call(&poll_req) {
-            Ok(resp) => resp,
-            Err(_) => break,
-        };
-        if let Err(err) = poll_resp.status {
-            if err == RBusError::NotFound {
-                close_files_window(window_id, bus);
+        let mut handled_any = false;
+        let mut redraw = false;
+        let mut should_close = false;
+        let mut ipc_disconnected = false;
+        let mut poll_failure: Option<FilesFailure> = None;
+
+        for _ in 0..16 {
+            if config.max_events > 0 && events_handled >= config.max_events {
                 break;
             }
-            close_files_window(window_id, bus);
-            return Err(FilesFailure {
-                stage: "poll_event",
-                reason: String::from(call_error_detail(&poll_resp, err)),
-                exit_code: 4,
-            });
-        }
-
-        let has_event = poll_resp
-            .payload
-            .get("has_event")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-        if !has_event {
-            idle_polls = idle_polls.saturating_add(1);
-            if idle_polls >= THEME_POLL_INTERVAL {
-                idle_polls = 0;
-                if state.sync_theme(bus)
-                    && matches!(
-                        push_files_scene(window_id, &state, bus),
-                        Ok(ScenePushOutcome::WindowClosed)
-                    )
-                {
-                    close_files_window(window_id, bus);
+            let poll_req = ui_request(
+                "poll_event",
+                vec![(String::from("window_id"), Value::U64(window_id))],
+            );
+            let poll_resp = match bus.call(&poll_req) {
+                Ok(resp) => resp,
+                Err(_) => {
+                    ipc_disconnected = true;
                     break;
                 }
-            }
-            bus.sleep_briefly();
-            continue;
-        }
-        idle_polls = 0;
-
-        events_handled = events_handled.saturating_add(1);
-        let node_id = poll_resp
-            .payload
-            .get("node_id")
-            .and_then(Value::as_u64)
-            .unwrap_or(0);
-        let action = poll_resp
-            .payload
-            .get("action")
-            .and_then(Value::as_str)
-            .unwrap_or("");
-        let arg = poll_resp
-            .payload
-            .get("arg")
-            .and_then(Value::as_str)
-            .unwrap_or("");
-
-        let redraw = match action {
-            "close" => {
-                close_files_window(window_id, bus);
-                break;
-            }
-            "resize" => {
-                if let Some((new_w, new_h)) = parse_size_arg(arg) {
-                    state.resize(new_w, new_h);
-                    true
-                } else {
-                    false
+            };
+            if let Err(err) = poll_resp.status {
+                if err == RBusError::NotFound {
+                    should_close = true;
+                    break;
                 }
-            }
-            "click" => state.handle_click(node_id, bus),
-            "context_menu" => state.handle_context_menu(node_id, arg),
-            "clipboard_copy" => state.handle_copy(bus),
-            "scroll" => arg
-                .trim()
-                .parse::<i32>()
-                .ok()
-                .is_some_and(|delta| state.handle_scroll(delta)),
-            "shortcut" if arg == "ctrl+w" => {
-                close_files_window(window_id, bus);
+                poll_failure = Some(FilesFailure {
+                    stage: "poll_event",
+                    reason: String::from(call_error_detail(&poll_resp, err)),
+                    exit_code: 4,
+                });
                 break;
             }
-            _ => false,
-        };
 
+            let has_event = poll_resp
+                .payload
+                .get("has_event")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            if !has_event {
+                break;
+            }
+            handled_any = true;
+            idle_polls = 0;
+
+            events_handled = events_handled.saturating_add(1);
+            let node_id = poll_resp
+                .payload
+                .get("node_id")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let action = poll_resp
+                .payload
+                .get("action")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let arg = poll_resp
+                .payload
+                .get("arg")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+
+            match action {
+                "close" => {
+                    should_close = true;
+                    break;
+                }
+                "resize" => {
+                    if let Some((new_w, new_h)) = parse_size_arg(arg) {
+                        state.resize(new_w, new_h);
+                        redraw = true;
+                    }
+                }
+                "click" => {
+                    if state.handle_click(node_id, bus) {
+                        redraw = true;
+                    }
+                }
+                "double_click" => {
+                    if state.handle_double_click(node_id, bus) {
+                        redraw = true;
+                    }
+                }
+                "window_blur" => {
+                    if state.handle_window_blur() {
+                        redraw = true;
+                    }
+                }
+                "focus_changed" => {
+                    if state.handle_focus_changed(arg) {
+                        redraw = true;
+                    }
+                }
+                "context_menu" => {
+                    if state.handle_context_menu(node_id, arg) {
+                        redraw = true;
+                    }
+                }
+                "clipboard_copy" => {
+                    if state.handle_copy(bus) {
+                        redraw = true;
+                    }
+                }
+                "scroll" => {
+                    if arg
+                        .trim()
+                        .parse::<i32>()
+                        .ok()
+                        .is_some_and(|delta| state.handle_scroll(delta))
+                    {
+                        redraw = true;
+                    }
+                }
+                "shortcut" if arg == "ctrl+w" => {
+                    should_close = true;
+                    break;
+                }
+                _ => {}
+            }
+        }
+
+        if let Some(err) = poll_failure {
+            close_files_window(window_id, bus);
+            return Err(err);
+        }
+        if ipc_disconnected {
+            break;
+        }
+        if should_close {
+            close_files_window(window_id, bus);
+            break;
+        }
         if redraw {
             match push_files_scene(window_id, &state, bus) {
                 Ok(ScenePushOutcome::Ok) => {}
@@ -732,6 +791,24 @@ pub fn execute(config: &FilesConfig, bus: &mut impl FilesBus) -> Result<FilesRep
                 }
             }
         }
+        if handled_any {
+            continue;
+        }
+
+        idle_polls = idle_polls.saturating_add(1);
+        if idle_polls >= THEME_POLL_INTERVAL {
+            idle_polls = 0;
+            if state.sync_theme(bus)
+                && matches!(
+                    push_files_scene(window_id, &state, bus),
+                    Ok(ScenePushOutcome::WindowClosed)
+                )
+            {
+                close_files_window(window_id, bus);
+                break;
+            }
+        }
+        bus.sleep_briefly();
     }
 
     Ok(FilesReport {

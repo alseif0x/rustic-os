@@ -820,10 +820,15 @@ impl<F: BrokerFs> BrokerEngine<F> {
                 "admin_required",
             ));
         }
+        self.load_ssh_cfg_if_needed();
         let action = self.ssh.pending_control.take().unwrap_or_default();
         ok_res(
             SSH_RESOURCE,
-            Value::Map(vec![kv("action", Value::Str(action))]),
+            Value::Map(vec![
+                kv("action", Value::Str(action)),
+                kv("enabled", Value::Bool(self.ssh.enabled)),
+                kv("port", Value::U64(u64::from(self.ssh.port))),
+            ]),
         )
     }
 }
@@ -1089,6 +1094,7 @@ mod tests {
             9,
         );
         assert_eq!(io.status, Ok(()));
+        assert_eq!(io.audit_seq, 0);
         assert_eq!(
             io.payload.get("rx"),
             Some(&Value::Bytes(b"SSH-2.0-Client\r\n".to_vec()))
@@ -1106,6 +1112,7 @@ mod tests {
             10,
         );
         assert_eq!(close.status, Ok(()));
+        assert!(close.audit_seq > 0);
 
         let unlisten = call(
             &mut engine,
@@ -1151,8 +1158,10 @@ mod tests {
             ctl1.payload.get("action"),
             Some(&Value::Str(String::from("start:22")))
         );
+        assert_eq!(ctl1.payload.get("enabled"), Some(&Value::Bool(true)));
+        assert_eq!(ctl1.payload.get("port"), Some(&Value::U64(22)));
 
-        // Second poll returns empty string and skips audit spam.
+        // Second poll returns empty string, preserves enabled+port, and skips audit spam.
         let ctl_empty = call(
             &mut engine,
             ADMIN,
@@ -1167,6 +1176,8 @@ mod tests {
             ctl_empty.payload.get("action"),
             Some(&Value::Str(String::new()))
         );
+        assert_eq!(ctl_empty.payload.get("enabled"), Some(&Value::Bool(true)));
+        assert_eq!(ctl_empty.payload.get("port"), Some(&Value::U64(22)));
         assert_eq!(ctl_empty.audit_seq, 0);
 
         // Non-admin is denied poll_control even if granted service:ssh ADMIN.
@@ -1346,6 +1357,29 @@ mod tests {
             ctl_stop.payload.get("action"),
             Some(&Value::Str(String::from("stop")))
         );
+        assert_eq!(ctl_stop.payload.get("enabled"), Some(&Value::Bool(false)));
+        assert_eq!(ctl_stop.payload.get("port"), Some(&Value::U64(22)));
+    }
+
+    #[test]
+    fn ssh_poll_control_loads_persisted_cfg_and_returns_enabled_and_port() {
+        let mut fs = MockFs::new();
+        fs.seed_file(SSH_CONFIG_PATH, b"enabled=1\nport=2222\n");
+        let mut engine = BrokerEngine::new(fs);
+        let ctl = call(
+            &mut engine,
+            ADMIN,
+            "ssh",
+            "poll_control",
+            SSH_RESOURCE,
+            vec![],
+            1,
+        );
+        assert_eq!(ctl.status, Ok(()));
+        assert_eq!(ctl.payload.get("action"), Some(&Value::Str(String::new())));
+        assert_eq!(ctl.payload.get("enabled"), Some(&Value::Bool(true)));
+        assert_eq!(ctl.payload.get("port"), Some(&Value::U64(2222)));
+        assert_eq!(ctl.audit_seq, 0);
     }
 
     #[test]

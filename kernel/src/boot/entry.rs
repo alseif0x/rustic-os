@@ -79,11 +79,15 @@ pub(crate) fn run() -> ! {
     }
     match mode {
         BootMode::Shell | BootMode::Rbus | BootMode::Net | BootMode::Desktop => {
-            // Expand the kernel heap (+4 MiB) for interactive, desktop, and multi-agent
-            // workloads. Kept strictly inside interactive modes so `BootMode::Ok` keeps
+            // Scale initial kernel heap expansion cleanly from available RAM
+            // (`min(avail_ram / 32, 32 MiB)`, 4 MiB floor) and arm lock-order-safe
+            // out-of-lock dynamic heap growth up to 64 MiB for long-uptime workloads.
+            // Kept strictly inside interactive modes so `BootMode::Ok` keeps
             // `memory.verify()`'s 2 MiB bootstrap heap capacity assertion intact.
-            const INTERACTIVE_KHEAP_GROW_PAGES: usize = 1024;
-            let _ = memory.grow_kernel_heap(INTERACTIVE_KHEAP_GROW_PAGES);
+            let grow_pages =
+                rustic_kernel::memory::kheap::interactive_initial_grow_pages(memory.free_frames());
+            let _ = memory.grow_kernel_heap(grow_pages);
+            memory.enable_dynamic_kheap_growth();
             crate::drivers::fb_console::log_line("[boot] 5/7 Parsing ACPI tables & PCIe ECAM...");
             let (madt, mcfg_entries) = parse_acpi_tables(&mut memory);
             if let Some(ref madt) = madt {

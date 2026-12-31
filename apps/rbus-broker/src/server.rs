@@ -762,6 +762,10 @@ mod guest {
                 made_progress = true;
             }
 
+            if engine.has_active_ota_job() && engine.step_ota_async(sdk_runtime::clock()) {
+                made_progress = true;
+            }
+
             if primary_closed {
                 break;
             }
@@ -771,7 +775,12 @@ mod guest {
                 for slot in &clients {
                     tokens.push(slot.endpoint.token());
                 }
-                match sdk_runtime::wait_set(&tokens, POLL_TIMEOUT_TICKS) {
+                let wait_ticks = if engine.has_active_ota_job() {
+                    1
+                } else {
+                    POLL_TIMEOUT_TICKS
+                };
+                match sdk_runtime::wait_set(&tokens, wait_ticks) {
                     Ok(()) | Err(rt_abi::Error::Closed) => {}
                     Err(_) => break,
                 }

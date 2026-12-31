@@ -30,6 +30,7 @@ const PCIE_DEVCTL_INITIATE_FLR: u16 = 1 << 15;
 const PCIE_DEVSTA_TRANS_PENDING: u16 = 1 << 5;
 const FLR_TIMEOUT_MS: u64 = 100;
 const FLR_RECOVERY_MS: u64 = 100;
+const FLR_CRS_POLL_MS: u64 = 1_000;
 const FLR_FALLBACK_SPINS: usize = 5_000_000;
 const PMCSR_STATE_MASK: u16 = 0b11;
 /// Write-1-to-clear: must be written as zero to leave a pending wake event alone.
@@ -353,6 +354,8 @@ pub(crate) fn function_level_reset(memory: &mut Memory, mcfg: &[McfgEntry], bdf:
     if bdf.device >= 32 || bdf.function >= 8 {
         return false;
     }
+    // Wake sleeping D3hot devices to D0 before saving BARs and initiating FLR.
+    power_up(bdf);
     let Some(cap_off) = find_capability_for_bdf(memory, mcfg, bdf, CAP_ID_PCIE) else {
         return false;
     };
@@ -398,7 +401,9 @@ pub(crate) fn function_level_reset(memory: &mut Memory, mcfg: &[McfgEntry], bdf:
         }
     }
 
-    // Assert Initiate Function Level Reset (Device Control bit 15) and wait 100 ms.
+    // Assert Initiate Function Level Reset (Device Control bit 15) and wait at least 100 ms,
+    // then poll Vendor ID != 0xFFFF (CRS recovery, up to 1 s) before restoring BARs so slow
+    // PCH CNVi endpoints do not silently drop BAR restore writes.
     set_config_u16_bits(memory, mcfg, bdf, cap + 0x08, PCIE_DEVCTL_INITIATE_FLR, 0);
     if tsc_khz != 0 {
         let start = apic::read_tsc();
@@ -406,8 +411,24 @@ pub(crate) fn function_level_reset(memory: &mut Memory, mcfg: &[McfgEntry], bdf:
         while apic::read_tsc().wrapping_sub(start) < wait {
             core::hint::spin_loop();
         }
+        let crs_start = apic::read_tsc();
+        let crs_wait = tsc_khz.saturating_mul(FLR_CRS_POLL_MS);
+        while apic::read_tsc().wrapping_sub(crs_start) < crs_wait {
+            let vid = read_config_u16(memory, mcfg, bdf, 0x00);
+            if vid != u16::MAX && vid != 0x0001 {
+                break;
+            }
+            core::hint::spin_loop();
+        }
     } else {
         for _ in 0..FLR_FALLBACK_SPINS {
+            core::hint::spin_loop();
+        }
+        for _ in 0..FLR_FALLBACK_SPINS {
+            let vid = read_config_u16(memory, mcfg, bdf, 0x00);
+            if vid != u16::MAX && vid != 0x0001 {
+                break;
+            }
             core::hint::spin_loop();
         }
     }
@@ -896,6 +917,12 @@ fn probe_function(
     let class = ((class_rev >> 24) & 0xff) as u8;
     let header_type = ((access.read_u32(device, function, 0x0c) >> 16) & 0xff) as u8;
     let layout = header_type & 0x7f;
+    let (subsys_vendor_id, subsys_device_id) = if layout == 0 {
+        let subsys = access.read_u32(device, function, 0x2c);
+        ((subsys & 0xffff) as u16, (subsys >> 16) as u16)
+    } else {
+        (0, 0)
+    };
     let cap_ptr = (access.read_u32(device, function, 0x34) & 0xff) as u8;
     let intr = access.read_u32(device, function, 0x3c);
     let interrupt_line = (intr & 0xff) as u8;
@@ -937,6 +964,8 @@ fn probe_function(
             },
             vendor_id,
             device_id,
+            subsys_vendor_id,
+            subsys_device_id,
             class,
             subclass,
             prog_if,

@@ -9,6 +9,29 @@
 /// Minimum block alignment and size quantum, in bytes.
 pub const MIN_ALIGN: usize = 16;
 
+/// Minimum initial interactive kernel heap expansion (4 MiB = 1024 x 4 KiB pages).
+pub const INTERACTIVE_GROW_MIN_PAGES: usize = 1024;
+/// Maximum initial interactive kernel heap expansion (32 MiB = 8192 x 4 KiB pages),
+/// leaving headroom up to the 64 MiB hard cap for on-demand dynamic growth.
+pub const INTERACTIVE_GROW_MAX_PAGES: usize = 8192;
+
+/// Computes the initial interactive-mode kernel heap growth (in 4 KiB pages) from
+/// available physical frames: `min(avail_ram / 32, 32 MiB)`, with a 4 MiB floor on
+/// normal VMs while never consuming more than a quarter of RAM on tiny VMs.
+pub const fn interactive_initial_grow_pages(free_frames: usize) -> usize {
+    if free_frames < INTERACTIVE_GROW_MIN_PAGES * 4 {
+        return free_frames / 4;
+    }
+    let scaled = free_frames / 32;
+    if scaled < INTERACTIVE_GROW_MIN_PAGES {
+        INTERACTIVE_GROW_MIN_PAGES
+    } else if scaled > INTERACTIVE_GROW_MAX_PAGES {
+        INTERACTIVE_GROW_MAX_PAGES
+    } else {
+        scaled
+    }
+}
+
 /// Distinct allocator refusals; invalid calls never mutate allocator state.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
@@ -267,6 +290,11 @@ impl<const RANGES: usize, const REGIONS: usize> KHeap<RANGES, REGIONS> {
         Ok(())
     }
 
+    /// O(1) current free bytes across all registered backing regions.
+    pub const fn free_bytes(&self) -> usize {
+        self.capacity - self.used
+    }
+
     pub fn stats(&self) -> Stats {
         let largest_free = self.free[..self.free_len]
             .iter()
@@ -295,4 +323,45 @@ fn normalize_layout(size: usize, align: usize) -> Result<(usize, usize), Error> 
         .filter(|rounded| *rounded <= isize::MAX as usize)
         .ok_or(Error::InvalidLayout)?;
     Ok((effective_size, align.max(MIN_ALIGN)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn interactive_initial_grow_pages_scales_with_ram_and_respects_bounds() {
+        // Tiny 8 MiB VM (2048 frames) never allocates more than 1/4 of RAM.
+        assert_eq!(interactive_initial_grow_pages(2048), 512);
+        // 64 MiB VM (16384 frames) uses the 4 MiB interactive floor.
+        assert_eq!(
+            interactive_initial_grow_pages(16_384),
+            INTERACTIVE_GROW_MIN_PAGES
+        );
+        // 256 MiB QEMU VM (~60k frames) scales to ~7.5 MiB.
+        assert_eq!(interactive_initial_grow_pages(60_000), 1875);
+        // 512 MiB VM (~128k frames) scales to ~15.6 MiB.
+        assert_eq!(interactive_initial_grow_pages(128_000), 4000);
+        // 4 GiB / 16 GiB bare metal caps at 32 MiB (leaving headroom to 64 MiB cap).
+        assert_eq!(
+            interactive_initial_grow_pages(1_048_576),
+            INTERACTIVE_GROW_MAX_PAGES
+        );
+        assert_eq!(
+            interactive_initial_grow_pages(4_194_304),
+            INTERACTIVE_GROW_MAX_PAGES
+        );
+    }
+
+    #[test]
+    fn free_bytes_tracks_allocations_and_frees_in_constant_time() {
+        let mut heap: KHeap<64, 4> = KHeap::new();
+        heap.add_region(0x1000_0000, 4096).unwrap();
+        assert_eq!(heap.free_bytes(), 4096);
+        let a = heap.allocate(256, 16).unwrap();
+        assert_eq!(heap.free_bytes(), 4096 - 256);
+        assert_eq!(heap.free_bytes(), heap.stats().free);
+        heap.deallocate(a, 256, 16).unwrap();
+        assert_eq!(heap.free_bytes(), 4096);
+    }
 }

@@ -33,6 +33,22 @@ const FREE: usize = 0;
 const USED: usize = 1;
 /// Low bit of the third header word; the generation occupies the rest.
 const STATE: usize = 1;
+const USED_MAGIC: usize = 0x5255_5354_4943_5553_u64 as usize;
+const FREE_MAGIC: usize = 0x5255_5354_4943_4652_u64 as usize;
+const MAGIC_MIX: usize = 0x9E37_79B9_7F4A_7C15_u64 as usize;
+
+fn expected_magic(offset: usize, block_state: usize) -> usize {
+    let base = if block_state == USED {
+        USED_MAGIC
+    } else {
+        FREE_MAGIC
+    };
+    base ^ offset.wrapping_mul(MAGIC_MIX)
+}
+
+fn has_valid_magic(offset: usize, header: &Header) -> bool {
+    header.magic == expected_magic(offset, state(header))
+}
 
 /// Free or used marker of a block.
 fn state(header: &Header) -> usize {
@@ -117,6 +133,10 @@ pub struct Allocator<'a> {
     peak: usize,
     /// Generation the next allocation receives; never `0` and never reissued.
     generation: usize,
+    /// Offset of the trailing block in the region (`None` when capacity is `0`),
+    /// kept exact in O(1) so `truncation_target`, `extend`, and `truncate` avoid
+    /// linear walks from offset 0.
+    tail_offset: Option<usize>,
 }
 
 impl<'a> Allocator<'a> {
@@ -124,6 +144,9 @@ impl<'a> Allocator<'a> {
     pub const MAX_ALIGN: usize = 4096;
     /// Bookkeeping bytes charged to every block in addition to its payload.
     pub const OVERHEAD: usize = HEADER;
+    /// Default trailing free-space hysteresis (256 KiB) for `GlobalHeap` unmap
+    /// throttling so small transient frees do not thrash kernel unmap syscalls.
+    pub const DEFAULT_UNMAP_HYSTERESIS_BYTES: usize = 256 * 1024;
 
     /// Takes exclusive ownership of a caller-provided buffer.
     pub fn new(bytes: &'a mut [u8]) -> Result<Self, AllocError> {
@@ -149,6 +172,7 @@ impl<'a> Allocator<'a> {
                     size: len,
                     prev: 0,
                     state: tag(0, FREE),
+                    magic: expected_magic(0, FREE),
                 },
             )
         {
@@ -160,6 +184,7 @@ impl<'a> Allocator<'a> {
             live: 0,
             peak: 0,
             generation: 1,
+            tail_offset: Some(0),
         })
     }
 
@@ -256,6 +281,7 @@ impl<'a> Allocator<'a> {
                     size: gap,
                     prev,
                     state: tag(0, FREE),
+                    magic: 0,
                 },
             )?;
             start = offset + gap;
@@ -264,6 +290,7 @@ impl<'a> Allocator<'a> {
         }
         let want = HEADER + need;
         let mut last = block;
+        let mut split_tail = None;
         if block >= want + HEADER {
             self.write(
                 start + want,
@@ -271,8 +298,10 @@ impl<'a> Allocator<'a> {
                     size: block - want,
                     prev: want,
                     state: tag(0, FREE),
+                    magic: 0,
                 },
             )?;
+            split_tail = Some(start + want);
             last = block - want;
             block = want;
         }
@@ -283,9 +312,13 @@ impl<'a> Allocator<'a> {
                 size: block,
                 prev,
                 state: tag(generation, USED),
+                magic: 0,
             },
         )?;
         self.relink(end, last)?;
+        if end == self.region.len() {
+            self.tail_offset = Some(split_tail.unwrap_or(start));
+        }
         self.used += block;
         self.live += 1;
         // Wrapping needs 2^63 allocations in one region before a generation is
@@ -383,6 +416,7 @@ impl<'a> Allocator<'a> {
                     size: extra,
                     prev: header.size,
                     state: tag(0, FREE),
+                    magic: 0,
                 },
             ),
             None => (
@@ -391,6 +425,7 @@ impl<'a> Allocator<'a> {
                     size: extra,
                     prev: 0,
                     state: tag(0, FREE),
+                    magic: 0,
                 },
             ),
         };
@@ -400,7 +435,9 @@ impl<'a> Allocator<'a> {
         }
         // SAFETY: forwarded unchanged from this function's own contract.
         unsafe { self.region.grow(extra) };
-        self.write(offset, header)
+        self.write(offset, header)?;
+        self.tail_offset = Some(offset);
+        Ok(())
     }
 
     /// Largest multiple of `granularity` the region may shrink to without
@@ -429,6 +466,28 @@ impl<'a> Allocator<'a> {
         if target >= len { len } else { target }
     }
 
+    /// Computes a truncation target like [`Allocator::truncation_target`], but keeps
+    /// trailing free space mapped until at least `min_reclaim_bytes` can be released.
+    ///
+    /// When the entire region is empty (`target == 0`), hysteresis is bypassed so
+    /// dropping every live allocation still returns mapped pages to zero.
+    pub fn truncation_target_with_hysteresis(
+        &self,
+        granularity: usize,
+        min_reclaim_bytes: usize,
+    ) -> usize {
+        let len = self.region.len();
+        let target = self.truncation_target(granularity);
+        if target == len || target == 0 {
+            return target;
+        }
+        if len - target < min_reclaim_bytes {
+            len
+        } else {
+            target
+        }
+    }
+
     /// Gives up the bytes after `len`. Only a trailing free run may be dropped,
     /// and `len` must keep the region's alignment invariant; a target from
     /// [`Allocator::truncation_target`] satisfies both and is always accepted.
@@ -445,17 +504,75 @@ impl<'a> Allocator<'a> {
             return Err(AllocError::Region);
         }
         let remainder = len - offset;
-        if remainder != 0 {
+        let new_tail = if remainder != 0 {
             if remainder < HEADER {
                 return Err(AllocError::Region);
             }
             header.size = remainder;
             self.write(offset, header)?;
-        }
+            Some(offset)
+        } else if len == 0 {
+            None
+        } else {
+            let prev_off = offset.checked_sub(header.prev).ok_or(AllocError::Region)?;
+            Some(prev_off)
+        };
         if !self.region.shrink(len) {
             return Err(AllocError::Region);
         }
+        self.tail_offset = new_tail;
         Ok(())
+    }
+
+    /// O(1) header, magic, bounds, and neighbor back-pointer validation for a live block.
+    fn validate_used_header_o1(
+        &self,
+        target: usize,
+        size: usize,
+        expected_gen: Option<usize>,
+    ) -> Option<usize> {
+        let offset = target.checked_sub(HEADER)?;
+        if !offset.is_multiple_of(ALIGN) {
+            return None;
+        }
+        let header = self.region.header(offset)?;
+        if state(&header) != USED || !has_valid_magic(offset, &header) {
+            return None;
+        }
+        let block_gen = generation(&header);
+        if block_gen == 0 || expected_gen.is_some_and(|want| want != block_gen) {
+            return None;
+        }
+        if header.size < HEADER || !header.size.is_multiple_of(ALIGN) {
+            return None;
+        }
+        let next = offset.checked_add(header.size)?;
+        if next > self.region.len() || size > header.size - HEADER {
+            return None;
+        }
+        if offset == 0 {
+            if header.prev != 0 {
+                return None;
+            }
+        } else {
+            if header.prev < HEADER || !header.prev.is_multiple_of(ALIGN) || header.prev > offset {
+                return None;
+            }
+            let prev_off = offset - header.prev;
+            let prev_hdr = self.region.header(prev_off)?;
+            if prev_hdr.size != header.prev || !has_valid_magic(prev_off, &prev_hdr) {
+                return None;
+            }
+        }
+        if next < self.region.len() {
+            let next_hdr = self.region.header(next)?;
+            if next_hdr.prev != header.size || !has_valid_magic(next, &next_hdr) {
+                return None;
+            }
+        } else if self.tail_offset != Some(offset) {
+            return None;
+        }
+        Some(offset)
     }
 
     /// Offset of the block that owns `block`, rejecting every other address.
@@ -466,6 +583,11 @@ impl<'a> Allocator<'a> {
             return Err(AllocError::Unowned);
         }
         let target = address - base;
+        if let Some(offset) =
+            self.validate_used_header_o1(target, block.size, Some(block.generation))
+        {
+            return Ok(offset);
+        }
         let mut offset = 0;
         while let Some((next, header)) = self.step(offset) {
             if target < next {
@@ -489,12 +611,19 @@ impl<'a> Allocator<'a> {
     }
 
     /// Offset of the live block starting at payload `address` for `free_raw`.
+    ///
+    /// Valid live blocks resolve in O(1) via header magic + bidirectional neighbor
+    /// back-pointer verification; only invalid, double-freed, or corrupted pointers
+    /// fall back to the linear walk to distinguish `DoubleFree` from `Unowned`.
     fn start_of_raw(&self, address: usize, size: usize) -> Result<usize, AllocError> {
         let base = self.region.address();
         if address < base || address - base >= self.region.len() {
             return Err(AllocError::Unowned);
         }
         let target = address - base;
+        if let Some(offset) = self.validate_used_header_o1(target, size, None) {
+            return Ok(offset);
+        }
         let mut offset = 0;
         while let Some((next, header)) = self.step(offset) {
             if target < next {
@@ -533,6 +662,9 @@ impl<'a> Allocator<'a> {
                 header = merged;
             }
         }
+        if start + header.size == self.region.len() {
+            self.tail_offset = Some(start);
+        }
         self.relink(start + header.size, header.size)
     }
 
@@ -547,33 +679,40 @@ impl<'a> Allocator<'a> {
     }
 
     /// Header at `offset` and the offset of the block after it, or `None` at
-    /// the end of the region. A malformed size also stops the walk.
+    /// the end of the region. A malformed size or corrupted magic stops the walk.
     fn step(&self, offset: usize) -> Option<(usize, Header)> {
         if offset + HEADER > self.region.len() {
             return None;
         }
         let header = self.region.header(offset)?;
-        if header.size < HEADER || offset + header.size > self.region.len() {
+        if !has_valid_magic(offset, &header)
+            || header.size < HEADER
+            || !header.size.is_multiple_of(ALIGN)
+            || offset + header.size > self.region.len()
+        {
             return None;
         }
         Some((offset + header.size, header))
     }
 
     fn last(&self) -> Option<(usize, Header)> {
-        let mut offset = 0;
-        let mut found = None;
-        while let Some((next, header)) = self.step(offset) {
-            found = Some((offset, header));
-            offset = next;
+        let offset = self.tail_offset?;
+        let header = self.region.header(offset)?;
+        if !has_valid_magic(offset, &header)
+            || header.size < HEADER
+            || offset + header.size != self.region.len()
+        {
+            return None;
         }
-        found
+        Some((offset, header))
     }
 
     fn read(&self, offset: usize) -> Result<Header, AllocError> {
         self.region.header(offset).ok_or(AllocError::Region)
     }
 
-    fn write(&mut self, offset: usize, header: Header) -> Result<(), AllocError> {
+    fn write(&mut self, offset: usize, mut header: Header) -> Result<(), AllocError> {
+        header.magic = expected_magic(offset, state(&header));
         if self.region.set_header(offset, header) {
             Ok(())
         } else {
@@ -593,4 +732,121 @@ fn leading_gap(block: usize, align: usize) -> Option<usize> {
         gap = gap.checked_add(align)?;
     }
     Some(gap)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloc::{vec, vec::Vec};
+
+    #[test]
+    fn o1_free_raw_validates_magic_neighbors_and_fails_safe_on_corruption() {
+        let mut buf = vec![0u8; 64 * 1024];
+        let mut alloc = Allocator::new(&mut buf).unwrap();
+        let mut ptrs = Vec::new();
+        for i in 0..128 {
+            let align = 1usize << (i % 6);
+            ptrs.push(alloc.alloc_raw(64 + (i % 32), align).unwrap());
+        }
+        let base = alloc.address();
+        // Every live block resolves directly through the O(1) header/neighbor check.
+        for (i, &ptr) in ptrs.iter().enumerate() {
+            let target = ptr.addr().get() - base;
+            assert!(
+                alloc
+                    .validate_used_header_o1(target, 64 + (i % 32), None)
+                    .is_some(),
+                "expected O(1) validation hit for block {i}"
+            );
+            // Interior and oversized pointers must miss O(1) validation and fail as Unowned.
+            let interior = NonNull::new(ptr.as_ptr().wrapping_add(8)).unwrap();
+            assert_eq!(alloc.free_raw(interior, 8), Err(AllocError::Unowned));
+            assert_eq!(alloc.free_raw(ptr, 4096), Err(AllocError::Unowned));
+        }
+
+        // Free every other block in reverse, then the rest, confirming full coalescing.
+        for (i, &ptr) in ptrs.iter().enumerate().rev().step_by(2) {
+            alloc.free_raw(ptr, 64 + (i % 32)).unwrap();
+            assert_eq!(
+                alloc.free_raw(ptr, 64 + (i % 32)),
+                Err(AllocError::DoubleFree)
+            );
+        }
+        for (i, &ptr) in ptrs.iter().enumerate().step_by(2) {
+            alloc.free_raw(ptr, 64 + (i % 32)).unwrap();
+        }
+        assert_eq!(alloc.blocks(), 0);
+        assert_eq!(alloc.used_bytes(), 0);
+        assert_eq!(alloc.free_bytes(), alloc.capacity());
+
+        // Corrupted header magic must be rejected safely instead of corrupting heap accounting.
+        let victim = alloc.alloc_raw(128, 16).unwrap();
+        let victim_off = victim.addr().get() - alloc.address() - HEADER;
+        let mut corrupt = alloc.region.header(victim_off).unwrap();
+        corrupt.magic ^= 0xDEAD;
+        assert!(alloc.region.set_header(victim_off, corrupt));
+        assert_eq!(alloc.free_raw(victim, 128), Err(AllocError::Unowned));
+        assert_eq!(alloc.blocks(), 1);
+    }
+
+    #[test]
+    fn unmap_hysteresis_holds_small_trailing_frees_and_reclaims_large_or_empty_heaps() {
+        const PAGE: usize = 4096;
+        let mut backing = vec![0u8; 512 * 1024 + PAGE];
+        let mut alloc = Allocator::new(&mut backing).unwrap();
+        let cap = alloc.capacity();
+        assert!(cap >= 512 * 1024);
+
+        // Keep one small live block at the start of the region so the heap stays non-empty.
+        let anchor = alloc.alloc_raw(64, 8).unwrap();
+
+        // Allocate a 128 KiB trailing buffer (< 256 KiB hysteresis) and keep a live tail block
+        // past it, then free just the 128 KiB buffer -> reclaimable < 256 KiB => no unmap!
+        let medium = alloc.alloc_raw(128 * 1024, 16).unwrap();
+        let tail_pin = alloc.alloc_raw(64, 8).unwrap();
+        // Truncate right after tail_pin so trailing space starts small.
+        let initial_target = alloc.truncation_target(PAGE);
+        alloc.truncate(initial_target).unwrap();
+        let cap_pinned = alloc.capacity();
+        alloc.free_raw(tail_pin, 64).unwrap();
+        alloc.free_raw(medium, 128 * 1024).unwrap();
+        let exact_target = alloc.truncation_target(PAGE);
+        assert!(cap_pinned - exact_target >= 128 * 1024);
+        assert!(cap_pinned - exact_target < Allocator::DEFAULT_UNMAP_HYSTERESIS_BYTES);
+        assert_eq!(
+            alloc
+                .truncation_target_with_hysteresis(PAGE, Allocator::DEFAULT_UNMAP_HYSTERESIS_BYTES),
+            cap_pinned,
+            "trailing free space below 256 KiB must stay mapped to prevent unmap thrashing"
+        );
+
+        // Now test a genuinely large (>= 256 KiB) freed buffer on a fresh 512 KiB region.
+        let mut backing2 = vec![0u8; 512 * 1024 + PAGE];
+        let mut alloc2 = Allocator::new(&mut backing2).unwrap();
+        let anchor2 = alloc2.alloc_raw(64, 8).unwrap();
+        let large = alloc2.alloc_raw(300 * 1024, 16).unwrap();
+        alloc2.free_raw(large, 300 * 1024).unwrap();
+        let target2 = alloc2.truncation_target(PAGE);
+        assert!(alloc2.capacity() - target2 >= Allocator::DEFAULT_UNMAP_HYSTERESIS_BYTES);
+        assert_eq!(
+            alloc2
+                .truncation_target_with_hysteresis(PAGE, Allocator::DEFAULT_UNMAP_HYSTERESIS_BYTES),
+            target2,
+            "trailing free space >= 256 KiB must be returned to the kernel"
+        );
+
+        // Dropping the last live allocation (`target == 0`) always reclaims the whole heap.
+        alloc.free_raw(anchor, 64).unwrap();
+        assert_eq!(
+            alloc
+                .truncation_target_with_hysteresis(PAGE, Allocator::DEFAULT_UNMAP_HYSTERESIS_BYTES),
+            0
+        );
+        alloc2.free_raw(anchor2, 64).unwrap();
+        assert_eq!(
+            alloc2
+                .truncation_target_with_hysteresis(PAGE, Allocator::DEFAULT_UNMAP_HYSTERESIS_BYTES),
+            0
+        );
+    }
 }

@@ -11,16 +11,17 @@ use rustic_sdk::{
 };
 
 const IDLE_WAIT_TICKS: u64 = 50;
-const INPUT_WAIT_TICKS: u64 = 4;
+const INPUT_WAIT_TICKS: u64 = 1;
 /// While the user is interacting, drivers are polled every tick so motion stays smooth.
 const INPUT_ACTIVE_WAIT_TICKS: u64 = 1;
 const INPUT_ACTIVE_WINDOW_TICKS: u64 = 50;
-const ANIM_WAIT_TICKS: u64 = 2;
+const ANIM_WAIT_TICKS: u64 = 1;
 const INPUT_OP_INFO: u64 = 2;
 const INPUT_OP_POLL: u64 = 3;
 const INPUT_OP_EXIT: u64 = 4;
 const INPUT_STATUS_OK: u64 = 0;
-const INPUT_RPC_TIMEOUT_TICKS: u64 = 100;
+const INPUT_RPC_TIMEOUT_TICKS: u64 = 25;
+const REPLY_SEND_TIMEOUT_TICKS: u64 = 200;
 
 const GPU_OP_ATTACH_VMO: u64 = 1;
 const GPU_OP_INFO: u64 = 2;
@@ -31,12 +32,19 @@ const GPU_STATUS_OK: u64 = 0;
 /// 256 pages = 1 MiB staging VMO (4x fewer IPC strips per 1920x1080 full-frame present).
 const GPU_STAGING_PAGES: u64 = 256;
 const GPU_RPC_TIMEOUT_TICKS: u64 = 250;
-/// Cooperative VSync pacing cadence (~60 Hz at 100 Hz kernel tick -> 1-2 ticks per frame).
-const VSYNC_PACING_TICKS: u64 = 2;
+/// Cooperative VSync pacing cadence (100 Hz kernel tick -> 1 tick = 10 ms for 90-100 Hz OLED smoothness).
+const VSYNC_PACING_TICKS: u64 = 1;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum InputRpcError {
+    Timeout,
+    Closed,
+}
 
 struct InputClient {
     endpoint: Endpoint,
     next_corr: u64,
+    backoff: InputBackoffState,
 }
 
 impl InputClient {
@@ -44,14 +52,15 @@ impl InputClient {
         Self {
             endpoint,
             next_corr: 1,
+            backoff: InputBackoffState::default(),
         }
     }
 
-    fn rpc(&mut self, words: [u64; 8]) -> Result<[u64; 8], ()> {
+    fn rpc(&mut self, words: [u64; 8]) -> Result<[u64; 8], InputRpcError> {
         let corr = self.next_corr;
         self.next_corr = corr.wrapping_add(1).max(1);
         let encoded = rt_abi::encode(words);
-        let msg = Message::new(corr, &encoded).map_err(|_| ())?;
+        let msg = Message::new(corr, &encoded).map_err(|_| InputRpcError::Closed)?;
         let deadline = sdk_runtime::clock().saturating_add(INPUT_RPC_TIMEOUT_TICKS);
 
         loop {
@@ -59,29 +68,35 @@ impl InputClient {
                 Ok(()) => break,
                 Err(rustic_sdk::Error::Ipc(ipc_abi::Error::WouldBlock)) => {
                     if sdk_runtime::clock() >= deadline {
-                        return Err(());
+                        return Err(InputRpcError::Timeout);
                     }
-                    sdk_runtime::wait_set(&[self.endpoint.token()], 2).map_err(|_| ())?;
+                    sdk_runtime::wait_set(&[self.endpoint.token()], 2)
+                        .map_err(|_| InputRpcError::Closed)?;
                 }
-                Err(_) => return Err(()),
+                Err(_) => return Err(InputRpcError::Closed),
             }
         }
 
         loop {
             match self.endpoint.receive() {
                 Ok(reply) => {
-                    if reply.correlation() != corr {
-                        return Err(());
+                    if reply.correlation() < corr {
+                        // Discard stale reply from an earlier timed-out poll and keep waiting.
+                        continue;
                     }
-                    return rt_abi::decode(reply.payload()).map_err(|_| ());
+                    if reply.correlation() != corr {
+                        return Err(InputRpcError::Timeout);
+                    }
+                    return rt_abi::decode(reply.payload()).map_err(|_| InputRpcError::Closed);
                 }
                 Err(rustic_sdk::Error::Ipc(ipc_abi::Error::WouldBlock)) => {
                     if sdk_runtime::clock() >= deadline {
-                        return Err(());
+                        return Err(InputRpcError::Timeout);
                     }
-                    sdk_runtime::wait_set(&[self.endpoint.token()], 2).map_err(|_| ())?;
+                    sdk_runtime::wait_set(&[self.endpoint.token()], 2)
+                        .map_err(|_| InputRpcError::Closed)?;
                 }
-                Err(_) => return Err(()),
+                Err(_) => return Err(InputRpcError::Closed),
             }
         }
     }
@@ -91,10 +106,10 @@ impl InputClient {
         (reply[0] == INPUT_STATUS_OK).then_some(reply[1])
     }
 
-    fn poll(&mut self) -> Result<(usize, [u64; 6]), ()> {
+    fn poll(&mut self) -> Result<(usize, [u64; 6]), InputRpcError> {
         let reply = self.rpc([INPUT_OP_POLL, 0, 0, 0, 0, 0, 0, 0])?;
         if reply[0] != INPUT_STATUS_OK {
-            return Err(());
+            return Err(InputRpcError::Timeout);
         }
         let count = (reply[1] as usize).min(6);
         Ok((
@@ -257,6 +272,10 @@ impl VirtioGpuClient {
         loop {
             match endpoint.receive() {
                 Ok(reply) => {
+                    if reply.correlation() < corr {
+                        // Discard stale reply from an earlier timed-out GPU RPC and keep waiting.
+                        continue;
+                    }
                     if reply.correlation() != corr {
                         return Err(());
                     }
@@ -354,78 +373,106 @@ impl Drop for VirtioGpuClient {
     }
 }
 
-enum GuestSink {
+enum GuestSinkKind {
     VirtioGpu(VirtioGpuClient),
     Gop(Framebuffer),
+    GopHiDpi2x(Framebuffer),
     Headless,
+}
+
+struct GuestSink {
+    kind: GuestSinkKind,
+    brightness_pct: u8,
+    dim_row: Vec<u32>,
+}
+
+impl GuestSink {
+    const fn new(kind: GuestSinkKind) -> Self {
+        Self {
+            kind,
+            brightness_pct: 100,
+            dim_row: Vec::new(),
+        }
+    }
 }
 
 impl BlitSink for GuestSink {
     fn is_gop(&self) -> bool {
-        matches!(self, Self::Gop(_) | Self::VirtioGpu(_))
+        matches!(
+            self.kind,
+            GuestSinkKind::Gop(_) | GuestSinkKind::GopHiDpi2x(_) | GuestSinkKind::VirtioGpu(_)
+        )
     }
 
     fn is_gpu_accel(&self) -> bool {
-        matches!(self, Self::VirtioGpu(_))
+        matches!(self.kind, GuestSinkKind::VirtioGpu(_))
     }
 
     fn is_virgl(&self) -> bool {
-        match self {
-            Self::VirtioGpu(gpu) => gpu.virgl,
-            Self::Gop(_) | Self::Headless => false,
+        match &self.kind {
+            GuestSinkKind::VirtioGpu(gpu) => gpu.virgl,
+            GuestSinkKind::Gop(_) | GuestSinkKind::GopHiDpi2x(_) | GuestSinkKind::Headless => false,
         }
     }
 
     fn vsync_hz(&self) -> u32 {
-        match self {
-            Self::VirtioGpu(gpu) => gpu.vsync_hz,
-            Self::Gop(_) | Self::Headless => 60,
+        match &self.kind {
+            GuestSinkKind::VirtioGpu(gpu) => gpu.vsync_hz,
+            GuestSinkKind::Gop(_) | GuestSinkKind::GopHiDpi2x(_) | GuestSinkKind::Headless => 60,
         }
     }
 
     fn set_display_mode(&mut self, width: u32, height: u32) -> Result<(u32, u32), u64> {
-        match self {
-            Self::VirtioGpu(gpu) => gpu.set_mode(width, height),
-            Self::Gop(_) | Self::Headless => Err(UI_STATUS_UNSUPPORTED),
+        match &mut self.kind {
+            GuestSinkKind::VirtioGpu(gpu) => gpu.set_mode(width, height),
+            GuestSinkKind::Gop(_) | GuestSinkKind::GopHiDpi2x(_) | GuestSinkKind::Headless => {
+                Err(UI_STATUS_UNSUPPORTED)
+            }
         }
     }
 
+    fn set_brightness_pct(&mut self, pct: u8) {
+        self.brightness_pct = pct.clamp(15, 100);
+    }
+
     fn bpp(&self) -> u8 {
-        match self {
-            Self::VirtioGpu(_) => 32,
-            Self::Gop(fb) => fb.info().bpp,
-            Self::Headless => 32,
+        match &self.kind {
+            GuestSinkKind::VirtioGpu(_) => 32,
+            GuestSinkKind::Gop(fb) | GuestSinkKind::GopHiDpi2x(fb) => fb.info().bpp,
+            GuestSinkKind::Headless => 32,
         }
     }
 
     fn pitch(&self) -> u32 {
-        match self {
-            Self::VirtioGpu(gpu) => gpu.stride,
-            Self::Gop(fb) => fb.info().pitch,
-            Self::Headless => 0,
+        match &self.kind {
+            GuestSinkKind::VirtioGpu(gpu) => gpu.stride,
+            GuestSinkKind::Gop(fb) | GuestSinkKind::GopHiDpi2x(fb) => fb.info().pitch,
+            GuestSinkKind::Headless => 0,
         }
     }
 
     fn fb_width(&self) -> u32 {
-        match self {
-            Self::VirtioGpu(gpu) => gpu.width,
-            Self::Gop(fb) => fb.info().width,
-            Self::Headless => 0,
+        match &self.kind {
+            GuestSinkKind::VirtioGpu(gpu) => gpu.width,
+            GuestSinkKind::Gop(fb) => fb.info().width,
+            GuestSinkKind::GopHiDpi2x(fb) => fb.info().width / 2,
+            GuestSinkKind::Headless => 0,
         }
     }
 
     fn fb_height(&self) -> u32 {
-        match self {
-            Self::VirtioGpu(gpu) => gpu.height,
-            Self::Gop(fb) => fb.info().height,
-            Self::Headless => 0,
+        match &self.kind {
+            GuestSinkKind::VirtioGpu(gpu) => gpu.height,
+            GuestSinkKind::Gop(fb) => fb.info().height,
+            GuestSinkKind::GopHiDpi2x(fb) => fb.info().height / 2,
+            GuestSinkKind::Headless => 0,
         }
     }
 
     fn pixel_format(&self) -> PixelFormat {
-        match self {
-            Self::VirtioGpu(_) => PixelFormat::BGRX32,
-            Self::Gop(fb) => {
+        match &self.kind {
+            GuestSinkKind::VirtioGpu(_) => PixelFormat::BGRX32,
+            GuestSinkKind::Gop(fb) | GuestSinkKind::GopHiDpi2x(fb) => {
                 let info = fb.info();
                 PixelFormat {
                     bytes_per_pixel: info.bpp / 8,
@@ -434,31 +481,95 @@ impl BlitSink for GuestSink {
                     blue_shift: info.blue_shift,
                 }
             }
-            Self::Headless => PixelFormat::BGRX32,
+            GuestSinkKind::Headless => PixelFormat::BGRX32,
         }
     }
 
     fn write_row_u32(&mut self, byte_offset: usize, pixels: &[u32]) {
-        if let Self::Gop(fb) = self {
-            let _ = fb.write_row_u32(byte_offset, pixels);
+        if self.brightness_pct < 100 {
+            let scale = (u32::from(self.brightness_pct) * 256 + 50) / 100;
+            self.dim_row.clear();
+            self.dim_row.reserve(pixels.len());
+            for &px in pixels {
+                let r = (((px >> 16) & 0xFF) * scale) >> 8;
+                let g = (((px >> 8) & 0xFF) * scale) >> 8;
+                let b = ((px & 0xFF) * scale) >> 8;
+                self.dim_row
+                    .push((px & 0xFF00_0000) | (r << 16) | (g << 8) | b);
+            }
+            if let GuestSinkKind::Gop(fb) = &self.kind {
+                let _ = fb.write_row_u32_unflushed(byte_offset, &self.dim_row);
+            }
+            return;
+        }
+        if let GuestSinkKind::Gop(fb) = &self.kind {
+            let _ = fb.write_row_u32_unflushed(byte_offset, pixels);
         }
     }
 
     fn write_row_bytes(&mut self, byte_offset: usize, bytes: &[u8]) {
-        if let Self::Gop(fb) = self {
-            let _ = fb.write_row_bytes(byte_offset, bytes);
+        if let GuestSinkKind::Gop(fb) = &self.kind {
+            let _ = fb.write_row_bytes_unflushed(byte_offset, bytes);
+        }
+    }
+
+    fn flush_frame(&mut self) {
+        if let GuestSinkKind::Gop(fb) | GuestSinkKind::GopHiDpi2x(fb) = &self.kind {
+            fb.flush();
         }
     }
 
     fn present_rect(&mut self, rect: Rect, surface: &Surface) -> Option<bool> {
-        match self {
-            Self::VirtioGpu(gpu) => Some(gpu.present_rect(rect, surface)),
-            Self::Gop(_) | Self::Headless => None,
+        let dim = self.brightness_pct < 100;
+        match &mut self.kind {
+            GuestSinkKind::VirtioGpu(gpu) => Some(gpu.present_rect(rect, surface)),
+            GuestSinkKind::GopHiDpi2x(fb) => {
+                let pitch = fb.info().pitch as usize;
+                let surf_w = surface.width() as usize;
+                let pixels = surface.pixels();
+                let x0 = rect.x as usize;
+                let cols = rect.w as usize;
+                let dst_x_bytes = x0.checked_mul(8)?;
+                if !dim {
+                    for row in 0..(rect.h as usize) {
+                        let y = rect.y as usize + row;
+                        let src_start = y * surf_w + x0;
+                        let slice = &pixels[src_start..src_start + cols];
+                        let y2 = y.checked_mul(2)?;
+                        let off0 = y2.checked_mul(pitch)?.checked_add(dst_x_bytes)?;
+                        let off1 = (y2 + 1).checked_mul(pitch)?.checked_add(dst_x_bytes)?;
+                        let _ = fb.write_row_u32_2x_unflushed(off0, slice);
+                        let _ = fb.write_row_u32_2x_unflushed(off1, slice);
+                    }
+                    return Some(true);
+                }
+                let scale = (u32::from(self.brightness_pct) * 256 + 50) / 100;
+                self.dim_row.reserve(cols);
+                for row in 0..(rect.h as usize) {
+                    let y = rect.y as usize + row;
+                    let src_start = y * surf_w + x0;
+                    self.dim_row.clear();
+                    for &px in &pixels[src_start..src_start + cols] {
+                        let r = (((px >> 16) & 0xFF) * scale) >> 8;
+                        let g = (((px >> 8) & 0xFF) * scale) >> 8;
+                        let b = ((px & 0xFF) * scale) >> 8;
+                        self.dim_row
+                            .push((px & 0xFF00_0000) | (r << 16) | (g << 8) | b);
+                    }
+                    let y2 = y.checked_mul(2)?;
+                    let off0 = y2.checked_mul(pitch)?.checked_add(dst_x_bytes)?;
+                    let off1 = (y2 + 1).checked_mul(pitch)?.checked_add(dst_x_bytes)?;
+                    let _ = fb.write_row_u32_2x_unflushed(off0, &self.dim_row);
+                    let _ = fb.write_row_u32_2x_unflushed(off1, &self.dim_row);
+                }
+                Some(true)
+            }
+            GuestSinkKind::Gop(_) | GuestSinkKind::Headless => None,
         }
     }
 
     fn shutdown(&mut self) {
-        if let Self::VirtioGpu(gpu) = self {
+        if let GuestSinkKind::VirtioGpu(gpu) = &mut self.kind {
             gpu.shutdown_inner();
         }
     }
@@ -527,10 +638,14 @@ fn send_reply(
     reply: Reply,
 ) -> Result<(), rustic_sdk::Error> {
     let message = Message::new(correlation, &reply.encode())?;
+    let deadline = sdk_runtime::clock().saturating_add(REPLY_SEND_TIMEOUT_TICKS);
     loop {
         match endpoint.send(&message) {
             Ok(()) => return Ok(()),
             Err(rustic_sdk::Error::Ipc(ipc_abi::Error::WouldBlock)) => {
+                if sdk_runtime::clock() >= deadline {
+                    return Err(rustic_sdk::Error::Ipc(ipc_abi::Error::WouldBlock));
+                }
                 sdk_runtime::wait_set(&[endpoint.token()], 2)
                     .map_err(|_| rustic_sdk::Error::Protocol)?;
             }
@@ -574,24 +689,37 @@ pub fn run(client_ep: u64, expected_pid: u64, packed_driver_eps: u64) -> u64 {
         (
             gpu.width.min(MAX_DESKTOP_WIDTH),
             gpu.height.min(MAX_DESKTOP_HEIGHT),
-            GuestSink::VirtioGpu(gpu),
+            GuestSink::new(GuestSinkKind::VirtioGpu(gpu)),
         )
     } else {
         match Framebuffer::open() {
             Ok(fb) => {
                 let info = fb.info();
-                (
-                    info.width.min(MAX_DESKTOP_WIDTH),
-                    info.height.min(MAX_DESKTOP_HEIGHT),
-                    GuestSink::Gop(fb),
-                )
+                let is_bgrx32 = info.bpp == 32
+                    && info.red_shift == 16
+                    && info.green_shift == 8
+                    && info.blue_shift == 0;
+                if is_bgrx32 && info.width >= 2200 && info.height >= 1200 {
+                    (
+                        (info.width / 2).min(MAX_DESKTOP_WIDTH),
+                        (info.height / 2).min(MAX_DESKTOP_HEIGHT),
+                        GuestSink::new(GuestSinkKind::GopHiDpi2x(fb)),
+                    )
+                } else {
+                    (
+                        info.width.min(MAX_DESKTOP_WIDTH),
+                        info.height.min(MAX_DESKTOP_HEIGHT),
+                        GuestSink::new(GuestSinkKind::Gop(fb)),
+                    )
+                }
             }
-            Err(_) => (640, 480, GuestSink::Headless),
+            Err(_) => (640, 480, GuestSink::new(GuestSinkKind::Headless)),
         }
     };
 
     let mut service = CompositorService::new(width, height, sink);
     let mut last_input_tick: Option<u64> = None;
+    let mut last_input_poll_tick: Option<u64> = None;
     let mut input_clients: Vec<InputClient> = Vec::with_capacity(input_eps.len());
     let mut total_dev_count: u64 = 0;
     for ep in input_eps {
@@ -615,44 +743,67 @@ pub fn run(client_ep: u64, expected_pid: u64, packed_driver_eps: u64) -> u64 {
     let mut last_anim_tick = last_blit_tick;
 
     loop {
+        let poll_tick = sdk_runtime::clock();
         let mut got_input = false;
         let mut discrete_input = false;
-        let mut idx = 0usize;
-        while idx < input_clients.len() {
-            let mut input_dead = false;
-            for _ in 0..8 {
-                match input_clients[idx].poll() {
-                    Ok((0, _)) => break,
-                    Ok((count, packed)) => {
-                        got_input = true;
-                        for &raw in &packed[..count] {
-                            let ev_type = (raw & 0xffff) as u16;
-                            let code = ((raw >> 16) & 0xffff) as u16;
-                            let value = (raw >> 32) as u32;
-                            if ev_type == rustic_ui::EV_KEY {
-                                discrete_input = true;
-                            }
-                            service.handle_raw_evdev_deferred(ev_type, code, value);
+        // Poll input drivers at most once per kernel tick (100 Hz) so bursty client IPC
+        // (`ui.poll_event` / `ui.windows`) never triggers a spin-storm of `INPUT_OP_POLL` RPCs.
+        if !input_clients.is_empty() && last_input_poll_tick != Some(poll_tick) {
+            last_input_poll_tick = Some(poll_tick);
+            let mut idx = 0usize;
+            while idx < input_clients.len() {
+                if input_clients[idx].backoff.is_backed_off(poll_tick) {
+                    idx += 1;
+                    continue;
+                }
+                let mut input_dead = false;
+                for _ in 0..8 {
+                    match input_clients[idx].poll() {
+                        Ok((0, _)) => {
+                            input_clients[idx].backoff.record_success();
+                            break;
                         }
-                        if count < 6 {
+                        Ok((count, packed)) => {
+                            input_clients[idx].backoff.record_success();
+                            got_input = true;
+                            for &raw in &packed[..count] {
+                                let ev_type = (raw & 0xffff) as u16;
+                                let code = ((raw >> 16) & 0xffff) as u16;
+                                let value = (raw >> 32) as u32;
+                                if ev_type == rustic_ui::EV_KEY {
+                                    discrete_input = true;
+                                }
+                                service.handle_raw_evdev_deferred(ev_type, code, value);
+                            }
+                            if count < 6 {
+                                break;
+                            }
+                        }
+                        Err(InputRpcError::Timeout) => {
+                            // Never close/drop the I2C touchpad or input client on transient timeout;
+                            // apply exponential backoff (5 -> 20 -> 50 -> 100 ticks) so rendering stays fluid.
+                            let _ = input_clients[idx]
+                                .backoff
+                                .record_timeout(sdk_runtime::clock());
+                            break;
+                        }
+                        Err(InputRpcError::Closed) => {
+                            input_dead = true;
                             break;
                         }
                     }
-                    Err(()) => {
-                        input_dead = true;
-                        break;
-                    }
+                }
+                if input_dead {
+                    let dead = input_clients.remove(idx);
+                    let _ = dead.endpoint.close();
+                } else {
+                    idx += 1;
                 }
             }
-            if input_dead {
-                let dead = input_clients.remove(idx);
-                let _ = dead.endpoint.close();
-            } else {
-                idx += 1;
+            if got_input {
+                service.flush_pending_rel();
+                pending_input_blit = true;
             }
-        }
-        if got_input {
-            pending_input_blit = true;
         }
         let now_tick = sdk_runtime::clock();
         if got_input {
@@ -680,68 +831,101 @@ pub fn run(client_ep: u64, expected_pid: u64, packed_driver_eps: u64) -> u64 {
             last_anim_tick = now_tick;
         }
 
-        let msg = match client.receive() {
-            Ok(message) => message,
-            Err(rustic_sdk::Error::Ipc(ipc_abi::Error::WouldBlock)) => {
-                let wait_ticks = if service.has_active_animations() {
-                    ANIM_WAIT_TICKS
-                } else if last_input_tick
-                    .is_some_and(|t| now_tick.saturating_sub(t) < INPUT_ACTIVE_WINDOW_TICKS)
-                {
-                    INPUT_ACTIVE_WAIT_TICKS
-                } else if !input_clients.is_empty() {
-                    INPUT_WAIT_TICKS
-                } else {
-                    IDLE_WAIT_TICKS
-                };
-                if sdk_runtime::wait_set(&[client.token()], wait_ticks).is_ok() {
-                    continue;
-                }
-                break;
-            }
-            Err(_) => break,
-        };
-
-        let correlation = msg.correlation();
-        if expected_pid != 0 && msg.sender() != expected_pid {
-            if send_reply(&client, correlation, Reply::error(UI_STATUS_UNAUTHORIZED)).is_err() {
-                break;
-            }
-            continue;
-        }
-
-        let request = match Request::decode(msg.payload()) {
-            Ok(req) => req,
-            Err(_) => {
-                if send_reply(&client, correlation, Reply::error(UI_STATUS_INVALID)).is_err() {
+        let mut exit_requested = false;
+        let mut ipc_closed = false;
+        let mut serviced_any = false;
+        for _ in 0..8 {
+            let msg = match client.receive() {
+                Ok(message) => message,
+                Err(rustic_sdk::Error::Ipc(ipc_abi::Error::WouldBlock)) => break,
+                Err(_) => {
+                    ipc_closed = true;
                     break;
+                }
+            };
+            serviced_any = true;
+
+            let correlation = msg.correlation();
+            if expected_pid != 0 && msg.sender() != expected_pid {
+                match send_reply(&client, correlation, Reply::error(UI_STATUS_UNAUTHORIZED)) {
+                    Ok(()) => {}
+                    Err(rustic_sdk::Error::Ipc(ipc_abi::Error::WouldBlock)) => break,
+                    Err(_) => {
+                        ipc_closed = true;
+                        break;
+                    }
                 }
                 continue;
             }
-        };
 
-        match request {
-            Request::AttachVmo { handle, bytes } => {
-                let reply = attach_vmo(&mut vmo_state, handle, bytes);
-                if send_reply(&client, correlation, reply).is_err() {
+            let request = match Request::decode(msg.payload()) {
+                Ok(req) => req,
+                Err(_) => {
+                    match send_reply(&client, correlation, Reply::error(UI_STATUS_INVALID)) {
+                        Ok(()) => {}
+                        Err(rustic_sdk::Error::Ipc(ipc_abi::Error::WouldBlock)) => break,
+                        Err(_) => {
+                            ipc_closed = true;
+                            break;
+                        }
+                    }
+                    continue;
+                }
+            };
+
+            match request {
+                Request::AttachVmo { handle, bytes } => {
+                    let reply = attach_vmo(&mut vmo_state, handle, bytes);
+                    match send_reply(&client, correlation, reply) {
+                        Ok(()) => {}
+                        Err(rustic_sdk::Error::Ipc(ipc_abi::Error::WouldBlock)) => break,
+                        Err(_) => {
+                            ipc_closed = true;
+                            break;
+                        }
+                    }
+                }
+                Request::Exit => {
+                    for input in input_clients.drain(..) {
+                        input.shutdown();
+                    }
+                    service.shutdown_sink();
+                    let _ = send_reply(&client, correlation, Reply::ok());
+                    exit_requested = true;
                     break;
                 }
-            }
-            Request::Exit => {
-                for input in input_clients.drain(..) {
-                    input.shutdown();
+                other => {
+                    let _ = service.sync_clock_ms(sdk_runtime::clock().saturating_mul(10));
+                    let vmo_slice = vmo_state.as_mut().and_then(AttachedVmo::slice_mut);
+                    let reply = service.dispatch(other, vmo_slice);
+                    match send_reply(&client, correlation, reply) {
+                        Ok(()) => {}
+                        Err(rustic_sdk::Error::Ipc(ipc_abi::Error::WouldBlock)) => break,
+                        Err(_) => {
+                            ipc_closed = true;
+                            break;
+                        }
+                    }
                 }
-                service.shutdown_sink();
-                let _ = send_reply(&client, correlation, Reply::ok());
+            }
+        }
+        if exit_requested || ipc_closed {
+            break;
+        }
+        if !serviced_any {
+            let wait_ticks = if service.has_active_animations() {
+                ANIM_WAIT_TICKS
+            } else if last_input_tick
+                .is_some_and(|t| now_tick.saturating_sub(t) < INPUT_ACTIVE_WINDOW_TICKS)
+            {
+                INPUT_ACTIVE_WAIT_TICKS
+            } else if !input_clients.is_empty() {
+                INPUT_WAIT_TICKS
+            } else {
+                IDLE_WAIT_TICKS
+            };
+            if sdk_runtime::wait_set(&[client.token()], wait_ticks).is_err() {
                 break;
-            }
-            other => {
-                let _ = service.sync_clock_ms(sdk_runtime::clock().saturating_mul(10));
-                let vmo_slice = vmo_state.as_mut().and_then(AttachedVmo::slice_mut);
-                let reply = service.dispatch(other, vmo_slice);
-                if send_reply(&client, correlation, reply).is_err() {
-                    break;
-                }
             }
         }
     }

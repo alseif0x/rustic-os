@@ -590,11 +590,15 @@ pub fn parse_p256_public_key(sec1: &[u8]) -> Result<([u64; 4], [u64; 4]), Crypto
     Ok((x, y))
 }
 
-/// Verifies a raw `(r, s)` ECDSA-SHA256 signature over `message` against an
-/// uncompressed 65-byte SEC1 P-256 public key.
-pub fn ecdsa_p256_verify_raw(
+/// Verifies a raw `(r, s)` ECDSA signature over a precomputed message `digest`
+/// against an uncompressed 65-byte SEC1 P-256 public key.
+///
+/// Per FIPS 186-4 Section 6.4, digests longer than 32 bytes (such as SHA-384)
+/// are truncated to their leftmost 32 bytes, while shorter non-empty digests
+/// are right-aligned (zero-padded on the left).
+pub fn ecdsa_p256_verify_digest_raw(
     pubkey_sec1: &[u8],
-    message: &[u8],
+    digest: &[u8],
     r_bytes: &[u8; 32],
     s_bytes: &[u8; 32],
 ) -> Result<(), CryptoError> {
@@ -602,7 +606,8 @@ pub fn ecdsa_p256_verify_raw(
     let r = be_bytes_to_u256(r_bytes);
     let s = be_bytes_to_u256(s_bytes);
 
-    if is_zero_u256(&r)
+    if digest.is_empty()
+        || is_zero_u256(&r)
         || cmp_u256(&r, &N) != core::cmp::Ordering::Less
         || is_zero_u256(&s)
         || cmp_u256(&s, &N) != core::cmp::Ordering::Less
@@ -610,8 +615,14 @@ pub fn ecdsa_p256_verify_raw(
         return Err(CryptoError::InvalidSignature);
     }
 
-    let digest = sha256(message);
-    let z = Fq::from_u256(be_bytes_to_u256(&digest));
+    let mut z_bytes = [0u8; 32];
+    if digest.len() >= 32 {
+        z_bytes.copy_from_slice(&digest[..32]);
+    } else {
+        z_bytes[32 - digest.len()..].copy_from_slice(digest);
+    }
+
+    let z = Fq::from_u256(be_bytes_to_u256(&z_bytes));
     let r_fq = Fq::from_u256(r);
     let s_fq = Fq::from_u256(s);
 
@@ -638,6 +649,29 @@ pub fn ecdsa_p256_verify_raw(
     } else {
         Err(CryptoError::InvalidSignature)
     }
+}
+
+/// Verifies an ASN.1 DER-encoded ECDSA signature (`SEQUENCE { r INTEGER, s INTEGER }`)
+/// over a precomputed message `digest` against an uncompressed 65-byte SEC1 P-256 public key.
+pub fn ecdsa_p256_verify_digest_der(
+    pubkey_sec1: &[u8],
+    digest: &[u8],
+    der_sig: &[u8],
+) -> Result<(), CryptoError> {
+    let (r, s) = decode_der_ecdsa_sig(der_sig)?;
+    ecdsa_p256_verify_digest_raw(pubkey_sec1, digest, &r, &s)
+}
+
+/// Verifies a raw `(r, s)` ECDSA-SHA256 signature over `message` against an
+/// uncompressed 65-byte SEC1 P-256 public key.
+pub fn ecdsa_p256_verify_raw(
+    pubkey_sec1: &[u8],
+    message: &[u8],
+    r_bytes: &[u8; 32],
+    s_bytes: &[u8; 32],
+) -> Result<(), CryptoError> {
+    let digest = sha256(message);
+    ecdsa_p256_verify_digest_raw(pubkey_sec1, &digest, r_bytes, s_bytes)
 }
 
 /// Verifies an ASN.1 DER-encoded ECDSA-SHA256 signature (`SEQUENCE { r INTEGER, s INTEGER }`)

@@ -99,10 +99,14 @@ impl<const LEVEL: u8> OrderedSpinLock<LEVEL> {
                 cpu.lock_order.pop(level);
             }
             contended = true;
+            let outer_if_disabled = !mask.was_enabled();
             // Restore caller IF while spinning so a waiting CPU can still service
-            // synchronous TLB shootdown IPIs from the lock holder without deadlocking.
+            // timer ticks and synchronous TLB shootdown IPIs from the lock holder.
             drop(mask);
             while self.locked.load(Ordering::Relaxed) {
+                if outer_if_disabled {
+                    let _ = smp::service_pending_shootdown();
+                }
                 core::hint::spin_loop();
             }
         };
@@ -589,7 +593,7 @@ fn needs_self_quiesce(vector: u64, sysno: u64) -> bool {
         32..=47 | 64..=95 | 251 | 252 => false,
         128 => matches!(
             sysno,
-            2 | 21..=23 | 24..=29 | 30..=32 | 36..=43 | 48..=49 | 52..=58
+            2 | 21..=23 | 24..=29 | 30..=32 | 36..=43 | 48..=49 | 52..=54 | 56..=58
         ),
         _ => true,
     }
@@ -750,9 +754,188 @@ fn complete_slice(ctx: &SharedContext, cpu_id: usize, slice: CheckedOutSlice, ev
         }
     }
 
+    // 2b. Fast lock-free checkout path for `VM_RUN` (`55`) so hardware VT-x / AMD-V
+    // execution never holds `SCHED_LOCK`/`VMO_LOCK`/`HW_LOCK`/`MEM_LOCK` (`IF = 0`)
+    // across multi-millisecond guest slices or remote `VMCLEAR` IPIs.
+    let vm_run_result = {
+        let checkout = {
+            // SAFETY: `SCHED_LOCK (1)` held; `table` and `processes` exclusively owned.
+            let (table, processes) =
+                unsafe { (&(*ctx.manager).table, &mut (*ctx.manager).processes) };
+            if matches!(table.state(slice.pid), Ok(State::Exited(_)) | Err(_)) {
+                return;
+            }
+            let Some(process) = processes[slice.slot].as_mut() else {
+                return;
+            };
+            let Some(thread_idx) = process.find_thread_by_tid(slice.tid) else {
+                return;
+            };
+            process.switch_thread(thread_idx);
+            if event.vector == 128
+                && process.syscall_trap.is_none()
+                && process.frame.call().0 == rustic_abi::vm::VM_RUN
+            {
+                let _hw = HW_LOCK.lock();
+                let _mem = MEM_LOCK.lock();
+                // SAFETY: Locks `1, 4, 5` held in strict ascending order (`process`, `hw`, `vms`, `memory`).
+                let (hw, vms, memory) =
+                    unsafe { (&(*ctx.manager).hw, &mut (*ctx.manager).vms, &(*ctx.memory)) };
+                match syscall::vm::begin_vm_run(process, slice.pid.0, hw, vms, memory) {
+                    Ok(run) => {
+                        process.threads[thread_idx].running_on = Some(cpu_id);
+                        process.running_threads += 1;
+                        Some(Ok((run, interrupts::ticks())))
+                    }
+                    Err(code) => Some(Err(code)),
+                }
+            } else {
+                None
+            }
+        };
+
+        match checkout {
+            Some(Ok((mut run, vm_start_tick))) => {
+                // Release `SCHED_LOCK` (`IF = 1`) while executing the guest vCPU slice so
+                // sibling CPUs schedule/serve IPC unhindered and remote `VMCLEAR` IPIs run freely.
+                drop(sched_guard);
+                let exit_reason = syscall::vm::execute_vm_run(&mut run);
+                sched_guard = SCHED_LOCK.lock();
+
+                let _hw = HW_LOCK.lock();
+                let _mem = MEM_LOCK.lock();
+                // SAFETY: Locks `1, 4, 5` held in strict ascending order (`processes`, `vms`, `memory`).
+                let (processes, vms, memory) = unsafe {
+                    (
+                        &mut (*ctx.manager).processes,
+                        &mut (*ctx.manager).vms,
+                        &mut *ctx.memory,
+                    )
+                };
+                let Some(process) = processes[slice.slot].as_mut() else {
+                    return;
+                };
+                let Some(thread_idx) = process.find_thread_by_tid(slice.tid) else {
+                    return;
+                };
+                process.switch_thread(thread_idx);
+                process.threads[thread_idx].running_on = None;
+                process.running_threads = process.running_threads.saturating_sub(1);
+                let vm_elapsed = interrupts::ticks().saturating_sub(vm_start_tick);
+                if vm_elapsed > 0 {
+                    process.cpu_ticks = process.cpu_ticks.saturating_add(vm_elapsed);
+                    PER_CPU_BUSY_TICKS[cpu_id.min(MAX_TRACKED_CPUS - 1)]
+                        .fetch_add(vm_elapsed, Ordering::Relaxed);
+                }
+                let ret =
+                    syscall::vm::finish_vm_run(run, exit_reason, process, slice.pid.0, vms, memory);
+                Some((rustic_abi::vm::VM_RUN, Action::Return(ret)))
+            }
+            Some(Err(code)) => Some((rustic_abi::vm::VM_RUN, Action::Return(code))),
+            None => None,
+        }
+    };
+
+    // 2c. Fast lock-free (`IF = 1`) path for hardware-only / atomic `CONTROL` ops
+    // (`POWER_INFO`, `POWER_CONTROL`, `CPU_INFO`, `TPM_INFO`) so slow ACPI EC port
+    // `0x66`/`0x62` polling never holds the 5 global kernel locks or stalls sibling CPUs.
+    let hw_control_result = if vm_run_result.is_some() {
+        None
+    } else {
+        let checkout = {
+            // SAFETY: `SCHED_LOCK (1)` held; `table`, `processes`, and `session` exclusively owned.
+            let (table, processes, session) = unsafe {
+                (
+                    &(*ctx.manager).table,
+                    &mut (*ctx.manager).processes,
+                    &(*ctx.manager).session,
+                )
+            };
+            if matches!(table.state(slice.pid), Ok(State::Exited(_)) | Err(_)) {
+                return;
+            }
+            let Some(process) = processes[slice.slot].as_mut() else {
+                return;
+            };
+            let Some(thread_idx) = process.find_thread_by_tid(slice.tid) else {
+                return;
+            };
+            process.switch_thread(thread_idx);
+            if event.vector == 128
+                && process.syscall_trap.is_none()
+                && process.frame.call().0 == rustic_abi::runtime::CONTROL
+                && slice.pid.0 != 0
+                && slice.pid.0 == session.supervisor
+            {
+                let [address, length, reserved] = process.frame.arguments();
+                if length == 64 && reserved == 0 {
+                    let _mem = MEM_LOCK.lock();
+                    // SAFETY: Locks `1, 5` held in strict ascending order (`process`, `memory`).
+                    let memory = unsafe { &*ctx.memory };
+                    let mut bytes = [0u8; 64];
+                    if memory
+                        .validate_buffer(&process.space, address, 64, true)
+                        .is_ok()
+                        && memory
+                            .copy_from_user(&process.space, address, &mut bytes)
+                            .is_ok()
+                        && let Ok(words) = rustic_abi::runtime::decode(&bytes)
+                        && rustic_abi::runtime::validate_control(words).is_ok()
+                        && super::native::control::is_lockfree_hw_op(words[0])
+                    {
+                        process.threads[thread_idx].running_on = Some(cpu_id);
+                        process.running_threads += 1;
+                        Some((address, words))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        };
+
+        if let Some((address, words)) = checkout {
+            // Drop `SCHED_LOCK` (`IF = 1`) before executing ACPI EC / HWP / atomic queries.
+            drop(sched_guard);
+            let hw_outcome = super::native::control::execute_lockfree_hw_op(words);
+            sched_guard = SCHED_LOCK.lock();
+
+            let _mem = MEM_LOCK.lock();
+            // SAFETY: Locks `1, 5` held in strict ascending order (`processes`, `memory`).
+            let (processes, memory) = unsafe { (&mut (*ctx.manager).processes, &mut *ctx.memory) };
+            let Some(process) = processes[slice.slot].as_mut() else {
+                return;
+            };
+            let Some(thread_idx) = process.find_thread_by_tid(slice.tid) else {
+                return;
+            };
+            process.switch_thread(thread_idx);
+            process.threads[thread_idx].running_on = None;
+            process.running_threads = process.running_threads.saturating_sub(1);
+            let action = match hw_outcome {
+                Ok(output) => {
+                    let encoded = rustic_abi::runtime::encode(output);
+                    match memory.copy_to_user(&process.space, address, &encoded) {
+                        Ok(()) => Action::Return(64),
+                        Err(_) => Action::Return(rustic_abi::runtime::Error::Address.code()),
+                    }
+                }
+                Err(err) => Action::Return(err.code()),
+            };
+            Some((rustic_abi::runtime::CONTROL, action))
+        } else {
+            None
+        }
+    };
+
     // 3. Dispatch event acquiring ONLY the subsystem locks required by this vector/syscall
     // strictly in ascending LockLevel order (`1 -> 2 -> 3 -> 4 -> 5`).
-    let (sysno, action) = {
+    let (sysno, action) = if let Some(pair) = vm_run_result.or(hw_control_result) {
+        pair
+    } else {
         // SAFETY: `SCHED_LOCK (1)` held; `table`, `processes`, and `session` exclusively owned.
         let (table, processes, session) = unsafe {
             (
@@ -979,10 +1162,19 @@ fn complete_slice(ctx: &SharedContext, cpu_id: usize, slice: CheckedOutSlice, ev
     if wake_others {
         notify_runnable(cpu_id);
     }
+    // Lock-order-safe dynamic kernel heap expansion: zero locks are held here (`IF=1`),
+    // so acquiring `MEM_LOCK (5)` -> `ALLOCATOR (6)` strictly obeys the lock hierarchy
+    // and can never AB-BA deadlock with allocations inside `MEM_LOCK`.
+    if Memory::kheap_needs_growth() {
+        let _mem = MEM_LOCK.lock();
+        // SAFETY: `MEM_LOCK (5)` exclusively serializes `memory`.
+        let memory = unsafe { &mut *ctx.memory };
+        let _ = memory.maybe_grow_kernel_heap();
+    }
     let _ = interrupts::ticks();
 }
 
-/// Dispatches standard syscalls (`0..=62`) while holding `SCHED_LOCK (1)`,
+/// Dispatches standard syscalls (`0..=64`) while holding `SCHED_LOCK (1)`,
 /// acquiring only the minimal subsystem lock set required in ascending order.
 fn dispatch_fine_syscall(
     ctx: &SharedContext,
@@ -1053,7 +1245,7 @@ fn dispatch_fine_syscall(
             let memory = unsafe { &mut *ctx.memory };
             syscall::thread::dispatch(sysno, process, memory)
         }
-        36..=43 | 48..=51 | 61..=62 => {
+        36..=43 | 48..=51 | 61..=62 | 64 => {
             let _hw = HW_LOCK.lock();
             let _mem = MEM_LOCK.lock();
             // SAFETY: Locks `1, 4, 5` held (`process`, `session`, `hw`, `mcfg`, `memory`).
@@ -1076,7 +1268,7 @@ fn dispatch_fine_syscall(
             ))
         }
         44..=45 => syscall::time::dispatch(sysno, process),
-        52..=57 | 59 => {
+        52..=57 | 59 | 63 => {
             let _vmo = VMO_LOCK.lock();
             let _hw = HW_LOCK.lock();
             let _mem = MEM_LOCK.lock();

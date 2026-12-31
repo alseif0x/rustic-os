@@ -414,14 +414,20 @@ pub fn parse_udp_v6(
     ))
 }
 
-/// Encodes a 20-byte-header TCP segment with its RFC 8200 §8.1 IPv6 pseudo-header checksum.
-pub fn encode_tcp_v6(
+/// Encodes a TCP segment with optional 4-byte-aligned TCP options and its RFC 8200 §8.1
+/// IPv6 pseudo-header checksum.
+pub fn encode_tcp_v6_with_options(
     src_ip: [u8; 16],
     dst_ip: [u8; 16],
     header: &TcpHeader,
+    options: &[u8],
     payload: &[u8],
 ) -> Result<Vec<u8>, NetError> {
-    let total_usize = TCP_MIN_HEADER_LEN
+    if options.len() > 40 || !options.len().is_multiple_of(4) {
+        return Err(NetError::Invalid);
+    }
+    let header_len = TCP_MIN_HEADER_LEN + options.len();
+    let total_usize = header_len
         .checked_add(payload.len())
         .ok_or(NetError::Invalid)?;
     if total_usize > usize::from(u16::MAX) {
@@ -432,15 +438,26 @@ pub fn encode_tcp_v6(
     out.extend_from_slice(&header.dst_port.to_be_bytes());
     out.extend_from_slice(&header.seq.to_be_bytes());
     out.extend_from_slice(&header.ack.to_be_bytes());
-    out.push(5 << 4);
+    out.push(((header_len / 4) as u8) << 4);
     out.push(header.flags);
     out.extend_from_slice(&header.window.to_be_bytes());
     out.extend_from_slice(&[0u8, 0u8]);
     out.extend_from_slice(&header.urgent_ptr.to_be_bytes());
+    out.extend_from_slice(options);
     out.extend_from_slice(payload);
     let csum = ipv6_transport_checksum(src_ip, dst_ip, IP_PROTO_TCP, &out);
     out[16..18].copy_from_slice(&csum.to_be_bytes());
     Ok(out)
+}
+
+/// Encodes a 20-byte-header TCP segment with its RFC 8200 §8.1 IPv6 pseudo-header checksum.
+pub fn encode_tcp_v6(
+    src_ip: [u8; 16],
+    dst_ip: [u8; 16],
+    header: &TcpHeader,
+    payload: &[u8],
+) -> Result<Vec<u8>, NetError> {
+    encode_tcp_v6_with_options(src_ip, dst_ip, header, &[], payload)
 }
 
 /// Parses and validates a TCP segment over IPv6 (header length, options skip, and IPv6 checksum).

@@ -2,6 +2,7 @@
 //! Desktop session management, autostart, system control polling, and GUI launch loop.
 
 use alloc::{format, string::String, vec, vec::Vec};
+use core::sync::atomic::{AtomicBool, Ordering};
 
 use crate::control::{ServiceEndpoints, ShutdownAction};
 use rustic_sdk::{
@@ -244,25 +245,6 @@ pub(super) fn eject_usb_drive(
     }
 }
 
-pub(super) fn terminate_user_desktop_jobs(
-    jobs: &mut Vec<TrackedJob>,
-    rbus: &mut RBusStack,
-    keep_pid: Option<u64>,
-) {
-    let mut kept = Vec::new();
-    for job in jobs.drain(..) {
-        if job.auto_reap && Some(job.pid) != keep_pid && job.name != "sshd" {
-            kill_and_reap(job.pid);
-            let _ = rbus
-                .client
-                .revoke_subject(SubjectId::new(DEFAULT_BOOT_GEN, job.pid));
-        } else {
-            kept.push(job);
-        }
-    }
-    *jobs = kept;
-}
-
 pub(super) fn query_session_locked(rbus: &mut RBusStack) -> bool {
     let req = CallRequest {
         service: String::from("session"),
@@ -326,6 +308,9 @@ fn dispatch_desktop_launch(
     desktop_session: &mut DesktopSessionState,
     app: &str,
 ) {
+    if super::app_lifecycle::try_focus_or_debounce_existing(rbus, jobs, desktop_session, app) {
+        return;
+    }
     match app {
         "install-gui" => {
             let (_, _, is_admin) = query_active_session(rbus);
@@ -371,7 +356,7 @@ pub(super) fn launch_autostart_entries(
                 rbus,
                 jobs,
                 pending_rbus,
-                "win_x=24 win_y=28 win_w=590 win_h=350",
+                "win_x=28 win_y=48 win_w=600 win_h=324",
             ),
             "files" => launch_files_app(
                 me,
@@ -379,7 +364,7 @@ pub(super) fn launch_autostart_entries(
                 rbus,
                 jobs,
                 pending_rbus,
-                "win_x=24 win_y=392 win_w=590 win_h=360",
+                "win_x=28 win_y=386 win_w=600 win_h=332",
             ),
             "notes" => launch_notes_window(rbus),
             _ => {}
@@ -413,7 +398,7 @@ pub(super) fn poll_sys_control(
     rbus: &mut RBusStack,
     net: &mut Option<NetStack>,
     usb_storage: &mut Option<UsbStorageHandle>,
-    driver_vm: Option<&mut driver_vm::DriverVmHandle>,
+    driver_vm: &mut Option<driver_vm::DriverVmHandle>,
     audio_drv_pid: &mut Option<u64>,
     audio_drv_id: &mut Option<u64>,
     services: &mut ServiceEndpoints,
@@ -463,6 +448,15 @@ pub(super) fn poll_sys_control(
             publish_power_telemetry(rbus, desktop_session, true);
         }
     }
+    if let Some(pct) = resp
+        .payload
+        .get("backlight_pct")
+        .and_then(Value::as_u64)
+        .filter(|v| (15..=100).contains(v))
+    {
+        let _ = runtime::control([abi::POWER_CONTROL, 3, pct, 0, 0, 0, 0, 0]);
+        publish_power_telemetry(rbus, desktop_session, true);
+    }
     if let Some(sess_ev) = resp.payload.get("session_event").and_then(Value::as_str) {
         if sess_ev == "login_ok" {
             desktop_session.login_gui_pid = None;
@@ -483,7 +477,7 @@ pub(super) fn poll_sys_control(
             app_domain::autostart_linux(me, vfs, rbus, jobs, pending_rbus, desktop_session);
             update_taskbar_status(rbus, desktop_session, true);
         } else if sess_ev == "logout" {
-            terminate_user_desktop_jobs(jobs, rbus, None);
+            super::app_lifecycle::terminate_user_desktop_jobs(jobs, rbus, desktop_session, None);
             desktop_session.app_domain_autostarted = false;
             desktop_session.login_gui_pid = None;
             desktop_session.login_gate_active = true;
@@ -535,6 +529,7 @@ pub(super) fn poll_sys_control(
             Some(rbus),
             net,
             usb_storage,
+            driver_vm,
             audio_drv_pid,
             audio_drv_id,
             services,
@@ -549,8 +544,15 @@ pub(super) fn poll_sys_control(
         && !query_session_locked(rbus)
     {
         if open_path.ends_with(".rpkg") {
-            let arg = format!("pkg={open_path}");
-            launch_store_app(me, vfs, rbus, jobs, pending_rbus, &arg);
+            if !super::app_lifecycle::try_focus_or_debounce_existing(
+                rbus,
+                jobs,
+                desktop_session,
+                "store",
+            ) {
+                let arg = format!("pkg={open_path}");
+                launch_store_app(me, vfs, rbus, jobs, pending_rbus, &arg);
+            }
         } else if open_path.ends_with(".wasm") {
             launch_wasm_ui_app(me, vfs, rbus, jobs, pending_rbus, open_path);
             publish_live_telemetry(rbus, jobs, desktop_session, true);
@@ -582,7 +584,12 @@ pub(super) fn poll_sys_control(
         } else if is_viewer_media_path(open_path) {
             launch_viewer_app(me, vfs, rbus, jobs, pending_rbus, open_path);
             publish_live_telemetry(rbus, jobs, desktop_session, true);
-        } else {
+        } else if !super::app_lifecycle::try_focus_or_debounce_existing(
+            rbus,
+            jobs,
+            desktop_session,
+            "editor",
+        ) {
             launch_editor_gui_app(me, vfs, rbus, jobs, pending_rbus, Some(open_path));
         }
     }
@@ -682,7 +689,7 @@ pub(super) fn poll_sys_control(
             vfs,
             Some(rbus),
             requested_driver,
-            driver_vm,
+            driver_vm.as_mut(),
             false,
             &mut shell_dead,
         );
@@ -881,6 +888,104 @@ pub(super) fn restore_persisted_system_settings(vfs: &mut VfsStack, rbus: &mut R
     }
 }
 
+static OTA_AUTO_CONFIRM_DONE: AtomicBool = AtomicBool::new(false);
+
+fn ota_conf_enables_auto_confirm(raw: &[u8]) -> bool {
+    let Ok(text) = core::str::from_utf8(raw) else {
+        return false;
+    };
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if let Some((k, v)) = trimmed.split_once('=')
+            && k.trim() == "auto_confirm"
+        {
+            return v.trim() == "1";
+        }
+    }
+    false
+}
+
+/// Automatically confirms pending A/B boot slot health once per clean desktop boot
+/// when `/etc/pkg/ota.conf` explicitly enables `auto_confirm=1`.
+fn maybe_auto_confirm_ota_health(vfs: &mut VfsStack, rbus: &mut RBusStack) {
+    if OTA_AUTO_CONFIRM_DONE.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let Ok(raw) = vfs.client.read_to_vec("/etc/pkg/ota.conf") else {
+        return;
+    };
+    if !ota_conf_enables_auto_confirm(&raw) {
+        return;
+    }
+    let Ok(resp) = rbus.client.call(&CallRequest {
+        service: String::from("pkg"),
+        action: String::from("slots"),
+        resource: String::from("service:pkg"),
+        args: Vec::new(),
+        expected_version: None,
+        idempotency_key: None,
+        confirmed: false,
+    }) else {
+        return;
+    };
+    if resp.status.is_err() {
+        return;
+    }
+    let health_confirmed = resp
+        .payload
+        .get("health_confirmed")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let boot_pending = resp
+        .payload
+        .get("boot_pending_slot")
+        .and_then(Value::as_str)
+        .unwrap_or("-");
+    if health_confirmed && !matches!(boot_pending, "A" | "B") {
+        return;
+    }
+    if let Ok(confirm_resp) = rbus.client.call(&CallRequest {
+        service: String::from("pkg"),
+        action: String::from("health_confirm"),
+        resource: String::from("service:pkg"),
+        args: Vec::new(),
+        expected_version: None,
+        idempotency_key: None,
+        confirmed: false,
+    }) && confirm_resp.status.is_ok()
+    {
+        let slot = confirm_resp
+            .payload
+            .get("boot_active_slot")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                confirm_resp
+                    .payload
+                    .get("active_slot")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+            })
+            .or_else(|| {
+                resp.payload
+                    .get("boot_active_slot")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+            })
+            .unwrap_or("A");
+        let log_line = format!("RUSTIC OTA auto_health_confirm=1 slot={slot}\n");
+        let _ = runtime::console_write(log_line.as_bytes());
+        notify_desktop_toast(
+            rbus,
+            "System Update Confirmed",
+            &format!("Slot {slot} verified healthy"),
+        );
+    }
+}
+
 pub(super) fn run_autostart(
     me: u64,
     vfs: &mut VfsStack,
@@ -890,6 +995,7 @@ pub(super) fn run_autostart(
     desktop_session: &mut DesktopSessionState,
 ) {
     restore_persisted_system_settings(vfs, rbus);
+    maybe_auto_confirm_ota_health(vfs, rbus);
     let is_installed = vfs.client.stat("/etc/sys/installed.txt").is_ok();
     let mut require_login = is_installed;
     let mut apps = Vec::new();
@@ -1010,6 +1116,9 @@ pub(super) fn poll_and_launch_gui_app(
 
     match app {
         "keymap" => {
+            // Control Center toggles `Desktop::keymap` in-place before emitting `"keymap"`;
+            // read the active compositor keymap and persist it via `ui.keymap(layout=...)`
+            // without toggling it back to the previous layout.
             let cur_req = CallRequest {
                 service: String::from("ui"),
                 action: String::from("keymap"),
@@ -1019,7 +1128,7 @@ pub(super) fn poll_and_launch_gui_app(
                 idempotency_key: None,
                 confirmed: false,
             };
-            let cur = rbus
+            let active = rbus
                 .client
                 .call(&cur_req)
                 .ok()
@@ -1030,12 +1139,11 @@ pub(super) fn poll_and_launch_gui_app(
                         .map(String::from)
                 })
                 .unwrap_or_else(|| String::from("us"));
-            let next = if cur == "es" { "us" } else { "es" };
             let set_req = CallRequest {
                 service: String::from("ui"),
                 action: String::from("keymap"),
                 resource: String::from("service:ui"),
-                args: vec![(String::from("layout"), Value::Str(String::from(next)))],
+                args: vec![(String::from("layout"), Value::Str(active))],
                 expected_version: None,
                 idempotency_key: None,
                 confirmed: false,
@@ -1174,6 +1282,126 @@ pub(super) fn poll_and_launch_gui_app(
                 String::from("Snapshot creation failed")
             };
             notify_desktop_toast(rbus, "CoW Snapshot", &body);
+        }
+        "toggle_net" => {
+            let cur_profile = rbus
+                .client
+                .call(&CallRequest {
+                    service: String::from("net"),
+                    action: String::from("info"),
+                    resource: String::from("service:net"),
+                    args: Vec::new(),
+                    expected_version: None,
+                    idempotency_key: None,
+                    confirmed: false,
+                })
+                .ok()
+                .filter(|r| r.status.is_ok())
+                .and_then(|r| {
+                    r.payload
+                        .get("profile")
+                        .and_then(Value::as_str)
+                        .map(String::from)
+                })
+                .unwrap_or_else(|| String::from("offline"));
+            let (next_profile, toast) = if cur_profile == "offline" {
+                ("public_web", "Firewall: Public Web enabled")
+            } else {
+                ("offline", "Firewall: Offline (egress blocked)")
+            };
+            let ok = rbus
+                .client
+                .call(&CallRequest {
+                    service: String::from("net"),
+                    action: String::from("set_profile"),
+                    resource: String::from("service:net"),
+                    args: vec![(
+                        String::from("profile"),
+                        Value::Str(String::from(next_profile)),
+                    )],
+                    expected_version: None,
+                    idempotency_key: None,
+                    confirmed: false,
+                })
+                .is_ok_and(|r| r.status.is_ok());
+            notify_desktop_toast(
+                rbus,
+                "Network",
+                if ok {
+                    toast
+                } else {
+                    "Network profile change failed"
+                },
+            );
+            desktop_session.net_poll.invalidate();
+            update_taskbar_status(rbus, desktop_session, true);
+        }
+        "toggle_bt" => {
+            let bt_resp = rbus
+                .client
+                .call(&CallRequest {
+                    service: String::from("net"),
+                    action: String::from("bt_status"),
+                    resource: String::from("service:net"),
+                    args: Vec::new(),
+                    expected_version: None,
+                    idempotency_key: None,
+                    confirmed: false,
+                })
+                .ok()
+                .filter(|r| r.status.is_ok());
+            let paired_addr = bt_resp
+                .as_ref()
+                .and_then(|r| r.payload.get("paired_addr").and_then(Value::as_str))
+                .map(String::from)
+                .unwrap_or_default();
+            let paired_name = bt_resp
+                .as_ref()
+                .and_then(|r| r.payload.get("paired_name").and_then(Value::as_str))
+                .map(String::from)
+                .unwrap_or_default();
+            let bt_enabled = bt_resp
+                .as_ref()
+                .and_then(|r| r.payload.get("enabled").and_then(Value::as_bool))
+                .unwrap_or(false);
+            if !paired_addr.is_empty() {
+                let _ = rbus.client.call(&CallRequest {
+                    service: String::from("net"),
+                    action: String::from("bt_disconnect"),
+                    resource: String::from("service:net"),
+                    args: vec![(String::from("addr"), Value::Str(paired_addr.clone()))],
+                    expected_version: None,
+                    idempotency_key: None,
+                    confirmed: false,
+                });
+                let label = if paired_name.is_empty() {
+                    paired_addr.as_str()
+                } else {
+                    paired_name.as_str()
+                };
+                notify_desktop_toast(rbus, "Bluetooth", &format!("Disconnected '{label}'"));
+            } else {
+                notify_desktop_toast(
+                    rbus,
+                    "Bluetooth",
+                    if bt_enabled {
+                        "Opening Bluetooth Settings"
+                    } else {
+                        "Bluetooth standby — opening Settings"
+                    },
+                );
+                dispatch_desktop_launch(
+                    me,
+                    vfs,
+                    rbus,
+                    jobs,
+                    pending_rbus,
+                    desktop_session,
+                    "settings:bluetooth",
+                );
+            }
+            desktop_session.net_poll.invalidate();
+            update_taskbar_status(rbus, desktop_session, true);
         }
         "toggle_ssh" => {
             let ssh_enabled = rbus

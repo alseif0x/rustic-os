@@ -80,7 +80,8 @@ pub const fn hid_usage_to_evdev(usage: u8) -> Option<u16> {
         0x2f => Some(26),                                // [
         0x30 => Some(27),                                // ]
         0x31 => Some(43),                                // \
-        0x33 => Some(39),                                // ;
+        0x32 => Some(43),                                // Non-US # / ~ (ISO-ES ç)
+        0x33 => Some(39),                                // ; (ISO-ES ñ)
         0x34 => Some(40),                                // '
         0x35 => Some(41),                                // `
         0x36 => Some(51),                                // ,
@@ -100,6 +101,7 @@ pub const fn hid_usage_to_evdev(usage: u8) -> Option<u16> {
         0x50 => Some(105),                               // Left
         0x51 => Some(108),                               // Down
         0x52 => Some(103),                               // Up
+        0x64 => Some(86),                                // Non-US \ | (ISO-ES < >)
         _ => None,
     }
 }

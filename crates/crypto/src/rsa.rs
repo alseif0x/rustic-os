@@ -1,15 +1,15 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Pure-Rust `#![no_std]` `#![forbid(unsafe_code)]` RSA signature verification
-//! (`RSASSA-PKCS1-v1_5` SHA-256 and `RSASSA-PSS` SHA-256 / MGF1-SHA256) supporting
-//! 1024-bit through 4096-bit public moduli via CIOS Montgomery exponentiation.
+//! (`RSASSA-PKCS1-v1_5` and `RSASSA-PSS` with SHA-256 / SHA-384 / SHA-512)
+//! supporting 1024-bit through 4096-bit public moduli via CIOS Montgomery
+//! exponentiation.
 
 use alloc::vec;
 use alloc::vec::Vec;
-use sha2::{Digest, Sha256};
+use sha2::{Digest, Sha256, Sha384, Sha512};
 
 use crate::ct::ct_eq;
 use crate::error::CryptoError;
-use crate::hmac::sha256;
 
 /// Minimum supported RSA modulus size in bytes (1024 bits).
 pub const MIN_RSA_MODULUS_BYTES: usize = 128;
@@ -20,6 +20,18 @@ pub const MAX_RSA_MODULUS_BYTES: usize = 512;
 const SHA256_DIGEST_INFO_PREFIX: [u8; 19] = [
     0x30, 0x31, 0x30, 0x0d, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01, 0x05,
     0x00, 0x04, 0x20,
+];
+
+/// ASN.1 DER `DigestInfo` prefix for SHA-384 (RFC 8017 Section 9.2).
+const SHA384_DIGEST_INFO_PREFIX: [u8; 19] = [
+    0x30, 0x41, 0x30, 0x0d, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x02, 0x05,
+    0x00, 0x04, 0x30,
+];
+
+/// ASN.1 DER `DigestInfo` prefix for SHA-512 (RFC 8017 Section 9.2).
+const SHA512_DIGEST_INFO_PREFIX: [u8; 19] = [
+    0x30, 0x51, 0x30, 0x0d, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x03, 0x05,
+    0x00, 0x04, 0x40,
 ];
 
 /// Validated RSA public key `(n, e)` extracted from X.509 `SubjectPublicKeyInfo`.
@@ -76,6 +88,28 @@ impl RsaPublicKey {
 
     /// Verifies an `RSASSA-PKCS1-v1_5` SHA-256 signature (RFC 8017 Section 8.2.2).
     pub fn verify_pkcs1_sha256(&self, message: &[u8], signature: &[u8]) -> Result<(), CryptoError> {
+        let digest: [u8; 32] = Sha256::digest(message).into();
+        self.verify_pkcs1_with_digest(&SHA256_DIGEST_INFO_PREFIX, &digest, signature)
+    }
+
+    /// Verifies an `RSASSA-PKCS1-v1_5` SHA-384 signature (RFC 8017 Section 8.2.2).
+    pub fn verify_pkcs1_sha384(&self, message: &[u8], signature: &[u8]) -> Result<(), CryptoError> {
+        let digest: [u8; 48] = Sha384::digest(message).into();
+        self.verify_pkcs1_with_digest(&SHA384_DIGEST_INFO_PREFIX, &digest, signature)
+    }
+
+    /// Verifies an `RSASSA-PKCS1-v1_5` SHA-512 signature (RFC 8017 Section 8.2.2).
+    pub fn verify_pkcs1_sha512(&self, message: &[u8], signature: &[u8]) -> Result<(), CryptoError> {
+        let digest: [u8; 64] = Sha512::digest(message).into();
+        self.verify_pkcs1_with_digest(&SHA512_DIGEST_INFO_PREFIX, &digest, signature)
+    }
+
+    fn verify_pkcs1_with_digest(
+        &self,
+        digest_info_prefix: &[u8],
+        digest: &[u8],
+        signature: &[u8],
+    ) -> Result<(), CryptoError> {
         let k = self.modulus.len();
         if signature.len() != k {
             return Err(CryptoError::InvalidSignature);
@@ -83,7 +117,7 @@ impl RsaPublicKey {
         let em = self.rsa_public_op(signature)?;
 
         // Expected EM = 0x00 || 0x01 || PS (all 0xFF, len >= 8) || 0x00 || DigestInfo || H(M)
-        let t_len = SHA256_DIGEST_INFO_PREFIX.len() + 32;
+        let t_len = digest_info_prefix.len() + digest.len();
         if k < t_len + 11 {
             return Err(CryptoError::InvalidKey);
         }
@@ -93,8 +127,8 @@ impl RsaPublicKey {
         expected.push(0x01);
         expected.resize(2 + ps_len, 0xff);
         expected.push(0x00);
-        expected.extend_from_slice(&SHA256_DIGEST_INFO_PREFIX);
-        expected.extend_from_slice(&sha256(message));
+        expected.extend_from_slice(digest_info_prefix);
+        expected.extend_from_slice(digest);
 
         if ct_eq(&em, &expected) {
             Ok(())
@@ -111,6 +145,38 @@ impl RsaPublicKey {
         signature: &[u8],
         salt_len: usize,
     ) -> Result<(), CryptoError> {
+        self.verify_pss::<Sha256>(message, signature, salt_len)
+    }
+
+    /// Verifies an `RSASSA-PSS` SHA-384 / MGF1-SHA384 signature (RFC 8017 Section 8.1.2)
+    /// with expected salt length `salt_len` (48 bytes for TLS 1.3 `rsa_pss_rsae_sha384`).
+    pub fn verify_pss_sha384(
+        &self,
+        message: &[u8],
+        signature: &[u8],
+        salt_len: usize,
+    ) -> Result<(), CryptoError> {
+        self.verify_pss::<Sha384>(message, signature, salt_len)
+    }
+
+    /// Verifies an `RSASSA-PSS` SHA-512 / MGF1-SHA512 signature (RFC 8017 Section 8.1.2)
+    /// with expected salt length `salt_len` (64 bytes for TLS 1.3 `rsa_pss_rsae_sha512`).
+    pub fn verify_pss_sha512(
+        &self,
+        message: &[u8],
+        signature: &[u8],
+        salt_len: usize,
+    ) -> Result<(), CryptoError> {
+        self.verify_pss::<Sha512>(message, signature, salt_len)
+    }
+
+    fn verify_pss<D: Digest>(
+        &self,
+        message: &[u8],
+        signature: &[u8],
+        salt_len: usize,
+    ) -> Result<(), CryptoError> {
+        let h_len = <D as Digest>::output_size();
         let k = self.modulus.len();
         if signature.len() != k {
             return Err(CryptoError::InvalidSignature);
@@ -118,7 +184,11 @@ impl RsaPublicKey {
         let mod_bits = self.modulus_bits();
         let em_bits = mod_bits - 1;
         let em_len = em_bits.div_ceil(8);
-        if em_len < 32 + salt_len + 2 {
+        let min_em_len = h_len
+            .checked_add(salt_len)
+            .and_then(|v| v.checked_add(2))
+            .ok_or(CryptoError::InvalidSignature)?;
+        if em_len < min_em_len {
             return Err(CryptoError::InvalidSignature);
         }
 
@@ -137,9 +207,9 @@ impl RsaPublicKey {
             return Err(CryptoError::InvalidSignature);
         }
 
-        let db_len = em_len - 32 - 1;
+        let db_len = em_len - h_len - 1;
         let masked_db = &em[..db_len];
-        let h = &em[db_len..db_len + 32];
+        let h = &em[db_len..db_len + h_len];
 
         let unused_bits = 8 * em_len - em_bits;
         let top_mask = if unused_bits == 0 {
@@ -151,7 +221,7 @@ impl RsaPublicKey {
             return Err(CryptoError::InvalidSignature);
         }
 
-        let db_mask = mgf1_sha256(h, db_len);
+        let db_mask = mgf1::<D>(h, db_len);
         let mut db = vec![0u8; db_len];
         for i in 0..db_len {
             db[i] = masked_db[i] ^ db_mask[i];
@@ -164,14 +234,14 @@ impl RsaPublicKey {
         }
         let salt = &db[ps_len + 1..];
 
-        let m_hash = sha256(message);
-        let mut hasher = Sha256::new();
+        let m_hash = D::digest(message);
+        let mut hasher = D::new();
         hasher.update([0u8; 8]);
-        hasher.update(m_hash);
+        hasher.update(&m_hash);
         hasher.update(salt);
-        let h_prime: [u8; 32] = hasher.finalize().into();
+        let h_prime = hasher.finalize();
 
-        if ct_eq(h, &h_prime) {
+        if ct_eq(h, h_prime.as_slice()) {
             Ok(())
         } else {
             Err(CryptoError::InvalidSignature)
@@ -192,16 +262,17 @@ impl RsaPublicKey {
     }
 }
 
-fn mgf1_sha256(seed: &[u8], out_len: usize) -> Vec<u8> {
+fn mgf1<D: Digest>(seed: &[u8], out_len: usize) -> Vec<u8> {
+    let h_len = <D as Digest>::output_size();
     let mut out = Vec::with_capacity(out_len);
     let mut counter = 0u32;
     while out.len() < out_len {
-        let mut h = Sha256::new();
+        let mut h = D::new();
         h.update(seed);
         h.update(counter.to_be_bytes());
-        let block: [u8; 32] = h.finalize().into();
-        let take = (out_len - out.len()).min(32);
-        out.extend_from_slice(&block[..take]);
+        let block = h.finalize();
+        let take = (out_len - out.len()).min(h_len);
+        out.extend_from_slice(&block.as_slice()[..take]);
         counter = counter.wrapping_add(1);
     }
     out
@@ -428,6 +499,78 @@ mod tests {
         assert_eq!(
             RsaPublicKey::new(vec![0xff; 256], 2),
             Err(CryptoError::InvalidKey)
+        );
+    }
+
+    fn decode_hex(s: &str) -> Vec<u8> {
+        let bytes = s.as_bytes();
+        let mut out = Vec::with_capacity(bytes.len() / 2);
+        let (pairs, rem) = bytes.as_chunks::<2>();
+        assert!(rem.is_empty());
+        for pair in pairs {
+            let nibble = |b: u8| match b {
+                b'0'..=b'9' => b - b'0',
+                b'a'..=b'f' => b - b'a' + 10,
+                b'A'..=b'F' => b - b'A' + 10,
+                _ => panic!("invalid hex byte"),
+            };
+            out.push((nibble(pair[0]) << 4) | nibble(pair[1]));
+        }
+        out
+    }
+
+    #[test]
+    fn rsa_pkcs1_and_pss_sha384_sha512_verify_and_reject_tamper() {
+        const PUB_DER_HEX: &str = "3082010a0282010100d4211adeb15b18e4188610b5cb3ea88c8c7f65bab764f6ee1f3ff0ef77fb96681acfa63774ee150646411892d2e880e1b057b732cebf7ce960d7f8eaf41674ea28659881a56d47c89e919cafb37ee0189ecb3b55510a36754411d521107698f1d77792c52920d3d918f6f587e29369e241f6233b26070db00e16a1edebdb5b1383dac82aa9d3540a3fd9092a9a5fee2ee9e47ada9f0b312a2e9edb282067d3f5e245258999036acfd86cf794505397948ddf1aa31ab2effe4c6964d6958d1ba02ac4cb6a1c39e1e2859741a108126e063784f4bf1bfddb623d63dec6cebf86a9a080a774d81b704b06a01339952aad399795a7bc6aad2ad171bd0795966cb8f10203010001";
+        const PKCS1_SHA384_HEX: &str = "7bd17c06017891f5457ba733d1359ee0b66ada762ff231cb41e1f71e20cebf8a68cb7544878f8eb113a6e16ec574237d48a123a093314ebfd28dc60fc352efcc96b07bc385eaf3e5649acd17a45ed18d79ef1ed748f5f1eb5e16ad4c1b87d2b50683cce02b327fa993e2fe1485e946d5134475fe22401a917c734a3462ce1d90bf0587760ad02ac344146b5a72996398c4d15362232b4d5f8eba9709eeb11da691d91a1d06f523d80eb496a8a168d76e2c4b316673325d123b1f00b38143178d6d2794034112adb8e9340e47087b9658301fac4d5495936b7ec308b5bc264399b67576f7fbe007b7974114c0a5b22ec78c8e905b9443453b1f5784b4502cbea5";
+        const PKCS1_SHA512_HEX: &str = "4523e2cff808ee53cb824b59479402b79d0721cc6a4e102e013f4168b178b1ec581c64b728b0973278743da0fd23c3d6f43832ba85a8b4aa07273f513b16cfa533fad79b9a94db1c2b2b0b55797197b2913ca7e4915891fe4c4ce38a310e40c14be049c964978b74853c800f4bd7114f0e63e2e7e13538102fca7be2dce1d6103df44c1d02c45003d0f979e09965b04c7b77522e20d368d5b88cd3a24d6d372c729b27024bfc5df5f0d9b98911fac6f560edfb081a8933020e374dd4e85961b37a5fec758bdf130d7194f61c4c69bc1f0f222e5bb2231937f5193d215444826bc8ac8f01b1bcbb7d4fd0e4809ec04c97de78824f64a595a8f1bfe077e2d8ac66";
+        const PSS_SHA384_HEX: &str = "6d80dc9003246a9cf390375f1370e991be8e5f1e9dca338d90d15309f108cf84215832cae81ee1da864d088ac0fb1694f4e2762be60194828cea5928b7db8ce532e542d3f90e61f4b226815d71f8ed641b38e4c60a29dbc171cfa0b93685f622ea5d160d6e792861e98d63e4199269cb9e10221778089f17b1c9ce5d9965b676e983140d7d8e4d6d034b30598e5261415fb13bac7ac0f74a8cda4587543e41dc50cc073fb8f1226c75689f7e4eeaca9f8d7ffe98d56db5fc3ebb16d78df5a8c9c3fa708fa7c567b6852b6cc8a4a52945d95ef33b54b0934f5ebbfd1063b4fcc136268c93dbc429f5aa2aa8fc702ece6072aa4a5daa967619d8428ec821468dcf";
+        const PSS_SHA512_HEX: &str = "1e1795edf6a1ba11a7a8ac562e34cb09d064132e72964c22b68ed1c589a9ec93ea4a4358f36822b68952dcbb0224c09922ef32c6d9f27fe149e634a89fb19db7f66dc0e92d9b2d5afb233696091203195e760eb32fb7e7655888ae3d3893232997a6f143a1e5d646c4b59d40bb50edd3504fcabb766e008e5253131c900f88bc838a75c330449dcd52ee10a6e81e4ca2924fcefd0c082fc894338dc99cca30f5c7a0417cdd9e1f752cc4af2631c12edec57ff0ed72f6c735247e7f3f08397133869455a713f7ed553662d6a59f57ff61c2525b85d4d4bc3a3e464c8c4d828ccde984d5ab432622a6601b9b79c5d3004d3bc1d21dce2fe48201500421f8d7d9bc";
+
+        let msg = b"rusticos-rsa-sha384-sha512-kat";
+        let key = RsaPublicKey::parse_pkcs1_der(&decode_hex(PUB_DER_HEX)).unwrap();
+        let pkcs1_384 = decode_hex(PKCS1_SHA384_HEX);
+        let pkcs1_512 = decode_hex(PKCS1_SHA512_HEX);
+        let pss_384 = decode_hex(PSS_SHA384_HEX);
+        let pss_512 = decode_hex(PSS_SHA512_HEX);
+
+        assert_eq!(key.verify_pkcs1_sha384(msg, &pkcs1_384), Ok(()));
+        assert_eq!(key.verify_pkcs1_sha512(msg, &pkcs1_512), Ok(()));
+        assert_eq!(key.verify_pss_sha384(msg, &pss_384, 48), Ok(()));
+        assert_eq!(key.verify_pss_sha512(msg, &pss_512, 64), Ok(()));
+
+        // Cross-hash and wrong salt length rejections.
+        assert_eq!(
+            key.verify_pkcs1_sha512(msg, &pkcs1_384),
+            Err(CryptoError::InvalidSignature)
+        );
+        assert_eq!(
+            key.verify_pkcs1_sha384(msg, &pkcs1_512),
+            Err(CryptoError::InvalidSignature)
+        );
+        assert_eq!(
+            key.verify_pss_sha512(msg, &pss_384, 64),
+            Err(CryptoError::InvalidSignature)
+        );
+        assert_eq!(
+            key.verify_pss_sha384(msg, &pss_384, 32),
+            Err(CryptoError::InvalidSignature)
+        );
+        assert_eq!(
+            key.verify_pss_sha512(msg, &pss_512, usize::MAX),
+            Err(CryptoError::InvalidSignature)
+        );
+
+        // Tampered message and tampered signature bytes rejected.
+        assert_eq!(
+            key.verify_pkcs1_sha384(b"tampered", &pkcs1_384),
+            Err(CryptoError::InvalidSignature)
+        );
+        let mut bad_pss = pss_512.clone();
+        bad_pss[0] ^= 0x01;
+        assert_eq!(
+            key.verify_pss_sha512(msg, &bad_pss, 64),
+            Err(CryptoError::InvalidSignature)
         );
     }
 }

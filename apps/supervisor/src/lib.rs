@@ -14,10 +14,16 @@ mod android_app_domain;
 #[cfg(test)]
 #[path = "services/app_domain.rs"]
 mod app_domain;
+#[cfg(test)]
+#[path = "services/app_lifecycle.rs"]
+mod app_lifecycle;
 #[cfg(all(test, feature = "assistant"))]
 #[path = "services/assistant_policy.rs"]
 mod assistant_policy;
 pub mod control;
+#[cfg(test)]
+#[path = "services/driver_vm.rs"]
+mod driver_vm;
 #[cfg(test)]
 #[path = "services/dyn_elf.rs"]
 mod dyn_elf;
@@ -29,3 +35,12 @@ mod ios_app_domain;
 mod mac_app_domain;
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
 pub mod services;
+#[cfg(test)]
+#[path = "services/ssh_ctl.rs"]
+mod ssh_ctl;
+#[cfg(test)]
+#[path = "services/watchdog.rs"]
+mod watchdog;
+#[cfg(test)]
+#[path = "services/wifi_autoconnect.rs"]
+mod wifi_autoconnect;

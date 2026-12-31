@@ -76,11 +76,7 @@ extern "C" fn rustic_interrupt(frame: &mut Frame) {
     }
     if frame.vector == u64::from(VECTOR_TLB_SHOOTDOWN) {
         super::super::smp::handle_tlb_shootdown_ipi();
-        if let Some(cpu) = super::super::percpu::current() {
-            cpu.tlb_shootdowns.fetch_add(1, Ordering::Relaxed);
-        }
         super::super::apic::eoi();
-        SHOOTDOWN_ACKS.fetch_add(1, Ordering::Release);
         return;
     }
     if frame.vector == u64::from(VECTOR_BSP_TICK) {

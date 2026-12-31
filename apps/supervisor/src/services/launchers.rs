@@ -26,20 +26,27 @@ use super::telemetry::publish_live_telemetry;
 /// the assistant or to MCP clients.
 const LAUNCH_SURFACE_SYS: ActionMask = ActionMask::WRITE.union(ActionMask::EXEC);
 
-pub(super) fn reap_launcher_jobs(jobs: &mut Vec<TrackedJob>, rbus: &mut Option<RBusStack>) {
+pub(super) fn reap_launcher_jobs(
+    jobs: &mut Vec<TrackedJob>,
+    rbus: &mut Option<RBusStack>,
+) -> Vec<(u64, String)> {
+    let mut reaped = Vec::new();
     let mut idx = 0usize;
     while idx < jobs.len() {
         if jobs[idx].auto_reap && try_reap(jobs[idx].pid) {
-            let pid = jobs.swap_remove(idx).pid;
+            let job = jobs.swap_remove(idx);
             if let Some(broker) = rbus.as_mut() {
+                close_windows_for_pid(broker, job.pid);
                 let _ = broker
                     .client
-                    .revoke_subject(SubjectId::new(DEFAULT_BOOT_GEN, pid));
+                    .revoke_subject(SubjectId::new(DEFAULT_BOOT_GEN, job.pid));
             }
+            reaped.push((job.pid, job.name));
         } else {
             idx += 1;
         }
     }
+    reaped
 }
 
 pub(super) fn build_arg_vmo(args: &str) -> Option<(Option<Vmo>, usize)> {
@@ -240,6 +247,7 @@ pub(super) fn spawn_bound_launcher_elf_with_session(
         pid: child_pid,
         auto_reap: true,
         name: String::from(job_name),
+        launched_tick: runtime::clock(),
     });
     Some(child_pid)
 }
@@ -410,10 +418,26 @@ pub(super) fn launch_terminal_app(
     pending_rbus: &[PendingRBusChild],
     args: &str,
 ) {
-    // `edit` works on a file with the terminal's own rights, so it needs them where the
-    // signed-in user may write.
+    // Interactive terminal grants match the signed-in user's authority:
+    // full read/write/create/delete inside the user's writable scope, plus
+    // diagnostic and network services needed for ping, ip, curl, wifi, ps, dmesg, etc.
     let (_, home, is_admin) = query_active_session(rbus);
     let edit_scope = if is_admin { String::from("/") } else { home };
+    let net_mask = if is_admin {
+        ActionMask::READ | ActionMask::WRITE
+    } else {
+        ActionMask::READ
+    };
+    let sys_mask = if is_admin {
+        ActionMask::READ | ActionMask::WRITE
+    } else {
+        ActionMask::READ
+    };
+    let ssh_mask = if is_admin {
+        ActionMask::READ | ActionMask::WRITE
+    } else {
+        ActionMask::READ
+    };
     let grants = [
         (
             ResourceScope::Service(String::from("ui")),
@@ -426,13 +450,43 @@ pub(super) fn launch_terminal_app(
             ConfirmationPolicy::None,
         ),
         (
+            ResourceScope::Service(String::from("session")),
+            ActionMask::READ,
+            ConfirmationPolicy::None,
+        ),
+        (
+            ResourceScope::Service(String::from("net")),
+            net_mask,
+            ConfirmationPolicy::None,
+        ),
+        (
+            ResourceScope::Service(String::from("sys")),
+            sys_mask,
+            ConfirmationPolicy::None,
+        ),
+        (
+            ResourceScope::Service(String::from("pkg")),
+            ActionMask::READ,
+            ConfirmationPolicy::None,
+        ),
+        (
+            ResourceScope::Service(String::from("apps")),
+            ActionMask::READ,
+            ConfirmationPolicy::None,
+        ),
+        (
+            ResourceScope::Service(String::from("ssh")),
+            ssh_mask,
+            ConfirmationPolicy::None,
+        ),
+        (
             ResourceScope::Workspace(String::from("/")),
             ActionMask::READ,
             ConfirmationPolicy::None,
         ),
         (
             ResourceScope::Workspace(edit_scope),
-            ActionMask::READ | ActionMask::WRITE | ActionMask::CREATE,
+            ActionMask::READ | ActionMask::WRITE | ActionMask::CREATE | ActionMask::DELETE,
             ConfirmationPolicy::None,
         ),
     ];
@@ -542,12 +596,16 @@ pub(super) fn launch_install_gui_app(
     let grants = [
         (
             ResourceScope::Service(String::from("ui")),
-            ActionMask::READ | ActionMask::WRITE | ActionMask::CREATE | ActionMask::DELETE,
+            ActionMask::READ
+                | ActionMask::WRITE
+                | ActionMask::CREATE
+                | ActionMask::DELETE
+                | ActionMask::ADMIN,
             ConfirmationPolicy::None,
         ),
         (
             ResourceScope::Service(String::from("net")),
-            ActionMask::READ | ActionMask::WRITE,
+            ActionMask::READ | ActionMask::WRITE | ActionMask::ADMIN,
             ConfirmationPolicy::None,
         ),
         (
@@ -640,6 +698,7 @@ pub(super) fn launch_settings_app(
     rbus: &mut RBusStack,
     jobs: &mut Vec<TrackedJob>,
     pending_rbus: &[PendingRBusChild],
+    initial_tab: Option<&str>,
 ) {
     let (_, _, is_admin) = query_active_session(rbus);
     let session_mask = if is_admin {
@@ -715,6 +774,10 @@ pub(super) fn launch_settings_app(
             ConfirmationPolicy::None,
         ),
     ];
+    let args_owned = match initial_tab.map(str::trim).filter(|t| !t.is_empty()) {
+        Some(tab) => format!("win_x=180 win_y=44 win_w=720 win_h=580 tab={tab}"),
+        None => String::from("win_x=180 win_y=44 win_w=720 win_h=580"),
+    };
     let _ = spawn_launcher_elf(
         me,
         vfs,
@@ -723,7 +786,7 @@ pub(super) fn launch_settings_app(
         pending_rbus,
         LauncherSpec {
             elf_path: "/bin/settings.elf",
-            args: "win_x=220 win_y=44 win_w=600 win_h=548",
+            args: &args_owned,
             grants: &grants,
             admin_rbus: false,
             expires_tick: None,
@@ -954,10 +1017,14 @@ pub(super) fn launch_store_app(
     extra_args: &str,
 ) {
     let (_, _, is_admin) = query_active_session(rbus);
-    let pkg_mask = if is_admin {
-        ActionMask::READ | ActionMask::ADMIN | ActionMask::ROLLBACK
+    let (pkg_mask, net_mask, sys_mask) = if is_admin {
+        (
+            ActionMask::READ | ActionMask::ADMIN | ActionMask::ROLLBACK,
+            ActionMask::READ | ActionMask::WRITE | ActionMask::ADMIN,
+            LAUNCH_SURFACE_SYS | ActionMask::ADMIN,
+        )
     } else {
-        ActionMask::READ
+        (ActionMask::READ, ActionMask::READ, LAUNCH_SURFACE_SYS)
     };
     let args = if extra_args.is_empty() {
         String::from("win_x=180 win_y=64 win_w=680 win_h=480")
@@ -977,7 +1044,7 @@ pub(super) fn launch_store_app(
         ),
         (
             ResourceScope::Service(String::from("net")),
-            ActionMask::READ,
+            net_mask,
             ConfirmationPolicy::None,
         ),
         (
@@ -987,7 +1054,7 @@ pub(super) fn launch_store_app(
         ),
         (
             ResourceScope::Service(String::from("sys")),
-            LAUNCH_SURFACE_SYS,
+            sys_mask,
             ConfirmationPolicy::None,
         ),
         (
@@ -1196,7 +1263,7 @@ pub(super) fn launch_spotlight_app(
     } else {
         home.clone()
     };
-    let args = format!("win_x=340 win_y=104 win_w=620 win_h=396 scope={scope}");
+    let args = format!("win_x=290 win_y=90 win_w=700 win_h=480 scope={scope}");
     let mut grants = vec![
         (
             ResourceScope::Service(String::from("ui")),
@@ -1331,10 +1398,10 @@ pub(super) fn dispatch_desktop_app_launch(
     desktop_session: &mut DesktopSessionState,
     app: &str,
 ) {
-    match app {
+    match app.trim() {
         "notes" | "editor" => launch_editor_gui_app(me, vfs, rbus, jobs, pending_rbus, None),
         "store" => launch_store_app(me, vfs, rbus, jobs, pending_rbus, ""),
-        "terminal" => launch_terminal_app(
+        "terminal" | "new_terminal" => launch_terminal_app(
             me,
             vfs,
             rbus,
@@ -1350,7 +1417,7 @@ pub(super) fn dispatch_desktop_app_launch(
             pending_rbus,
             "win_x=120 win_y=64 win_w=620 win_h=440",
         ),
-        "guard" | "approvals" | "agents" => {
+        "guard" | "approvals" | "agents" | "shield" => {
             let (_, _, is_admin) = query_active_session(rbus);
             if !is_admin {
                 notify_desktop_toast(rbus, "Admin Required", "Agents requires admin role");
@@ -1372,9 +1439,11 @@ pub(super) fn dispatch_desktop_app_launch(
             }
         }
         #[cfg(feature = "assistant")]
-        "ai" => super::assistant_launch::launch_assistant_app(me, vfs, rbus, jobs, pending_rbus),
+        "ai" | "copilot" => {
+            super::assistant_launch::launch_assistant_app(me, vfs, rbus, jobs, pending_rbus)
+        }
         #[cfg(not(feature = "assistant"))]
-        "ai" => {
+        "ai" | "copilot" => {
             notify_desktop_toast(
                 rbus,
                 "AI Assistant Disabled",
@@ -1387,7 +1456,15 @@ pub(super) fn dispatch_desktop_app_launch(
         "browser-fallback" => {
             app_domain::launch_default_browser_app(me, vfs, rbus, jobs, pending_rbus, true, None)
         }
-        "settings" => launch_settings_app(me, vfs, rbus, jobs, pending_rbus),
+        "settings" => launch_settings_app(me, vfs, rbus, jobs, pending_rbus, None),
+        s if s.starts_with("settings:") => launch_settings_app(
+            me,
+            vfs,
+            rbus,
+            jobs,
+            pending_rbus,
+            s.strip_prefix("settings:"),
+        ),
         "sysmon" => launch_sysmon_app(me, vfs, rbus, jobs, pending_rbus, desktop_session),
         "hwdiag" => launch_hwdiag_app(me, vfs, rbus, jobs, pending_rbus),
         "inspector" => {
@@ -1411,7 +1488,9 @@ pub(super) fn dispatch_desktop_app_launch(
                 );
             }
         }
-        "launcher" => launch_spotlight_app(me, vfs, rbus, jobs, pending_rbus, desktop_session),
+        "launcher" | "apps" | "spotlight" => {
+            launch_spotlight_app(me, vfs, rbus, jobs, pending_rbus, desktop_session)
+        }
         _ => {}
     }
 }

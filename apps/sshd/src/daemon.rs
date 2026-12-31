@@ -487,7 +487,7 @@ impl SshDaemon {
                     last_was_cr: false,
                 });
                 let banner = if has_pty {
-                    "RusticOS 4.1 SSH shell (type 'help' or 'exit')\r\nrustic-ssh> "
+                    "RusticOS 5.3 SSH shell (type 'help' or 'exit')\r\nrustic-ssh> "
                 } else {
                     SHELL_PROMPT
                 };

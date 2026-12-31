@@ -34,7 +34,7 @@ fn hex_nibble(b: u8) -> Option<u8> {
     }
 }
 
-fn parse_pcr0_hex(hex: &str) -> Option<[u8; 32]> {
+pub(crate) fn parse_pcr0_hex(hex: &str) -> Option<[u8; 32]> {
     let raw = hex.as_bytes();
     if raw.len() != 64 {
         return None;

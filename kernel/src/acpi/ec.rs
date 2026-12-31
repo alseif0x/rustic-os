@@ -194,22 +194,120 @@ pub const fn evaluate_bif_bst(
     (pct, charging, discharging)
 }
 
-/// Evaluates live battery, AC adapter, and backlight state from an ACPI Embedded Controller.
-pub fn read_ec_live_snapshot(
+/// Backoff durations (in 100 Hz ticks) applied after consecutive ACPI EC poll timeouts.
+pub const EC_BACKOFF_TICKS_STEP1: u64 = 200; // 2 s
+pub const EC_BACKOFF_TICKS_STEP2: u64 = 500; // 5 s
+pub const EC_BACKOFF_TICKS_MAX: u64 = 1_500; // 15 s
+/// Number of consecutive EC timeouts before dropping any stale cached snapshot.
+pub const EC_CACHE_DROP_TIMEOUTS: u32 = 3;
+
+/// Computes the cooldown period (in 100 Hz ticks) after `consecutive_timeouts` EC failures.
+pub const fn ec_backoff_ticks(consecutive_timeouts: u32) -> u64 {
+    match consecutive_timeouts {
+        0 => 0,
+        1 => EC_BACKOFF_TICKS_STEP1,
+        2 => EC_BACKOFF_TICKS_STEP2,
+        _ => EC_BACKOFF_TICKS_MAX,
+    }
+}
+
+/// Pure backoff & last-good-snapshot tracker for ACPI EC port polling.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct EcBackoffState {
+    consecutive_timeouts: u32,
+    backoff_until_tick: u64,
+    cached: Option<EcLiveSnapshot>,
+}
+
+impl EcBackoffState {
+    pub const fn new() -> Self {
+        Self {
+            consecutive_timeouts: 0,
+            backoff_until_tick: 0,
+            cached: None,
+        }
+    }
+
+    pub const fn consecutive_timeouts(&self) -> u32 {
+        self.consecutive_timeouts
+    }
+
+    pub const fn backoff_until_tick(&self) -> u64 {
+        self.backoff_until_tick
+    }
+
+    pub const fn should_skip_poll(&self, now_tick: u64) -> bool {
+        now_tick < self.backoff_until_tick
+    }
+
+    pub const fn cached(&self) -> Option<EcLiveSnapshot> {
+        self.cached
+    }
+
+    pub fn record_success(&mut self, snapshot: EcLiveSnapshot) {
+        self.consecutive_timeouts = 0;
+        self.backoff_until_tick = 0;
+        self.cached = Some(snapshot);
+    }
+
+    pub fn record_timeout(&mut self, now_tick: u64) -> Option<EcLiveSnapshot> {
+        self.consecutive_timeouts = self.consecutive_timeouts.saturating_add(1);
+        self.backoff_until_tick =
+            now_tick.saturating_add(ec_backoff_ticks(self.consecutive_timeouts));
+        if self.consecutive_timeouts >= EC_CACHE_DROP_TIMEOUTS {
+            self.cached = None;
+        }
+        self.cached
+    }
+
+    /// Polls the EC unless currently inside a timeout cooldown window, updating backoff
+    /// and cached state cleanly.
+    pub fn poll(
+        &mut self,
+        io: &mut impl EcPortIo,
+        cmd_port: u16,
+        data_port: u16,
+        map: EcBatteryMap,
+        default_ac: bool,
+        now_tick: u64,
+    ) -> Option<EcLiveSnapshot> {
+        if self.should_skip_poll(now_tick) {
+            return self.cached;
+        }
+        let (snap, timed_out) =
+            read_ec_live_snapshot_checked(io, cmd_port, data_port, map, default_ac);
+        if let Some(live) = snap
+            && !timed_out
+        {
+            self.record_success(live);
+            Some(live)
+        } else if timed_out {
+            self.record_timeout(now_tick)
+        } else {
+            None
+        }
+    }
+}
+
+/// Evaluates live battery, AC adapter, and backlight state from an ACPI Embedded Controller,
+/// bailing out immediately on the first EC read timeout so an unresponsive EC never stalls
+/// for multiple full poll budgets. Returns `(snapshot, timed_out)`.
+pub fn read_ec_live_snapshot_checked(
     io: &mut impl EcPortIo,
     cmd_port: u16,
     data_port: u16,
     map: EcBatteryMap,
     default_ac: bool,
-) -> Option<EcLiveSnapshot> {
+) -> (Option<EcLiveSnapshot>, bool) {
     if cmd_port == 0 || data_port == 0 {
-        return None;
+        return (None, false);
     }
     let mut from_ec = false;
     let mut ac_online = default_ac;
-    if let Some(off) = map.ac_off
-        && let Some(v) = ec_read_byte(io, cmd_port, data_port, off)
-    {
+    if let Some(off) = map.ac_off {
+        let Some(v) = ec_read_byte(io, cmd_port, data_port, off) else {
+            return (None, true);
+        };
         ac_online = (v & 1) != 0;
         from_ec = true;
     }
@@ -217,16 +315,21 @@ pub fn read_ec_live_snapshot(
     let mut battery_pct = 100u8;
     let mut charging = false;
     let mut discharging = false;
-    if let (Some(rem_off), Some(full_off)) = (map.rem_cap_off, map.full_cap_off)
-        && let (Some(rem), Some(full)) = (
-            ec_read_u16(io, cmd_port, data_port, rem_off),
-            ec_read_u16(io, cmd_port, data_port, full_off),
-        )
-    {
-        let st = map
-            .state_off
-            .and_then(|off| ec_read_byte(io, cmd_port, data_port, off))
-            .map_or(0u32, u32::from);
+    if let (Some(rem_off), Some(full_off)) = (map.rem_cap_off, map.full_cap_off) {
+        let Some(rem) = ec_read_u16(io, cmd_port, data_port, rem_off) else {
+            return (None, true);
+        };
+        let Some(full) = ec_read_u16(io, cmd_port, data_port, full_off) else {
+            return (None, true);
+        };
+        let st = if let Some(off) = map.state_off {
+            let Some(raw_st) = ec_read_byte(io, cmd_port, data_port, off) else {
+                return (None, true);
+            };
+            u32::from(raw_st)
+        } else {
+            0u32
+        };
         let (pct, chg, dis) = evaluate_bif_bst(u32::from(full), st, u32::from(rem));
         battery_pct = pct;
         charging = chg;
@@ -235,9 +338,10 @@ pub fn read_ec_live_snapshot(
     }
 
     let mut backlight_pct = 100u8;
-    if let Some(off) = map.backlight_off
-        && let Some(raw) = ec_read_byte(io, cmd_port, data_port, off)
-    {
+    if let Some(off) = map.backlight_off {
+        let Some(raw) = ec_read_byte(io, cmd_port, data_port, off) else {
+            return (None, true);
+        };
         backlight_pct = if raw <= 100 {
             raw
         } else {
@@ -247,16 +351,30 @@ pub fn read_ec_live_snapshot(
     }
 
     if !from_ec {
-        return None;
+        return (None, false);
     }
-    Some(EcLiveSnapshot {
-        ac_online,
-        charging,
-        discharging,
-        battery_pct,
-        backlight_pct,
-        from_ec: true,
-    })
+    (
+        Some(EcLiveSnapshot {
+            ac_online,
+            charging,
+            discharging,
+            battery_pct,
+            backlight_pct,
+            from_ec: true,
+        }),
+        false,
+    )
+}
+
+/// Evaluates live battery, AC adapter, and backlight state from an ACPI Embedded Controller.
+pub fn read_ec_live_snapshot(
+    io: &mut impl EcPortIo,
+    cmd_port: u16,
+    data_port: u16,
+    map: EcBatteryMap,
+    default_ac: bool,
+) -> Option<EcLiveSnapshot> {
+    read_ec_live_snapshot_checked(io, cmd_port, data_port, map, default_ac).0
 }
 
 fn decode_pkg_len(bytes: &[u8]) -> Option<(usize, usize)> {
@@ -505,5 +623,108 @@ mod tests {
         // Write updated brightness through EC write helper and verify readback.
         assert!(ec_write_byte(&mut ec, 0x66, 0x62, 0x16, 45));
         assert_eq!(ec_read_byte(&mut ec, 0x66, 0x62, 0x16), Some(45));
+    }
+
+    struct CountingBusyEc {
+        busy: bool,
+        in8_calls: usize,
+        inner: MockEc,
+    }
+
+    impl EcPortIo for CountingBusyEc {
+        fn in8(&mut self, port: u16) -> u8 {
+            self.in8_calls += 1;
+            if self.busy && port == 0x66 {
+                EC_SC_IBF
+            } else {
+                self.inner.in8(port)
+            }
+        }
+
+        fn out8(&mut self, port: u16, val: u8) {
+            if !self.busy {
+                self.inner.out8(port, val);
+            }
+        }
+    }
+
+    #[test]
+    fn ec_timeout_bails_out_early_and_backoff_skips_redundant_port_polls() {
+        let map = EcBatteryMap {
+            ac_off: Some(0x10),
+            state_off: Some(0x11),
+            rem_cap_off: Some(0x12),
+            full_cap_off: Some(0x14),
+            backlight_off: Some(0x16),
+            has_acpi_backlight: true,
+        };
+        let mut inner = MockEc::new();
+        inner.ram[0x10] = 1;
+        inner.ram[0x11] = BST_STATE_CHARGING as u8;
+        inner.ram[0x12..0x14].copy_from_slice(&4000u16.to_le_bytes());
+        inner.ram[0x14..0x16].copy_from_slice(&5000u16.to_le_bytes());
+        inner.ram[0x16] = 60;
+
+        let mut ec = CountingBusyEc {
+            busy: false,
+            in8_calls: 0,
+            inner,
+        };
+        let mut backoff = EcBackoffState::new();
+
+        // Initial healthy poll succeeds and populates cache.
+        let good = backoff.poll(&mut ec, 0x66, 0x62, map, false, 100).unwrap();
+        assert_eq!(good.battery_pct, 80);
+        assert!(good.ac_online);
+        assert_eq!(backoff.consecutive_timeouts(), 0);
+
+        // Simulate busy EC: poll must bail out after 1 EC_POLL_BUDGET (not 7x!).
+        ec.busy = true;
+        ec.in8_calls = 0;
+        let cached1 = backoff.poll(&mut ec, 0x66, 0x62, map, false, 200);
+        assert_eq!(cached1, Some(good));
+        assert!(
+            ec.in8_calls <= EC_POLL_BUDGET + 32,
+            "expected early bailout after single timeout, saw {} port reads",
+            ec.in8_calls
+        );
+        assert_eq!(backoff.consecutive_timeouts(), 1);
+        assert_eq!(backoff.backoff_until_tick(), 200 + EC_BACKOFF_TICKS_STEP1);
+
+        // Polls during cooldown window must execute ZERO port I/O reads.
+        ec.in8_calls = 0;
+        assert_eq!(
+            backoff.poll(&mut ec, 0x66, 0x62, map, false, 250),
+            Some(good)
+        );
+        assert_eq!(
+            backoff.poll(&mut ec, 0x66, 0x62, map, false, 399),
+            Some(good)
+        );
+        assert_eq!(ec.in8_calls, 0);
+
+        // Timeout #2 at tick 400 escalates cooldown to STEP2 while retaining cache briefly.
+        assert_eq!(
+            backoff.poll(&mut ec, 0x66, 0x62, map, false, 400),
+            Some(good)
+        );
+        assert_eq!(backoff.consecutive_timeouts(), 2);
+        assert_eq!(backoff.backoff_until_tick(), 400 + EC_BACKOFF_TICKS_STEP2);
+
+        // Timeout #3 at tick 900 drops stale cache and backs off to MAX.
+        assert_eq!(backoff.poll(&mut ec, 0x66, 0x62, map, false, 900), None);
+        assert_eq!(backoff.consecutive_timeouts(), 3);
+        assert_eq!(backoff.backoff_until_tick(), 900 + EC_BACKOFF_TICKS_MAX);
+        assert_eq!(backoff.cached(), None);
+
+        // Once EC recovers after cooldown, poll succeeds and clears backoff completely.
+        ec.busy = false;
+        ec.inner.ram[0x12..0x14].copy_from_slice(&4500u16.to_le_bytes());
+        let recovered = backoff
+            .poll(&mut ec, 0x66, 0x62, map, false, 900 + EC_BACKOFF_TICKS_MAX)
+            .unwrap();
+        assert_eq!(recovered.battery_pct, 90);
+        assert_eq!(backoff.consecutive_timeouts(), 0);
+        assert_eq!(backoff.backoff_until_tick(), 0);
     }
 }

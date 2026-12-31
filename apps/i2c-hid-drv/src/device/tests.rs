@@ -148,3 +148,59 @@ fn descriptor_over_512_bytes_and_packet_over_64_bytes_are_read_whole() {
     let out = poll(&bus, &mut device);
     assert!(out.iter().any(|e| e.ev_type == EV_REL && e.code == REL_X));
 }
+
+#[test]
+fn consecutive_nacks_recover_sleeping_touchpad_with_exponential_cooldown() {
+    let bus = FakeBus::new(vec![FakeDevice::new(ADDR, TOUCHPAD_DESC)]);
+    let mut device = start(&bus).unwrap();
+    assert!(device.native_mode());
+    let init_resets = bus.resets();
+    let init_cmds = bus.devices.borrow()[0].commands.len();
+
+    // Touchpad enters idle sleep (ASUS ASUE140D behavior): pure reads NACK until SET_POWER(ON).
+    bus.devices.borrow_mut()[0].asleep_until_power_on = true;
+
+    // First 4 consecutive NACKs do not trigger a reset yet.
+    for expected in 1..RECOVERY_ERROR_THRESHOLD {
+        assert!(poll(&bus, &mut device).is_empty());
+        assert_eq!(device.consecutive_errors, expected);
+        assert_eq!(bus.resets(), init_resets);
+    }
+
+    // 5th consecutive NACK triggers full recovery: DW I2C reset + SET_POWER(ON) + RESET + native mode.
+    assert!(poll(&bus, &mut device).is_empty());
+    assert_eq!(bus.resets(), init_resets + 1);
+    assert_eq!(device.consecutive_errors, 0);
+    assert_eq!(device.recovery_attempts, 1);
+    assert!(device.native_mode());
+    assert!(!bus.devices.borrow()[0].asleep_until_power_on);
+    let new_opcodes: Vec<u8> = bus.devices.borrow()[0].commands[init_cmds..]
+        .iter()
+        .map(|c| c[3])
+        .collect();
+    assert_eq!(new_opcodes, [0x08, 0x01, 0x03]);
+
+    // While inside the 500 ms cooldown, another burst of NACKs does NOT storm recovery.
+    bus.devices.borrow_mut()[0].asleep_until_power_on = true;
+    for _ in 0..10 {
+        assert!(poll(&bus, &mut device).is_empty());
+    }
+    assert_eq!(bus.resets(), init_resets + 1);
+
+    // Once cooldown expires, recovery runs again and doubles the cooldown.
+    bus.advance(RECOVERY_BASE_COOLDOWN_US);
+    assert!(poll(&bus, &mut device).is_empty());
+    assert_eq!(bus.resets(), init_resets + 2);
+    assert_eq!(device.recovery_attempts, 2);
+
+    // First valid report resets error and recovery backoff counters cleanly.
+    for x in [1000, 1180] {
+        bus.devices.borrow_mut()[0]
+            .input
+            .push_back(touch_packet(x, 1000, true, false));
+    }
+    let out = poll(&bus, &mut device);
+    assert!(out.iter().any(|e| e.ev_type == EV_REL && e.code == REL_X));
+    assert_eq!(device.consecutive_errors, 0);
+    assert_eq!(device.recovery_attempts, 0);
+}

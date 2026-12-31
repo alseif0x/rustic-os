@@ -75,6 +75,7 @@ impl FilesState {
         self.render_toolbar(&mut sb, &pal, sidebar_w, cw, tb_h);
 
         // Center-left rounded file list card with vector file icons and subtle alternating rows.
+        let show_inline_open = right_w == 0 && self.preview_path.is_some();
         self.render_file_list(
             &mut sb,
             &pal,
@@ -85,18 +86,24 @@ impl FilesState {
             dir_scroll,
             visible_entries,
             max_vis,
+            show_inline_open,
         );
 
-        // Right elevated preview card.
-        self.render_preview_pane(
-            &mut sb,
-            &pal,
-            u64::from(right_x),
-            pane_y,
-            u64::from(right_w),
-            pane_h,
-            visible_preview,
-        );
+        // Right elevated preview card (collapsed below `PREVIEW_MIN_CLIENT_W` so compact windows
+        // give 100% width to the File List with zero clipped preview text).
+        if right_w > 0 {
+            self.render_preview_pane(
+                &mut sb,
+                &pal,
+                u64::from(right_x),
+                pane_y,
+                u64::from(right_w),
+                pane_h,
+                visible_preview,
+            );
+        } else {
+            self.emit_collapsed_preview_nodes(&mut sb, visible_preview);
+        }
 
         // Bottom RusticFS CoW snapshot status strip.
         self.render_cow_strip(&mut sb, &pal, main_x, bottom_y, main_w, bottom_h, snaps);
@@ -332,11 +339,13 @@ impl FilesState {
         dir_scroll: usize,
         visible_entries: usize,
         max_vis: usize,
+        show_inline_open: bool,
     ) {
         sb.card(pal, x, y, w, h, 10);
+        let hdr_reserve = if show_inline_open { 114u64 } else { 72u64 };
         let hdr_text = truncate_chars(
             "Contents",
-            (w.saturating_sub(72) / u64::from(CHAR_WIDTH)).max(6) as usize,
+            (w.saturating_sub(hdr_reserve) / u64::from(CHAR_WIDTH)).max(6) as usize,
         );
         sb.text_px(
             x + 12,
@@ -347,7 +356,31 @@ impl FilesState {
             pal.text_secondary,
             &hdr_text,
         );
-        if w >= 180 {
+        if show_inline_open {
+            if w >= 240 {
+                let count_lbl = format!("{}", self.entries.len());
+                sb.badge(
+                    &count_lbl,
+                    BadgeTone::Neutral,
+                    x + w.saturating_sub(102),
+                    y + 6,
+                    32,
+                    18,
+                    pal,
+                );
+            }
+            sb.button(
+                NODE_OPEN_FILE,
+                "open_file",
+                "Open",
+                ButtonStyle::Primary,
+                x + w.saturating_sub(62),
+                y + 5,
+                54,
+                20,
+                pal,
+            );
+        } else if w >= 180 {
             let count_lbl = format!("{}", self.entries.len());
             sb.badge(
                 &count_lbl,
@@ -497,7 +530,7 @@ impl FilesState {
                     &entry.name,
                     &label,
                     "",
-                    selected,
+                    false,
                     (row_x, row_y, row_w, row_h),
                     actions,
                 );
@@ -703,6 +736,69 @@ impl FilesState {
         }
     }
 
+    /// Preserves non-visual semantic preview metadata nodes when the right Preview pane is
+    /// collapsed on compact windows (`client_w < PREVIEW_MIN_CLIENT_W`) without emitting any
+    /// clipped preview draw commands.
+    fn emit_collapsed_preview_nodes(&self, sb: &mut SceneBuilder, visible_preview: usize) {
+        let Some(path) = self.preview_path.as_deref() else {
+            return;
+        };
+        let compat = compat_file_badge(path);
+        let compat_hint = compat_launch_hint(path);
+        let preview_heading = match compat {
+            Some((badge, _)) => format!("Preview: {badge} {path}"),
+            None => format!("Preview: {path}"),
+        };
+        sb.push_node(
+            NODE_PREVIEW_TITLE,
+            "heading",
+            "preview_title",
+            &preview_heading,
+            "",
+            false,
+            (0, 0, 1, 1),
+            &[],
+        );
+        if let Some((badge, kind_label)) = compat {
+            let badge_line = format!("{badge} {kind_label}");
+            sb.push_node(
+                NODE_COMPAT_BADGE,
+                "label",
+                "compat_badge",
+                &badge_line,
+                "",
+                false,
+                (0, 0, 1, 1),
+                &[],
+            );
+            if let Some(hint) = compat_hint {
+                sb.push_node(
+                    NODE_COMPAT_HINT,
+                    "label",
+                    "compat_hint",
+                    hint,
+                    "",
+                    false,
+                    (0, 0, 1, 1),
+                    &[],
+                );
+            }
+        }
+        for (idx, line) in self.preview_lines.iter().take(visible_preview).enumerate() {
+            let name = format!("preview_{idx}");
+            sb.push_node(
+                NODE_PREVIEW_BASE + idx as u64,
+                "paragraph",
+                &name,
+                line,
+                "",
+                false,
+                (0, 0, 1, 1),
+                &[],
+            );
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn render_cow_strip(
         &self,
@@ -770,6 +866,9 @@ impl FilesState {
                 let row = (idx as u64) / cols;
                 let bx = x + 10 + col * (btn_w + gap);
                 let by = status_y + 24 + row * 28;
+                if by + 24 > y + h {
+                    break;
+                }
                 let name = format!("rollback:{}", snap.name);
                 let label = format!("Rollback: {}", snap.name);
                 let drawn = truncate_chars(

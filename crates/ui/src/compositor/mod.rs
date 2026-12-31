@@ -6,6 +6,7 @@ mod a11y;
 pub mod chrome;
 pub mod control_center;
 pub mod damage_render;
+mod frame_render;
 mod input;
 mod keyboard_focus;
 pub mod mission_control;
@@ -20,6 +21,7 @@ pub mod shell_theme;
 pub mod snap_tiling;
 pub mod trusted;
 mod types;
+mod window_menu;
 mod window_ops;
 
 pub use a11y::*;
@@ -31,6 +33,7 @@ pub use shell_state::*;
 pub use shell_theme::*;
 pub use trusted::*;
 pub use types::*;
+pub use window_menu::WindowMenuAction;
 
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -42,12 +45,16 @@ use crate::glyph_atlas::{AtlasStats, FontFamily, TypographyEngine};
 use crate::gradient::WallpaperPreset;
 use crate::icons::{CursorShape, IconAtlas};
 use crate::input::{DeadKey, Keymap, Modifiers, PointerState};
-use crate::semantic::WindowId;
+use crate::semantic::{NodeId, Role, WindowId};
 use crate::shadow::{ShadowCache, ShadowElevation};
 use crate::surface::{CaptureResult, DamageTracker, Rect, Surface};
 
 use damage_render::CursorSaveUnder;
-use render::{days_in_month, render_v5_window_complete};
+use render::{WindowInteractionState, days_in_month, render_v5_window_complete};
+
+/// Default lifetime (milliseconds) before an on-screen floating toast auto-dismisses while
+/// staying archived inside the Quick Access Drawer notification inbox.
+pub const NOTIFICATION_TOAST_LIFETIME_MS: u64 = 6_000;
 
 /// Software multi-window desktop compositor with semantic-first rendering and bounded capture.
 #[derive(Clone, Debug)]
@@ -55,6 +62,7 @@ pub struct Desktop {
     surface: Surface,
     typography: TypographyEngine,
     windows: Vec<Window>,
+    opaque_clients: Vec<WindowId>,
     next_window_id: WindowId,
     damage: DamageTracker,
     last_damage: Vec<Rect>,
@@ -79,16 +87,33 @@ pub struct Desktop {
     wallpaper_dirty: bool,
     wallpaper_explicit: bool,
     hovered_chrome_btn: Option<(WindowId, ChromeButton)>,
+    hovered_node: Option<(WindowId, NodeId)>,
+    pressed_node: Option<(WindowId, NodeId)>,
+    pressed_inside: bool,
     hovered_dock_idx: Option<usize>,
+    hovered_top_bar_item: Option<u8>,
+    hovered_context_item: Option<usize>,
+    hovered_window_menu_item: Option<WindowMenuAction>,
+    hovered_tray_popup_btn: Option<u8>,
     dock_edge_reveal: bool,
     clipboard: String,
     theme: ThemeMode,
     notifications: Vec<DesktopNotification>,
+    notification_deadlines: Vec<(u64, Option<u64>)>,
     next_notification_id: u64,
+    clock_ms: u64,
     status_text: String,
     alt_tab: Option<AltTabState>,
     context_menu: Option<DesktopContextMenu>,
+    window_menu: Option<window_menu::WindowContextMenu>,
     tray_popup: Option<TrayPopup>,
+    last_titlebar_click: Option<(WindowId, u64, i32, i32)>,
+    last_client_click: Option<(WindowId, NodeId, u64, i32, i32)>,
+    text_caret: Option<(WindowId, NodeId, usize)>,
+    text_select_all: bool,
+    caret_blink_epoch_ms: u64,
+    show_desktop_restore: Vec<WindowId>,
+    fullscreen_restore: Vec<(WindowId, Rect)>,
     volume_pct: u8,
     last_unmuted_volume: u8,
     cal_year: u16,
@@ -118,6 +143,7 @@ impl Desktop {
             surface,
             typography: TypographyEngine::new(),
             windows: Vec::new(),
+            opaque_clients: Vec::new(),
             next_window_id: 1,
             damage,
             last_damage: Vec::new(),
@@ -141,16 +167,33 @@ impl Desktop {
             wallpaper_dirty: true,
             wallpaper_explicit: false,
             hovered_chrome_btn: None,
+            hovered_node: None,
+            pressed_node: None,
+            pressed_inside: false,
             hovered_dock_idx: None,
+            hovered_top_bar_item: None,
+            hovered_context_item: None,
+            hovered_window_menu_item: None,
+            hovered_tray_popup_btn: None,
             dock_edge_reveal: false,
             clipboard: String::new(),
             theme: ThemeMode::Dark,
             notifications: Vec::new(),
+            notification_deadlines: Vec::new(),
             next_notification_id: 1,
+            clock_ms: 0,
             status_text: String::new(),
             alt_tab: None,
             context_menu: None,
+            window_menu: None,
             tray_popup: None,
+            last_titlebar_click: None,
+            last_client_click: None,
+            text_caret: None,
+            text_select_all: false,
+            caret_blink_epoch_ms: 0,
+            show_desktop_restore: Vec::new(),
+            fullscreen_restore: Vec::new(),
             volume_pct: 80,
             last_unmuted_volume: 80,
             cal_year: 2026,
@@ -273,6 +316,113 @@ impl Desktop {
         self.hovered_chrome_btn
     }
 
+    /// Returns the currently hovered client semantic node `(window_id, node_id)`, if any.
+    pub const fn hovered_node(&self) -> Option<(WindowId, NodeId)> {
+        self.hovered_node
+    }
+
+    /// Returns the currently mouse-pressed client semantic node `(window_id, node_id)`, if any.
+    pub const fn pressed_node(&self) -> Option<(WindowId, NodeId)> {
+        self.pressed_node
+    }
+
+    /// Returns the active `Role::TextInput` caret state `(window_id, node_id, char_index)`, if any.
+    pub const fn text_caret(&self) -> Option<(WindowId, NodeId, usize)> {
+        self.text_caret
+    }
+
+    /// Computes the exact client content rectangle for `win` in desktop coordinates, honoring
+    /// active HiDPI `scale_pct` and maximized corner mode (matching [`render_v5_window_complete`]).
+    pub fn window_client_rect(&self, win: &Window) -> Rect {
+        let scale = u32::from(self.scale_pct);
+        if (win.flags & (WIN_FLAG_FRAMELESS | WIN_FLAG_FULLSCREEN | WIN_FLAG_OVERLAY)) != 0 {
+            win.bounds
+        } else if self.window_corner_mode(win) == WindowCornerMode::Maximized {
+            let bar = WindowChrome::v5_title_bar_rect(win.bounds, scale);
+            Rect::new(
+                win.bounds.x,
+                win.bounds.y.saturating_add_unsigned(bar.h),
+                win.bounds.w,
+                win.bounds.h.saturating_sub(bar.h),
+            )
+        } else {
+            WindowChrome::v5_client_rect(win.bounds, scale)
+        }
+    }
+
+    pub(super) fn caret_blink_visible_at(&self, now_ms: u64) -> bool {
+        self.m92.reduced_motion
+            || ((now_ms.saturating_sub(self.caret_blink_epoch_ms)) / 530).is_multiple_of(2)
+    }
+
+    pub(super) fn node_desktop_bounds(&self, win_id: WindowId, node_id: NodeId) -> Option<Rect> {
+        let win = self.window(win_id)?;
+        let node = win.tree.get(node_id)?;
+        if node.bounds.is_empty() {
+            return None;
+        }
+        let client = self.window_client_rect(win);
+        let abs = Rect::new(
+            client.x.saturating_add(node.bounds.x),
+            client.y.saturating_add(node.bounds.y),
+            node.bounds.w,
+            node.bounds.h,
+        );
+        let pad = shell_theme::dp(4, u32::from(self.scale_pct)) as i32;
+        let expanded = Rect::new(
+            abs.x.saturating_sub(pad),
+            abs.y.saturating_sub(pad),
+            abs.w.saturating_add((pad as u32).saturating_mul(2)),
+            abs.h.saturating_add((pad as u32).saturating_mul(2)),
+        );
+        expanded.intersect(client)
+    }
+
+    pub(super) fn mark_node_dirty(&mut self, win_id: WindowId, node_id: NodeId) {
+        if let Some(rect) = self.node_desktop_bounds(win_id, node_id) {
+            self.mark_clamped_dirty(rect);
+        }
+    }
+
+    fn window_interaction_state(&self, win: &Window) -> WindowInteractionState {
+        let dragging = matches!(
+            self.drag,
+            Some(
+                DragMode::Move { .. }
+                    | DragMode::Resize { .. }
+                    | DragMode::CanvasSelect { .. }
+                    | DragMode::FileDrop { active: true, .. }
+                    | DragMode::VolumeSlider { .. }
+            )
+        );
+        let caret = self
+            .text_caret
+            .and_then(|(wid, nid, pos)| (wid == win.id).then_some((nid, pos)));
+        WindowInteractionState {
+            hovered_btn: self
+                .hovered_chrome_btn
+                .and_then(|(wid, b)| (wid == win.id).then_some(b)),
+            hovered_node: (!dragging)
+                .then(|| {
+                    self.hovered_node
+                        .and_then(|(wid, nid)| (wid == win.id).then_some(nid))
+                })
+                .flatten(),
+            pressed_node: (!dragging)
+                .then(|| {
+                    self.pressed_node
+                        .and_then(|(wid, nid)| (wid == win.id).then_some(nid))
+                })
+                .flatten(),
+            pointer_pos: (self.pointer.x, self.pointer.y),
+            focus_visible: self.focus_visible,
+            caret_node: caret.map(|(nid, _)| nid),
+            caret_pos: caret.map_or(0, |(_, pos)| pos),
+            caret_visible: self.caret_blink_visible_at(self.clock_ms),
+            select_all: self.text_select_all && caret.is_some(),
+        }
+    }
+
     /// Returns the currently hovered Dock/Taskbar tile index, if any.
     pub const fn hovered_dock_index(&self) -> Option<usize> {
         self.hovered_dock_idx
@@ -352,7 +502,7 @@ impl Desktop {
             changed = true;
         }
         if changed && let Some(rect) = self.active_tray_popup_rect() {
-            self.mark_clamped_dirty(rect);
+            self.mark_shadowed_dirty(rect, ShadowElevation::Floating);
         }
     }
 
@@ -423,22 +573,111 @@ impl Desktop {
         self.next_notification_id = self.next_notification_id.saturating_add(1);
         let note = DesktopNotification { id, title, body };
         self.m92.record_notification(note.clone());
+        let old_bounds = self.notifications_shadow_bounds();
         if !self.m92.do_not_disturb {
             if self.notifications.len() >= MAX_NOTIFICATIONS {
-                self.notifications.remove(0);
+                let removed = self.notifications.remove(0);
+                self.notification_deadlines
+                    .retain(|&(nid, _)| nid != removed.id);
             }
             self.notifications.push(note);
+            let deadline = (self.clock_ms > 0)
+                .then(|| self.clock_ms.saturating_add(NOTIFICATION_TOAST_LIFETIME_MS));
+            self.notification_deadlines.push((id, deadline));
         }
-        self.mark_full_dirty();
+        if let Some(b) = old_bounds {
+            self.mark_clamped_dirty(b);
+        }
+        if let Some(b) = self.notifications_shadow_bounds() {
+            self.mark_clamped_dirty(b);
+        }
         id
+    }
+
+    /// Dismisses a single on-screen toast notification by `id` (keeping it in the inbox).
+    pub fn dismiss_notification(&mut self, id: u64) -> bool {
+        let Some(pos) = self.notifications.iter().position(|n| n.id == id) else {
+            return false;
+        };
+        let old_bounds = self.notifications_shadow_bounds();
+        self.notifications.remove(pos);
+        self.notification_deadlines.retain(|&(nid, _)| nid != id);
+        if let Some(b) = old_bounds {
+            self.mark_clamped_dirty(b);
+        }
+        if let Some(b) = self.notifications_shadow_bounds() {
+            self.mark_clamped_dirty(b);
+        }
+        true
     }
 
     /// Clears all active toast notifications.
     pub fn clear_notifications(&mut self) {
         if !self.notifications.is_empty() {
+            let old_bounds = self.notifications_shadow_bounds();
             self.notifications.clear();
-            self.mark_full_dirty();
+            self.notification_deadlines.clear();
+            if let Some(b) = old_bounds {
+                self.mark_clamped_dirty(b);
+            }
         }
+    }
+
+    /// Advances the desktop monotonic clock (milliseconds), arming any pending trusted prompt,
+    /// blinking the active `Role::TextInput` caret when motion is enabled, and expiring aged
+    /// floating toast notifications while keeping them in the drawer inbox.
+    pub fn sync_clock_ms(&mut self, now_ms: u64) -> bool {
+        let prev_ms = self.clock_ms;
+        let prev_caret_vis = self.caret_blink_visible_at(prev_ms);
+        let mut changed = self.set_trusted_prompt_clock_ms(now_ms);
+        self.clock_ms = now_ms;
+        if !self.m92.reduced_motion
+            && prev_caret_vis != self.caret_blink_visible_at(now_ms)
+            && let Some(active_wid) = self.active_window_id()
+            && let Some(fid) = self.window(active_wid).and_then(|w| {
+                let fid = w.tree.focused_node()?;
+                w.tree
+                    .get(fid)
+                    .filter(|n| n.role == Role::TextInput)
+                    .map(|_| fid)
+            })
+        {
+            self.mark_node_dirty(active_wid, fid);
+            changed = true;
+        }
+        if now_ms == 0 || self.notifications.is_empty() {
+            return changed;
+        }
+        for (_, deadline) in &mut self.notification_deadlines {
+            if deadline.is_none() {
+                *deadline = Some(now_ms.saturating_add(NOTIFICATION_TOAST_LIFETIME_MS));
+            }
+        }
+        let expired_any = self
+            .notification_deadlines
+            .iter()
+            .any(|&(_, d)| d.is_some_and(|exp| now_ms >= exp));
+        if expired_any {
+            let old_bounds = self.notifications_shadow_bounds();
+            let mut expired_ids: Vec<u64> = Vec::new();
+            self.notification_deadlines.retain(|&(nid, d)| {
+                if d.is_some_and(|exp| now_ms >= exp) {
+                    expired_ids.push(nid);
+                    false
+                } else {
+                    true
+                }
+            });
+            self.notifications.retain(|n| !expired_ids.contains(&n.id));
+            if let Some(b) = old_bounds {
+                self.mark_clamped_dirty(b);
+            }
+            if let Some(b) = self.notifications_shadow_bounds() {
+                self.mark_clamped_dirty(b);
+            }
+            changed = true;
+        }
+        changed
     }
 
     /// Returns the currently displayed toast notifications.
@@ -509,10 +748,20 @@ impl Desktop {
         self.pointer.y = self.pointer.y.clamp(0, height.saturating_sub(1) as i32);
         self.cursor_save.clear();
         self.context_menu = None;
+        self.window_menu = None;
         self.tray_popup = None;
         self.snap_preview = None;
         self.hovered_chrome_btn = None;
+        self.hovered_node = None;
+        self.pressed_node = None;
+        self.pressed_inside = false;
         self.hovered_dock_idx = None;
+        self.hovered_top_bar_item = None;
+        self.hovered_context_item = None;
+        self.hovered_window_menu_item = None;
+        self.hovered_tray_popup_btn = None;
+        self.last_titlebar_click = None;
+        self.last_client_click = None;
         self.dock_edge_reveal = false;
         self.m92.snap_assist = None;
         self.m92.top_snap_bar_active = false;
@@ -595,86 +844,6 @@ impl Desktop {
         self.dock_launcher_rect_by_id(id)
     }
 
-    /// Composites pending changes onto the desktop surface and returns the surface alongside
-    /// the drained dirty rectangles from this render pass.
-    pub fn render(&mut self) -> (&Surface, &[Rect]) {
-        if self.can_fast_cursor_render() {
-            self.render_cursor_fast_path();
-            return (&self.surface, &self.last_damage);
-        }
-
-        self.enqueue_pending_cursor_damage();
-        self.last_damage = self.damage.take_damage();
-        if self.last_damage.is_empty() && !self.full_dirty {
-            self.cursor_only_dirty = false;
-            return (&self.surface, &self.last_damage);
-        }
-
-        self.cursor_save.clear();
-        self.ensure_wallpaper_cache();
-        let palette = self.shell_palette();
-        if self.a11y.high_contrast {
-            self.surface.clear(palette.canvas_bg);
-        } else if let Some(ref wp) = self.wallpaper_cache {
-            self.surface.pixels_mut().copy_from_slice(wp.pixels());
-        } else {
-            self.surface.clear(palette.canvas_bg);
-        }
-
-        if self.m92.active_overlay == ShellOverlayKind::MissionControl {
-            self.render_mission_control();
-            shell_bar::render_shell_bars_for_overview(self);
-        } else {
-            let a11y = self.a11y;
-            let scale_pct = self.scale_pct;
-            let controls_side = self.shell_config.controls_side;
-            let hovered = self.hovered_chrome_btn;
-            let modes: Vec<WindowCornerMode> = self
-                .windows
-                .iter()
-                .map(|w| self.window_corner_mode(w))
-                .collect();
-            for (win, corner_mode) in self.windows.iter().zip(modes) {
-                if win.visible && win.workspace == self.active_workspace {
-                    let hovered_btn = hovered.and_then(|(wid, b)| (wid == win.id).then_some(b));
-                    let ring_a11y = A11yConfig {
-                        focus_ring: a11y.focus_ring && (self.focus_visible || a11y.high_contrast),
-                        ..a11y
-                    };
-                    render_v5_window_complete(
-                        &mut self.surface,
-                        &mut self.typography,
-                        &mut self.icon_atlas,
-                        &mut self.shadow_cache,
-                        &palette,
-                        win,
-                        corner_mode,
-                        controls_side,
-                        hovered_btn,
-                        ring_a11y,
-                        scale_pct,
-                    );
-                }
-            }
-            self.render_snap_preview();
-            self.render_snap_assist();
-            self.render_top_snap_bar();
-            shell_bar::render_shell_bars(self);
-        }
-        self.render_notifications();
-        self.render_m92_overlays();
-        self.render_alt_tab_switcher();
-        self.render_context_menu();
-        self.render_tray_popup();
-        self.render_a11y_pill();
-        self.render_magnifier_lens();
-        self.render_file_drag_ghost();
-        self.render_trusted_prompt();
-        self.finish_full_render_cursor();
-
-        (&self.surface, &self.last_damage)
-    }
-
     /// Renders and captures ONLY `requested_rect` for visible `window_id`, strictly enforcing
     /// `requested_rect ⊆ authorized_rect ⊆ window.bounds` and desktop bounds.
     ///
@@ -725,6 +894,12 @@ impl Desktop {
             orig_bounds.w,
             orig_bounds.h,
         );
+        let iso_bounds = isolated.bounds();
+        let client_opaque = self.is_client_opaque(window_id);
+        let cap_interaction = WindowInteractionState {
+            focus_visible: self.focus_visible,
+            ..WindowInteractionState::default()
+        };
         render_v5_window_complete(
             &mut isolated,
             &mut self.typography,
@@ -734,9 +909,11 @@ impl Desktop {
             &self.windows[win_pos],
             corner_mode,
             controls_side,
-            None,
+            cap_interaction,
             a11y,
             scale_pct,
+            client_opaque,
+            iso_bounds,
         );
         self.windows[win_pos].bounds = orig_bounds;
 
@@ -750,15 +927,39 @@ impl Desktop {
 
     pub(super) fn mark_clamped_dirty(&mut self, rect: Rect) {
         if let Some(clamped) = rect.intersect(self.surface.bounds()) {
-            self.full_dirty = true;
             self.damage.mark_dirty(clamped);
         }
     }
 
+    /// Marks `rect` expanded by its rendered [`ShadowElevation`] drop-shadow halo dirty.
+    pub(super) fn mark_shadowed_dirty(&mut self, rect: Rect, elev: ShadowElevation) {
+        self.mark_clamped_dirty(elev.expand_bounds(rect));
+    }
+
+    /// Marks a window's full visual footprint (outer chrome + elevation drop shadow) dirty so
+    /// partial GOP blits cleanly erase and repaint drop shadows during move, resize, focus, and close.
+    pub(super) fn mark_window_dirty(&mut self, bounds: Rect, flags: u8) {
+        let elev = if (flags & WIN_FLAG_OVERLAY) != 0 {
+            ShadowElevation::Floating
+        } else {
+            ShadowElevation::ActiveWindow
+        };
+        self.mark_shadowed_dirty(bounds, elev);
+    }
+
     pub(super) fn mark_shell_bars_dirty(&mut self) {
         let scale = u32::from(self.scale_pct);
-        let top_h = dp(TOP_BAR_HEIGHT_DP + 10, scale).min(self.height());
-        let bot_h = dp(DOCK_HEIGHT_DP + 16, scale).min(self.height());
+        let float_spec = ShadowElevation::Floating.spec();
+        let shadow_pad = float_spec
+            .blur_radius
+            .saturating_add(float_spec.spread.unsigned_abs());
+        let shadow_bot = shadow_pad.saturating_add(float_spec.offset_y.unsigned_abs());
+        let top_h = dp(TOP_BAR_HEIGHT_DP + TOP_BAR_FLOAT_MARGIN_DP, scale)
+            .saturating_add(shadow_bot)
+            .min(self.height());
+        let bot_h = dp(DOCK_HEIGHT_DP + DOCK_BOTTOM_MARGIN_DP, scale)
+            .saturating_add(shadow_pad)
+            .min(self.height());
         self.mark_clamped_dirty(Rect::new(0, 0, self.width(), top_h));
         self.mark_clamped_dirty(Rect::new(
             0,

@@ -148,6 +148,9 @@ pub struct ShellTelemetry {
     pub cow_healthy: bool,
     pub net_online: bool,
     pub bt_enabled: bool,
+    pub wifi_connected: bool,
+    /// Negative Wi-Fi signal strength in dBm (e.g. `-52`), or `0` when unknown/disconnected.
+    pub wifi_rssi: i8,
 }
 
 impl Default for ShellTelemetry {
@@ -162,6 +165,8 @@ impl Default for ShellTelemetry {
             cow_healthy: true,
             net_online: true,
             bt_enabled: false,
+            wifi_connected: false,
+            wifi_rssi: 0,
         }
     }
 }
@@ -195,7 +200,22 @@ impl ShellTelemetry {
         if self.bt_enabled {
             flags |= 1 << 5;
         }
-        (1u64 << 63) | cpu | (ram << 8) | (appr << 16) | (fps << 24) | (flags << 32)
+        if self.wifi_connected {
+            flags |= 1 << 6;
+        }
+        let rssi_abs: u64 = if self.wifi_rssi < 0 {
+            let neg = -(self.wifi_rssi as i16);
+            if neg > 127 { 127 } else { neg as u64 }
+        } else {
+            0
+        };
+        (1u64 << 63)
+            | cpu
+            | (ram << 8)
+            | (appr << 16)
+            | (fps << 24)
+            | (flags << 32)
+            | (rssi_abs << 40)
     }
 
     /// Unpacks a `u64` wire word into [`ShellTelemetry`] when bit 63 is set.
@@ -208,6 +228,12 @@ impl ShellTelemetry {
         let pending_approvals = ((word >> 16) & 0xFF) as u8;
         let fps = ((word >> 24) & 0xFF) as u8;
         let flags = (word >> 32) & 0xFF;
+        let rssi_abs = ((word >> 40) & 0xFF) as u8;
+        let wifi_rssi = if rssi_abs == 0 || rssi_abs > 127 {
+            0i8
+        } else {
+            -(rssi_abs as i8)
+        };
         Some(Self {
             cpu_pct: if raw_cpu > 100 { 100 } else { raw_cpu },
             ram_pct: if raw_ram > 100 { 100 } else { raw_ram },
@@ -218,6 +244,8 @@ impl ShellTelemetry {
             cow_healthy: (flags & (1 << 3)) != 0,
             net_online: (flags & (1 << 4)) != 0,
             bt_enabled: (flags & (1 << 5)) != 0,
+            wifi_connected: (flags & (1 << 6)) != 0,
+            wifi_rssi,
         })
     }
 }
@@ -415,6 +443,8 @@ impl Desktop {
     /// Updates live system telemetry displayed by Control Center, Quick Access Drawer, and Perf HUD.
     pub fn set_shell_telemetry(&mut self, telemetry: ShellTelemetry) {
         if self.m92.telemetry != telemetry {
+            let tray_wifi_changed = self.m92.telemetry.net_online != telemetry.net_online
+                || self.m92.telemetry.wifi_connected != telemetry.wifi_connected;
             self.m92.telemetry = telemetry;
             if self.m92.perf_hud_enabled
                 || matches!(
@@ -423,6 +453,8 @@ impl Desktop {
                 )
             {
                 self.mark_full_dirty();
+            } else if tray_wifi_changed && let Some(bar) = self.top_bar_rect() {
+                self.mark_clamped_dirty(bar);
             }
         }
     }
@@ -514,7 +546,11 @@ impl Desktop {
             return;
         }
         self.tray_popup = None;
+        self.hovered_tray_popup_btn = None;
         self.context_menu = None;
+        self.hovered_context_item = None;
+        self.window_menu = None;
+        self.hovered_window_menu_item = None;
         self.alt_tab = None;
         self.m92.snap_assist = None;
         self.m92.overview_drag = None;
@@ -703,25 +739,25 @@ impl Desktop {
             ShellOverlayKind::MissionControl => self.handle_mission_control_move(px, py),
             ShellOverlayKind::ControlCenter => {
                 if let Some(r) = self.control_center_rect() {
-                    self.mark_clamped_dirty(r);
+                    self.mark_shadowed_dirty(r, crate::shadow::ShadowElevation::Floating);
                 }
                 false
             }
             ShellOverlayKind::QuickAccessDrawer => {
                 if let Some(r) = self.quick_drawer_rect() {
-                    self.mark_clamped_dirty(r);
+                    self.mark_shadowed_dirty(r, crate::shadow::ShadowElevation::Floating);
                 }
                 false
             }
             ShellOverlayKind::SnapLayoutsPicker => {
                 if let Some(r) = self.snap_picker_rect() {
-                    self.mark_clamped_dirty(r);
+                    self.mark_shadowed_dirty(r, crate::shadow::ShadowElevation::Floating);
                 }
                 false
             }
             ShellOverlayKind::ClipboardHistory => {
                 if let Some(r) = self.clipboard_popup_rect() {
-                    self.mark_clamped_dirty(r);
+                    self.mark_shadowed_dirty(r, crate::shadow::ShadowElevation::Floating);
                 }
                 false
             }
@@ -729,7 +765,7 @@ impl Desktop {
                 if let Some(r) = self.snap_assist_rect()
                     && r.contains_point(px, py)
                 {
-                    self.mark_clamped_dirty(r);
+                    self.mark_shadowed_dirty(r, crate::shadow::ShadowElevation::Floating);
                 }
                 false
             }

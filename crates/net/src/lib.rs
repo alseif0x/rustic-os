@@ -17,6 +17,7 @@ pub mod h2;
 pub mod hpack;
 mod hpack_huffman;
 pub mod http;
+mod icmp;
 pub mod inflate;
 pub mod ipv6;
 pub mod ntp;
@@ -32,8 +33,9 @@ pub use crate::cookie::{Cookie, CookieJar, MAX_COOKIE_FIELD_BYTES, MAX_COOKIES};
 pub use crate::deflate::{deflate_gzip, deflate_raw};
 pub use crate::dhcp::{
     DHCP_ACK, DHCP_CLIENT_PORT, DHCP_DISCOVER, DHCP_MAGIC_COOKIE, DHCP_NAK, DHCP_OFFER,
-    DHCP_REQUEST, DHCP_SERVER_PORT, DhcpLease, build_dhcp_discover, build_dhcp_request,
-    parse_dhcp_reply,
+    DHCP_REQUEST, DHCP_SERVER_PORT, DhcpLease, FLAG_BROADCAST, FLAG_UNICAST, build_dhcp_discover,
+    build_dhcp_discover_ex, build_dhcp_renew_request, build_dhcp_request, build_dhcp_request_ex,
+    dhcp_flags_for_attempt, parse_dhcp_reply, parse_dhcp_reply_with_src,
 };
 pub use crate::dns::{
     DNS_PORT, build_a_query, build_aaaa_query, parse_a_response, parse_a_response_with_ttl,
@@ -42,11 +44,14 @@ pub use crate::dns::{
 pub use crate::error::NetError;
 pub use crate::frame::{
     ARP_LEN, ARP_OP_REPLY, ARP_OP_REQUEST, ArpPacket, BROADCAST_MAC, ETH_HEADER_LEN, ETH_TYPE_ARP,
-    ETH_TYPE_IPV4, EthernetHeader, IP_PROTO_TCP, IP_PROTO_UDP, IPV4_MIN_HEADER_LEN, Ipv4Header,
-    TCP_FLAG_ACK, TCP_FLAG_FIN, TCP_FLAG_PSH, TCP_FLAG_RST, TCP_FLAG_SYN, TCP_MIN_HEADER_LEN,
-    TcpHeader, UDP_HEADER_LEN, UdpHeader, encode_arp_reply, encode_arp_request, encode_ethernet,
-    encode_ipv4, encode_tcp, encode_udp, internet_checksum, parse_arp, parse_ethernet, parse_ipv4,
-    parse_tcp, parse_udp, transport_checksum,
+    ETH_TYPE_IPV4, EthernetHeader, ICMP_ECHO_REPLY, ICMP_ECHO_REQUEST, ICMP_HEADER_LEN,
+    IP_PROTO_ICMP, IP_PROTO_TCP, IP_PROTO_UDP, IPV4_MIN_HEADER_LEN, Icmpv4Echo, Ipv4Header,
+    TCP_FLAG_ACK, TCP_FLAG_FIN, TCP_FLAG_PSH, TCP_FLAG_RST, TCP_FLAG_SYN, TCP_IPV4_MSS,
+    TCP_IPV6_MSS, TCP_LOCAL_WSCALE, TCP_MIN_HEADER_LEN, TcpHeader, TcpSynOptions, UDP_HEADER_LEN,
+    UdpHeader, encode_arp_reply, encode_arp_request, encode_ethernet, encode_icmpv4_echo_reply,
+    encode_icmpv4_echo_request, encode_ipv4, encode_syn_tcp_options, encode_tcp,
+    encode_tcp_with_options, encode_udp, internet_checksum, parse_arp, parse_ethernet,
+    parse_icmpv4_echo, parse_ipv4, parse_tcp, parse_tcp_syn_options, parse_udp, transport_checksum,
 };
 pub use crate::h2::{
     FLAG_ACK, FLAG_END_HEADERS, FLAG_END_STREAM, FLAG_PADDED, FLAG_PRIORITY, FRAME_CONTINUATION,
@@ -62,6 +67,7 @@ pub use crate::http::{
     parse_http_response_streaming_framed, parse_url, resolve_redirect, resolve_redirect_from,
     resolve_redirect_with_ip, validate_redirect,
 };
+pub use crate::icmp::Icmpv4EchoReply;
 pub use crate::inflate::{
     InflateError, adler32, crc32_ieee, inflate_gzip, inflate_raw, inflate_zlib,
 };

@@ -98,6 +98,18 @@ pub struct DriverDomainRuntime {
     pub dd_input_list_gen: u64,
     pub input_events: VecDeque<DdInputEvent>,
     pub next_ctrl_seq: u32,
+    pub wifi_scan_seq: u64,
+    pub wifi_connect_seq: u64,
+    pub wifi_connect_ok: bool,
+    pub wifi_connect_detail: String,
+    pub wifi_link_up: bool,
+    pub wifi_link_known: bool,
+    pub wifi_link_ssid: String,
+    pub wifi_link_rssi: i32,
+    pub wifi_link_channel: u32,
+    pub wifi_link_security: String,
+    pub wifi_connecting_ssid: String,
+    pub bt_scan_seq: u64,
     pub report: DriverDomainReport,
     pub last_exit: u32,
     pub halted: bool,
@@ -132,6 +144,18 @@ impl DriverDomainRuntime {
             dd_input_list_gen: 0,
             input_events: VecDeque::new(),
             next_ctrl_seq: 1,
+            wifi_scan_seq: 0,
+            wifi_connect_seq: 0,
+            wifi_connect_ok: false,
+            wifi_connect_detail: String::new(),
+            wifi_link_up: false,
+            wifi_link_known: false,
+            wifi_link_ssid: String::new(),
+            wifi_link_rssi: 0,
+            wifi_link_channel: 0,
+            wifi_link_security: String::new(),
+            wifi_connecting_ssid: String::new(),
+            bt_scan_seq: 0,
             report,
             last_exit: 0,
             halted: false,
@@ -186,9 +210,128 @@ impl DriverDomainRuntime {
         out
     }
 
+    /// Looks up `(rssi, channel, security)` for `ssid` from the latest encoded AP scan rows.
+    pub fn lookup_ap_metadata(&self, ssid: &str) -> Option<(i32, u32, String)> {
+        if ssid.is_empty() {
+            return None;
+        }
+        let mut best: Option<(i32, u32, String)> = None;
+        for line in self.report.networks_encoded.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let sep = if trimmed.contains('\t') { '\t' } else { '|' };
+            let mut parts = trimmed.split(sep);
+            let row_ssid = parts.next().unwrap_or("");
+            let _bssid = parts.next().unwrap_or("");
+            let ch = parts
+                .next()
+                .and_then(|s| s.parse::<u32>().ok())
+                .unwrap_or(0);
+            let rssi = parts
+                .next()
+                .and_then(|s| s.parse::<i32>().ok())
+                .unwrap_or(0);
+            let sec = parts.next().unwrap_or("");
+            if row_ssid == ssid
+                && best
+                    .as_ref()
+                    .is_none_or(|(best_rssi, _, _)| rssi > *best_rssi)
+            {
+                best = Some((rssi, ch, String::from(sec)));
+            }
+        }
+        best
+    }
+
+    fn refresh_connected_ap_metadata(&mut self) {
+        if let Some((rssi, ch, sec)) = self.lookup_ap_metadata(&self.wifi_link_ssid) {
+            self.wifi_link_rssi = rssi;
+            self.wifi_link_channel = ch;
+            self.wifi_link_security = sec;
+        }
+    }
+
+    fn apply_wifi_connect_result(&mut self, ok: bool, detail: String) {
+        self.wifi_connect_ok = ok;
+        self.wifi_connect_detail = detail;
+        self.wifi_connect_seq = self.wifi_connect_seq.wrapping_add(1);
+        self.wifi_link_known = true;
+        if ok {
+            self.bridge.clear_guest_to_host_l2();
+            self.wifi_link_up = true;
+            if !self.wifi_connecting_ssid.is_empty() {
+                self.wifi_link_ssid = self.wifi_connecting_ssid.clone();
+            }
+            self.refresh_connected_ap_metadata();
+        } else {
+            self.wifi_link_up = false;
+            self.wifi_link_ssid.clear();
+            self.wifi_link_rssi = 0;
+            self.wifi_link_channel = 0;
+            self.wifi_link_security.clear();
+        }
+    }
+
+    /// Clears live Wi-Fi link state and stale L2 frames upon explicit disconnect.
+    pub fn note_wifi_disconnect(&mut self) {
+        self.wifi_link_known = true;
+        self.wifi_link_up = false;
+        self.wifi_link_ssid.clear();
+        self.wifi_connecting_ssid.clear();
+        self.wifi_link_rssi = 0;
+        self.wifi_link_channel = 0;
+        self.wifi_link_security.clear();
+        self.wifi_connect_detail = String::from("disconnected");
+        self.bridge.clear_guest_to_host_l2();
+    }
+
     /// Clears all buffered guest input events.
     pub fn clear_input_events(&mut self) {
         self.input_events.clear();
+    }
+
+    fn note_bt_hci_live(&mut self, backend: &str) {
+        self.report.bt_enabled = true;
+        if self.report.bt_backend.is_empty() || self.report.bt_backend == "hci-standby" {
+            self.report.bt_backend = String::from(backend);
+        }
+    }
+
+    fn apply_bt_hci_rx(&mut self, pkt: &[u8]) {
+        use crate::bt_hci::{HCI_READ_BD_ADDR, HciEvent, parse_hci_event};
+        self.report.bt_hci_events = self.report.bt_hci_events.saturating_add(1);
+        let Some(ev) = parse_hci_event(pkt) else {
+            return;
+        };
+        match ev {
+            HciEvent::CommandComplete {
+                opcode: HCI_READ_BD_ADDR,
+                status: 0,
+                return_params,
+            } if return_params.len() >= 6 => {
+                let addr = alloc::format!(
+                    "{:02X}:{:02X}:{:02X}:{:02X}:{:02X}:{:02X}",
+                    return_params[5],
+                    return_params[4],
+                    return_params[3],
+                    return_params[2],
+                    return_params[1],
+                    return_params[0],
+                );
+                if addr != "00:00:00:00:00:00" {
+                    self.report.bt_controller_addr = addr;
+                }
+                self.dd_agent_info.has_bt = true;
+                self.note_bt_hci_live("dd-ctrl-hci");
+            }
+            HciEvent::CommandComplete { status: 0, .. } | HciEvent::LeAdvReport { .. } => {
+                self.dd_agent_info.has_bt = true;
+                self.note_bt_hci_live("dd-ctrl-hci");
+            }
+            _ => {}
+        }
     }
 
     /// Advances Local APIC timers by `delta_ns` nanoseconds at guest TSC `tsc_now`.
@@ -244,9 +387,17 @@ impl DriverDomainRuntime {
             match msg {
                 DriverControlMsg::WifiScanResp(aps) => {
                     self.report.networks_encoded = aps;
+                    self.wifi_scan_seq = self.wifi_scan_seq.wrapping_add(1);
+                    if self.wifi_link_up {
+                        self.refresh_connected_ap_metadata();
+                    }
+                }
+                DriverControlMsg::WifiConnectResp { ok, detail } => {
+                    self.apply_wifi_connect_result(ok, detail);
                 }
                 DriverControlMsg::BtScanResp(devs) => {
                     self.report.bt_devices_encoded = devs;
+                    self.bt_scan_seq = self.bt_scan_seq.wrapping_add(1);
                     self.report.bt_enabled = true;
                     if self.report.bt_backend.is_empty() || self.report.bt_backend == "hci-standby"
                     {
@@ -256,8 +407,9 @@ impl DriverDomainRuntime {
                 _ => {}
             }
         }
+        let net_irq_edge = self.bus.take_net_irq_edge();
         let delivered = self.bridge.flush_to_bus(&mut self.bus, mem);
-        if delivered > 0 && self.bus.net_irq_pending() {
+        if (delivered > 0 || net_irq_edge) && self.bus.net_irq_pending() {
             let _ = self.devices.raise_gsi(VIRTIO_NET_GSI);
         }
 
@@ -268,19 +420,35 @@ impl DriverDomainRuntime {
         while let Some(frame) = self.dd_ctrl.pop_frame() {
             match frame.msg {
                 DdCtrlMsg::EventReady(info) => {
+                    let was_ready = self.dd_agent_ready;
                     self.dd_agent_ready = true;
                     self.report.dd_agent_ready = true;
-                    self.report.dd_kernel_ver = info.kernel_ver.clone();
+                    if !info.kernel_ver.is_empty() {
+                        self.report.dd_kernel_ver = info.kernel_ver.clone();
+                    }
+                    if info.has_bt {
+                        self.note_bt_hci_live("dd-ctrl-hci");
+                    }
                     self.dd_agent_info = info;
-                    self.send_dd_ctrl(&DdCtrlMsg::HealthReq);
-                    self.send_dd_ctrl(&DdCtrlMsg::PciListReq);
-                    self.send_dd_ctrl(&DdCtrlMsg::NetScanReq);
-                    self.send_dd_ctrl(&DdCtrlMsg::BtScanReq);
-                    self.send_dd_ctrl(&DdCtrlMsg::BlockListReq);
-                    self.send_dd_ctrl(&DdCtrlMsg::AudioListReq);
-                    self.send_dd_ctrl(&DdCtrlMsg::InputListReq);
+                    if !was_ready {
+                        self.send_dd_ctrl(&DdCtrlMsg::HealthReq);
+                        self.send_dd_ctrl(&DdCtrlMsg::PciListReq);
+                        // Queue storage, audio, and input enumeration BEFORE Wi-Fi/BT scans so
+                        // NVMe/SOF/touchpad devices register without waiting on RF scans.
+                        self.send_dd_ctrl(&DdCtrlMsg::BlockListReq);
+                        self.send_dd_ctrl(&DdCtrlMsg::AudioListReq);
+                        self.send_dd_ctrl(&DdCtrlMsg::InputListReq);
+                        self.send_dd_ctrl(&DdCtrlMsg::NetScanReq);
+                        self.send_dd_ctrl(&DdCtrlMsg::BtScanReq);
+                    } else if self.dd_agent_info.has_bt {
+                        self.send_dd_ctrl(&DdCtrlMsg::BtScanReq);
+                    }
                 }
                 DdCtrlMsg::HealthResp(info) => {
+                    if info.has_bt {
+                        self.dd_agent_info.has_bt = true;
+                        self.note_bt_hci_live("dd-ctrl-hci");
+                    }
                     self.dd_agent_info.merge_health(&info);
                     if self.report.dd_kernel_ver.is_empty() && !info.kernel_ver.is_empty() {
                         self.report.dd_kernel_ver = info.kernel_ver;
@@ -338,11 +506,45 @@ impl DriverDomainRuntime {
                 }
                 DdCtrlMsg::NetScanResp(aps) => {
                     self.report.networks_encoded = aps;
+                    self.wifi_scan_seq = self.wifi_scan_seq.wrapping_add(1);
+                    if self.wifi_link_up {
+                        self.refresh_connected_ap_metadata();
+                    }
+                }
+                DdCtrlMsg::NetConnectResp { ok, detail } => {
+                    self.apply_wifi_connect_result(ok, detail);
+                }
+                DdCtrlMsg::NetStatusResp(st) => {
+                    self.wifi_link_known = true;
+                    self.wifi_link_up = st.connected;
+                    if st.connected {
+                        if !st.ssid.is_empty() {
+                            self.wifi_link_ssid = st.ssid;
+                        }
+                        self.refresh_connected_ap_metadata();
+                        if self.wifi_connect_detail.is_empty()
+                            || self.wifi_connect_detail == "link_down"
+                        {
+                            self.wifi_connect_detail = String::from("associated");
+                        }
+                    } else {
+                        self.wifi_link_ssid.clear();
+                        self.wifi_link_rssi = 0;
+                        self.wifi_link_channel = 0;
+                        self.wifi_link_security.clear();
+                        self.wifi_connect_detail = String::from("link_down");
+                    }
                 }
                 DdCtrlMsg::BtScanResp(devs) => {
+                    let has_devices = !devs.trim().is_empty();
                     self.report.bt_devices_encoded = devs;
-                    self.report.bt_enabled = true;
-                    self.report.bt_backend = String::from("dd-ctrl-hci");
+                    self.bt_scan_seq = self.bt_scan_seq.wrapping_add(1);
+                    if has_devices || self.dd_agent_info.has_bt || self.report.bt_enabled {
+                        self.note_bt_hci_live("dd-ctrl-hci");
+                    }
+                }
+                DdCtrlMsg::BtHciRx(pkt) => {
+                    self.apply_bt_hci_rx(&pkt);
                 }
                 DdCtrlMsg::Ping => {
                     self.bus
@@ -351,8 +553,9 @@ impl DriverDomainRuntime {
                 _ => {}
             }
         }
+        let console_irq_edge = self.bus.take_console_irq_edge();
         let console_delivered = self.bus.flush_console_rx_to_guest(mem);
-        if console_delivered > 0 && self.bus.console_irq_pending() {
+        if (console_delivered > 0 || console_irq_edge) && self.bus.console_irq_pending() {
             let _ = self.devices.raise_gsi(VIRTIO_CONSOLE_GSI);
         }
         for ev in self.bus.input.take_status_events() {
@@ -671,6 +874,12 @@ pub(crate) fn ensure_honest_bt_defaults(report: &mut DriverDomainReport) {
     }
     if report.input_pci.is_empty() {
         report.input_pci = String::from("none");
+    }
+    if report.usb_pci.is_empty() {
+        report.usb_pci = String::from("none");
+    }
+    if report.sdhci_pci.is_empty() {
+        report.sdhci_pci = String::from("none");
     }
 }
 
@@ -1066,23 +1275,23 @@ mod tests {
                 },
                 DdCtrlFrame {
                     seq: 3,
-                    msg: DdCtrlMsg::NetScanReq
-                },
-                DdCtrlFrame {
-                    seq: 4,
-                    msg: DdCtrlMsg::BtScanReq
-                },
-                DdCtrlFrame {
-                    seq: 5,
                     msg: DdCtrlMsg::BlockListReq
                 },
                 DdCtrlFrame {
-                    seq: 6,
+                    seq: 4,
                     msg: DdCtrlMsg::AudioListReq
                 },
                 DdCtrlFrame {
-                    seq: 7,
+                    seq: 5,
                     msg: DdCtrlMsg::InputListReq
+                },
+                DdCtrlFrame {
+                    seq: 6,
+                    msg: DdCtrlMsg::NetScanReq
+                },
+                DdCtrlFrame {
+                    seq: 7,
+                    msg: DdCtrlMsg::BtScanReq
                 },
             ]
         );
@@ -1130,6 +1339,13 @@ mod tests {
             (
                 16,
                 DdCtrlMsg::BtScanResp(String::from("AA:BB:CC:DD:EE:FF\tAirPods\t-50")),
+            ),
+            (
+                17,
+                DdCtrlMsg::NetConnectResp {
+                    ok: false,
+                    detail: String::from("wpa_exited:auth_failed"),
+                },
             ),
             (0xBEEF_0042, DdCtrlMsg::Ping),
         ] {
@@ -1184,6 +1400,9 @@ mod tests {
         );
         assert!(rt.report.bt_enabled);
         assert_eq!(rt.report.bt_backend, "dd-ctrl-hci");
+        assert_eq!(rt.wifi_connect_seq, 1);
+        assert!(!rt.wifi_connect_ok);
+        assert_eq!(rt.wifi_connect_detail, "wpa_exited:auth_failed");
 
         // Verify RX Queue 0 descriptor 1 holds Pong with exact matching seq 0xBEEF_0042!
         assert_eq!(mem.read_u16(0x1_2002), Some(2));
@@ -1222,5 +1441,47 @@ mod tests {
                 msg: DdCtrlMsg::ShutdownReq,
             })
         );
+    }
+
+    #[test]
+    fn runtime_updates_live_bt_status_and_bdaddr_when_hci0_arrives_async() {
+        let mut ram = vec![0u8; 0x1_0000];
+        let mut mem = SliceGuestMem::new(&mut ram);
+        let mut rt = DriverDomainRuntime::new(
+            VmVcpuState::new_protected_mode(0x1000, 0x8000),
+            VirtioMmioBus::new(),
+            PlatformDevices::new(),
+            DriverDomainReport::default(),
+        );
+        let mut info = DdAgentInfo {
+            kernel_ver: String::from("6.12.21-rustic"),
+            ..DdAgentInfo::default()
+        };
+        // Boot-time EventReady without BT + empty BtScanResp keeps honest hci-standby.
+        rt.dd_ctrl
+            .push_bytes(&encode_frame(1, &DdCtrlMsg::EventReady(info.clone())));
+        rt.dd_ctrl
+            .push_bytes(&encode_frame(2, &DdCtrlMsg::BtScanResp(String::new())));
+        rt.pump_dataplane(&mut mem);
+        rt.sync_report_snapshot();
+        assert!(!rt.report.bt_enabled);
+        assert_eq!(rt.report.bt_backend, "hci-standby");
+        assert_eq!(rt.report.bt_controller_addr, "00:00:00:00:00:00");
+
+        // Async hci0 bring-up: updated EventReady(bt=1) + HCI Read_BD_ADDR complete (LSB-first).
+        info.has_bt = true;
+        rt.dd_ctrl
+            .push_bytes(&encode_frame(3, &DdCtrlMsg::EventReady(info)));
+        let evt = vec![
+            0x04, 0x0E, 0x0A, 0x01, 0x09, 0x10, 0x00, 0x66, 0x55, 0x44, 0x33, 0x22, 0x11,
+        ];
+        rt.dd_ctrl
+            .push_bytes(&encode_frame(4, &DdCtrlMsg::BtHciRx(evt)));
+        rt.pump_dataplane(&mut mem);
+        rt.sync_report_snapshot();
+        assert!(rt.report.bt_enabled);
+        assert_eq!(rt.report.bt_backend, "dd-ctrl-hci");
+        assert_eq!(rt.report.bt_controller_addr, "11:22:33:44:55:66");
+        assert_eq!(rt.report.bt_hci_events, 1);
     }
 }

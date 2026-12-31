@@ -4,7 +4,7 @@
 
 #![forbid(unsafe_code)]
 
-use alloc::{format, string::String, vec::Vec};
+use alloc::{format, string::String, vec, vec::Vec};
 use rustic_installer::install::InstallPlan;
 use rustic_sdk::{
     rbus::Value,
@@ -104,6 +104,22 @@ impl WizardConfig {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NetTab {
+    Wifi,
+    Ethernet,
+    Offline,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InstallerWifiAp {
+    pub ssid: String,
+    pub bssid: String,
+    pub channel: u64,
+    pub rssi_dbm: String,
+    pub security: String,
+}
+
 #[derive(Clone, Debug)]
 pub struct WizardState {
     pub step: usize,
@@ -113,8 +129,24 @@ pub struct WizardState {
     pub theme: String,
     pub shell_theme: ShellThemeSnapshot,
     pub tz_index: usize,
+    pub net_tab: NetTab,
     pub net_profile: String,
     pub net_mode: String,
+    pub net_online: bool,
+    pub net_dhcp_acquired: bool,
+    pub net_ip: String,
+    pub net_gw: String,
+    pub net_dns: String,
+    pub wifi_vm_running: bool,
+    pub wifi_dd_agent_ready: bool,
+    pub wifi_pci_device: String,
+    pub wifi_connected: bool,
+    pub wifi_ssid: String,
+    pub wifi_security: String,
+    pub wifi_rssi: String,
+    pub wifi_aps: Vec<InstallerWifiAp>,
+    pub wifi_ssid_input: String,
+    pub wifi_pass_input: String,
     pub static_ip: String,
     pub static_netmask: String,
     pub static_gateway: String,
@@ -144,6 +176,8 @@ pub struct WizardState {
     pub install_state: String,
     pub install_percent: u64,
     pub install_message: String,
+    /// Subtle live activity pulse (`0..4`) while installation is actively running.
+    pub install_pulse: u8,
     pub status_line: String,
 }
 
@@ -157,8 +191,24 @@ impl Default for WizardState {
             theme: String::from("dark"),
             shell_theme: ShellThemeSnapshot::default(),
             tz_index: 1, // Europe/Madrid by default when Spanish is selected
+            net_tab: NetTab::Wifi,
             net_profile: String::from("public_dhcp"),
             net_mode: String::from("dhcp"),
+            net_online: false,
+            net_dhcp_acquired: false,
+            net_ip: String::new(),
+            net_gw: String::new(),
+            net_dns: String::new(),
+            wifi_vm_running: false,
+            wifi_dd_agent_ready: false,
+            wifi_pci_device: String::new(),
+            wifi_connected: false,
+            wifi_ssid: String::new(),
+            wifi_security: String::new(),
+            wifi_rssi: String::new(),
+            wifi_aps: Vec::new(),
+            wifi_ssid_input: String::new(),
+            wifi_pass_input: String::new(),
             static_ip: String::from("192.168.1.50"),
             static_netmask: String::from("255.255.255.0"),
             static_gateway: String::from("192.168.1.1"),
@@ -186,6 +236,7 @@ impl Default for WizardState {
             install_state: String::from("idle"),
             install_percent: 0,
             install_message: String::from("Listo para instalar / Ready to install"),
+            install_pulse: 0,
             status_line: String::from("RusticOS Live Installer"),
         }
     }
@@ -510,29 +561,194 @@ pub fn probe_hardware(bus: &mut impl WizardBus, state: &mut WizardState) {
     }
 
     refresh_net_status(bus, state);
+    if state.wifi_connected
+        || (!state.net_dhcp_acquired
+            && ((!state.wifi_pci_device.is_empty() && state.wifi_pci_device != "none")
+                || state.net_drv == "driver-vm-srv"))
+    {
+        state.net_tab = NetTab::Wifi;
+    } else if state.net_dhcp_acquired {
+        state.net_tab = NetTab::Ethernet;
+    } else {
+        state.net_tab = NetTab::Wifi;
+    }
+}
+
+pub(crate) fn parse_wifi_aps(val: &Value) -> Vec<InstallerWifiAp> {
+    let mut out = Vec::new();
+    let Some(items) = val.as_list() else {
+        return out;
+    };
+    for item in items {
+        let Some(ssid) = item.get("ssid").and_then(Value::as_str) else {
+            continue;
+        };
+        if ssid.is_empty() {
+            continue;
+        }
+        out.push(InstallerWifiAp {
+            ssid: String::from(ssid),
+            bssid: String::from(item.get("bssid").and_then(Value::as_str).unwrap_or("")),
+            channel: item.get("channel").and_then(Value::as_u64).unwrap_or(0),
+            rssi_dbm: String::from(
+                item.get("rssi_dbm")
+                    .and_then(Value::as_str)
+                    .unwrap_or("-60"),
+            ),
+            security: String::from(
+                item.get("security")
+                    .and_then(Value::as_str)
+                    .unwrap_or("WPA2"),
+            ),
+        });
+        if out.len() >= 8 {
+            break;
+        }
+    }
+    out
 }
 
 pub(crate) fn refresh_net_status(bus: &mut impl WizardBus, state: &mut WizardState) {
-    match bus.call(&rbus_req("net", "info", "service:net", Vec::new())) {
-        Ok(resp) if resp.status.is_ok() => {
-            let ip = resp
+    if let Ok(wresp) = bus.call(&rbus_req("net", "wifi_status", "service:net", Vec::new()))
+        && wresp.status.is_ok()
+    {
+        state.wifi_vm_running = wresp
+            .payload
+            .get("vm_running")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        state.wifi_dd_agent_ready = wresp
+            .payload
+            .get("dd_agent_ready")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        state.wifi_pci_device = String::from(
+            wresp
                 .payload
-                .get("ip")
+                .get("pci_device")
                 .and_then(Value::as_str)
-                .unwrap_or("dhcp");
-            let gw = resp
+                .unwrap_or("none"),
+        );
+        state.wifi_connected = wresp
+            .payload
+            .get("connected")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        state.wifi_ssid = String::from(
+            wresp
                 .payload
-                .get("gateway")
+                .get("ssid")
                 .and_then(Value::as_str)
-                .unwrap_or("-");
-            let dns = resp
+                .unwrap_or(""),
+        );
+        state.wifi_security = String::from(
+            wresp
                 .payload
-                .get("dns")
+                .get("security")
                 .and_then(Value::as_str)
-                .unwrap_or("-");
-            state.net_status = format!("Online ({}) IP={ip} GW={gw} DNS={dns}", state.net_drv);
+                .unwrap_or(""),
+        );
+        state.wifi_rssi = String::from(
+            wresp
+                .payload
+                .get("rssi_dbm")
+                .and_then(Value::as_str)
+                .unwrap_or(""),
+        );
+    }
+
+    state.net_dhcp_acquired = false;
+    state.net_ip.clear();
+    state.net_gw.clear();
+    state.net_dns.clear();
+    let mut net_info_ok = false;
+
+    if let Ok(resp) = bus.call(&rbus_req("net", "info", "service:net", Vec::new()))
+        && resp.status.is_ok()
+    {
+        net_info_ok = true;
+        let ip = resp.payload.get("ip").and_then(Value::as_str).unwrap_or("");
+        let gw = resp
+            .payload
+            .get("gateway")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let dns = resp
+            .payload
+            .get("dns")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        // Only treat the interface as online via DHCP when `net-srv` actually acquired a lease
+        // (never misreport the internal 10.0.2.15 fallback as "Online" on bare metal).
+        let dhcp = resp
+            .payload
+            .get("dhcp")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        state.net_dhcp_acquired = dhcp;
+        if dhcp {
+            state.net_ip = String::from(ip);
+            state.net_gw = String::from(gw);
+            state.net_dns = String::from(dns);
         }
-        _ => {
+    }
+
+    let has_wifi_hw = !state.wifi_pci_device.is_empty() && state.wifi_pci_device != "none";
+    if state.wifi_connected && !state.wifi_ssid.is_empty() {
+        state.net_online = true;
+        state.net_status = if state.net_dhcp_acquired && !state.net_ip.is_empty() {
+            format!(
+                "Wi-Fi: {} ({}, {} dBm) | IP={}",
+                state.wifi_ssid, state.wifi_security, state.wifi_rssi, state.net_ip
+            )
+        } else {
+            format!(
+                "Wi-Fi: {} ({}, {} dBm) — {}",
+                state.wifi_ssid,
+                state.wifi_security,
+                state.wifi_rssi,
+                tr(state.lang, "conectado", "connected")
+            )
+        };
+    } else if state.net_dhcp_acquired {
+        state.net_online = true;
+        state.net_status = format!(
+            "{} ({}) IP={} GW={} DNS={}",
+            tr(state.lang, "Ethernet conectado", "Ethernet online"),
+            state.net_drv,
+            state.net_ip,
+            state.net_gw,
+            state.net_dns
+        );
+    } else {
+        state.net_online = false;
+        if has_wifi_hw && state.wifi_dd_agent_ready {
+            state.net_status = format!(
+                "{} ({})",
+                tr(
+                    state.lang,
+                    "Sin conexion — Wi-Fi listo para escanear",
+                    "Not connected — Wi-Fi ready to scan"
+                ),
+                state.wifi_pci_device
+            );
+        } else if has_wifi_hw && state.wifi_vm_running {
+            state.net_status = format!(
+                "{} ({})...",
+                tr(
+                    state.lang,
+                    "Iniciando adaptador Wi-Fi",
+                    "Starting Wi-Fi adapter"
+                ),
+                state.wifi_pci_device
+            );
+        } else if net_info_ok {
+            state.net_status = String::from(tr(
+                state.lang,
+                "Sin conexion — conecta Wi-Fi o cable Ethernet, o continua sin conexion",
+                "Not connected — connect Wi-Fi or Ethernet cable, or continue offline",
+            ));
+        } else {
             state.net_status = String::from(tr(
                 state.lang,
                 "Sin adaptador de red activo (instalacion offline disponible)",
@@ -540,6 +756,91 @@ pub(crate) fn refresh_net_status(bus: &mut impl WizardBus, state: &mut WizardSta
             ));
         }
     }
+}
+
+pub(crate) fn scan_wifi_networks(bus: &mut impl WizardBus, state: &mut WizardState) {
+    match bus.call(&rbus_req("net", "wifi_scan", "service:net", Vec::new())) {
+        Ok(resp) if resp.status.is_ok() => {
+            if let Some(list) = resp.payload.get("networks") {
+                state.wifi_aps = parse_wifi_aps(list);
+            }
+            refresh_net_status(bus, state);
+            state.status_line = if state.wifi_aps.is_empty() {
+                String::from(tr(
+                    state.lang,
+                    "Escaneo completado: 0 redes Wi-Fi encontradas aun",
+                    "Scan complete: 0 Wi-Fi networks found yet",
+                ))
+            } else {
+                format!(
+                    "{}: {}",
+                    tr(
+                        state.lang,
+                        "Redes Wi-Fi encontradas",
+                        "Wi-Fi networks found"
+                    ),
+                    state.wifi_aps.len()
+                )
+            };
+        }
+        _ => {
+            refresh_net_status(bus, state);
+            state.status_line = String::from(tr(
+                state.lang,
+                "No se pudo escanear Wi-Fi (Driver-Domain aun iniciando o sin tarjeta Wi-Fi)",
+                "Could not scan Wi-Fi (Driver-Domain starting or no Wi-Fi card)",
+            ));
+        }
+    }
+}
+
+pub(crate) fn connect_wifi_network(bus: &mut impl WizardBus, state: &mut WizardState) {
+    let ssid = state.wifi_ssid_input.trim();
+    if ssid.is_empty() {
+        state.status_line = String::from(tr(
+            state.lang,
+            "Selecciona una red de la lista o escribe el nombre (SSID)",
+            "Select a network from the list or type its name (SSID)",
+        ));
+        return;
+    }
+    let ssid_owned = String::from(ssid);
+    let pass_owned = state.wifi_pass_input.clone();
+    let mut args = vec![(String::from("ssid"), Value::Str(ssid_owned.clone()))];
+    if !pass_owned.is_empty() {
+        args.push((String::from("passphrase"), Value::Str(pass_owned)));
+    }
+    match bus.call(&rbus_req("net", "wifi_connect", "service:net", args)) {
+        Ok(resp) if resp.status.is_ok() => {
+            state.net_profile = String::from("public_dhcp");
+            state.wifi_pass_input.clear();
+            let _ = bus.call(&rbus_req("net", "dhcp", "service:net", Vec::new()));
+            refresh_net_status(bus, state);
+            state.status_line = format!(
+                "{} '{ssid_owned}'",
+                tr(state.lang, "Conectado a Wi-Fi", "Connected to Wi-Fi")
+            );
+        }
+        _ => {
+            refresh_net_status(bus, state);
+            state.status_line = String::from(tr(
+                state.lang,
+                "No se pudo conectar (revisa la contrasena >= 8 caracteres o estado del Wi-Fi)",
+                "Wi-Fi connect failed (check passphrase >= 8 chars or Wi-Fi status)",
+            ));
+        }
+    }
+}
+
+pub(crate) fn disconnect_wifi_network(bus: &mut impl WizardBus, state: &mut WizardState) {
+    let _ = bus.call(&rbus_req(
+        "net",
+        "wifi_disconnect",
+        "service:net",
+        Vec::new(),
+    ));
+    refresh_net_status(bus, state);
+    state.status_line = String::from(tr(state.lang, "Wi-Fi desconectado", "Wi-Fi disconnected"));
 }
 
 pub(crate) fn sync_shell_theme(bus: &mut impl WizardBus, state: &mut WizardState) {

@@ -52,6 +52,7 @@ pub(super) fn render_about_page(
         "<!DOCTYPE html><html><head><title>{page_title}</title></head><body>\
          <h1>RusticBrowser v7</h1>\
          <p>Isolated Ring-3 Web Engine (Dual-Stack IPv4/IPv6 TLS 1.3, Gzip, External CSS, Forms, Tables, Find &amp; Downloads)</p>\
+         <p>Built-in native browser (install Linux App-Domain under /var/pkg/app-domain for full Firefox).</p>\
          <p><a id=\"nav_home\" href=\"about:home\">Library</a> | \
          <a id=\"nav_downloads\" href=\"about:downloads\">Downloads ({})</a></p>",
         downloads.len()

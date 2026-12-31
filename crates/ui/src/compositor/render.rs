@@ -10,11 +10,11 @@ use crate::draw::{
 };
 use crate::font::GLYPH_HEIGHT;
 use crate::glyph_atlas::{FontFamily, FontWeight, TypographyEngine};
-use crate::semantic::{Role, SemanticNode};
+use crate::semantic::{NodeId, Role, SemanticNode};
 use crate::shadow::{ShadowCache, ShadowElevation};
 use crate::surface::{Rect, Surface};
 
-use super::chrome::{WindowCornerMode, render_v5_window_with_mode};
+use super::chrome::{WindowCornerMode, render_v5_window_with_mode_opt};
 use super::shell_bar::{is_window_maximized, top_bar_is_hidden};
 use super::shell_theme::{ShellLayoutMode, ShellPalette, WindowControlsSide, dp};
 use super::*;
@@ -61,6 +61,24 @@ pub(super) fn draw_vcentered(
     fg: Color,
     text: &str,
 ) {
+    let clip = desktop.surface.bounds();
+    draw_vcentered_clipped(desktop, rect, x, w, px, fg, text, clip);
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn draw_vcentered_clipped(
+    desktop: &mut Desktop,
+    rect: Rect,
+    x: i32,
+    w: FontWeight,
+    px: u32,
+    fg: Color,
+    text: &str,
+    clip: Rect,
+) {
+    let Some(vis) = rect.intersect(clip) else {
+        return;
+    };
     let ty = rect.y
         + desktop
             .typography
@@ -74,7 +92,7 @@ pub(super) fn draw_vcentered(
         ty,
         fg,
         text,
-        Some(rect),
+        Some(vis),
     );
 }
 
@@ -85,13 +103,29 @@ pub(super) fn draw_frosted_card(
     elev: ShadowElevation,
 ) {
     let clip = desktop.surface.bounds();
+    draw_frosted_card_clipped(desktop, rect, radius, elev, clip);
+}
+
+pub(super) fn draw_frosted_card_clipped(
+    desktop: &mut Desktop,
+    rect: Rect,
+    radius: u32,
+    elev: ShadowElevation,
+    clip: Rect,
+) {
+    let Some(clip) = clip.intersect(desktop.surface.bounds()) else {
+        return;
+    };
     let pal = desktop.shell_palette();
     let r = radius.min(64);
     if !desktop.a11y.high_contrast {
-        if desktop.shadow_cache.elevation() != elev || desktop.shadow_cache.corner_radius() != r {
-            desktop.shadow_cache = ShadowCache::new(r, elev);
+        if elev.expand_bounds(rect).intersect(clip).is_some() {
+            desktop.shadow_cache.select_or_bake(r, elev);
+            desktop.shadow_cache.draw(&mut desktop.surface, rect, clip);
         }
-        desktop.shadow_cache.draw(&mut desktop.surface, rect, clip);
+        if rect.intersect(clip).is_none() {
+            return;
+        }
         if let Some(ref blur) = desktop.wallpaper_blur {
             blur.blit_glass_region(
                 &mut desktop.surface,
@@ -105,6 +139,9 @@ pub(super) fn draw_frosted_card(
             fill_rounded_rect_clipped(&mut desktop.surface, rect, r, pal.window_bg, clip);
         }
     } else {
+        if rect.intersect(clip).is_none() {
+            return;
+        }
         fill_rounded_rect_clipped(&mut desktop.surface, rect, r, pal.window_bg, clip);
     }
     let bw = if desktop.a11y.high_contrast { 2 } else { 1 };
@@ -296,7 +333,22 @@ pub(super) const fn weekday_mon0(year: u16, month: u8, day: u8) -> u8 {
     ((sun0 + 6) % 7) as u8
 }
 
-/// Renders an Aurora Forge v5 window frame plus semantic-tree widgets and focus ring.
+/// Per-window compositor-owned interactive highlight, focus ring, and text caret visual state.
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct WindowInteractionState {
+    pub hovered_btn: Option<ChromeButton>,
+    pub hovered_node: Option<NodeId>,
+    pub pressed_node: Option<NodeId>,
+    pub pointer_pos: (i32, i32),
+    pub focus_visible: bool,
+    pub caret_node: Option<NodeId>,
+    pub caret_pos: usize,
+    pub caret_visible: bool,
+    pub select_all: bool,
+}
+
+/// Renders an Aurora Forge v5 window frame plus semantic-tree widgets, interactive hover/pressed
+/// highlights, unified focus ring, and active `Role::TextInput` caret.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn render_v5_window_complete(
     target: &mut Surface,
@@ -307,13 +359,17 @@ pub(super) fn render_v5_window_complete(
     win: &Window,
     corner_mode: WindowCornerMode,
     controls_side: WindowControlsSide,
-    hovered_btn: Option<ChromeButton>,
+    interaction: WindowInteractionState,
     a11y: A11yConfig,
     scale_pct: u16,
+    client_opaque: bool,
+    clip: Rect,
 ) {
     let scale = u32::from(scale_pct);
-    let clip = target.bounds();
-    render_v5_window_with_mode(
+    let Some(clip) = clip.intersect(target.bounds()) else {
+        return;
+    };
+    render_v5_window_with_mode_opt(
         target,
         typography,
         icons,
@@ -323,8 +379,9 @@ pub(super) fn render_v5_window_complete(
         win.active,
         corner_mode,
         controls_side,
-        hovered_btn,
+        interaction.hovered_btn,
         scale,
+        client_opaque,
         clip,
     );
     let client_rect =
@@ -341,28 +398,71 @@ pub(super) fn render_v5_window_complete(
         } else {
             WindowChrome::v5_client_rect(win.bounds, scale)
         };
-    if !client_rect.is_empty() {
+    if let Some(vis_client) = client_rect.intersect(clip) {
         if win.client_surface.is_some() {
-            if win.active
-                && let Some(fid) = win.tree.focused_node()
-                && let Some(node) = win.tree.get(fid)
-                && !node.bounds.is_empty()
-            {
-                let abs = Rect::new(
-                    client_rect.x + node.bounds.x,
-                    client_rect.y + node.bounds.y,
-                    node.bounds.w,
-                    node.bounds.h,
+            if win.active {
+                render_client_interactive_state(
+                    target,
+                    win,
+                    client_rect,
+                    vis_client,
+                    palette,
+                    interaction,
+                    a11y,
+                    scale_pct,
                 );
-                if let Some(vis) = abs.intersect(client_rect) {
-                    draw_focus_ring(target, vis, palette.accent, a11y, scale_pct);
+                if let Some(fid) = win.tree.focused_node()
+                    && let Some(node) = win.tree.get(fid)
+                    && !node.bounds.is_empty()
+                {
+                    let abs = Rect::new(
+                        client_rect.x + node.bounds.x,
+                        client_rect.y + node.bounds.y,
+                        node.bounds.w,
+                        node.bounds.h,
+                    );
+                    if abs.intersect(vis_client).is_some() {
+                        let show_ring = a11y.focus_ring
+                            && (interaction.focus_visible
+                                || a11y.high_contrast
+                                || node.role == Role::TextInput);
+                        if show_ring {
+                            draw_focus_ring(
+                                target,
+                                abs,
+                                vis_client,
+                                palette.accent,
+                                a11y,
+                                scale_pct,
+                            );
+                        }
+                        if node.role == Role::TextInput {
+                            let pos = if interaction.caret_node == Some(fid) {
+                                interaction.caret_pos
+                            } else {
+                                node.value.chars().count()
+                            };
+                            let sel_all =
+                                interaction.select_all && interaction.caret_node == Some(fid);
+                            draw_text_input_caret(
+                                target,
+                                typography,
+                                node,
+                                abs,
+                                vis_client,
+                                palette,
+                                a11y,
+                                scale_pct,
+                                true,
+                                pos,
+                                interaction.caret_visible,
+                                sel_all,
+                            );
+                        }
+                    }
                 }
             }
         } else {
-            let a11y = A11yConfig {
-                focus_ring: a11y.focus_ring && win.active,
-                ..a11y
-            };
             for id in win.tree.ordered_ids() {
                 if let Some(node) = win.tree.get(id) {
                     render_semantic_node(
@@ -370,7 +470,10 @@ pub(super) fn render_v5_window_complete(
                         typography,
                         node,
                         client_rect,
+                        vis_client,
                         palette,
+                        win.active,
+                        interaction,
                         a11y,
                         scale_pct,
                     );
@@ -378,17 +481,214 @@ pub(super) fn render_v5_window_complete(
             }
         }
     }
-    if a11y.high_contrast && win.active && (win.flags & WIN_FLAG_FULLSCREEN) == 0 {
+    if a11y.high_contrast
+        && win.active
+        && (win.flags & WIN_FLAG_FULLSCREEN) == 0
+        && win.bounds.intersect(clip).is_some()
+    {
         target.draw_rect_outline(win.bounds, 3, HC_BORDER_ACTIVE);
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn render_client_interactive_state(
+    target: &mut Surface,
+    win: &Window,
+    client_rect: Rect,
+    vis_client: Rect,
+    palette: &ShellPalette,
+    interaction: WindowInteractionState,
+    a11y: A11yConfig,
+    scale_pct: u16,
+) {
+    if a11y.high_contrast {
+        return;
+    }
+    let (px, py) = interaction.pointer_pos;
+    if let Some(pnid) = interaction.pressed_node
+        && let Some(node) = win.tree.get(pnid)
+        && !node.is_disabled()
+        && !node.bounds.is_empty()
+    {
+        let abs = Rect::new(
+            client_rect.x + node.bounds.x,
+            client_rect.y + node.bounds.y,
+            node.bounds.w,
+            node.bounds.h,
+        );
+        if abs.contains_point(px, py) && abs.intersect(vis_client).is_some() {
+            draw_node_interactive_overlay(target, abs, vis_client, palette, true, scale_pct);
+            return;
+        }
+    }
+    if interaction.pressed_node.is_none()
+        && let Some(hnid) = interaction.hovered_node
+        && let Some(node) = win.tree.get(hnid)
+        && !node.is_disabled()
+        && !node.bounds.is_empty()
+    {
+        let abs = Rect::new(
+            client_rect.x + node.bounds.x,
+            client_rect.y + node.bounds.y,
+            node.bounds.w,
+            node.bounds.h,
+        );
+        if abs.intersect(vis_client).is_some() {
+            draw_node_interactive_overlay(target, abs, vis_client, palette, false, scale_pct);
+        }
+    }
+}
+
+fn draw_node_interactive_overlay(
+    target: &mut Surface,
+    abs: Rect,
+    vis_client: Rect,
+    palette: &ShellPalette,
+    pressed: bool,
+    scale_pct: u16,
+) {
+    let radius = dp(6, u32::from(scale_pct)).min(abs.w / 2).min(abs.h / 2);
+    let (fill, border) = if pressed {
+        let f = if palette.is_light() {
+            Color::rgba(0x0F, 0x17, 0x2A, 40)
+        } else {
+            Color::rgba(0x00, 0x00, 0x00, 42)
+        };
+        (f, palette.accent.with_alpha(96))
+    } else if palette.is_light() {
+        (
+            Color::rgba(0x0F, 0x17, 0x2A, 18),
+            Color::rgba(0x0F, 0x17, 0x2A, 42),
+        )
+    } else {
+        (
+            Color::rgba(0xFF, 0xFF, 0xFF, 24),
+            Color::rgba(0xFF, 0xFF, 0xFF, 48),
+        )
+    };
+    fill_rounded_rect_clipped(target, abs, radius, fill, vis_client);
+    stroke_rounded_rect(target, abs, radius, 1, border, vis_client);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_text_input_caret(
+    target: &mut Surface,
+    typography: &TypographyEngine,
+    node: &SemanticNode,
+    abs: Rect,
+    vis_client: Rect,
+    palette: &ShellPalette,
+    a11y: A11yConfig,
+    scale_pct: u16,
+    has_client_surface: bool,
+    caret_pos: usize,
+    caret_visible: bool,
+    select_all: bool,
+) {
+    if abs.w < 6 || abs.h < 6 {
+        return;
+    }
+    let char_len = node.value.chars().count();
+    let clamped = caret_pos.min(char_len);
+    let is_private = crate::a11y_boot::is_private_semantic_node(node);
+    let font_px = ui_font_px_for_scale(scale_pct);
+    let pad_x = if has_client_surface {
+        dp(12, u32::from(scale_pct)) as i32
+    } else {
+        4
+    };
+    let mask_ch = if node.text.starts_with('\u{2022}') {
+        '\u{2022}'
+    } else {
+        '*'
+    };
+
+    let prefix_w = if clamped == 0 {
+        0
+    } else if is_private {
+        let mut masked = alloc::string::String::with_capacity(clamped * mask_ch.len_utf8());
+        for _ in 0..clamped {
+            masked.push(mask_ch);
+        }
+        typography
+            .measure_text(FontFamily::Sans, font_px, &masked)
+            .0
+    } else {
+        let byte_end = node
+            .value
+            .char_indices()
+            .nth(clamped)
+            .map_or(node.value.len(), |(i, _)| i);
+        typography
+            .measure_text(FontFamily::Sans, font_px, &node.value[..byte_end])
+            .0
+    };
+
+    let inset_y = (abs.h / 5).clamp(3, 6) as i32;
+    let caret_y = abs.y.saturating_add(inset_y);
+    let caret_h = abs
+        .h
+        .saturating_sub((inset_y as u32).saturating_mul(2))
+        .max(4);
+
+    if select_all && char_len > 0 {
+        let full_w = if is_private {
+            let mut masked = alloc::string::String::with_capacity(char_len * mask_ch.len_utf8());
+            for _ in 0..char_len {
+                masked.push(mask_ch);
+            }
+            typography
+                .measure_text(FontFamily::Sans, font_px, &masked)
+                .0
+        } else {
+            typography
+                .measure_text(FontFamily::Sans, font_px, &node.value)
+                .0
+        };
+        let max_sel_w = abs.w.saturating_sub((pad_x as u32).saturating_add(4));
+        let sel_w = full_w.min(max_sel_w);
+        if sel_w > 0
+            && let Some(sv) = Rect::new(abs.x.saturating_add(pad_x), caret_y, sel_w, caret_h)
+                .intersect(vis_client)
+        {
+            target.fill_rect(sv, palette.accent.with_alpha(64));
+        }
+    }
+
+    if !caret_visible {
+        return;
+    }
+    let caret_w = if scale_pct >= 150 { 3 } else { 2 };
+    let max_x = abs
+        .right()
+        .saturating_sub(caret_w as i32 + 2)
+        .max(abs.x + 2);
+    let caret_x = abs
+        .x
+        .saturating_add(pad_x)
+        .saturating_add(prefix_w as i32)
+        .clamp(abs.x + 2, max_x);
+    let caret_rect = Rect::new(caret_x, caret_y, caret_w, caret_h);
+    let caret_color = if a11y.high_contrast {
+        super::a11y::HC_FOCUS_OUTER
+    } else {
+        palette.accent
+    };
+    if let Some(cv) = caret_rect.intersect(vis_client) {
+        target.fill_rect(cv, caret_color);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn render_semantic_node(
     target: &mut Surface,
     typo: &mut TypographyEngine,
     node: &SemanticNode,
     client_rect: Rect,
+    vis_clip: Rect,
     pal: &ShellPalette,
+    win_active: bool,
+    interaction: WindowInteractionState,
     a11y: A11yConfig,
     scale_pct: u16,
 ) {
@@ -402,7 +702,7 @@ fn render_semantic_node(
         node.bounds.w,
         node.bounds.h,
     );
-    let Some(vis) = abs.intersect(client_rect) else {
+    let Some(vis) = abs.intersect(vis_clip) else {
         return;
     };
     let fg_def = if a11y.high_contrast {
@@ -532,7 +832,41 @@ fn render_semantic_node(
             }
         }
     }
-    if node.focused {
-        draw_focus_ring(target, vis, pal.accent, a11y, scale_pct);
+    if win_active && !a11y.high_contrast && !node.is_disabled() {
+        let (px, py) = interaction.pointer_pos;
+        if interaction.pressed_node == Some(node.id) && abs.contains_point(px, py) {
+            draw_node_interactive_overlay(target, abs, vis_clip, pal, true, scale_pct);
+        } else if interaction.pressed_node.is_none() && interaction.hovered_node == Some(node.id) {
+            draw_node_interactive_overlay(target, abs, vis_clip, pal, false, scale_pct);
+        }
+    }
+    if win_active && node.focused && !node.is_disabled() {
+        let show_ring = a11y.focus_ring
+            && (interaction.focus_visible || a11y.high_contrast || node.role == Role::TextInput);
+        if show_ring {
+            draw_focus_ring(target, abs, vis_clip, pal.accent, a11y, scale_pct);
+        }
+        if node.role == Role::TextInput {
+            let pos = if interaction.caret_node == Some(node.id) {
+                interaction.caret_pos
+            } else {
+                node.value.chars().count()
+            };
+            let sel_all = interaction.select_all && interaction.caret_node == Some(node.id);
+            draw_text_input_caret(
+                target,
+                typo,
+                node,
+                abs,
+                vis_clip,
+                pal,
+                a11y,
+                scale_pct,
+                false,
+                pos,
+                interaction.caret_visible,
+                sel_all,
+            );
+        }
     }
 }

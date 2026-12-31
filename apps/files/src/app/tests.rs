@@ -34,6 +34,8 @@ struct MockFilesBus {
     vfs_read_paths: Vec<String>,
     clipboard: String,
     poll_not_found_after_empty: bool,
+    batch_mode: bool,
+    yielded_frame: bool,
     shell_config: Option<Value>,
     tick: u64,
 }
@@ -70,6 +72,8 @@ impl MockFilesBus {
             vfs_read_paths: Vec::new(),
             clipboard: String::new(),
             poll_not_found_after_empty: false,
+            batch_mode: false,
+            yielded_frame: false,
             shell_config: None,
             tick: 50,
         }
@@ -203,6 +207,15 @@ impl FilesBus for MockFilesBus {
                 })
             }
             ("ui", "poll_event") => {
+                if !self.batch_mode && self.yielded_frame {
+                    self.yielded_frame = false;
+                    return Ok(CallResponse {
+                        status: Ok(()),
+                        new_version: None,
+                        payload: Value::Map(vec![(String::from("has_event"), Value::Bool(false))]),
+                        audit_seq: 3,
+                    });
+                }
                 while let Some(step) = self.steps.pop_front() {
                     match step {
                         MockStep::MutateFile { path, data } => {
@@ -213,6 +226,9 @@ impl FilesBus for MockFilesBus {
                             action,
                             arg,
                         } => {
+                            if !self.batch_mode {
+                                self.yielded_frame = true;
+                            }
                             return Ok(CallResponse {
                                 status: Ok(()),
                                 new_version: None,

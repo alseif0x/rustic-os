@@ -84,10 +84,9 @@ fn multi_window_z_order_activation_close_and_damage() {
         let w3_title = WindowChrome::title_bar_rect(Rect::new(120, 230, 240, 160));
         let w1_min = WindowChrome::minimize_button_rect(Rect::new(20, 84, 200, 140));
         let w3_min = WindowChrome::minimize_button_rect(Rect::new(120, 230, 240, 160));
-        assert_eq!(
-            surf.get_pixel(w1_min.x - 4, w1_title.y + 4),
-            Some(pal.title_active)
-        );
+        let w1_top = surf.get_pixel(w1_min.x - 4, w1_title.y + 4).unwrap();
+        let w1_bot = surf.get_pixel(w1_min.x - 4, w1_title.bottom() - 4).unwrap();
+        assert!(w1_top != pal.title_inactive && w1_top.r > w1_bot.r);
         assert_eq!(
             surf.get_pixel(w3_min.x - 4, w3_title.y + 4),
             Some(pal.title_inactive)
@@ -231,14 +230,18 @@ fn semantic_tree_focus_actions_and_visible_focus_ring() {
 
     desktop.set_window_tree(wid, tree).expect("set tree");
 
-    // Programmatic focus alone draws no ring; keyboard navigation reveals it in the accent.
+    // Focused TextInput always renders its accent ring; buttons wait for keyboard navigation.
     let accent = desktop.shell_palette().accent;
     let ring_at = |desktop: &mut Desktop, rect: Rect| {
         let (surf, _) = desktop.render();
         surf.get_pixel(client.x + rect.x + (rect.w / 2) as i32, client.y + rect.y) == Some(accent)
     };
-    assert!(!ring_at(&mut desktop, input_rect));
-    for expected in [button_id, link_id, input_id] {
+    assert!(ring_at(&mut desktop, input_rect));
+    let _ = desktop
+        .dispatch_action(wid, button_id, "focus", "")
+        .unwrap();
+    assert!(!ring_at(&mut desktop, button_rect));
+    for expected in [link_id, input_id] {
         let _ = desktop.handle_input(InputEvent::Key {
             code: KEY_TAB,
             pressed: true,
@@ -765,50 +768,35 @@ fn interactive_drag_close_taskbar_pills_and_keyboard_routing() {
         dx: input_abs_x - cur.x,
         dy: input_abs_y - cur.y,
     });
-    let click_in = desktop.handle_input(InputEvent::PointerButton {
-        button: MouseButton::Left,
-        pressed: true,
-    });
-    assert_eq!(
-        click_in,
+    let input_ev = |action: &str, arg: &str| {
         vec![DesktopOutcome::Action(ActionEvent {
             window_id: w1,
             node_id: input_id,
-            action: String::from("click"),
-            arg: String::new(),
+            action: String::from(action),
+            arg: String::from(arg),
         })]
-    );
-    let _ = desktop.handle_input(InputEvent::PointerButton {
+    };
+    let down_in = desktop.handle_input(InputEvent::PointerButton {
+        button: MouseButton::Left,
+        pressed: true,
+    });
+    assert_eq!(down_in, input_ev("focus", ""));
+    let click_in = desktop.handle_input(InputEvent::PointerButton {
         button: MouseButton::Left,
         pressed: false,
     });
+    assert_eq!(click_in, input_ev("click", ""));
 
     let typed = desktop.handle_input(InputEvent::Key {
         code: KEY_A,
         pressed: true,
     });
-    assert_eq!(
-        typed,
-        vec![DesktopOutcome::Action(ActionEvent {
-            window_id: w1,
-            node_id: input_id,
-            action: String::from("set_value"),
-            arg: String::from("a"),
-        })]
-    );
+    assert_eq!(typed, input_ev("set_value", "a"));
     let bs = desktop.handle_input(InputEvent::Key {
         code: KEY_BACKSPACE,
         pressed: true,
     });
-    assert_eq!(
-        bs,
-        vec![DesktopOutcome::Action(ActionEvent {
-            window_id: w1,
-            node_id: input_id,
-            action: String::from("set_value"),
-            arg: String::new(),
-        })]
-    );
+    assert_eq!(bs, input_ev("set_value", ""));
     let _ = desktop.handle_input(InputEvent::Key {
         code: KEY_A,
         pressed: true,
@@ -980,17 +968,26 @@ fn interactive_window_resize_grip_and_taskbar_launcher_buttons() {
     assert_eq!(desktop.active_window_id(), Some(w1));
 
     let resized = desktop.handle_input(InputEvent::PointerMoveRel { dx: 60, dy: 40 });
-    assert_eq!(
-        resized,
-        vec![DesktopOutcome::WindowResized {
-            id: w1,
-            w: 300,
-            h: 200,
-        }]
-    );
     let win1 = desktop.window(w1).unwrap();
     assert_eq!(win1.bounds, Rect::new(100, 80, 300, 200));
     let expected_client = win1.client_rect();
+    let expected_resize = DesktopOutcome::Action(ActionEvent {
+        window_id: w1,
+        node_id: 0,
+        action: String::from("resize"),
+        arg: format!("{}x{}", expected_client.w, expected_client.h),
+    });
+    assert_eq!(
+        resized,
+        vec![
+            DesktopOutcome::WindowResized {
+                id: w1,
+                w: 300,
+                h: 200
+            },
+            expected_resize.clone(),
+        ]
+    );
     assert_eq!(
         win1.tree.get(win1.tree.root).unwrap().bounds,
         Rect::new(0, 0, expected_client.w, expected_client.h)
@@ -1000,15 +997,7 @@ fn interactive_window_resize_grip_and_taskbar_launcher_buttons() {
         button: MouseButton::Left,
         pressed: false,
     });
-    assert_eq!(
-        release,
-        vec![DesktopOutcome::Action(ActionEvent {
-            window_id: w1,
-            node_id: 0,
-            action: String::from("resize"),
-            arg: format!("{}x{}", expected_client.w, expected_client.h),
-        })]
-    );
+    assert_eq!(release, vec![expected_resize]);
 
     // Clamping: resize below minimum clamps to MIN_WINDOW_WIDTH x MIN_WINDOW_HEIGHT,
     // and oversized height clamps cleanly to work_area().bottom()!
@@ -1022,7 +1011,7 @@ fn interactive_window_resize_grip_and_taskbar_launcher_buttons() {
     let _ = desktop.resize_window(w1, 240, 160).expect("restore size");
     assert_eq!(
         DOCK_PINNED_APPS.len(),
-        if cfg!(feature = "ai-ui") { 8 } else { 7 }
+        if cfg!(feature = "ai-ui") { 9 } else { 8 }
     );
     for (idx, app) in DOCK_PINNED_APPS.iter().enumerate() {
         let tile = desktop.dock_launcher_rect(idx).expect("pinned dock tile");
@@ -1270,7 +1259,7 @@ fn system_tray_buttons_status_text_and_ctrl_alt_l_lock_shortcut() {
 
     let expected_tray = [
         (0, "approvals"),
-        (1, "settings"),
+        (1, "settings:wifi"),
         (2, "volume"),
         (3, "settings"),
         (4, "control_center"),

@@ -10,11 +10,31 @@ use crate::wire::{
 use super::{BlitSink, CompositorService};
 
 impl<S: BlitSink> CompositorService<S> {
+    pub(super) fn flush_pending_abs(&mut self) {
+        if self.abs_pending {
+            self.abs_pending = false;
+            self.handle_input_event_deferred(rustic_ui::InputEvent::PointerMoveAbs {
+                x_norm: self.abs_x,
+                y_norm: self.abs_y,
+            });
+        }
+    }
+
+    /// Dispatches any coalesced relative pointer delta accumulated across `EV_REL` bursts.
+    pub fn flush_pending_rel(&mut self) {
+        if self.rel_dx != 0 || self.rel_dy != 0 {
+            let dx = core::mem::replace(&mut self.rel_dx, 0);
+            let dy = core::mem::replace(&mut self.rel_dy, 0);
+            self.handle_input_event_deferred(rustic_ui::InputEvent::PointerMoveRel { dx, dy });
+        }
+    }
+
     /// Synchronizes the compositor's live monotonic clock (`ms`) used for the 800 ms trusted
-    /// prompt arming hold. Returns `true` when the prompt visuals require a redraw.
+    /// prompt arming hold and floating notification toast expiration. Returns `true` when
+    /// desktop visuals require a redraw.
     pub fn sync_clock_ms(&mut self, now_ms: u64) -> bool {
         self.clock_ms = now_ms;
-        self.desktop.set_trusted_prompt_clock_ms(now_ms)
+        self.desktop.sync_clock_ms(now_ms)
     }
 
     /// Advances the compositor's monotonic clock by `dt_ms` milliseconds (host tests / ticks).

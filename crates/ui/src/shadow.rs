@@ -48,17 +48,76 @@ impl ShadowElevation {
     pub const fn params(self) -> (u32, i32, i32, u8) {
         match self {
             Self::Card => (6, 0, 2, 48),
-            Self::Window => (14, 0, 6, 76),
-            Self::ActiveWindow => (22, 2, 10, 112),
-            Self::Floating => (28, 2, 12, 132),
+            Self::Window => (16, 0, 7, 92),
+            Self::ActiveWindow => (26, 2, 12, 142),
+            Self::Floating => (30, 2, 14, 152),
         }
+    }
+
+    /// Returns the union of `rect` and its full drop-shadow bounding box so dirty-rect
+    /// trackers invalidate every pixel painted outside `rect` by [`ShadowCache::draw`].
+    pub const fn expand_bounds(self, rect: Rect) -> Rect {
+        if rect.is_empty() {
+            return rect;
+        }
+        let spec = self.spec();
+        if spec.alpha == 0 {
+            return rect;
+        }
+        let pad = (spec.blur_radius as i64) + (spec.spread as i64);
+        let sx0 = (rect.x as i64) - pad;
+        let sy0 = (rect.y as i64) + (spec.offset_y as i64) - pad;
+        let sx1 = (rect.x as i64) + (rect.w as i64) + pad;
+        let sy1 = (rect.y as i64) + (rect.h as i64) + (spec.offset_y as i64) + pad;
+
+        let rx0 = rect.x as i64;
+        let ry0 = rect.y as i64;
+        let rx1 = rx0 + rect.w as i64;
+        let ry1 = ry0 + rect.h as i64;
+
+        let ux0 = if sx0 < rx0 { sx0 } else { rx0 };
+        let uy0 = if sy0 < ry0 { sy0 } else { ry0 };
+        let ux1 = if sx1 > rx1 { sx1 } else { rx1 };
+        let uy1 = if sy1 > ry1 { sy1 } else { ry1 };
+
+        let x = if ux0 < i32::MIN as i64 {
+            i32::MIN
+        } else if ux0 > i32::MAX as i64 {
+            i32::MAX
+        } else {
+            ux0 as i32
+        };
+        let y = if uy0 < i32::MIN as i64 {
+            i32::MIN
+        } else if uy0 > i32::MAX as i64 {
+            i32::MAX
+        } else {
+            uy0 as i32
+        };
+        let w_i64 = ux1 - (x as i64);
+        let h_i64 = uy1 - (y as i64);
+        let w = if w_i64 <= 0 {
+            0
+        } else if w_i64 > u32::MAX as i64 {
+            u32::MAX
+        } else {
+            w_i64 as u32
+        };
+        let h = if h_i64 <= 0 {
+            0
+        } else if h_i64 > u32::MAX as i64 {
+            u32::MAX
+        } else {
+            h_i64 as u32
+        };
+        Rect::new(x, y, w, h)
     }
 }
 
-/// Compact pre-baked 8-bit alpha shadow lookup table (one symmetric corner quadrant + one 1D
-/// straight-edge strip) for zero-allocation per-frame shadow compositing.
+const MAX_SHADOW_BANK_ENTRIES: usize = 8;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ShadowCache {
+struct BakedShadow {
     elevation: ShadowElevation,
     corner_radius: u32,
     quad_size: u32,
@@ -66,9 +125,21 @@ pub struct ShadowCache {
     edge_strip: Vec<u8>,
 }
 
+/// Compact pre-baked 8-bit alpha shadow lookup table (one symmetric corner quadrant + one 1D
+/// straight-edge strip) with an internal multi-slot variant bank for zero-allocation per-frame
+/// shadow compositing across windows, top bar, dock, and cards.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ShadowCache {
+    elevation: ShadowElevation,
+    corner_radius: u32,
+    quad_size: u32,
+    quadrant: Vec<u8>,
+    edge_strip: Vec<u8>,
+    bank: Vec<BakedShadow>,
+}
+
 impl ShadowCache {
-    /// Pre-bakes a compact 8-bit corner quadrant and 1D edge strip for `(corner_radius, elevation)`.
-    pub fn new(corner_radius: u32, elevation: ShadowElevation) -> Self {
+    fn bake(corner_radius: u32, elevation: ShadowElevation) -> BakedShadow {
         let spec = elevation.spec();
         let blur = spec.blur_radius;
         let r = corner_radius.min(MAX_CACHED_CORNER_RADIUS);
@@ -103,13 +174,58 @@ impl ShadowCache {
             }
             edge_strip[y] = div255_round(mask[src_row + (side - 1)] as u32 * max_a);
         }
-        Self {
+        BakedShadow {
             elevation,
             corner_radius: r,
             quad_size: q,
             quadrant,
             edge_strip,
         }
+    }
+
+    /// Pre-bakes a compact 8-bit corner quadrant and 1D edge strip for `(corner_radius, elevation)`.
+    pub fn new(corner_radius: u32, elevation: ShadowElevation) -> Self {
+        let baked = Self::bake(corner_radius, elevation);
+        Self {
+            elevation: baked.elevation,
+            corner_radius: baked.corner_radius,
+            quad_size: baked.quad_size,
+            quadrant: baked.quadrant,
+            edge_strip: baked.edge_strip,
+            bank: Vec::new(),
+        }
+    }
+
+    /// Switches the active shadow table to `(corner_radius, elevation)` in O(1) from the
+    /// internal variant bank, baking and caching a new table only on first miss.
+    pub fn select_or_bake(&mut self, corner_radius: u32, elevation: ShadowElevation) {
+        let r = corner_radius.min(MAX_CACHED_CORNER_RADIUS);
+        if self.elevation == elevation && self.corner_radius == r {
+            return;
+        }
+        let next = if let Some(idx) = self
+            .bank
+            .iter()
+            .position(|b| b.elevation == elevation && b.corner_radius == r)
+        {
+            self.bank.swap_remove(idx)
+        } else {
+            Self::bake(r, elevation)
+        };
+        let prev = BakedShadow {
+            elevation: self.elevation,
+            corner_radius: self.corner_radius,
+            quad_size: self.quad_size,
+            quadrant: core::mem::replace(&mut self.quadrant, next.quadrant),
+            edge_strip: core::mem::replace(&mut self.edge_strip, next.edge_strip),
+        };
+        self.elevation = next.elevation;
+        self.corner_radius = next.corner_radius;
+        self.quad_size = next.quad_size;
+        if self.bank.len() >= MAX_SHADOW_BANK_ENTRIES {
+            let _ = self.bank.remove(0);
+        }
+        self.bank.push(prev);
     }
 
     pub const fn elevation(&self) -> ShadowElevation {

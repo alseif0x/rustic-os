@@ -13,6 +13,9 @@ use alloc::vec::Vec;
 use rustic_sdk::rbus::{CallRequest, CallResponse, RBusError, Value, normalize_workspace_path};
 
 use crate::daemon::SshBus;
+use crate::exec_hw::{cmd_audio, cmd_bt, cmd_power};
+use crate::exec_net::{cmd_https, cmd_net, cmd_ping, cmd_ps, cmd_wifi};
+use crate::exec_ota::{cmd_ota, cmd_poweroff, cmd_reboot};
 
 /// Per-channel execution context for remote SSH sessions.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -253,13 +256,13 @@ pub fn resolve_path(cwd: &str, raw: &str) -> Result<String, String> {
     normalize_workspace_path(&normalized_raw).map_err(|_| String::from("invalid path"))
 }
 
-fn rbus_call(
+pub(crate) fn rbus_call_typed(
     bus: &mut impl SshBus,
     service: &str,
     action: &str,
     resource: &str,
     args: Vec<(String, Value)>,
-) -> Result<Value, String> {
+) -> Result<Value, (RBusError, String)> {
     let req = CallRequest {
         service: String::from(service),
         action: String::from(action),
@@ -269,20 +272,30 @@ fn rbus_call(
         idempotency_key: None,
         confirmed: false,
     };
-    let resp = bus.call(&req).map_err(|e| format!("{e}"))?;
+    let resp = bus.call(&req).map_err(|e| (e, format!("{e}")))?;
     unwrap_call_response(resp)
 }
 
-fn unwrap_call_response(resp: CallResponse) -> Result<Value, String> {
+pub(crate) fn rbus_call(
+    bus: &mut impl SshBus,
+    service: &str,
+    action: &str,
+    resource: &str,
+    args: Vec<(String, Value)>,
+) -> Result<Value, String> {
+    rbus_call_typed(bus, service, action, resource, args).map_err(|(_, msg)| msg)
+}
+
+fn unwrap_call_response(resp: CallResponse) -> Result<Value, (RBusError, String)> {
     match resp.status {
         Ok(()) => Ok(resp.payload),
         Err(err) => {
             if let Some(detail) = resp.payload.get("error").and_then(Value::as_str)
                 && !detail.is_empty()
             {
-                Err(format!("{} ({detail})", rbus_err_name(err)))
+                Err((err, format!("{} ({detail})", rbus_err_name(err))))
             } else {
-                Err(String::from(rbus_err_name(err)))
+                Err((err, String::from(rbus_err_name(err))))
             }
         }
     }
@@ -292,22 +305,22 @@ const fn rbus_err_name(err: RBusError) -> &'static str {
     err.as_str()
 }
 
-fn kv(k: &str, v: Value) -> (String, Value) {
+pub(crate) fn kv(k: &str, v: Value) -> (String, Value) {
     (String::from(k), v)
 }
 
-fn s_or<'a>(v: &'a Value, key: &str, fallback: &'a str) -> &'a str {
+pub(crate) fn s_or<'a>(v: &'a Value, key: &str, fallback: &'a str) -> &'a str {
     v.get(key)
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
         .unwrap_or(fallback)
 }
 
-fn b_flag(v: &Value, key: &str) -> u8 {
+pub(crate) fn b_flag(v: &Value, key: &str) -> u8 {
     u8::from(v.get(key).and_then(Value::as_bool).unwrap_or(false))
 }
 
-fn u_or(v: &Value, key: &str) -> u64 {
+pub(crate) fn u_or(v: &Value, key: &str) -> u64 {
     v.get(key).and_then(Value::as_u64).unwrap_or(0)
 }
 
@@ -439,7 +452,7 @@ fn execute_single_segment(
     res
 }
 
-fn ok_out(stdout: String) -> ExecOutput {
+pub(crate) fn ok_out(stdout: String) -> ExecOutput {
     ExecOutput {
         stdout,
         exit_code: 0,
@@ -447,7 +460,7 @@ fn ok_out(stdout: String) -> ExecOutput {
     }
 }
 
-fn err_out(stdout: String, exit_code: u32) -> ExecOutput {
+pub(crate) fn err_out(stdout: String, exit_code: u32) -> ExecOutput {
     ExecOutput {
         stdout,
         exit_code,
@@ -475,12 +488,20 @@ fn dispatch_command(
         "echo" => ok_out(format!("{}\n", args.join(" "))),
         "dmesg" => cmd_dmesg(args, bus),
         "lspci" => cmd_lspci(args, bus),
-        "power" => cmd_power(bus),
+        "ps" => cmd_ps(args, bus),
+        "power" => cmd_power(args, bus),
         "tpm" => cmd_tpm(bus),
         "net" => cmd_net(args, bus),
         "wifi" => cmd_wifi(args, bus),
         "bt" => cmd_bt(args, bus),
+        "audio" => cmd_audio(args, bus),
+        "ui" => cmd_ui(args, bus),
+        "ping" => cmd_ping(args, bus),
+        "https" => cmd_https(args, bus),
         "pkg" => cmd_pkg(args, bus),
+        "ota" => cmd_ota(args, ctx, bus),
+        "reboot" => cmd_reboot(args, bus),
+        "poweroff" => cmd_poweroff(args, bus),
         "ai" => cmd_ai(args, bus),
         "audit" => cmd_audit(args, bus),
         "ls" => cmd_ls(args, ctx, bus),
@@ -508,9 +529,9 @@ fn dispatch_command(
 
 fn cmd_uname(args: &[String]) -> ExecOutput {
     match args.first().map(String::as_str) {
-        None | Some("-a") => ok_out(String::from("RusticOS 4.1 x86_64 UEFI\n")),
+        None | Some("-a") => ok_out(String::from("RusticOS 5.3 x86_64 UEFI\n")),
         Some("-s") => ok_out(String::from("RusticOS\n")),
-        Some("-r") => ok_out(String::from("4.1\n")),
+        Some("-r") => ok_out(String::from("5.3\n")),
         Some("-m") => ok_out(String::from("x86_64\n")),
         Some("-o") => ok_out(String::from("RusticOS UEFI\n")),
         Some(flag) => err_out(format!("uname: unsupported option '{flag}'\n"), 2),
@@ -519,18 +540,26 @@ fn cmd_uname(args: &[String]) -> ExecOutput {
 
 fn cmd_help() -> ExecOutput {
     ok_out(String::from(
-        "RusticOS 4.1 SSH commands:\n\
+        "RusticOS 5.3 SSH commands:\n\
          \x20 uname [-a]           Kernel and platform identification\n\
          \x20 whoami | id | pwd    Session user and working directory\n\
          \x20 cd [path]            Change working directory\n\
          \x20 uptime               Kernel monotonic tick uptime\n\
+         \x20 ps                   Live CPU, RAM, and process telemetry\n\
          \x20 dmesg [N]            Kernel diagnostic log tail\n\
          \x20 lspci                PCIe bus device inventory\n\
-         \x20 power | tpm          ACPI power and TPM 2.0 telemetry\n\
-         \x20 net [info]           IPv4/IPv6 network configuration\n\
-         \x20 wifi [status]        Wi-Fi Driver Domain VM status\n\
-         \x20 bt [status]          Bluetooth HCI status\n\
+         \x20 power [mode|brightness|sleep] ACPI power, HWP mode, and OLED brightness\n\
+         \x20 tpm                  Hardware TPM 2.0 telemetry\n\
+         \x20 net [info|rules|ntp] IPv4/IPv6 config, egress rules, and NTP sync\n\
+         \x20 wifi [status|scan|log [N]] Wi-Fi Driver Domain status, APs, and guest log\n\
+         \x20 bt [status|scan|pair|disconnect] Bluetooth HCI status, scan, and pairing\n\
+         \x20 audio [info|vol|mute|beep|capture] Audio playback, volume, tone, and mic capture\n\
+         \x20 ui [info|windows]    Compositor display info and open windows\n\
+         \x20 ping <host|ip> [N]   ICMP Echo probe (default 4, max 8)\n\
+         \x20 https <url>          TLS 1.3 HTTPS GET status and preview\n\
          \x20 pkg [list|slots]     Installed packages and A/B update slots\n\
+         \x20 ota [status|check|upgrade|progress|cancel|confirm|rollback] Signed A/B OTA updates\n\
+         \x20 reboot | poweroff    Clean ACPI system reboot or poweroff\n\
          \x20 ai [info|infer ...]  On-device quantized Q8 local AI\n\
          \x20 audit [N]            Recent RBus audit log entries\n\
          \x20 ls|cat|stat|mkdir|rm Scoped RusticFS file operations\n\
@@ -612,26 +641,6 @@ fn cmd_lspci(args: &[String], bus: &mut impl SshBus) -> ExecOutput {
     }
 }
 
-fn cmd_power(bus: &mut impl SshBus) -> ExecOutput {
-    match rbus_call(bus, "sys", "power_info", "service:sys", Vec::new()) {
-        Ok(p) => {
-            let deci = u_or(&p, "temp_deci_c");
-            ok_out(format!(
-                "power mode={} ac={} battery={} pct={}% temp={}.{}C profile={} nic={}\n",
-                s_or(&p, "power_mode", "balanced"),
-                b_flag(&p, "ac_online"),
-                b_flag(&p, "battery_present"),
-                u_or(&p, "battery_pct"),
-                deci / 10,
-                deci % 10,
-                s_or(&p, "pm_profile", "Unspecified"),
-                s_or(&p, "nic_driver", "none"),
-            ))
-        }
-        Err(err) => err_out(format!("power: {err}\n"), 1),
-    }
-}
-
 fn cmd_tpm(bus: &mut impl SshBus) -> ExecOutput {
     match rbus_call(bus, "sys", "tpm_info", "service:sys", Vec::new()) {
         Ok(p) => ok_out(format!(
@@ -649,66 +658,86 @@ fn cmd_tpm(bus: &mut impl SshBus) -> ExecOutput {
     }
 }
 
-fn cmd_net(args: &[String], bus: &mut impl SshBus) -> ExecOutput {
+fn cmd_ui(args: &[String], bus: &mut impl SshBus) -> ExecOutput {
     let sub = args.first().map(String::as_str).unwrap_or("info");
-    if sub != "info" || args.len() > 1 {
-        return err_out(String::from("usage: net [info]\n"), 2);
-    }
-    match rbus_call(bus, "net", "info", "service:net", Vec::new()) {
-        Ok(p) => ok_out(format!(
-            "net ip={} mask={} gw={} dns={} mac={} dhcp={} profile={} rules={} anchors={}\n",
-            s_or(&p, "ip", "0.0.0.0"),
-            s_or(&p, "netmask", "0.0.0.0"),
-            s_or(&p, "gateway", "0.0.0.0"),
-            s_or(&p, "dns", "0.0.0.0"),
-            s_or(&p, "mac", "00:00:00:00:00:00"),
-            b_flag(&p, "dhcp"),
-            s_or(&p, "profile", "offline"),
-            u_or(&p, "rules"),
-            u_or(&p, "anchors"),
-        )),
-        Err(err) => err_out(format!("net: {err}\n"), 1),
-    }
-}
-
-fn cmd_wifi(args: &[String], bus: &mut impl SshBus) -> ExecOutput {
-    let sub = args.first().map(String::as_str).unwrap_or("status");
-    if sub != "status" || args.len() > 1 {
-        return err_out(String::from("usage: wifi [status]\n"), 2);
-    }
-    match rbus_call(bus, "net", "wifi_status", "service:net", Vec::new()) {
-        Ok(p) => ok_out(format!(
-            "wifi vm={} backend={} connected={} ssid={} security={} pci={} networks={}\n",
-            b_flag(&p, "vm_running"),
-            s_or(&p, "backend", "standby"),
-            b_flag(&p, "connected"),
-            s_or(&p, "ssid", "none"),
-            s_or(&p, "security", "none"),
-            s_or(&p, "pci_device", "none"),
-            u_or(&p, "networks_count"),
-        )),
-        Err(err) => err_out(format!("wifi: {err}\n"), 1),
-    }
-}
-
-fn cmd_bt(args: &[String], bus: &mut impl SshBus) -> ExecOutput {
-    let sub = args.first().map(String::as_str).unwrap_or("status");
-    if sub != "status" || args.len() > 1 {
-        return err_out(String::from("usage: bt [status]\n"), 2);
-    }
-    // Bluetooth HCI is served by `net.bt_status` on `service:net` in `rbus-broker`.
-    match rbus_call(bus, "net", "bt_status", "service:net", Vec::new()) {
-        Ok(p) => ok_out(format!(
-            "bt={} backend={} addr={} audio={} paired={} name={} devices={}\n",
-            b_flag(&p, "enabled"),
-            s_or(&p, "backend", "hci-standby"),
-            s_or(&p, "controller_addr", "00:00:00:00:00:00"),
-            s_or(&p, "audio_profile", "standby"),
-            s_or(&p, "paired_addr", "none"),
-            s_or(&p, "paired_name", "none"),
-            u_or(&p, "devices_count"),
-        )),
-        Err(err) => err_out(format!("bt: {err}\n"), 1),
+    match sub {
+        "info" if args.len() <= 1 => match rbus_call(bus, "ui", "info", "service:ui", Vec::new()) {
+            Ok(p) => {
+                let scale_pct = p
+                    .get("scale_pct")
+                    .and_then(Value::as_u64)
+                    .or_else(|| {
+                        rbus_call(bus, "ui", "a11y_status", "service:ui", Vec::new())
+                            .ok()
+                            .and_then(|a| a.get("scale_pct").and_then(Value::as_u64))
+                    })
+                    .unwrap_or(100);
+                let theme = {
+                    let direct = s_or(&p, "theme", "");
+                    if !direct.is_empty() {
+                        String::from(direct)
+                    } else {
+                        rbus_call(bus, "ui", "shell_config", "service:ui", Vec::new())
+                            .ok()
+                            .and_then(|c| c.get("theme").and_then(Value::as_str).map(String::from))
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or_else(|| String::from("dark"))
+                    }
+                };
+                let fps = p
+                    .get("fps")
+                    .and_then(Value::as_u64)
+                    .or_else(|| p.get("vsync_hz").and_then(Value::as_u64))
+                    .unwrap_or(0);
+                ok_out(format!(
+                    "ui width={} height={} scale_pct={scale_pct} theme={theme} fps={fps} windows={}\n",
+                    u_or(&p, "width"),
+                    u_or(&p, "height"),
+                    u_or(&p, "windows"),
+                ))
+            }
+            Err(err) => err_out(format!("ui info: {err}\n"), 1),
+        },
+        "windows" if args.len() == 1 => {
+            match rbus_call(bus, "ui", "windows", "service:ui", Vec::new()) {
+                Ok(p) => {
+                    let Some(Value::List(items)) = p.get("windows") else {
+                        return ok_out(String::from("(no windows)\n"));
+                    };
+                    if items.is_empty() {
+                        return ok_out(String::from("(no windows)\n"));
+                    }
+                    let mut out = String::new();
+                    for w in items {
+                        let focused = u8::from(
+                            w.get("focused")
+                                .and_then(Value::as_bool)
+                                .or_else(|| w.get("active").and_then(Value::as_bool))
+                                .unwrap_or(false),
+                        );
+                        let minimized = u8::from(
+                            w.get("minimized")
+                                .and_then(Value::as_bool)
+                                .or_else(|| w.get("visible").and_then(Value::as_bool).map(|v| !v))
+                                .unwrap_or(false),
+                        );
+                        out.push_str(&format!(
+                            "win={} rect={},{},{},{} focused={focused} minimized={minimized} maximized={} title={}\n",
+                            u_or(w, "id"),
+                            u_or(w, "x"),
+                            u_or(w, "y"),
+                            u_or(w, "w"),
+                            u_or(w, "h"),
+                            b_flag(w, "maximized"),
+                            s_or(w, "title", "(untitled)"),
+                        ));
+                    }
+                    ok_out(out)
+                }
+                Err(err) => err_out(format!("ui windows: {err}\n"), 1),
+            }
+        }
+        _ => err_out(String::from("usage: ui [info|windows]\n"), 2),
     }
 }
 
@@ -1114,6 +1143,40 @@ mod tests {
                     kv("audio_profile", Value::Str(String::from("A2DP/HFP"))),
                     kv("devices_count", Value::U64(1)),
                 ])),
+                ("ui", "info") => ok(Value::Map(vec![
+                    kv("width", Value::U64(1920)),
+                    kv("height", Value::U64(1080)),
+                    kv("scale_pct", Value::U64(125)),
+                    kv("theme", Value::Str(String::from("light"))),
+                    kv("fps", Value::U64(60)),
+                    kv("windows", Value::U64(2)),
+                ])),
+                ("ui", "windows") => ok(Value::Map(vec![kv(
+                    "windows",
+                    Value::List(vec![
+                        Value::Map(vec![
+                            kv("id", Value::U64(1)),
+                            kv("title", Value::Str(String::from("Terminal"))),
+                            kv("x", Value::U64(40)),
+                            kv("y", Value::U64(48)),
+                            kv("w", Value::U64(800)),
+                            kv("h", Value::U64(500)),
+                            kv("focused", Value::Bool(true)),
+                            kv("minimized", Value::Bool(false)),
+                            kv("maximized", Value::Bool(true)),
+                        ]),
+                        Value::Map(vec![
+                            kv("id", Value::U64(2)),
+                            kv("title", Value::Str(String::from("Settings"))),
+                            kv("x", Value::U64(120)),
+                            kv("y", Value::U64(90)),
+                            kv("w", Value::U64(640)),
+                            kv("h", Value::U64(420)),
+                            kv("active", Value::Bool(false)),
+                            kv("visible", Value::Bool(false)),
+                        ]),
+                    ]),
+                )])),
                 ("pkg", "list") => ok(Value::Map(vec![kv(
                     "packages",
                     Value::List(vec![Value::Map(vec![
@@ -1264,7 +1327,15 @@ mod tests {
 
         let u = execute_command_line("uname -a", &mut ctx, &mut bus);
         assert_eq!(u.exit_code, 0);
-        assert_eq!(u.stdout, "RusticOS 4.1 x86_64 UEFI\n");
+        assert_eq!(u.stdout, "RusticOS 5.3 x86_64 UEFI\n");
+
+        let ur = execute_command_line("uname -r", &mut ctx, &mut bus);
+        assert_eq!(ur.exit_code, 0);
+        assert_eq!(ur.stdout, "5.3\n");
+
+        let help = execute_command_line("help", &mut ctx, &mut bus);
+        assert_eq!(help.exit_code, 0);
+        assert!(help.stdout.starts_with("RusticOS 5.3 SSH commands:\n"));
 
         let dm = execute_command_line("dmesg 1", &mut ctx, &mut bus);
         assert_eq!(dm.exit_code, 0);
@@ -1307,6 +1378,30 @@ mod tests {
         let aud = execute_command_line("audit 5", &mut ctx, &mut bus);
         assert_eq!(aud.exit_code, 0);
         assert!(aud.stdout.contains("#7 tick=100 pid=4 ssh.status"));
+
+        let ui_def = execute_command_line("ui", &mut ctx, &mut bus);
+        assert_eq!(ui_def.exit_code, 0);
+        assert_eq!(
+            ui_def.stdout,
+            "ui width=1920 height=1080 scale_pct=125 theme=light fps=60 windows=2\n"
+        );
+        assert_eq!(
+            execute_command_line("ui info", &mut ctx, &mut bus).stdout,
+            ui_def.stdout
+        );
+
+        let ui_wins = execute_command_line("ui windows", &mut ctx, &mut bus);
+        assert_eq!(ui_wins.exit_code, 0);
+        assert!(ui_wins.stdout.contains(
+            "win=1 rect=40,48,800,500 focused=1 minimized=0 maximized=1 title=Terminal\n"
+        ));
+        assert!(ui_wins.stdout.contains(
+            "win=2 rect=120,90,640,420 focused=0 minimized=1 maximized=0 title=Settings\n"
+        ));
+        assert_eq!(
+            execute_command_line("ui invalid", &mut ctx, &mut bus).exit_code,
+            2
+        );
     }
 
     #[test]

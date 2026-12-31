@@ -2,7 +2,7 @@
 //! Sans-I/O RFC 8446 TLS 1.3 client supporting `TLS_AES_128_GCM_SHA256` (`0x1301`)
 //! and `TLS_CHACHA20_POLY1305_SHA256` (`0x1303`), `X25519` (`0x001d`) and
 //! `secp256r1` P-256 (`0x0017`) ECDHE key exchange, and Ed25519 / ECDSA P-256 /
-//! RSA-PSS certificate authentication.
+//! ECDSA P-384 / RSA-PSS (SHA-256/384/512) certificate authentication.
 
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
@@ -19,6 +19,7 @@ use crate::hmac::{
 use crate::p256::{
     ecdsa_p256_verify_der, p256_derive_scalar_bytes, p256_diffie_hellman, p256_public_from_secret,
 };
+use crate::p384::ecdsa_p384_verify_der;
 use crate::x509::{SubjectPublicKey, X509Cert, verify_chain};
 
 const CT_CHANGE_CIPHER_SPEC: u8 = 20;
@@ -43,10 +44,33 @@ pub const CIPHER_TLS_CHACHA20_POLY1305_SHA256: u16 = 0x1303;
 pub const GROUP_SECP256R1: u16 = 0x0017;
 /// RFC 8446 `x25519` ECDHE NamedGroup identifier.
 pub const GROUP_X25519: u16 = 0x001d;
+const SHA384_LEN: usize = 48;
+const SHA512_LEN: usize = 64;
+
 const SIG_ED25519: u16 = 0x0807;
 const SIG_ECDSA_SECP256R1_SHA256: u16 = 0x0403;
+const SIG_ECDSA_SECP384R1_SHA384: u16 = 0x0503;
 const SIG_RSA_PSS_RSAE_SHA256: u16 = 0x0804;
+const SIG_RSA_PSS_RSAE_SHA384: u16 = 0x0805;
+const SIG_RSA_PSS_RSAE_SHA512: u16 = 0x0806;
 const SIG_RSA_PKCS1_SHA256: u16 = 0x0401;
+const SIG_RSA_PKCS1_SHA384: u16 = 0x0501;
+const SIG_RSA_PKCS1_SHA512: u16 = 0x0601;
+
+/// Signature schemes advertised in `ClientHello` `signature_algorithms` (`0x000d`).
+/// Per RFC 8446 Section 4.2.3, `rsa_pkcs1_*` entries apply to X.509 certificate
+/// signatures while `CertificateVerify` strictly enforces TLS 1.3 schemes.
+const OFFERED_SIGNATURE_ALGORITHMS: &[u16] = &[
+    SIG_ED25519,
+    SIG_ECDSA_SECP256R1_SHA256,
+    SIG_ECDSA_SECP384R1_SHA384,
+    SIG_RSA_PSS_RSAE_SHA256,
+    SIG_RSA_PSS_RSAE_SHA384,
+    SIG_RSA_PSS_RSAE_SHA512,
+    SIG_RSA_PKCS1_SHA256,
+    SIG_RSA_PKCS1_SHA384,
+    SIG_RSA_PKCS1_SHA512,
+];
 const TLS_VERSION_1_2: u16 = 0x0303;
 const TLS_VERSION_1_3: u16 = 0x0304;
 
@@ -790,7 +814,12 @@ impl Tls13Client {
         let scheme = r.read_u16()?;
         if !matches!(
             scheme,
-            SIG_ED25519 | SIG_ECDSA_SECP256R1_SHA256 | SIG_RSA_PSS_RSAE_SHA256
+            SIG_ED25519
+                | SIG_ECDSA_SECP256R1_SHA256
+                | SIG_ECDSA_SECP384R1_SHA384
+                | SIG_RSA_PSS_RSAE_SHA256
+                | SIG_RSA_PSS_RSAE_SHA384
+                | SIG_RSA_PSS_RSAE_SHA512
         ) {
             return Err(CryptoError::Unsupported);
         }
@@ -833,8 +862,17 @@ impl Tls13Client {
             (SIG_ECDSA_SECP256R1_SHA256, SubjectPublicKey::EcdsaP256(pubkey)) => {
                 ecdsa_p256_verify_der(pubkey, &verify_content, sig_bytes)?;
             }
+            (SIG_ECDSA_SECP384R1_SHA384, SubjectPublicKey::EcdsaP384(pubkey)) => {
+                ecdsa_p384_verify_der(pubkey, &verify_content, sig_bytes)?;
+            }
             (SIG_RSA_PSS_RSAE_SHA256, SubjectPublicKey::Rsa(rsa_key)) => {
                 rsa_key.verify_pss_sha256(&verify_content, sig_bytes, SHA256_LEN)?;
+            }
+            (SIG_RSA_PSS_RSAE_SHA384, SubjectPublicKey::Rsa(rsa_key)) => {
+                rsa_key.verify_pss_sha384(&verify_content, sig_bytes, SHA384_LEN)?;
+            }
+            (SIG_RSA_PSS_RSAE_SHA512, SubjectPublicKey::Rsa(rsa_key)) => {
+                rsa_key.verify_pss_sha512(&verify_content, sig_bytes, SHA512_LEN)?;
             }
             _ => return Err(CryptoError::InvalidSignature),
         }
@@ -985,17 +1023,15 @@ fn build_client_hello(
     exts.extend_from_slice(&GROUP_X25519.to_be_bytes());
     exts.extend_from_slice(&GROUP_SECP256R1.to_be_bytes());
 
-    // Extension: signature_algorithms (0x000d) ->
-    // [ed25519, ecdsa_secp256r1_sha256, rsa_pss_rsae_sha256, rsa_pkcs1_sha256].
-    // Per RFC 8446 Section 4.2.3, `rsa_pkcs1_sha256` applies to X.509 certificate
-    // signatures while `CertificateVerify` enforces strict TLS 1.3 schemes above.
+    // Extension: signature_algorithms (0x000d) built dynamically from OFFERED_SIGNATURE_ALGORITHMS.
+    let sig_algs_list_len = (OFFERED_SIGNATURE_ALGORITHMS.len() * 2) as u16;
+    let sig_algs_ext_len = 2 + sig_algs_list_len;
     exts.extend_from_slice(&EXT_SIGNATURE_ALGORITHMS.to_be_bytes());
-    exts.extend_from_slice(&10u16.to_be_bytes());
-    exts.extend_from_slice(&8u16.to_be_bytes());
-    exts.extend_from_slice(&SIG_ED25519.to_be_bytes());
-    exts.extend_from_slice(&SIG_ECDSA_SECP256R1_SHA256.to_be_bytes());
-    exts.extend_from_slice(&SIG_RSA_PSS_RSAE_SHA256.to_be_bytes());
-    exts.extend_from_slice(&SIG_RSA_PKCS1_SHA256.to_be_bytes());
+    exts.extend_from_slice(&sig_algs_ext_len.to_be_bytes());
+    exts.extend_from_slice(&sig_algs_list_len.to_be_bytes());
+    for &scheme in OFFERED_SIGNATURE_ALGORITHMS {
+        exts.extend_from_slice(&scheme.to_be_bytes());
+    }
 
     // Extension: application_layer_protocol_negotiation (ALPN, 0x0010, RFC 7301).
     if !alpn_protocols.is_empty() {

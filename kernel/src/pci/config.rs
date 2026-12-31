@@ -32,6 +32,8 @@ pub struct PciDevice {
     pub bdf: Bdf,
     pub vendor_id: u16,
     pub device_id: u16,
+    pub subsys_vendor_id: u16,
+    pub subsys_device_id: u16,
     pub class: u8,
     pub subclass: u8,
     pub prog_if: u8,

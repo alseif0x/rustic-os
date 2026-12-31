@@ -105,6 +105,7 @@ pub struct TelemetrySnapshot {
     pub last_recovery: String,
     pub procs: Vec<ProcEntry>,
     pub selected_pid: u64,
+    pub proc_scroll: usize,
     pub status_line: String,
     pub refreshes: u64,
 }
@@ -456,6 +457,7 @@ pub fn collect_snapshot(
         last_recovery,
         procs,
         selected_pid,
+        proc_scroll: 0,
         status_line,
         refreshes,
     }
@@ -498,7 +500,7 @@ pub fn execute(bus: &mut impl SysMonBus, cfg: &SysMonConfig) -> Result<(), &'sta
     loop {
         let mut handled_any = false;
         let mut should_close = false;
-        for _ in 0..32 {
+        for _ in 0..16 {
             let poll = bus
                 .call(&rbus_req(
                     "ui",
@@ -555,6 +557,7 @@ pub fn execute(bus: &mut impl SysMonBus, cfg: &SysMonConfig) -> Result<(), &'sta
                     h = nh.clamp(240, 2160).saturating_add(35);
                 }
             } else if node_id == NODE_BTN_REFRESH && action == "click" {
+                let prev_scroll = snap.proc_scroll;
                 refreshes += 1;
                 snap = collect_snapshot(
                     bus,
@@ -562,6 +565,8 @@ pub fn execute(bus: &mut impl SysMonBus, cfg: &SysMonConfig) -> Result<(), &'sta
                     snap.selected_pid,
                     format!("Refresh #{refreshes}"),
                 );
+                let vis = crate::scene::visible_proc_capacity(w, h);
+                snap.proc_scroll = prev_scroll.min(snap.procs.len().saturating_sub(vis));
             } else if node_id == NODE_BTN_KILL && action == "click" {
                 if snap.selected_pid == 0 {
                     snap.status_line = String::from("Select a process first");
@@ -609,13 +614,27 @@ pub fn execute(bus: &mut impl SysMonBus, cfg: &SysMonConfig) -> Result<(), &'sta
                     }
                     Err(_) => String::from("Restart IPC error"),
                 };
+                let prev_scroll = snap.proc_scroll;
                 refreshes += 1;
                 snap = collect_snapshot(bus, refreshes, snap.selected_pid, status);
+                let vis = crate::scene::visible_proc_capacity(w, h);
+                snap.proc_scroll = prev_scroll.min(snap.procs.len().saturating_sub(vis));
+            } else if action == "scroll" {
+                let delta = arg.trim().parse::<i64>().unwrap_or(0);
+                let vis = crate::scene::visible_proc_capacity(w, h);
+                let max_scroll = snap.procs.len().saturating_sub(vis);
+                if delta < 0 {
+                    snap.proc_scroll = snap.proc_scroll.saturating_add(1).min(max_scroll);
+                } else if delta > 0 {
+                    snap.proc_scroll = snap.proc_scroll.saturating_sub(1);
+                }
             } else if action == "click"
                 && (NODE_PROC_ROW_BASE..NODE_PROC_ROW_BASE + MAX_VISIBLE_PROCS as u64)
                     .contains(&node_id)
             {
-                let idx = (node_id - NODE_PROC_ROW_BASE) as usize;
+                let vis = crate::scene::visible_proc_capacity(w, h);
+                let scroll = snap.proc_scroll.min(snap.procs.len().saturating_sub(vis));
+                let idx = scroll + (node_id - NODE_PROC_ROW_BASE) as usize;
                 if let Some(p) = snap.procs.get(idx) {
                     snap.selected_pid = p.pid;
                     snap.status_line = format!("Selected {} (PID {})", p.name, p.pid);
@@ -977,5 +996,110 @@ mod tests {
 
         execute(&mut bus, &SysMonConfig::default()).unwrap();
         assert!(bus.closed);
+    }
+
+    #[test]
+    fn sysmon_scrolls_process_list_and_rows_never_hijack_focus() {
+        struct ScrollBus {
+            events: Vec<(u64, &'static str, &'static str)>,
+            killed_pids: Vec<u64>,
+            last_nodes: Vec<Value>,
+        }
+        impl SysMonBus for ScrollBus {
+            fn call(&mut self, req: &CallRequest) -> Result<CallResponse, RBusError> {
+                let ok = |payload: Value| {
+                    Ok(CallResponse {
+                        status: Ok(()),
+                        new_version: None,
+                        payload,
+                        audit_seq: 1,
+                    })
+                };
+                match (req.service.as_str(), req.action.as_str()) {
+                    ("ui", "open") => {
+                        ok(Value::Map(vec![(String::from("window_id"), Value::U64(9))]))
+                    }
+                    ("ui", "set_scene") => {
+                        if let Some(Value::List(nodes)) = req.arg("nodes") {
+                            self.last_nodes = nodes.clone();
+                        }
+                        ok(Value::Null)
+                    }
+                    ("sys", "telemetry") => {
+                        let mut procs = Vec::new();
+                        for pid in 10..26u64 {
+                            procs.push(Value::Map(vec![
+                                (String::from("pid"), Value::U64(pid)),
+                                (String::from("name"), Value::Str(format!("proc-{pid}"))),
+                                (String::from("role"), Value::Str(String::from("User App"))),
+                                (String::from("killable"), Value::Bool(true)),
+                                (String::from("cpu_pct"), Value::U64(2)),
+                            ]));
+                        }
+                        ok(Value::Map(vec![
+                            (String::from("free_frames"), Value::U64(2000)),
+                            (String::from("total_frames"), Value::U64(4000)),
+                            (String::from("procs"), Value::List(procs)),
+                        ]))
+                    }
+                    ("sys", "kill_app") => {
+                        if let Some(pid) = req.arg("pid").and_then(Value::as_u64) {
+                            self.killed_pids.push(pid);
+                        }
+                        ok(Value::Null)
+                    }
+                    ("ui", "poll_event") => {
+                        if !self.events.is_empty() {
+                            let (nid, act, arg) = self.events.remove(0);
+                            ok(Value::Map(vec![
+                                (String::from("has_event"), Value::Bool(true)),
+                                (String::from("node_id"), Value::U64(nid)),
+                                (String::from("action"), Value::Str(String::from(act))),
+                                (String::from("arg"), Value::Str(String::from(arg))),
+                            ]))
+                        } else {
+                            ok(Value::Map(vec![(
+                                String::from("has_event"),
+                                Value::Bool(false),
+                            )]))
+                        }
+                    }
+                    _ => ok(Value::Null),
+                }
+            }
+            fn clock_ticks(&self) -> u64 {
+                1000
+            }
+            fn sleep_briefly(&mut self) {}
+        }
+
+        let mut bus = ScrollBus {
+            events: vec![
+                (0, "scroll", "-1"),
+                (0, "scroll", "-1"),
+                (NODE_PROC_ROW_BASE, "click", ""), // Should select PID 12 (scrolled by 2)!
+                (NODE_BTN_KILL, "click", ""),
+            ],
+            killed_pids: Vec::new(),
+            last_nodes: Vec::new(),
+        };
+        let cfg = SysMonConfig {
+            w: 580,
+            h: 440,
+            max_idle_polls: 1,
+            ..SysMonConfig::default()
+        };
+        execute(&mut bus, &cfg).unwrap();
+        assert_eq!(
+            bus.killed_pids,
+            vec![12],
+            "scrolling down twice must map slot 0 click to PID 12"
+        );
+        assert!(
+            bus.last_nodes
+                .iter()
+                .all(|n| n.get("focused").and_then(Value::as_bool) != Some(true)),
+            "SysMon process rows must not declare focused: true"
+        );
     }
 }

@@ -12,6 +12,7 @@ use rustic_sdk::{
 };
 
 use super::scene_appearance::build_appearance_scene;
+use super::scene_bt::build_bluetooth_scene;
 use super::scene_compat::build_compat_scene;
 use super::scene_hardware::build_hardware_scene;
 use super::scene_tabs::{build_network_scene, build_users_scene};
@@ -21,6 +22,9 @@ use super::*;
 pub const NODE_BTN_BROWSER_AUTO: u64 = 140;
 pub const NODE_BTN_BROWSER_FIREFOX: u64 = 141;
 pub const NODE_BTN_BROWSER_LITE: u64 = 142;
+
+pub const SETTINGS_CHROME_W: u64 = 2;
+pub const SETTINGS_CHROME_H: u64 = 36;
 
 pub(super) struct SettingsLayout {
     pub(super) cw: u64,
@@ -32,9 +36,10 @@ pub(super) struct SettingsLayout {
 }
 
 impl SettingsLayout {
-    pub(super) fn compute(w: u64, h: u64) -> Self {
-        let cw = w.saturating_sub(4).max(460);
-        let ch = h.saturating_sub(28).max(460);
+    /// Computes Settings layout directly from client-area dimensions `(client_w, client_h)`.
+    pub(super) fn from_client(client_w: u64, client_h: u64) -> Self {
+        let cw = client_w.max(460);
+        let ch = client_h.max(460);
         let sidebar_w = if cw >= 680 { 188 } else { 118 };
         let main_x = sidebar_w + 10;
         let main_w = cw.saturating_sub(main_x + 12);
@@ -65,8 +70,11 @@ pub(super) fn choice_style(active: bool) -> ButtonStyle {
 
 pub(super) fn fit_line(text: &str, max_px: u64) -> String {
     let max_chars = (max_px / 8) as usize;
-    if max_chars <= 3 || text.chars().count() <= max_chars {
+    if text.chars().count() <= max_chars {
         return String::from(text);
+    }
+    if max_chars <= 3 {
+        return text.chars().take(max_chars).collect();
     }
     let mut out: String = text.chars().take(max_chars - 3).collect();
     out.push_str("...");
@@ -85,6 +93,39 @@ pub(super) fn draw_input(
     display_text: &str,
     is_placeholder: bool,
     focused: bool,
+    bounds: (u64, u64, u64, u64),
+) {
+    draw_input_opts(
+        sb,
+        pal,
+        id,
+        name,
+        role,
+        node_text,
+        node_value,
+        display_text,
+        is_placeholder,
+        focused,
+        false,
+        false,
+        bounds,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn draw_input_opts(
+    sb: &mut SceneBuilder,
+    pal: &ThemePalette,
+    id: u64,
+    name: &str,
+    role: &str,
+    node_text: &str,
+    node_value: &str,
+    display_text: &str,
+    is_placeholder: bool,
+    focused: bool,
+    is_password: bool,
+    request_focus: bool,
     bounds: (u64, u64, u64, u64),
 ) {
     let (x, y, w, h) = bounds;
@@ -110,27 +151,33 @@ pub(super) fn draw_input(
         fg,
         &shown,
     );
+    let actions: &[&str] = match (is_password, request_focus) {
+        (true, true) => &[
+            "focus",
+            "click",
+            "set_value",
+            "submit",
+            "password",
+            "focus_request",
+        ],
+        (true, false) => &["focus", "click", "set_value", "submit", "password"],
+        (false, true) => &["focus", "click", "set_value", "submit", "focus_request"],
+        (false, false) => &["focus", "click", "set_value", "submit"],
+    };
     sb.push_node(
-        id,
-        role,
-        name,
-        node_text,
-        node_value,
-        focused,
-        bounds,
-        &["focus", "click", "set_value", "submit"],
+        id, role, name, node_text, node_value, focused, bounds, actions,
     );
 }
 
 /// Renders the shared Aurora Forge Settings chrome: translucent left sidebar + page title + footer.
 pub(super) fn begin_settings_shell(
     state: &SettingsState,
-    w: u64,
-    h: u64,
+    client_w: u64,
+    client_h: u64,
     section_title: &str,
 ) -> (SceneBuilder, ThemePalette, SettingsLayout) {
     let pal = active_palette(state);
-    let lay = SettingsLayout::compute(w, h);
+    let lay = SettingsLayout::from_client(client_w, client_h);
     let mut sb = SceneBuilder::new();
 
     sb.window_bg(&pal, lay.cw, lay.ch);
@@ -157,7 +204,7 @@ pub(super) fn begin_settings_shell(
     // Translucent sidebar navigation with vector icons.
     let item_x = 10u64;
     let item_w = lay.sidebar_w.saturating_sub(20);
-    let nav_items: [(u64, &str, u16, &str, SettingsTab); 7] = [
+    let nav_items: [(u64, &str, u16, &str, SettingsTab); 8] = [
         (
             NODE_TAB_APPEARANCE,
             "TabAppearance",
@@ -196,6 +243,17 @@ pub(super) fn begin_settings_shell(
             icon::WIFI,
             "Wi-Fi",
             SettingsTab::Wifi,
+        ),
+        (
+            NODE_TAB_BLUETOOTH,
+            "TabBluetooth",
+            icon::BLUETOOTH,
+            if lay.sidebar_w >= 160 {
+                "Bluetooth"
+            } else {
+                "BT"
+            },
+            SettingsTab::Bluetooth,
         ),
         (
             NODE_TAB_HARDWARE,
@@ -330,16 +388,33 @@ pub(super) fn finish_settings_shell(
     sb.finish("Settings", lay.cw, lay.ch)
 }
 
-pub fn build_scene(state: &SettingsState, w: u64, h: u64) -> (Vec<Value>, Vec<Value>) {
+/// Builds the Settings scene from client-area dimensions `(client_w, client_h)` without
+/// subtracting window chrome a second time.
+pub fn build_scene_client(
+    state: &SettingsState,
+    client_w: u64,
+    client_h: u64,
+) -> (Vec<Value>, Vec<Value>) {
     match state.active_tab {
-        SettingsTab::Appearance => build_appearance_scene(state, w, h),
-        SettingsTab::General => build_general_scene(state, w, h),
-        SettingsTab::Users => build_users_scene(state, w, h),
-        SettingsTab::Network => build_network_scene(state, w, h),
-        SettingsTab::Wifi => build_wifi_scene(state, w, h),
-        SettingsTab::Hardware => build_hardware_scene(state, w, h),
-        SettingsTab::Compat => build_compat_scene(state, w, h),
+        SettingsTab::Appearance => build_appearance_scene(state, client_w, client_h),
+        SettingsTab::General => build_general_scene(state, client_w, client_h),
+        SettingsTab::Users => build_users_scene(state, client_w, client_h),
+        SettingsTab::Network => build_network_scene(state, client_w, client_h),
+        SettingsTab::Wifi => build_wifi_scene(state, client_w, client_h),
+        SettingsTab::Bluetooth => build_bluetooth_scene(state, client_w, client_h),
+        SettingsTab::Hardware => build_hardware_scene(state, client_w, client_h),
+        SettingsTab::Compat => build_compat_scene(state, client_w, client_h),
     }
+}
+
+/// Builds the Settings scene from outer window dimensions `(outer_w, outer_h)`, subtracting
+/// window chrome `(2, 36)` once.
+pub fn build_scene(state: &SettingsState, outer_w: u64, outer_h: u64) -> (Vec<Value>, Vec<Value>) {
+    build_scene_client(
+        state,
+        outer_w.saturating_sub(SETTINGS_CHROME_W),
+        outer_h.saturating_sub(SETTINGS_CHROME_H),
+    )
 }
 
 fn build_general_scene(state: &SettingsState, w: u64, h: u64) -> (Vec<Value>, Vec<Value>) {
@@ -379,7 +454,7 @@ fn build_general_scene(state: &SettingsState, w: u64, h: u64) -> (Vec<Value>, Ve
     sb.button(
         NODE_BTN_US,
         "KeymapUS",
-        "US Layout",
+        "English (US)",
         choice_style(state.keymap == "us"),
         inner_x,
         59,
@@ -390,7 +465,7 @@ fn build_general_scene(state: &SettingsState, w: u64, h: u64) -> (Vec<Value>, Ve
     sb.button(
         NODE_BTN_ES,
         "KeymapES",
-        "ES ISO-ES",
+        "Espanol (ES)",
         choice_style(state.keymap == "es"),
         inner_x + k_bw + 8,
         59,

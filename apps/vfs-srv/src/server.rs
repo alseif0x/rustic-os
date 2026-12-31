@@ -495,6 +495,7 @@ mod guest {
 
     use super::MAX_CLIENTS;
     const POLL_TIMEOUT_TICKS: u64 = 50;
+    const SEND_REPLY_TIMEOUT_TICKS: u64 = 200;
 
     struct AttachedVmo {
         vmo: Vmo,
@@ -571,12 +572,20 @@ mod guest {
         fn send_reply(&self, correlation: u64, reply: VfsReply) -> Result<(), rustic_sdk::Error> {
             let wire = reply.encode();
             let message = Message::new(correlation, &wire)?;
+            let deadline = sdk_runtime::clock().saturating_add(SEND_REPLY_TIMEOUT_TICKS);
             loop {
                 match self.endpoint.send(&message) {
                     Ok(()) => return Ok(()),
                     Err(rustic_sdk::Error::Ipc(ipc_abi::Error::WouldBlock)) => {
-                        sdk_runtime::wait_set(&[self.endpoint.token()], 1)
-                            .map_err(|_| rustic_sdk::Error::Protocol)?;
+                        let now = sdk_runtime::clock();
+                        if now >= deadline {
+                            return Err(rustic_sdk::Error::Ipc(ipc_abi::Error::WouldBlock));
+                        }
+                        sdk_runtime::wait_set(&[self.endpoint.token()], 5)
+                            .map_err(|_| rustic_sdk::Error::Ipc(ipc_abi::Error::Closed))?;
+                        if sdk_runtime::clock() == now {
+                            core::hint::spin_loop();
+                        }
                     }
                     Err(err) => return Err(err),
                 }
@@ -797,10 +806,14 @@ mod guest {
                     }
                 };
 
-                if clients[idx].send_reply(correlation, reply).is_err() {
+                if let Err(err) = clients[idx].send_reply(correlation, reply) {
                     if clients[idx].id == BOOTSTRAP_CLIENT {
-                        primary_closed = true;
-                        break;
+                        if !matches!(err, rustic_sdk::Error::Ipc(ipc_abi::Error::WouldBlock)) {
+                            primary_closed = true;
+                            break;
+                        }
+                        idx += 1;
+                        continue;
                     }
                     let removed = clients.swap_remove(idx);
                     let _ = vfs.remove_client(removed.id);

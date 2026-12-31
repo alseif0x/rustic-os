@@ -5,14 +5,16 @@ use alloc::{format, string::String, vec::Vec};
 use rustic_sdk::{
     rbus::Value,
     ui_kit::{
-        BadgeTone, ButtonStyle, FAMILY_SANS, SHADOW_FLOATING, SceneBuilder, WEIGHT_BOLD,
-        WEIGHT_MEDIUM, WEIGHT_REGULAR, center_text_y, icon,
+        BadgeTone, ButtonStyle, FAMILY_SANS, SHADOW_FLOATING, SceneBuilder, ThemePalette,
+        WEIGHT_BOLD, WEIGHT_MEDIUM, WEIGHT_REGULAR, app_badge_color, app_badge_tint, center_text_y,
+        icon, text_width,
     },
 };
 
 use crate::app::{
-    LauncherState, NODE_BTN_CLOSE, NODE_BTN_LAUNCH, NODE_HEADING, NODE_QUERY, NODE_RESULT_BASE,
-    NODE_STATUS, ResultTarget, SearchResult,
+    AppCategory, GRID_COLS, GRID_PAGE_SIZE, GRID_ROWS, LauncherState, NODE_BTN_CLOSE,
+    NODE_BTN_LAUNCH, NODE_CAT_BASE, NODE_HEADING, NODE_PAGE_NEXT, NODE_PAGE_PREV, NODE_QUERY,
+    NODE_RESULT_BASE, NODE_STATUS, ResultTarget, SearchResult,
 };
 
 fn fit_line(text: &str, max_px: u64, px_size: u16) -> String {
@@ -105,21 +107,346 @@ fn result_shortcut_or_badge(item: &SearchResult) -> (&'static str, BadgeTone) {
     }
 }
 
+fn emit_launchpad_grid(
+    sb: &mut SceneBuilder,
+    state: &LauncherState,
+    cw: u64,
+    status_y: u64,
+    pal: &ThemePalette,
+) {
+    // Refined category filter pills row (`All · System · Tools · External`).
+    let cat_y = 80u64;
+    let cat_h = 24u64;
+    let mut cx = 16u64;
+    for (idx, cat) in AppCategory::ALL.iter().enumerate() {
+        let lbl = cat.label();
+        let active = state.category == *cat;
+        let weight = if active { WEIGHT_BOLD } else { WEIGHT_MEDIUM };
+        let lbl_w = text_width(lbl, 12, weight);
+        let pill_w = (lbl_w + 24).clamp(48, 96);
+        let bg = if active { pal.accent } else { pal.bg_elevated };
+        let border = if active {
+            pal.accent
+        } else {
+            pal.border_subtle
+        };
+        let fg = if active {
+            pal.text_on_accent
+        } else {
+            pal.text_secondary
+        };
+        sb.rounded_rect(cx, cat_y, pill_w, cat_h, 12, bg);
+        sb.rounded_border(cx, cat_y, pill_w, cat_h, 12, 1, border);
+        let tx = cx + pill_w.saturating_sub(lbl_w) / 2;
+        sb.text_px(
+            tx.max(cx + 6),
+            center_text_y(cat_y, cat_h, 12),
+            12,
+            weight,
+            FAMILY_SANS,
+            fg,
+            lbl,
+        );
+        sb.push_node(
+            NODE_CAT_BASE + idx as u64,
+            "button",
+            &format!("Category:{lbl}"),
+            lbl,
+            "",
+            false,
+            (cx, cat_y, pill_w, cat_h),
+            &["click"],
+        );
+        cx += pill_w + 8;
+    }
+
+    let count_lbl = format!("{} apps", state.results.len());
+    let count_w = text_width(&count_lbl, 11, WEIGHT_MEDIUM);
+    let count_x = cw.saturating_sub(count_w + 18);
+    if count_x >= cx + 6 {
+        sb.text_px(
+            count_x,
+            center_text_y(cat_y, cat_h, 11),
+            11,
+            WEIGHT_MEDIUM,
+            FAMILY_SANS,
+            pal.text_muted,
+            &count_lbl,
+        );
+    }
+
+    sb.divider(pal, 16, 110, cw.saturating_sub(32));
+
+    let grid_x = 16u64;
+    let grid_y = 118u64;
+    let grid_w = cw.saturating_sub(32);
+    let avail_h = status_y.saturating_sub(grid_y + 8);
+    let col_gap = if cw >= 540 { 12u64 } else { 8u64 };
+    let row_gap = if avail_h >= 196 { 10u64 } else { 6u64 };
+    let tile_w = grid_w.saturating_sub(col_gap * (GRID_COLS as u64 - 1)) / GRID_COLS as u64;
+    let tile_h = (avail_h.saturating_sub(row_gap * (GRID_ROWS as u64 - 1)) / GRID_ROWS as u64)
+        .clamp(40, 106);
+
+    let page_start = state.page * GRID_PAGE_SIZE;
+    let page_items = if page_start < state.results.len() {
+        let end = (page_start + GRID_PAGE_SIZE).min(state.results.len());
+        &state.results[page_start..end]
+    } else {
+        &[]
+    };
+
+    if page_items.is_empty() {
+        let empty = fit_line(
+            "No external apps installed yet. Open App Store or search files above.",
+            grid_w.saturating_sub(24),
+            13,
+        );
+        sb.text_px(
+            grid_x + 12,
+            grid_y + 24,
+            13,
+            WEIGHT_REGULAR,
+            FAMILY_SANS,
+            pal.text_muted,
+            &empty,
+        );
+        return;
+    }
+
+    let badge_sz: u64 = if tile_h >= 84 {
+        40
+    } else if tile_h >= 66 {
+        32
+    } else {
+        22
+    };
+    let badge_r = (badge_sz / 3).clamp(6, 13) as u16;
+    let icon_sz: u16 = if badge_sz >= 40 {
+        20
+    } else if badge_sz >= 32 {
+        16
+    } else {
+        12
+    };
+
+    for (slot, item) in page_items.iter().enumerate() {
+        let abs_idx = page_start + slot;
+        let col = (slot % GRID_COLS) as u64;
+        let row = (slot / GRID_COLS) as u64;
+        let tx = grid_x + col * (tile_w + col_gap);
+        let ty = grid_y + row * (tile_h + row_gap);
+        if ty + tile_h > status_y.saturating_sub(2) {
+            break;
+        }
+        let is_sel = abs_idx == state.selected;
+
+        sb.rounded_rect(
+            tx,
+            ty,
+            tile_w,
+            tile_h,
+            12,
+            if is_sel {
+                pal.accent_soft
+            } else {
+                pal.bg_elevated
+            },
+        );
+        sb.rounded_border(
+            tx,
+            ty,
+            tile_w,
+            tile_h,
+            12,
+            if is_sel { 2 } else { 1 },
+            if is_sel {
+                pal.accent
+            } else {
+                pal.border_subtle
+            },
+        );
+
+        // Cohesive rounded squircle app badge matching the Floating Dock palette.
+        let ico = result_icon(item);
+        let badge_col = app_badge_color(ico, pal.accent);
+        let badge_bg = if is_sel {
+            badge_col
+        } else {
+            app_badge_tint(badge_col, pal.dark)
+        };
+        let icon_fg = if is_sel {
+            pal.text_on_accent
+        } else {
+            badge_col
+        };
+        let badge_x = tx + tile_w.saturating_sub(badge_sz) / 2;
+        let badge_y = ty
+            + if tile_h >= 84 {
+                11
+            } else if tile_h >= 66 {
+                7
+            } else {
+                3
+            };
+        sb.rounded_rect(badge_x, badge_y, badge_sz, badge_sz, badge_r, badge_bg);
+        let icon_x = badge_x + badge_sz.saturating_sub(u64::from(icon_sz)) / 2;
+        let icon_y = badge_y + badge_sz.saturating_sub(u64::from(icon_sz)) / 2;
+        sb.icon(icon_x, icon_y, icon_sz, ico, icon_fg);
+
+        let title_px: u16 = if tile_h >= 66 { 12 } else { 11 };
+        let title = fit_line(&item.label, tile_w.saturating_sub(14), title_px);
+        let title_w = text_width(&title, title_px, WEIGHT_BOLD);
+        let title_x = tx + tile_w.saturating_sub(title_w) / 2;
+        let title_y = (badge_y + badge_sz + if tile_h >= 84 { 7 } else { 4 })
+            .min(ty + tile_h.saturating_sub(u64::from(title_px) + 2));
+        sb.text_px(
+            title_x.max(tx + 6),
+            title_y,
+            title_px,
+            WEIGHT_BOLD,
+            FAMILY_SANS,
+            pal.text_primary,
+            &title,
+        );
+
+        if tile_h >= 68 {
+            let sub_raw = if item.badge != "APP" {
+                item.badge
+            } else {
+                item.detail.as_str()
+            };
+            let sub = fit_line(sub_raw, tile_w.saturating_sub(14), 10);
+            let sub_w = text_width(&sub, 10, WEIGHT_REGULAR);
+            let sub_x = tx + tile_w.saturating_sub(sub_w) / 2;
+            let sub_y = (title_y + 16).min(ty + tile_h.saturating_sub(13));
+            if sub_y >= title_y + 13 {
+                sb.text_px(
+                    sub_x.max(tx + 6),
+                    sub_y,
+                    10,
+                    WEIGHT_REGULAR,
+                    FAMILY_SANS,
+                    pal.text_muted,
+                    &sub,
+                );
+            }
+        }
+
+        sb.push_node(
+            NODE_RESULT_BASE + slot as u64,
+            "button",
+            &format!("Result:{}:{}", item.badge, item.label),
+            &format!("{} · {}", item.label, item.detail),
+            "",
+            false,
+            (tx, ty, tile_w, tile_h),
+            &["focus", "click"],
+        );
+    }
+}
+
+fn emit_spotlight_list(
+    sb: &mut SceneBuilder,
+    state: &LauncherState,
+    cw: u64,
+    status_y: u64,
+    pal: &ThemePalette,
+) {
+    sb.divider(pal, 16, 82, cw.saturating_sub(32));
+
+    let row_y0 = 90u64;
+    let row_h = 34u64;
+    let row_stride = 36u64;
+    let row_x = 16u64;
+    let row_w = cw.saturating_sub(32);
+    let max_rows = (status_y.saturating_sub(row_y0 + 6) / row_stride) as usize;
+
+    for (idx, item) in state.results.iter().take(max_rows).enumerate() {
+        let ry = row_y0 + (idx as u64) * row_stride;
+        let is_sel = idx == state.selected;
+        if is_sel {
+            sb.rounded_rect(row_x, ry, row_w, row_h, 10, pal.accent_soft);
+            sb.rounded_border(row_x, ry, row_w, row_h, 10, 1, pal.accent);
+        } else if idx % 2 == 1 {
+            sb.rounded_rect(row_x, ry, row_w, row_h, 10, pal.bg_row_alt);
+        }
+
+        let ico = result_icon(item);
+        let badge_col = app_badge_color(ico, pal.accent);
+        let badge_bg = if is_sel {
+            badge_col
+        } else {
+            app_badge_tint(badge_col, pal.dark)
+        };
+        let icon_fg = if is_sel {
+            pal.text_on_accent
+        } else {
+            badge_col
+        };
+        sb.rounded_rect(row_x + 8, ry + 5, 24, 24, 7, badge_bg);
+        sb.icon(row_x + 13, ry + 10, 14, ico, icon_fg);
+
+        let (right_lbl, right_tone) = result_shortcut_or_badge(item);
+        let badge_w = ((right_lbl.len() as u64) * 8 + 18).clamp(46, 100);
+        let badge_x = row_x + row_w.saturating_sub(badge_w + 8);
+        sb.badge(right_lbl, right_tone, badge_x, ry + 7, badge_w, 20, pal);
+
+        let text_max = badge_x.saturating_sub(row_x + 48);
+        let label_line = format!("{}  ·  {}", item.label, item.detail);
+        let shown = fit_line(&label_line, text_max, 13);
+        sb.text_px(
+            row_x + 40,
+            center_text_y(ry, row_h, 13),
+            13,
+            if is_sel { WEIGHT_BOLD } else { WEIGHT_MEDIUM },
+            FAMILY_SANS,
+            if is_sel {
+                pal.text_primary
+            } else {
+                pal.text_secondary
+            },
+            &shown,
+        );
+
+        let nid = NODE_RESULT_BASE + idx as u64;
+        sb.push_node(
+            nid,
+            "button",
+            &format!("Result:{}:{}", item.badge, item.label),
+            &label_line,
+            "",
+            false,
+            (row_x, ry, row_w, row_h),
+            &["focus", "click"],
+        );
+    }
+}
+
 pub fn build_scene(state: &LauncherState, win_w: u64, win_h: u64) -> (Vec<Value>, Vec<Value>) {
     // Frameless overlay exposes full `(win_w, win_h)` client coordinates.
     let cw = win_w.max(440);
     let ch = win_h.max(300);
     let pal = state.shell_theme.palette();
+    let grid_mode = state.is_grid_mode();
 
     let mut sb = SceneBuilder::new();
 
-    // Floating rounded Spotlight surface with drop shadow & accent focus border.
+    // Floating rounded Spotlight / Launchpad surface with drop shadow & subtle Obsidian border.
     sb.shadow(0, 0, cw, ch, 16, SHADOW_FLOATING);
     sb.rounded_rect(0, 0, cw, ch, 16, pal.bg_surface);
-    sb.rounded_border(0, 0, cw, ch, 16, 2, pal.accent);
+    sb.rounded_border(0, 0, cw, ch, 16, 1, pal.border_strong);
 
     // Compact top eyebrow header (no duplicate window titlebar).
-    sb.icon(16, 12, 16, icon::HEX_LOGO, pal.accent);
+    let (hdr_icon, hdr_title, hint) = if grid_mode {
+        (
+            icon::SNAP_GRID,
+            "Applications",
+            "Super+Space · Type to search",
+        )
+    } else {
+        (icon::HEX_LOGO, "Spotlight", "Super+Space · Ctrl+K")
+    };
+    sb.icon(16, 12, 16, hdr_icon, pal.accent);
     sb.text_px(
         38,
         13,
@@ -127,24 +454,26 @@ pub fn build_scene(state: &LauncherState, win_w: u64, win_h: u64) -> (Vec<Value>
         WEIGHT_BOLD,
         FAMILY_SANS,
         pal.text_primary,
-        "Spotlight",
+        hdr_title,
     );
-    let hint = "Super+Space · Ctrl+K";
-    let hint_w = (hint.len() as u64) * 7;
-    sb.text_px(
-        cw.saturating_sub(hint_w + 18),
-        14,
-        11,
-        WEIGHT_MEDIUM,
-        FAMILY_SANS,
-        pal.text_muted,
-        hint,
-    );
+    let hint_w = text_width(hint, 11, WEIGHT_MEDIUM);
+    let hint_x = cw.saturating_sub(hint_w + 18);
+    if hint_x >= 140 {
+        sb.text_px(
+            hint_x,
+            14,
+            11,
+            WEIGHT_MEDIUM,
+            FAMILY_SANS,
+            pal.text_muted,
+            hint,
+        );
+    }
     sb.push_node(
         NODE_HEADING,
         "heading",
         "SpotlightHeading",
-        "Spotlight — Apps, Packages & Files",
+        "Applications & Spotlight",
         "",
         false,
         (16, 10, cw.saturating_sub(32), 20),
@@ -153,7 +482,7 @@ pub fn build_scene(state: &LauncherState, win_w: u64, win_h: u64) -> (Vec<Value>
 
     // Rounded search bar with `icon::SEARCH` + Open + Esc pills.
     let bar_y = 36u64;
-    let bar_h = 38u64;
+    let bar_h = 36u64;
     let close_w = 54u64;
     let launch_w = 68u64;
     let close_x = cw.saturating_sub(close_w + 16);
@@ -162,44 +491,56 @@ pub fn build_scene(state: &LauncherState, win_w: u64, win_h: u64) -> (Vec<Value>
     let query_w = launch_x.saturating_sub(query_x + 8).max(180);
 
     sb.rounded_rect(query_x, bar_y, query_w, bar_h, 10, pal.bg_input);
-    sb.rounded_border(query_x, bar_y, query_w, bar_h, 10, 2, pal.accent);
-    sb.icon(query_x + 12, bar_y + 11, 16, icon::SEARCH, pal.accent);
+    let (q_border, q_thick) = if state.query_focused {
+        (pal.accent, 2)
+    } else {
+        (pal.border_subtle, 1)
+    };
+    sb.rounded_border(query_x, bar_y, query_w, bar_h, 10, q_thick, q_border);
+    sb.icon(query_x + 12, bar_y + 10, 16, icon::SEARCH, pal.accent);
 
     let (display_q, q_col) = if state.query.is_empty() {
         (
             fit_line(
-                "Search apps, installed packages, or files...",
+                "Search apps, installed packages, files, or URL...",
                 query_w.saturating_sub(44),
-                14,
+                13,
             ),
             pal.text_muted,
         )
     } else {
         let mut with_caret = state.query.clone();
-        with_caret.push('|');
+        if state.query_focused {
+            with_caret.push('|');
+        }
         (
-            fit_line(&with_caret, query_w.saturating_sub(44), 14),
+            fit_line(&with_caret, query_w.saturating_sub(44), 13),
             pal.text_primary,
         )
     };
     sb.text_px(
         query_x + 36,
-        center_text_y(bar_y, bar_h, 14),
-        14,
+        center_text_y(bar_y, bar_h, 13),
+        13,
         WEIGHT_REGULAR,
         FAMILY_SANS,
         q_col,
         &display_q,
     );
+    let q_actions: &[&str] = if state.refocus_query {
+        &["focus", "click", "set_value", "submit", "focus_request"]
+    } else {
+        &["focus", "click", "set_value", "submit"]
+    };
     sb.push_node(
         NODE_QUERY,
         "text_input",
         "SpotlightQuery",
         "",
         &state.query,
-        true,
+        state.query_focused,
         (query_x, bar_y, query_w, bar_h),
-        &["focus", "click", "set_value", "submit"],
+        q_actions,
     );
 
     sb.button(
@@ -225,74 +566,27 @@ pub fn build_scene(state: &LauncherState, win_w: u64, win_h: u64) -> (Vec<Value>
         &pal,
     );
 
-    sb.divider(&pal, 16, 82, cw.saturating_sub(32));
-
-    // Rounded result rows with per-app vector icons and right shortcut badges.
-    let status_h = 30u64;
+    let status_h = 32u64;
     let status_y = ch.saturating_sub(status_h);
-    let row_y0 = 90u64;
-    let row_h = 34u64;
-    let row_stride = 36u64;
-    let row_x = 16u64;
-    let row_w = cw.saturating_sub(32);
-    let max_rows = (status_y.saturating_sub(row_y0 + 6) / row_stride) as usize;
-
-    for (idx, item) in state.results.iter().take(max_rows).enumerate() {
-        let ry = row_y0 + (idx as u64) * row_stride;
-        let is_sel = idx == state.selected;
-        if is_sel {
-            sb.rounded_rect(row_x, ry, row_w, row_h, 10, pal.accent_soft);
-            sb.rounded_border(row_x, ry, row_w, row_h, 10, 1, pal.accent);
-        } else if idx % 2 == 1 {
-            sb.rounded_rect(row_x, ry, row_w, row_h, 10, pal.bg_row_alt);
-        }
-
-        let ico = result_icon(item);
-        let icon_fg = if is_sel {
-            pal.accent
-        } else {
-            pal.text_secondary
-        };
-        sb.icon(row_x + 10, ry + 8, 18, ico, icon_fg);
-
-        let (right_lbl, right_tone) = result_shortcut_or_badge(item);
-        let badge_w = ((right_lbl.len() as u64) * 8 + 18).clamp(46, 100);
-        let badge_x = row_x + row_w.saturating_sub(badge_w + 8);
-        sb.badge(right_lbl, right_tone, badge_x, ry + 7, badge_w, 20, &pal);
-
-        let text_max = badge_x.saturating_sub(row_x + 44);
-        let label_line = format!("{}  ·  {}", item.label, item.detail);
-        let shown = fit_line(&label_line, text_max, 13);
-        sb.text_px(
-            row_x + 36,
-            center_text_y(ry, row_h, 13),
-            13,
-            if is_sel { WEIGHT_BOLD } else { WEIGHT_MEDIUM },
-            FAMILY_SANS,
-            if is_sel {
-                pal.text_primary
-            } else {
-                pal.text_secondary
-            },
-            &shown,
-        );
-
-        let nid = NODE_RESULT_BASE + idx as u64;
-        sb.push_node(
-            nid,
-            "button",
-            &format!("Result:{}:{}", item.badge, item.label),
-            &label_line,
-            "",
-            is_sel,
-            (row_x, ry, row_w, row_h),
-            &["focus", "click"],
-        );
+    if grid_mode {
+        emit_launchpad_grid(&mut sb, state, cw, status_y, &pal);
+    } else {
+        emit_spotlight_list(&mut sb, state, cw, status_y, &pal);
     }
 
-    // Compact footer status bar.
+    // Compact footer status bar + optional pagination pills in grid mode.
     sb.divider(&pal, 16, status_y, cw.saturating_sub(32));
-    let status_fit = fit_line(&state.status_line, cw.saturating_sub(32), 11);
+    let total_pages = state.total_pages();
+    let pager_reserve = if grid_mode && total_pages > 1 {
+        166u64
+    } else {
+        0u64
+    };
+    let status_fit = fit_line(
+        &state.status_line,
+        cw.saturating_sub(32 + pager_reserve),
+        11,
+    );
     sb.text_px(
         16,
         center_text_y(status_y, status_h, 11),
@@ -309,9 +603,97 @@ pub fn build_scene(state: &LauncherState, win_w: u64, win_h: u64) -> (Vec<Value>
         &state.status_line,
         "",
         false,
-        (16, status_y, cw.saturating_sub(32), status_h),
+        (
+            16,
+            status_y,
+            cw.saturating_sub(32 + pager_reserve),
+            status_h,
+        ),
         &[],
     );
+
+    if grid_mode && total_pages > 1 {
+        let btn_w = 52u64;
+        let btn_h = 22u64;
+        let btn_y = status_y + 5;
+        let next_x = cw.saturating_sub(16 + btn_w);
+        let page_lbl = format!("{}/{}", state.page + 1, total_pages);
+        let page_x = next_x.saturating_sub(42);
+        let prev_x = page_x.saturating_sub(btn_w + 6);
+
+        let prev_bg = if state.page > 0 {
+            pal.bg_elevated
+        } else {
+            pal.bg_surface
+        };
+        sb.rounded_rect(prev_x, btn_y, btn_w, btn_h, 6, prev_bg);
+        sb.rounded_border(prev_x, btn_y, btn_w, btn_h, 6, 1, pal.border_subtle);
+        sb.text_px(
+            prev_x + 8,
+            center_text_y(btn_y, btn_h, 11),
+            11,
+            WEIGHT_MEDIUM,
+            FAMILY_SANS,
+            if state.page > 0 {
+                pal.text_primary
+            } else {
+                pal.text_muted
+            },
+            "< Prev",
+        );
+        sb.push_node(
+            NODE_PAGE_PREV,
+            "button",
+            "PagePrev",
+            "Previous page",
+            "",
+            false,
+            (prev_x, btn_y, btn_w, btn_h),
+            &["focus", "click"],
+        );
+
+        sb.text_px(
+            page_x + 8,
+            center_text_y(btn_y, btn_h, 11),
+            11,
+            WEIGHT_BOLD,
+            FAMILY_SANS,
+            pal.text_secondary,
+            &page_lbl,
+        );
+
+        let has_next = state.page + 1 < total_pages;
+        let next_bg = if has_next {
+            pal.bg_elevated
+        } else {
+            pal.bg_surface
+        };
+        sb.rounded_rect(next_x, btn_y, btn_w, btn_h, 6, next_bg);
+        sb.rounded_border(next_x, btn_y, btn_w, btn_h, 6, 1, pal.border_subtle);
+        sb.text_px(
+            next_x + 8,
+            center_text_y(btn_y, btn_h, 11),
+            11,
+            WEIGHT_MEDIUM,
+            FAMILY_SANS,
+            if has_next {
+                pal.text_primary
+            } else {
+                pal.text_muted
+            },
+            "Next >",
+        );
+        sb.push_node(
+            NODE_PAGE_NEXT,
+            "button",
+            "PageNext",
+            "Next page",
+            "",
+            false,
+            (next_x, btn_y, btn_w, btn_h),
+            &["focus", "click"],
+        );
+    }
 
     sb.finish("Spotlight", cw, ch)
 }
@@ -661,6 +1043,98 @@ mod tests {
                 "keyword `{kw}` should match an iOS app"
             );
             assert_eq!(kw_bus.launched[0].1, "ios");
+        }
+    }
+
+    #[test]
+    fn launchpad_grid_squircle_badges_and_bounds_clean_across_sizes_and_themes() {
+        use super::build_scene;
+        use crate::app::{AppCategory, LauncherState};
+        use crate::query::rebuild_results;
+        use rustic_sdk::ui_kit::{AccentKind, ShellThemeSnapshot, app_badge_color, icon};
+
+        let mut bus = MockMacLauncherBus::new("", []);
+        let mut state = LauncherState {
+            theme: String::from("dark"),
+            shell_theme: ShellThemeSnapshot::default(),
+            query: String::new(),
+            query_focused: true,
+            refocus_query: false,
+            category: AppCategory::All,
+            page: 0,
+            firefox_available: false,
+            scope: String::from("/work"),
+            user_home: String::from("/home/rustic"),
+            installed_apps: Vec::new(),
+            linux_apps: Vec::new(),
+            cached_files: Vec::new(),
+            results: Vec::new(),
+            selected: 0,
+            status_line: String::from(
+                "Browse all apps or type to search · Enter: Launch · Esc: Close",
+            ),
+        };
+        rebuild_results(&mut bus, &mut state);
+        assert!(state.results.len() >= 12);
+
+        for dark in [true, false] {
+            state.shell_theme = ShellThemeSnapshot {
+                dark,
+                accent: AccentKind::Azure,
+                ..ShellThemeSnapshot::default()
+            };
+            for &(w, h) in &[(700u64, 480u64), (440, 300), (640, 440), (960, 640)] {
+                let (nodes, cmds) = build_scene(&state, w, h);
+                assert!(
+                    cmds.len() < 160,
+                    "grid scene ({w}x{h}, dark={dark}) emitted {} cmds >= 160",
+                    cmds.len()
+                );
+                let cw = nodes[0].get("w").and_then(Value::as_u64).unwrap();
+                let ch = nodes[0].get("h").and_then(Value::as_u64).unwrap();
+                let rects: Vec<(u64, u64, u64, u64, u64)> = nodes
+                    .iter()
+                    .skip(1)
+                    .map(|n| {
+                        (
+                            n.get("id").and_then(Value::as_u64).unwrap(),
+                            n.get("x").and_then(Value::as_u64).unwrap(),
+                            n.get("y").and_then(Value::as_u64).unwrap(),
+                            n.get("w").and_then(Value::as_u64).unwrap(),
+                            n.get("h").and_then(Value::as_u64).unwrap(),
+                        )
+                    })
+                    .collect();
+                for &(id, x, y, nw, nh) in &rects {
+                    assert!(
+                        x + nw <= cw && y + nh <= ch,
+                        "launcher node {id} ({x},{y},{nw},{nh}) overflows ({cw}x{ch})"
+                    );
+                }
+                for i in 0..rects.len() {
+                    for j in (i + 1)..rects.len() {
+                        let (ia, ax, ay, aw, ah) = rects[i];
+                        let (ib, bx, by, bw, bh) = rects[j];
+                        assert!(
+                            !(ax < bx + bw && bx < ax + aw && ay < by + bh && by < ay + ah),
+                            "launcher nodes {ia} and {ib} overlap at {w}x{h}"
+                        );
+                    }
+                }
+                // Verify cohesive per-app badge colors are rendered on grid squircle tiles.
+                let term_col = u64::from(app_badge_color(icon::TERMINAL, 0xFF3B_7AD6));
+                let files_col = u64::from(app_badge_color(icon::FILES, 0xFF3B_7AD6));
+                assert!(
+                    cmds.iter()
+                        .any(|c| c.get("color").and_then(Value::as_u64) == Some(term_col)),
+                    "expected Terminal Emerald squircle badge color at {w}x{h}"
+                );
+                assert!(
+                    cmds.iter()
+                        .any(|c| c.get("color").and_then(Value::as_u64) == Some(files_col)),
+                    "expected Files Azure squircle badge color at {w}x{h}"
+                );
+            }
         }
     }
 }

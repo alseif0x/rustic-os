@@ -5,12 +5,13 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
+use crate::icons::CursorShape;
 use crate::input::{ABS_MAX, InputEvent, InputOrigin, MouseButton};
-use crate::semantic::{NodeId, Role, SemanticTree};
+use crate::semantic::{NodeId, Role, SemanticNode, SemanticTree};
 
 use super::shell_bar::{
-    dock_pinned_id, full_taskbar_clock_rect, full_taskbar_overview_rect, full_taskbar_search_rect,
-    is_window_maximized, pinned_index_for_window, unpinned_tile_rects,
+    dock_launcher_id_to_index, dock_pinned_id, full_taskbar_clock_rect, full_taskbar_overview_rect,
+    full_taskbar_search_rect, is_window_maximized, pinned_index_for_window, unpinned_tile_rects,
 };
 use super::shell_theme::ShellLayoutMode;
 use super::*;
@@ -82,16 +83,26 @@ impl Desktop {
                 self.pointer.left_down = true;
                 self.pointer.visible = true;
                 self.super_tap_clean = false;
+                if let Some((pwid, pnid)) = self.pressed_node.take() {
+                    self.mark_node_dirty(pwid, pnid);
+                }
+                self.pressed_inside = false;
                 self.mark_cursor_dirty();
                 let (px, py) = (self.pointer.x, self.pointer.y);
 
-                // 0. Handle or dismiss active desktop right-click context menu first.
+                // 0. Handle or dismiss active desktop right-click context menu & window menu first.
                 if let Some(menu) = self.context_menu.take() {
-                    self.mark_clamped_dirty(menu.rect);
+                    self.hovered_context_item = None;
+                    self.mark_shadowed_dirty(menu.rect, crate::shadow::ShadowElevation::Floating);
                     if let Some(action_id) = menu.hit_item(px, py) {
+                        self.last_titlebar_click = None;
                         outcomes.push(DesktopOutcome::LaunchRequested(String::from(action_id)));
                         return outcomes;
                     }
+                }
+                if self.handle_window_menu_click(px, py, &mut outcomes) {
+                    self.last_titlebar_click = None;
+                    return outcomes;
                 }
 
                 // 0b. Handle clicks inside an open taskbar Volume or Calendar popup.
@@ -125,7 +136,10 @@ impl Desktop {
                                             }
                                         }
                                     }
-                                    self.mark_clamped_dirty(popup_rect);
+                                    self.mark_shadowed_dirty(
+                                        popup_rect,
+                                        crate::shadow::ShadowElevation::Floating,
+                                    );
                                     self.mark_shell_bars_dirty();
                                     outcomes.push(DesktopOutcome::LaunchRequested(String::from(
                                         btn_id,
@@ -157,7 +171,22 @@ impl Desktop {
                     || (self.shell_config.layout_mode == ShellLayoutMode::FloatingDock
                         && self.handle_dock_click(px, py, &mut outcomes))
                 {
+                    self.last_titlebar_click = None;
                     return outcomes;
+                }
+
+                // 1b. Click-to-dismiss visible floating notification toasts (rendered below M92
+                //     overlays and above normal windows; notification remains in drawer inbox).
+                if !self.notifications.is_empty() {
+                    let hit_notif = (0..self.notifications.len()).find_map(|idx| {
+                        self.notification_rect_at(idx)
+                            .filter(|r| r.contains_point(px, py))
+                            .map(|_| self.notifications[idx].id)
+                    });
+                    if let Some(nid) = hit_notif {
+                        self.dismiss_notification(nid);
+                        return outcomes;
+                    }
                 }
 
                 // 2. Hit-test visible windows top-to-bottom.
@@ -177,7 +206,7 @@ impl Desktop {
                             w.id,
                             w.bounds,
                             w.flags,
-                            chrome::v5_client_rect(w.bounds, w.flags, scale),
+                            self.window_client_rect(w),
                             is_window_maximized(self, w),
                         )
                     });
@@ -190,6 +219,7 @@ impl Desktop {
                         && let Some(btn) =
                             WindowChrome::v5_hit_button(win_bounds, px, py, side, scale)
                     {
+                        self.last_titlebar_click = None;
                         match btn {
                             ChromeButton::Close => {
                                 if self.close_window(win_id).is_ok() {
@@ -203,19 +233,13 @@ impl Desktop {
                                 }
                             }
                             ChromeButton::Maximize => {
+                                if self.active_window_id() != Some(win_id)
+                                    && self.activate_window(win_id).is_ok()
+                                {
+                                    outcomes.push(DesktopOutcome::WindowActivated(win_id));
+                                }
                                 if let Ok(bounds) = self.toggle_maximize_window(win_id) {
-                                    let client = WindowChrome::client_rect(bounds);
-                                    outcomes.push(DesktopOutcome::WindowResized {
-                                        id: win_id,
-                                        w: bounds.w,
-                                        h: bounds.h,
-                                    });
-                                    outcomes.push(DesktopOutcome::Action(ActionEvent {
-                                        window_id: win_id,
-                                        node_id: 0,
-                                        action: String::from("resize"),
-                                        arg: format!("{}x{}", client.w, client.h),
-                                    }));
+                                    self.emit_window_resize_outcomes(win_id, bounds, &mut outcomes);
                                 }
                             }
                             ChromeButton::Minimize => {
@@ -227,6 +251,7 @@ impl Desktop {
                         && let Some(edge) =
                             WindowChrome::v5_hit_resize_edge(win_bounds, px, py, scale)
                     {
+                        self.last_titlebar_click = None;
                         if self.activate_window(win_id).is_ok() {
                             self.paired_resize_partners.clear();
                             self.drag = Some(DragMode::Resize {
@@ -235,26 +260,52 @@ impl Desktop {
                                 start_px: px,
                                 start_py: py,
                                 start_bounds: win_bounds,
+                                last_resize_emit_ms: self.clock_ms,
+                                last_resize_emit_size: (win_bounds.w, win_bounds.h),
                             });
+                            self.mark_window_dirty(win_bounds, win_flags);
                             self.set_cursor_shape(edge.cursor_shape());
                             outcomes.push(DesktopOutcome::WindowActivated(win_id));
                         }
                     } else if !frameless
                         && WindowChrome::v5_title_bar_rect(win_bounds, scale).contains_point(px, py)
                     {
-                        if self.activate_window(win_id).is_ok() {
-                            self.drag = Some(DragMode::Move {
-                                id: win_id,
-                                off_x: px.saturating_sub(win_bounds.x),
-                                off_y: py.saturating_sub(win_bounds.y),
-                                origin_bounds: win_bounds,
-                                start_px: px,
-                                start_py: py,
-                                started_maximized: is_max,
-                            });
-                            outcomes.push(DesktopOutcome::WindowActivated(win_id));
+                        let now = self.clock_ms;
+                        let is_double_click = self.last_titlebar_click.is_some_and(
+                            |(prev_id, prev_ms, prev_x, prev_y)| {
+                                prev_id == win_id
+                                    && now.saturating_sub(prev_ms) <= 400
+                                    && (px - prev_x).abs() <= 6
+                                    && (py - prev_y).abs() <= 6
+                            },
+                        );
+                        if is_double_click {
+                            self.last_titlebar_click = None;
+                            if self.active_window_id() != Some(win_id)
+                                && self.activate_window(win_id).is_ok()
+                            {
+                                outcomes.push(DesktopOutcome::WindowActivated(win_id));
+                            }
+                            if let Ok(bounds) = self.toggle_maximize_window(win_id) {
+                                self.emit_window_resize_outcomes(win_id, bounds, &mut outcomes);
+                            }
+                        } else {
+                            self.last_titlebar_click = Some((win_id, now, px, py));
+                            if self.activate_window(win_id).is_ok() {
+                                self.drag = Some(DragMode::Move {
+                                    id: win_id,
+                                    off_x: px.saturating_sub(win_bounds.x),
+                                    off_y: py.saturating_sub(win_bounds.y),
+                                    origin_bounds: win_bounds,
+                                    start_px: px,
+                                    start_py: py,
+                                    started_maximized: is_max,
+                                });
+                                outcomes.push(DesktopOutcome::WindowActivated(win_id));
+                            }
                         }
                     } else {
+                        self.last_titlebar_click = None;
                         let was_active = self.active_window_id() == Some(win_id);
                         if self.activate_window(win_id).is_ok() && !was_active {
                             outcomes.push(DesktopOutcome::WindowActivated(win_id));
@@ -265,46 +316,82 @@ impl Desktop {
                             let hit_node = self
                                 .window(win_id)
                                 .and_then(|w| hit_test_node(&w.tree, cx, cy));
-                            if let Some(node_id) = hit_node {
-                                let (is_canvas_doc, drag_file_path) = self
-                                    .window(win_id)
-                                    .and_then(|w| w.tree.get(node_id))
-                                    .map(|n| {
-                                        let canvas = n.role == Role::Document
-                                            && n.actions.iter().any(|a| a == "drag");
-                                        let file_path =
-                                            if n.actions.iter().any(|a| a == "drag_file")
-                                                && !n.href.is_empty()
-                                            {
-                                                Some(n.href.clone())
-                                            } else {
-                                                None
-                                            };
-                                        (canvas, file_path)
-                                    })
-                                    .unwrap_or((false, None));
+                            let hit_info = hit_node.and_then(|nid| {
+                                self.window(win_id).and_then(|w| w.tree.get(nid)).map(|n| {
+                                    let interactive = is_interactive_client_node(n);
+                                    let canvas = n.role == Role::Document
+                                        && n.actions.iter().any(|a| a == "drag");
+                                    let file_path = if n.actions.iter().any(|a| a == "drag_file")
+                                        && !n.href.is_empty()
+                                    {
+                                        Some(n.href.clone())
+                                    } else {
+                                        None
+                                    };
+                                    (nid, interactive, canvas, n.role, file_path)
+                                })
+                            });
+
+                            if let Some((node_id, true, is_canvas_doc, role, drag_file_path)) =
+                                hit_info
+                            {
+                                let prev_focused =
+                                    self.window(win_id).and_then(|w| w.tree.focused_node());
                                 let mut focus_updated = false;
                                 if let Some(win) = self.windows.iter_mut().find(|w| w.id == win_id)
                                     && win.tree.set_focus(node_id)
                                 {
                                     focus_updated = true;
                                 }
-                                if focus_updated {
-                                    self.mark_clamped_dirty(win_bounds);
+                                let focus_changed = focus_updated && prev_focused != Some(node_id);
+                                if focus_changed {
+                                    if let Some(old_fid) = prev_focused {
+                                        self.mark_node_dirty(win_id, old_fid);
+                                    }
+                                    self.sync_caret_to_end(win_id, node_id);
+                                    self.mark_node_dirty(win_id, node_id);
+                                } else if role == Role::TextInput {
+                                    self.text_select_all = false;
+                                    self.caret_blink_epoch_ms = self.clock_ms;
+                                    if !self
+                                        .text_caret
+                                        .is_some_and(|(cw, cn, _)| cw == win_id && cn == node_id)
+                                    {
+                                        self.sync_caret_to_end(win_id, node_id);
+                                    }
+                                    self.mark_node_dirty(win_id, node_id);
                                 }
-                                let click_arg = if is_canvas_doc {
+
+                                if is_canvas_doc {
+                                    let click_arg = if self.modifiers.shift {
+                                        format!("{cx},{cy},shift")
+                                    } else {
+                                        format!("{cx},{cy}")
+                                    };
                                     self.drag = Some(DragMode::CanvasSelect {
                                         id: win_id,
                                         node_id,
                                         last_cx: cx,
                                         last_cy: cy,
                                     });
-                                    if self.modifiers.shift {
-                                        format!("{cx},{cy},shift")
-                                    } else {
-                                        format!("{cx},{cy}")
-                                    }
+                                    outcomes.push(DesktopOutcome::Action(ActionEvent {
+                                        window_id: win_id,
+                                        node_id,
+                                        action: String::from("click"),
+                                        arg: click_arg,
+                                    }));
                                 } else {
+                                    if focus_changed {
+                                        outcomes.push(DesktopOutcome::Action(ActionEvent {
+                                            window_id: win_id,
+                                            node_id,
+                                            action: String::from("focus"),
+                                            arg: String::new(),
+                                        }));
+                                    }
+                                    self.pressed_node = Some((win_id, node_id));
+                                    self.pressed_inside = true;
+                                    self.mark_node_dirty(win_id, node_id);
                                     if let Some(path) = drag_file_path {
                                         self.drag = Some(DragMode::FileDrop {
                                             source_win: win_id,
@@ -314,15 +401,77 @@ impl Desktop {
                                             active: false,
                                         });
                                     }
-                                    String::new()
-                                };
-                                outcomes.push(DesktopOutcome::Action(ActionEvent {
-                                    window_id: win_id,
-                                    node_id,
-                                    action: String::from("click"),
-                                    arg: click_arg,
-                                }));
+                                }
+                            } else {
+                                // Empty-space click inside client: clear focused node if any and
+                                // notify the app via `focus_changed("0")`.
+                                let cleared = self
+                                    .windows
+                                    .iter_mut()
+                                    .find(|w| w.id == win_id)
+                                    .and_then(|w| w.tree.clear_focus());
+                                if let Some(old_fid) = cleared {
+                                    if self.text_caret.is_some_and(|(w, _, _)| w == win_id) {
+                                        self.text_caret = None;
+                                        self.text_select_all = false;
+                                    }
+                                    self.mark_node_dirty(win_id, old_fid);
+                                    outcomes.push(DesktopOutcome::Action(ActionEvent {
+                                        window_id: win_id,
+                                        node_id: 0,
+                                        action: String::from("focus_changed"),
+                                        arg: String::from("0"),
+                                    }));
+                                }
                             }
+                        }
+                    }
+                } else {
+                    self.last_titlebar_click = None;
+                    // Check outer resize apron (3dp outside window bounds) on visible floating windows.
+                    let outer_hit = self.windows.iter().rev().find_map(|w| {
+                        let decorated = (w.flags
+                            & (WIN_FLAG_FRAMELESS | WIN_FLAG_FULLSCREEN | WIN_FLAG_OVERLAY))
+                            == 0;
+                        if w.visible
+                            && w.workspace == self.active_workspace
+                            && decorated
+                            && !is_window_maximized(self, w)
+                        {
+                            WindowChrome::v5_hit_resize_edge_with_outer(w.bounds, px, py, scale)
+                                .map(|edge| (w.id, w.bounds, w.flags, edge))
+                        } else {
+                            None
+                        }
+                    });
+                    if let Some((win_id, win_bounds, win_flags, edge)) = outer_hit {
+                        if self.activate_window(win_id).is_ok() {
+                            self.paired_resize_partners.clear();
+                            self.drag = Some(DragMode::Resize {
+                                id: win_id,
+                                edge,
+                                start_px: px,
+                                start_py: py,
+                                start_bounds: win_bounds,
+                                last_resize_emit_ms: self.clock_ms,
+                                last_resize_emit_size: (win_bounds.w, win_bounds.h),
+                            });
+                            self.mark_window_dirty(win_bounds, win_flags);
+                            self.set_cursor_shape(edge.cursor_shape());
+                            outcomes.push(DesktopOutcome::WindowActivated(win_id));
+                        }
+                    } else if let Some(aid) = self.active_window_id()
+                        && self
+                            .window(aid)
+                            .is_some_and(|w| (w.flags & WIN_FLAG_OVERLAY) != 0)
+                    {
+                        // Clicking empty desktop wallpaper blurs active floating overlays (e.g. Spotlight).
+                        if let Some(pos) = self.windows.iter().position(|w| w.id == aid) {
+                            let b = self.windows[pos].bounds;
+                            let f = self.windows[pos].flags;
+                            self.windows[pos].active = false;
+                            self.clear_interaction_for_window(aid);
+                            self.mark_window_dirty(b, f);
                         }
                     }
                 }
@@ -339,12 +488,19 @@ impl Desktop {
             } => {
                 self.pointer.visible = true;
                 self.super_tap_clean = false;
+                if let Some((pwid, pnid)) = self.pressed_node.take() {
+                    self.mark_node_dirty(pwid, pnid);
+                }
+                self.pressed_inside = false;
                 self.mark_cursor_dirty();
                 let (px, py) = (self.pointer.x, self.pointer.y);
 
                 if let Some(prev) = self.context_menu.take() {
-                    self.mark_clamped_dirty(prev.rect);
+                    self.hovered_context_item = None;
+                    self.mark_shadowed_dirty(prev.rect, crate::shadow::ShadowElevation::Floating);
                 }
+                self.dismiss_window_menu();
+                self.last_titlebar_click = None;
                 self.dismiss_tray_popup();
                 if self.m92.active_overlay != ShellOverlayKind::None {
                     self.set_shell_overlay(ShellOverlayKind::None);
@@ -367,14 +523,7 @@ impl Desktop {
                             && w.workspace == self.active_workspace
                             && w.bounds.contains_point(px, py)
                     })
-                    .map(|w| {
-                        (
-                            w.id,
-                            w.bounds,
-                            w.flags,
-                            chrome::v5_client_rect(w.bounds, w.flags, scale),
-                        )
-                    });
+                    .map(|w| (w.id, w.bounds, w.flags, self.window_client_rect(w)));
                 if let Some((win_id, win_bounds, win_flags, client)) = hit {
                     let was_active = self.active_window_id() == Some(win_id);
                     if self.activate_window(win_id).is_ok() && !was_active {
@@ -394,6 +543,12 @@ impl Desktop {
                         self.open_snap_picker(win_id, anchor);
                         return outcomes;
                     }
+                    if !frameless
+                        && WindowChrome::v5_title_bar_rect(win_bounds, scale).contains_point(px, py)
+                    {
+                        self.open_window_menu(win_id, px, py);
+                        return outcomes;
+                    }
                     if client.contains_point(px, py) {
                         let cx = px.saturating_sub(client.x);
                         let cy = py.saturating_sub(client.y);
@@ -410,7 +565,8 @@ impl Desktop {
                     }
                 } else {
                     let menu = DesktopContextMenu::at(px, py, self.work_area());
-                    self.mark_clamped_dirty(menu.rect);
+                    self.hovered_context_item = menu.hit_item_index(px, py);
+                    self.mark_shadowed_dirty(menu.rect, crate::shadow::ShadowElevation::Floating);
                     self.context_menu = Some(menu);
                 }
             }
@@ -434,10 +590,104 @@ impl Desktop {
         }
         self.dismiss_tray_popup();
         self.tray_popup = Some(popup);
+        self.hovered_tray_popup_btn = self.hit_tray_popup_btn(self.pointer.x, self.pointer.y);
         if let Some(pr) = self.active_tray_popup_rect() {
-            self.mark_clamped_dirty(pr);
+            self.mark_shadowed_dirty(pr, crate::shadow::ShadowElevation::Floating);
         }
         self.mark_shell_bars_dirty();
+    }
+
+    pub(super) fn trigger_pinned_app(
+        &mut self,
+        idx: usize,
+        launch_id: &str,
+        toggle_active_minimize: bool,
+        outcomes: &mut Vec<DesktopOutcome>,
+    ) {
+        let matches: Vec<(WindowId, u8, bool, bool)> = self
+            .windows
+            .iter()
+            .filter(|w| {
+                (w.flags & WIN_FLAG_FULLSCREEN) == 0
+                    && (idx == 0 || (w.flags & WIN_FLAG_OVERLAY) == 0)
+                    && pinned_index_for_window(&w.title) == Some(idx)
+            })
+            .map(|w| (w.id, w.workspace, w.visible, w.active))
+            .collect();
+
+        if matches.is_empty() {
+            outcomes.push(DesktopOutcome::LaunchRequested(String::from(launch_id)));
+            return;
+        }
+
+        // Spotlight / Apps launcher (idx == 0): toggle close if already visible on active workspace.
+        if idx == 0 {
+            if let Some(&(wid, _, _, _)) = matches
+                .iter()
+                .rev()
+                .find(|&&(_, ws, vis, _)| ws == self.active_workspace && vis)
+            {
+                if self.close_window(wid).is_ok() {
+                    outcomes.push(DesktopOutcome::Action(ActionEvent {
+                        window_id: wid,
+                        node_id: 0,
+                        action: String::from("close"),
+                        arg: String::new(),
+                    }));
+                    outcomes.push(DesktopOutcome::WindowClosed(wid));
+                }
+            } else if let Some(&(wid, _, _, _)) = matches.last()
+                && self.activate_window(wid).is_ok()
+            {
+                outcomes.push(DesktopOutcome::WindowActivated(wid));
+            }
+            return;
+        }
+
+        let on_ws: Vec<(WindowId, bool, bool)> = matches
+            .iter()
+            .filter(|&&(_, ws, _, _)| ws == self.active_workspace)
+            .map(|&(id, _, vis, act)| (id, vis, act))
+            .collect();
+
+        if !on_ws.is_empty() {
+            if let Some(&(active_id, _, _)) = on_ws.iter().find(|&&(_, vis, act)| vis && act) {
+                if on_ws.len() > 1 {
+                    // Cycle to the oldest non-active instance of this app on the active workspace.
+                    if let Some(&(next_id, _, _)) =
+                        on_ws.iter().find(|&&(id, _, _)| id != active_id)
+                        && self.activate_window(next_id).is_ok()
+                    {
+                        outcomes.push(DesktopOutcome::WindowActivated(next_id));
+                    }
+                } else if toggle_active_minimize {
+                    let _ = self.minimize_window(active_id);
+                } else {
+                    outcomes.push(DesktopOutcome::WindowActivated(active_id));
+                }
+                return;
+            }
+            // App is open on the current workspace (background or minimized): raise/restore it.
+            let target = on_ws
+                .iter()
+                .rev()
+                .find(|&&(_, vis, _)| vis)
+                .or_else(|| on_ws.last())
+                .map(|&(id, _, _)| id);
+            if let Some(wid) = target
+                && self.activate_window(wid).is_ok()
+            {
+                outcomes.push(DesktopOutcome::WindowActivated(wid));
+            }
+            return;
+        }
+
+        // App is open on another workspace: switch workspace and raise/restore it.
+        if let Some(&(wid, _, _, _)) = matches.last()
+            && self.activate_window(wid).is_ok()
+        {
+            outcomes.push(DesktopOutcome::WindowActivated(wid));
+        }
     }
 
     fn dispatch_tray_icon_click(&mut self, idx: usize, outcomes: &mut Vec<DesktopOutcome>) {
@@ -445,12 +695,46 @@ impl Desktop {
             0 => {
                 self.dismiss_tray_popup();
                 self.set_shell_overlay(ShellOverlayKind::None);
-                outcomes.push(DesktopOutcome::LaunchRequested(String::from("approvals")));
+                if let Some(pin_idx) = dock_launcher_id_to_index("guard") {
+                    self.trigger_pinned_app(pin_idx, "approvals", false, outcomes);
+                } else {
+                    outcomes.push(DesktopOutcome::LaunchRequested(String::from("approvals")));
+                }
             }
-            1 | 3 => {
+            1 => {
                 self.dismiss_tray_popup();
                 self.set_shell_overlay(ShellOverlayKind::None);
-                outcomes.push(DesktopOutcome::LaunchRequested(String::from("settings")));
+                let prev_len = outcomes.len();
+                if let Some(pin_idx) = dock_launcher_id_to_index("settings") {
+                    self.trigger_pinned_app(pin_idx, "settings:wifi", false, outcomes);
+                    if let Some(wid) = outcomes[prev_len..].iter().find_map(|o| match *o {
+                        DesktopOutcome::WindowActivated(id) => Some(id),
+                        _ => None,
+                    }) && self
+                        .window(wid)
+                        .is_some_and(|w| w.tree.nodes.iter().any(|n| n.id == 70))
+                    {
+                        outcomes.push(DesktopOutcome::Action(ActionEvent {
+                            window_id: wid,
+                            node_id: 70,
+                            action: String::from("click"),
+                            arg: String::new(),
+                        }));
+                    }
+                } else {
+                    outcomes.push(DesktopOutcome::LaunchRequested(String::from(
+                        "settings:wifi",
+                    )));
+                }
+            }
+            3 => {
+                self.dismiss_tray_popup();
+                self.set_shell_overlay(ShellOverlayKind::None);
+                if let Some(pin_idx) = dock_launcher_id_to_index("settings") {
+                    self.trigger_pinned_app(pin_idx, "settings", false, outcomes);
+                } else {
+                    outcomes.push(DesktopOutcome::LaunchRequested(String::from("settings")));
+                }
             }
             2 => {
                 self.set_shell_overlay(ShellOverlayKind::None);
@@ -544,7 +828,7 @@ impl Desktop {
             if full_taskbar_search_rect(self).is_some_and(|r| r.contains_point(px, py)) {
                 self.dismiss_tray_popup();
                 self.set_shell_overlay(ShellOverlayKind::None);
-                outcomes.push(DesktopOutcome::LaunchRequested(String::from("launcher")));
+                self.trigger_pinned_app(0, "launcher", true, outcomes);
                 return true;
             }
             let clk = full_taskbar_clock_rect(self);
@@ -558,33 +842,19 @@ impl Desktop {
                 .is_some_and(|r| r.contains_point(px, py))
             {
                 self.dismiss_tray_popup();
-                let minimized = self
-                    .windows
-                    .iter()
-                    .rev()
-                    .find(|w| {
-                        !w.visible
-                            && w.workspace == self.active_workspace
-                            && (w.flags & (WIN_FLAG_OVERLAY | WIN_FLAG_FULLSCREEN)) == 0
-                            && pinned_index_for_window(&w.title) == Some(idx)
-                    })
-                    .map(|w| w.id);
-                if let Some(wid) = minimized {
-                    if self.activate_window(wid).is_ok() {
-                        outcomes.push(DesktopOutcome::WindowActivated(wid));
-                    }
-                } else {
-                    outcomes.push(DesktopOutcome::LaunchRequested(String::from(
-                        dock_pinned_id(idx),
-                    )));
-                }
+                self.set_shell_overlay(ShellOverlayKind::None);
+                let launch_id = dock_pinned_id(idx);
+                self.trigger_pinned_app(idx, launch_id, true, outcomes);
                 return true;
             }
         }
         for (wid, rect) in unpinned_tile_rects(self) {
             if rect.contains_point(px, py) {
                 self.dismiss_tray_popup();
-                if self.activate_window(wid).is_ok() {
+                self.set_shell_overlay(ShellOverlayKind::None);
+                if self.window(wid).is_some_and(|w| w.active && w.visible) {
+                    let _ = self.minimize_window(wid);
+                } else if self.activate_window(wid).is_ok() {
                     outcomes.push(DesktopOutcome::WindowActivated(wid));
                 }
                 return true;
@@ -594,14 +864,14 @@ impl Desktop {
     }
 }
 
-fn hit_test_node(tree: &SemanticTree, cx: i32, cy: i32) -> Option<NodeId> {
+pub(super) fn hit_test_node(tree: &SemanticTree, cx: i32, cy: i32) -> Option<NodeId> {
     let mut best_interactive: Option<NodeId> = None;
     let mut best_fallback: Option<NodeId> = None;
     for id in tree.ordered_ids() {
         let Some(node) = tree.get(id) else {
             continue;
         };
-        if !node.bounds.contains_point(cx, cy) {
+        if node.is_disabled() || !node.bounds.contains_point(cx, cy) {
             continue;
         }
         if matches!(node.role, Role::Button | Role::TextInput | Role::Link) || node.is_focusable() {
@@ -611,4 +881,49 @@ fn hit_test_node(tree: &SemanticTree, cx: i32, cy: i32) -> Option<NodeId> {
         }
     }
     best_interactive.or(best_fallback)
+}
+
+pub(super) fn is_interactive_client_node(node: &SemanticNode) -> bool {
+    !node.is_disabled()
+        && (node.is_focusable()
+            || node
+                .actions
+                .iter()
+                .any(|a| matches!(a.as_str(), "click" | "drag" | "drag_file")))
+}
+
+pub(super) fn is_hoverable_client_node(node: &SemanticNode) -> bool {
+    if node.is_disabled() {
+        return false;
+    }
+    match node.role {
+        Role::Button | Role::Link | Role::TextInput => true,
+        Role::Document | Role::Window => false,
+        _ => node.actions.iter().any(|a| a == "click"),
+    }
+}
+
+pub(super) fn semantic_cursor_for_node(node: &SemanticNode) -> CursorShape {
+    if node.is_disabled() {
+        return CursorShape::Arrow;
+    }
+    match node.role {
+        Role::TextInput => CursorShape::Text,
+        Role::Document => {
+            if node.actions.iter().any(|a| a == "drag" || a == "key") {
+                CursorShape::Text
+            } else {
+                CursorShape::Arrow
+            }
+        }
+        Role::Button | Role::Link => CursorShape::Hand,
+        Role::Window => CursorShape::Arrow,
+        _ => {
+            if node.actions.iter().any(|a| a == "click") {
+                CursorShape::Hand
+            } else {
+                CursorShape::Arrow
+            }
+        }
+    }
 }
