@@ -196,6 +196,199 @@ def rewrite_glyph_bytes(glyph_bytes: bytes, gid_map: dict[int, int]) -> bytes:
     return b""
 
 
+def _value_record_size(vfmt: int) -> int:
+    # Each bit 0..7 in OpenType ValueFormat adds one 2-byte field.
+    return bin(vfmt & 0x00FF).count("1") * 2
+
+
+def _read_x_advance(buf: bytes, off: int, vfmt: int) -> int:
+    if (vfmt & 0x0004) == 0:
+        return 0
+    # XPlacement (bit 0) and YPlacement (bit 1) precede XAdvance (bit 2).
+    adv_off = off + (2 if (vfmt & 0x0001) else 0) + (2 if (vfmt & 0x0002) else 0)
+    if adv_off + 2 > len(buf):
+        return 0
+    return struct.unpack(">h", buf[adv_off : adv_off + 2])[0]
+
+
+def _parse_coverage(buf: bytes, off: int) -> list[int]:
+    if off + 4 > len(buf):
+        return []
+    fmt, count = struct.unpack(">HH", buf[off : off + 4])
+    if fmt == 1:
+        end = off + 4 + count * 2
+        if end > len(buf):
+            return []
+        return list(struct.unpack(f">{count}H", buf[off + 4 : end]))
+    if fmt == 2:
+        gids: list[int] = []
+        pos = off + 4
+        for _ in range(count):
+            if pos + 6 > len(buf):
+                break
+            start_g, end_g, _start_cov = struct.unpack(">HHH", buf[pos : pos + 6])
+            gids.extend(range(start_g, end_g + 1))
+            pos += 6
+        return gids
+    return []
+
+
+def _parse_class_def(buf: bytes, off: int, kept_gids: set[int]) -> dict[int, list[int]]:
+    # Returns mapping class_id -> [gid, ...] restricted to `kept_gids`.
+    by_class: dict[int, list[int]] = {}
+    if off + 4 > len(buf):
+        return by_class
+    fmt = struct.unpack(">H", buf[off : off + 2])[0]
+    assigned: set[int] = set()
+    if fmt == 1 and off + 6 <= len(buf):
+        start_g, count = struct.unpack(">HH", buf[off + 2 : off + 6])
+        pos = off + 6
+        for i in range(count):
+            if pos + 2 > len(buf):
+                break
+            gid = start_g + i
+            cls = struct.unpack(">H", buf[pos : pos + 2])[0]
+            if gid in kept_gids:
+                by_class.setdefault(cls, []).append(gid)
+                assigned.add(gid)
+            pos += 2
+    elif fmt == 2:
+        count = struct.unpack(">H", buf[off + 2 : off + 4])[0]
+        pos = off + 4
+        for _ in range(count):
+            if pos + 6 > len(buf):
+                break
+            start_g, end_g, cls = struct.unpack(">HHH", buf[pos : pos + 6])
+            for gid in kept_gids:
+                if start_g <= gid <= end_g:
+                    by_class.setdefault(cls, []).append(gid)
+                    assigned.add(gid)
+            pos += 6
+    # Unlisted glyphs belong to class 0 in OpenType ClassDef.
+    cls0 = [gid for gid in kept_gids if gid not in assigned]
+    if cls0:
+        by_class.setdefault(0, []).extend(cls0)
+    return by_class
+
+
+def _extract_pair_pos_subtable(
+    gpos: bytes, sub_off: int, kept_gids: set[int], out: dict[tuple[int, int], int]
+) -> None:
+    if sub_off + 8 > len(gpos):
+        return
+    pos_fmt, cov_rel, vfmt1, vfmt2 = struct.unpack(">HHHH", gpos[sub_off : sub_off + 8])
+    if (vfmt1 & 0x0004) == 0:
+        return
+    sz1 = _value_record_size(vfmt1)
+    sz2 = _value_record_size(vfmt2)
+    cov_gids = _parse_coverage(gpos, sub_off + cov_rel)
+
+    if pos_fmt == 1 and sub_off + 10 <= len(gpos):
+        pair_set_count = struct.unpack(">H", gpos[sub_off + 8 : sub_off + 10])[0]
+        for idx in range(min(pair_set_count, len(cov_gids))):
+            left = cov_gids[idx]
+            if left not in kept_gids:
+                continue
+            ps_rel = struct.unpack(
+                ">H", gpos[sub_off + 10 + idx * 2 : sub_off + 12 + idx * 2]
+            )[0]
+            ps_off = sub_off + ps_rel
+            if ps_off + 2 > len(gpos):
+                continue
+            pv_count = struct.unpack(">H", gpos[ps_off : ps_off + 2])[0]
+            rec_sz = 2 + sz1 + sz2
+            cur = ps_off + 2
+            for _ in range(pv_count):
+                if cur + rec_sz > len(gpos):
+                    break
+                right = struct.unpack(">H", gpos[cur : cur + 2])[0]
+                if right in kept_gids and (left, right) not in out:
+                    val = _read_x_advance(gpos, cur + 2, vfmt1)
+                    if val != 0:
+                        out[(left, right)] = val
+                cur += rec_sz
+    elif pos_fmt == 2 and sub_off + 16 <= len(gpos):
+        cdef1_rel, cdef2_rel, c1_cnt, c2_cnt = struct.unpack(
+            ">HHHH", gpos[sub_off + 8 : sub_off + 16]
+        )
+        cov_set = set(cov_gids) & kept_gids
+        c1_map = _parse_class_def(gpos, sub_off + cdef1_rel, cov_set)
+        c2_map = _parse_class_def(gpos, sub_off + cdef2_rel, kept_gids)
+        rec_sz = sz1 + sz2
+        row_sz = c2_cnt * rec_sz
+        base = sub_off + 16
+        for c1, lefts in c1_map.items():
+            if c1 >= c1_cnt:
+                continue
+            row_off = base + c1 * row_sz
+            for c2, rights in c2_map.items():
+                if c2 >= c2_cnt:
+                    continue
+                cell_off = row_off + c2 * rec_sz
+                if cell_off + rec_sz > len(gpos):
+                    continue
+                val = _read_x_advance(gpos, cell_off, vfmt1)
+                if val == 0:
+                    continue
+                for left in lefts:
+                    for right in rights:
+                        if (left, right) not in out:
+                            out[(left, right)] = val
+
+
+def parse_gpos_kern_pairs(gpos: bytes, kept_gids: set[int]) -> list[tuple[int, int, int]]:
+    """Extracts horizontal kerning pairs from OpenType GPOS LookupType 2 (PairPos)."""
+    if len(gpos) < 10:
+        return []
+    _major, _minor, _script_off, feat_off, lookup_list_off = struct.unpack(">HHHHH", gpos[:10])
+    if feat_off + 2 > len(gpos) or lookup_list_off + 2 > len(gpos):
+        return []
+
+    # Collect lookup indices referenced by the `kern` feature.
+    kern_lookups: set[int] = set()
+    feat_count = struct.unpack(">H", gpos[feat_off : feat_off + 2])[0]
+    for i in range(feat_count):
+        rec = feat_off + 2 + i * 6
+        if rec + 6 > len(gpos):
+            break
+        tag = gpos[rec : rec + 4]
+        f_rel = struct.unpack(">H", gpos[rec + 4 : rec + 6])[0]
+        if tag == b"kern":
+            fo = feat_off + f_rel
+            if fo + 4 <= len(gpos):
+                lcnt = struct.unpack(">H", gpos[fo + 2 : fo + 4])[0]
+                for j in range(lcnt):
+                    lo = fo + 4 + j * 2
+                    if lo + 2 <= len(gpos):
+                        kern_lookups.add(struct.unpack(">H", gpos[lo : lo + 2])[0])
+
+    lookup_count = struct.unpack(">H", gpos[lookup_list_off : lookup_list_off + 2])[0]
+    target_lookups = sorted(kern_lookups) if kern_lookups else list(range(lookup_count))
+    pairs: dict[tuple[int, int], int] = {}
+
+    for lidx in target_lookups:
+        if lidx >= lookup_count:
+            continue
+        l_rel = struct.unpack(
+            ">H", gpos[lookup_list_off + 2 + lidx * 2 : lookup_list_off + 4 + lidx * 2]
+        )[0]
+        lo = lookup_list_off + l_rel
+        if lo + 6 > len(gpos):
+            continue
+        ltype, _lflag, sub_cnt = struct.unpack(">HHH", gpos[lo : lo + 6])
+        for s in range(sub_cnt):
+            s_rel = struct.unpack(">H", gpos[lo + 6 + s * 2 : lo + 8 + s * 2])[0]
+            sub_off = lo + s_rel
+            if ltype == 2:
+                _extract_pair_pos_subtable(gpos, sub_off, kept_gids, pairs)
+            elif ltype == 9 and sub_off + 8 <= len(gpos):
+                ext_fmt, ext_type, ext_rel = struct.unpack(">HHI", gpos[sub_off : sub_off + 8])
+                if ext_fmt == 1 and ext_type == 2:
+                    _extract_pair_pos_subtable(gpos, sub_off + ext_rel, kept_gids, pairs)
+
+    return [(l, r, v) for (l, r), v in pairs.items() if v != 0]
+
+
 def parse_kern_format0(kern: bytes) -> list[tuple[int, int, int]]:
     if len(kern) < 12:
         return []
@@ -392,13 +585,23 @@ def subset_font(src_path: pathlib.Path, dst_path: pathlib.Path, keep_kern: bool)
     }
 
     kern_count = 0
-    if keep_kern and "kern" in tables:
-        raw_pairs = parse_kern_format0(tables["kern"])
+    if keep_kern:
+        raw_pairs: list[tuple[int, int, int]] = []
+        if "kern" in tables:
+            raw_pairs = parse_kern_format0(tables["kern"])
+        if not raw_pairs and "GPOS" in tables:
+            raw_pairs = parse_gpos_kern_pairs(tables["GPOS"], kept_old_gids)
+        upem = struct.unpack(">H", head[18:20])[0]
+        min_kern = max(1, upem // 100)  # ignore sub-0.01em adjustments (<0.15px at 14px)
         filtered = [
             (old_to_new[l], old_to_new[r], v)
             for l, r, v in raw_pairs
-            if l in old_to_new and r in old_to_new and v != 0
+            if l in old_to_new and r in old_to_new and abs(v) >= min_kern
         ]
+        # Cap format-0 kern subtable at 2,048 strongest pairs (~12 KiB/weight).
+        if len(filtered) > 2048:
+            filtered.sort(key=lambda p: abs(p[2]), reverse=True)
+            filtered = filtered[:2048]
         kern_bytes = build_kern_format0(filtered)
         if kern_bytes is not None:
             out_tables["kern"] = kern_bytes
@@ -453,13 +656,17 @@ def main() -> None:
     parser.add_argument(
         "--sans",
         type=pathlib.Path,
-        default=pathlib.Path("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"),
+        default=pathlib.Path(".cache/fonts/inter-4.1/Inter-Regular.ttf"),
     )
+    parser.add_argument("--sans-medium", type=pathlib.Path, default=None)
+    parser.add_argument("--sans-semibold", type=pathlib.Path, default=None)
+    parser.add_argument("--sans-bold", type=pathlib.Path, default=None)
     parser.add_argument(
         "--mono",
         type=pathlib.Path,
-        default=pathlib.Path("/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf"),
+        default=pathlib.Path("/usr/share/fonts/truetype/jetbrains-mono/JetBrainsMonoNL-Regular.ttf"),
     )
+    parser.add_argument("--mono-bold", type=pathlib.Path, default=None)
     parser.add_argument(
         "--out-dir",
         type=pathlib.Path,
@@ -467,10 +674,25 @@ def main() -> None:
     )
     args = parser.parse_args()
 
-    sans_stats = subset_font(args.sans, args.out_dir / "rustic-sans.ttf", keep_kern=True)
-    mono_stats = subset_font(args.mono, args.out_dir / "rustic-mono.ttf", keep_kern=False)
-    print(f"rustic-sans.ttf: {sans_stats}")
-    print(f"rustic-mono.ttf: {mono_stats}")
+    jobs: list[tuple[pathlib.Path, str, bool]] = [
+        (args.sans, "rustic-sans.ttf", True),
+        (args.mono, "rustic-mono.ttf", False),
+    ]
+    if args.sans_medium is not None:
+        jobs.append((args.sans_medium, "rustic-sans-medium.ttf", True))
+    if args.sans_semibold is not None:
+        jobs.append((args.sans_semibold, "rustic-sans-semibold.ttf", True))
+    if args.sans_bold is not None:
+        jobs.append((args.sans_bold, "rustic-sans-bold.ttf", True))
+    if args.mono_bold is not None:
+        jobs.append((args.mono_bold, "rustic-mono-bold.ttf", False))
+
+    total_bytes = 0
+    for src, out_name, keep_kern in jobs:
+        stats = subset_font(src, args.out_dir / out_name, keep_kern=keep_kern)
+        total_bytes += stats["bytes"]
+        print(f"{out_name}: {stats}")
+    print(f"total: {total_bytes} bytes ({total_bytes / 1024.0:.1f} KiB)")
 
 
 if __name__ == "__main__":
