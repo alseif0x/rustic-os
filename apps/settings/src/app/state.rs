@@ -4,7 +4,7 @@
 use alloc::{string::String, vec::Vec};
 use rustic_sdk::{
     rbus::{CallRequest, CallResponse, RBusError},
-    ui_kit::ShellThemeSnapshot,
+    ui_kit::{ScrollState, ShellThemeSnapshot, TextFieldState, UiRect},
 };
 
 use super::compat_model::CompatState;
@@ -113,6 +113,35 @@ pub const NODE_BTN_NET_RULES_PREV: u64 = 226;
 pub const NODE_BTN_NET_RULES_NEXT: u64 = 227;
 pub const NODE_BTN_NET_DEL_RULE_BASE: u64 = 230;
 
+// Desktop v6 additions (strictly >= 260 to preserve all existing NODE_* contracts).
+pub const NODE_TAB_UPDATES: u64 = 260;
+pub const NODE_BTN_OTA_CHECK: u64 = 261;
+pub const NODE_BTN_OTA_START: u64 = 262;
+pub const NODE_BTN_OTA_CANCEL: u64 = 263;
+pub const NODE_BTN_OTA_HEALTH_CONFIRM: u64 = 264;
+pub const NODE_BTN_OTA_ROLLBACK: u64 = 265;
+pub const NODE_BTN_OTA_REBOOT: u64 = 266;
+pub const NODE_OTA_HOST_INPUT: u64 = 267;
+pub const NODE_SLIDER_BRIGHTNESS: u64 = 270;
+pub const NODE_BTN_ZOOM_100: u64 = 271;
+pub const NODE_BTN_ZOOM_125: u64 = 272;
+pub const NODE_BTN_ZOOM_150: u64 = 273;
+pub const NODE_BTN_POWER_SAVER: u64 = 274;
+pub const NODE_BTN_POWER_BALANCED: u64 = 275;
+pub const NODE_BTN_POWER_PERF: u64 = 276;
+pub const NODE_BTN_SUSPEND: u64 = 277;
+pub const NODE_SLIDER_VOLUME: u64 = 278;
+pub const NODE_BTN_VOL_MUTE: u64 = 279;
+pub const NODE_BTN_MIC_TEST: u64 = 280;
+pub const NODE_BTN_PACK_OBSIDIAN: u64 = 285;
+pub const NODE_BTN_PACK_ALABASTER: u64 = 286;
+pub const NODE_BTN_PACK_TOKYO: u64 = 287;
+pub const NODE_BTN_PACK_CATPPUCCIN: u64 = 288;
+pub const NODE_BTN_PACK_NORD: u64 = 289;
+pub const NODE_BTN_WIFI_FORGET: u64 = 290;
+
+pub const SETTINGS_TAB_COUNT: usize = 9;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SettingsTab {
     Appearance,
@@ -123,6 +152,7 @@ pub enum SettingsTab {
     Bluetooth,
     Hardware,
     Compat,
+    Updates,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -148,6 +178,150 @@ pub struct UserAccount {
     pub username: String,
     pub role: String,
     pub home: String,
+}
+
+/// Live Display Brightness, UI Zoom, ACPI Power, and Audio Capture telemetry for General tab.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PowerDomainState {
+    pub brightness_pct: u64,
+    pub has_backlight: bool,
+    pub ui_scale_pct: u64,
+    pub power_mode: String,
+    pub ac_online: bool,
+    pub battery_present: bool,
+    pub battery_pct: u64,
+    pub charging: bool,
+    pub discharging: bool,
+    pub temp_deci_c: u64,
+    pub has_s3: bool,
+    pub audio_muted: bool,
+    pub last_unmuted_volume: u64,
+    pub mic_hw_present: bool,
+    pub mic_capturing: bool,
+    pub mic_peak_pct: u64,
+    pub mic_rms_pct: u64,
+    pub mic_frames: u64,
+    pub last_brightness_track: UiRect,
+    pub last_volume_track: UiRect,
+}
+
+impl Default for PowerDomainState {
+    fn default() -> Self {
+        Self {
+            brightness_pct: 100,
+            has_backlight: true,
+            ui_scale_pct: 100,
+            power_mode: String::from("balanced"),
+            ac_online: true,
+            battery_present: false,
+            battery_pct: 100,
+            charging: false,
+            discharging: false,
+            temp_deci_c: 380,
+            has_s3: false,
+            audio_muted: false,
+            last_unmuted_volume: 80,
+            mic_hw_present: false,
+            mic_capturing: false,
+            mic_peak_pct: 0,
+            mic_rms_pct: 0,
+            mic_frames: 0,
+            last_brightness_track: UiRect::zero(),
+            last_volume_track: UiRect::zero(),
+        }
+    }
+}
+
+/// A/B slot and background OTA update state for [`SettingsTab::Updates`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UpdatesState {
+    pub os_version: String,
+    pub active_slot: String,
+    pub pending_slot: String,
+    pub boot_active_slot: String,
+    pub boot_pending_slot: String,
+    pub health_confirmed: bool,
+    pub rollback_snapshot: String,
+    pub esp_mounted: bool,
+    pub ota_host: String,
+    pub ota_state: String,
+    pub ota_running: bool,
+    pub ota_percent: u64,
+    pub ota_downloaded_bytes: u64,
+    pub ota_total_bytes: u64,
+    pub ota_error: String,
+    pub update_available: bool,
+    pub available_version: String,
+    pub available_size_bytes: u64,
+    pub reboot_required: bool,
+    pub checked_once: bool,
+}
+
+impl Default for UpdatesState {
+    fn default() -> Self {
+        Self {
+            os_version: String::from("0.1.0"),
+            active_slot: String::from("A"),
+            pending_slot: String::from("-"),
+            boot_active_slot: String::from("A"),
+            boot_pending_slot: String::from("-"),
+            health_confirmed: true,
+            rollback_snapshot: String::from("-"),
+            esp_mounted: false,
+            ota_host: String::from("updates.rusticos.org"),
+            ota_state: String::from("idle"),
+            ota_running: false,
+            ota_percent: 0,
+            ota_downloaded_bytes: 0,
+            ota_total_bytes: 0,
+            ota_error: String::new(),
+            update_available: false,
+            available_version: String::new(),
+            available_size_bytes: 0,
+            reboot_required: false,
+            checked_once: false,
+        }
+    }
+}
+
+/// Persistent `ui_kit` v6 [`TextFieldState`] instances for full caret/selection/clipboard editing.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SettingsInputFields {
+    pub wifi_ssid: TextFieldState,
+    pub wifi_pass: TextFieldState,
+    pub vault_pass: TextFieldState,
+    pub old_pass: TextFieldState,
+    pub new_pass: TextFieldState,
+    pub new_user_name: TextFieldState,
+    pub new_user_pass: TextFieldState,
+    pub net_host: TextFieldState,
+    pub net_port: TextFieldState,
+    pub net_ip: TextFieldState,
+    pub net_mask: TextFieldState,
+    pub net_gw: TextFieldState,
+    pub net_dns: TextFieldState,
+    pub ota_host: TextFieldState,
+}
+
+impl Default for SettingsInputFields {
+    fn default() -> Self {
+        Self {
+            wifi_ssid: TextFieldState::new("Network name (SSID)"),
+            wifi_pass: TextFieldState::password("Passphrase"),
+            vault_pass: TextFieldState::password("Vault passphrase"),
+            old_pass: TextFieldState::password("Current password"),
+            new_pass: TextFieldState::password("New password"),
+            new_user_name: TextFieldState::new("Username"),
+            new_user_pass: TextFieldState::password("Password"),
+            net_host: TextFieldState::new("Host, IPv4, or * (e.g. api.example.com)"),
+            net_port: TextFieldState::with_text("443", "443"),
+            net_ip: TextFieldState::new("IPv4 (e.g. 192.168.1.50)"),
+            net_mask: TextFieldState::new("Mask (255.255.255.0)"),
+            net_gw: TextFieldState::new("Gateway (192.168.1.1)"),
+            net_dns: TextFieldState::new("DNS (1.1.1.1)"),
+            ota_host: TextFieldState::with_text("updates.rusticos.org", "OTA host"),
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -188,6 +362,7 @@ impl SettingsConfig {
                         "bluetooth" | "bt" => Some(SettingsTab::Bluetooth),
                         "hardware" | "hw" => Some(SettingsTab::Hardware),
                         "compat" => Some(SettingsTab::Compat),
+                        "updates" | "update" | "ota" => Some(SettingsTab::Updates),
                         _ => None,
                     };
                 } else if let Ok(n) = v.parse::<u64>() {
@@ -305,6 +480,10 @@ pub struct SettingsState {
     pub bt_selected_addr: String,
     pub hardware: HardwareDomainState,
     pub compat: CompatState,
+    pub power: PowerDomainState,
+    pub updates: UpdatesState,
+    pub scroll: [ScrollState; SETTINGS_TAB_COUNT],
+    pub fields: SettingsInputFields,
     pub default_browser: String,
     pub effective_browser: String,
     pub firefox_available: bool,
@@ -408,6 +587,10 @@ impl Default for SettingsState {
             bt_selected_addr: String::new(),
             hardware: HardwareDomainState::default(),
             compat: CompatState::default(),
+            power: PowerDomainState::default(),
+            updates: UpdatesState::default(),
+            scroll: [ScrollState::default(); SETTINGS_TAB_COUNT],
+            fields: SettingsInputFields::default(),
             default_browser: String::from("auto"),
             effective_browser: String::from("browser-tab"),
             firefox_available: false,

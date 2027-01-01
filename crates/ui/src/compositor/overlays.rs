@@ -13,8 +13,8 @@ use crate::shadow::ShadowElevation;
 use crate::surface::Rect;
 
 use super::render::{
-    days_in_month, draw_frosted_card, draw_frosted_card_clipped, draw_text_w, draw_vcentered,
-    draw_vcentered_clipped, month_name, split_status_clock, weekday_mon0,
+    draw_frosted_card, draw_frosted_card_clipped, draw_text_w, draw_vcentered,
+    draw_vcentered_clipped,
 };
 use super::shell_theme::{ShellLayoutMode, dp};
 use super::*;
@@ -51,26 +51,6 @@ impl Desktop {
         }
     }
 
-    /// Returns the anchored bounding rectangle of the monthly Calendar tray popup.
-    pub fn calendar_popup_rect(&self) -> Option<Rect> {
-        let clk = self.clock_rect()?;
-        let scale = u32::from(self.scale_pct);
-        let gap = dp(6, scale) as i32;
-        let max_x = self.surface.width().saturating_sub(CAL_POPUP_W + 6) as i32;
-        let (x, y) = if self.shell_config.layout_mode == ShellLayoutMode::FloatingDock {
-            let cx = clk.x + (clk.w as i32 / 2) - (CAL_POPUP_W as i32 / 2);
-            let anchor_b = self.top_bar_rect().map_or(clk.bottom(), |b| b.bottom());
-            (cx.clamp(6, max_x.max(6)), anchor_b.saturating_add(gap))
-        } else {
-            let anchor_y = self.dock_rect().map_or(clk.y, |b| b.y);
-            (
-                (clk.right() - CAL_POPUP_W as i32).clamp(6, max_x.max(6)),
-                anchor_y.saturating_sub(CAL_POPUP_H as i32 + gap).max(6),
-            )
-        };
-        Some(Rect::new(x, y, CAL_POPUP_W, CAL_POPUP_H))
-    }
-
     pub(super) fn active_tray_popup_rect(&self) -> Option<Rect> {
         match self.tray_popup {
             Some(TrayPopup::Volume) => self.volume_popup_rect(),
@@ -80,18 +60,21 @@ impl Desktop {
     }
 
     pub(super) fn hit_tray_popup_btn(&self, px: i32, py: i32) -> Option<u8> {
-        if self.tray_popup != Some(TrayPopup::Volume) {
-            return None;
-        }
-        for (idx, id) in ["vol_down", "vol_mute", "vol_up"].into_iter().enumerate() {
-            if self
-                .volume_popup_button_rect(id)
-                .is_some_and(|r| r.contains_point(px, py))
-            {
-                return Some(idx as u8);
+        match self.tray_popup {
+            Some(TrayPopup::Volume) => {
+                for (idx, id) in ["vol_down", "vol_mute", "vol_up"].into_iter().enumerate() {
+                    if self
+                        .volume_popup_button_rect(id)
+                        .is_some_and(|r| r.contains_point(px, py))
+                    {
+                        return Some(idx as u8);
+                    }
+                }
+                None
             }
+            Some(TrayPopup::Calendar) => self.hit_calendar_popup_btn(px, py),
+            None => None,
         }
-        None
     }
 
     pub(super) fn dismiss_tray_popup(&mut self) -> bool {
@@ -745,127 +728,6 @@ impl Desktop {
                 );
             }
         }
-    }
-
-    fn render_calendar_popup_clipped(&mut self, clip: Rect) {
-        let Some(rect) = self.calendar_popup_rect() else {
-            return;
-        };
-        let Some(clip) = clip.intersect(self.surface.bounds()) else {
-            return;
-        };
-        if ShadowElevation::Floating
-            .expand_bounds(rect)
-            .intersect(clip)
-            .is_none()
-        {
-            return;
-        }
-        let pal = self.shell_palette();
-        draw_frosted_card_clipped(self, rect, 14, ShadowElevation::Floating, clip);
-        let Some(vis_rect) = rect.intersect(clip) else {
-            return;
-        };
-        let header = format!("{} {}", month_name(self.cal_month), self.cal_year);
-        let (hw, _) = self
-            .typography
-            .measure_text(FontFamily::Sans, DEFAULT_UI_FONT_PX, &header);
-        draw_text_w(
-            &mut self.surface,
-            &mut self.typography,
-            FontWeight::Bold,
-            DEFAULT_UI_FONT_PX,
-            rect.x + (rect.w.saturating_sub(hw) / 2) as i32,
-            rect.y + 10,
-            pal.text_primary,
-            &header,
-            Some(vis_rect),
-        );
-        let (col_w, gx, dow_y) = (30i32, rect.x + 13, rect.y + 36);
-        for (i, lbl) in ["Mo", "Tu", "We", "Th", "Fr", "Sa", "Su"]
-            .iter()
-            .enumerate()
-        {
-            let fg = if i >= 5 { pal.accent } else { pal.text_muted };
-            draw_text_w(
-                &mut self.surface,
-                &mut self.typography,
-                FontWeight::Medium,
-                DEFAULT_UI_FONT_PX,
-                gx + (i as i32) * col_w + 5,
-                dow_y,
-                fg,
-                lbl,
-                Some(vis_rect),
-            );
-        }
-        if let Some(sep) =
-            Rect::new(rect.x + 10, rect.y + 54, rect.w.saturating_sub(20), 1).intersect(clip)
-        {
-            self.surface.fill_rect(sep, pal.border_inactive);
-        }
-        let first_dow = weekday_mon0(self.cal_year, self.cal_month, 1) as i32;
-        for d in 1..=days_in_month(self.cal_year, self.cal_month) {
-            let slot = first_dow + i32::from(d - 1);
-            let cell = Rect::new(
-                gx + (slot % 7) * col_w,
-                rect.y + 58 + (slot / 7) * 22,
-                26,
-                19,
-            );
-            let Some(vis_cell) = cell.intersect(clip) else {
-                continue;
-            };
-            let today = d == self.cal_day;
-            if today {
-                fill_rounded_rect_clipped(&mut self.surface, cell, 6, pal.accent, clip);
-            }
-            let ds = format!("{d:2}");
-            let fg = if today {
-                Color::WHITE
-            } else {
-                pal.text_primary
-            };
-            draw_text_w(
-                &mut self.surface,
-                &mut self.typography,
-                FontWeight::Regular,
-                DEFAULT_UI_FONT_PX,
-                cell.x + 5,
-                cell.y + 2,
-                fg,
-                &ds,
-                Some(vis_cell),
-            );
-        }
-        let fy = rect.bottom() - 24;
-        if let Some(sep) =
-            Rect::new(rect.x + 10, fy - 4, rect.w.saturating_sub(20), 1).intersect(clip)
-        {
-            self.surface.fill_rect(sep, pal.border_inactive);
-        }
-        let (_, tok) = split_status_clock(&self.status_text);
-        let footer = format!(
-            "{:04}-{:02}-{:02} | {}",
-            self.cal_year,
-            self.cal_month,
-            self.cal_day,
-            tok.unwrap_or("--:--")
-        );
-        let (fw, _) = self
-            .typography
-            .measure_text(FontFamily::Sans, DEFAULT_UI_FONT_PX, &footer);
-        draw_text_w(
-            &mut self.surface,
-            &mut self.typography,
-            FontWeight::Regular,
-            DEFAULT_UI_FONT_PX,
-            rect.x + (rect.w.saturating_sub(fw) / 2) as i32,
-            fy,
-            pal.text_secondary,
-            &footer,
-            Some(vis_rect),
-        );
     }
 
     pub(super) fn render_a11y_pill(&mut self) {

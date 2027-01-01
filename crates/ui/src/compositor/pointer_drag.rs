@@ -37,6 +37,7 @@ impl Desktop {
         let top_bar_zone = self.m92.top_snap_bar_hover.take();
         let top_bar_was_active = self.m92.top_snap_bar_active;
         self.m92.top_snap_bar_active = false;
+        self.m92.brightness_dragging = false;
         match self.drag.take() {
             Some(DragMode::VolumeSlider { .. }) | Some(DragMode::CanvasSelect { .. }) => {}
             Some(DragMode::Move {
@@ -513,6 +514,12 @@ impl Desktop {
             }
         }
 
+        if self.m92.brightness_dragging {
+            if let Some(sr) = self.control_center_item_rect("brightness_slider") {
+                self.apply_brightness_slider_x(sr, px, outcomes);
+            }
+            return;
+        }
         match self.drag.clone() {
             Some(DragMode::VolumeSlider { is_drawer }) => {
                 let slider = if is_drawer {

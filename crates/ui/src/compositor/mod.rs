@@ -6,12 +6,14 @@ mod a11y;
 pub mod chrome;
 pub mod chrome_csd;
 pub mod control_center;
+mod control_center_v6;
 pub mod damage_render;
 mod frame_render;
 pub mod hidpi;
 mod input;
 mod keyboard_focus;
 pub mod mission_control;
+mod notification_center;
 pub mod osd;
 mod overlays;
 mod pointer_drag;
@@ -338,6 +340,7 @@ impl Desktop {
         self.m92.top_snap_bar_active = false;
         self.m92.top_snap_bar_hover = None;
         self.m92.overview_drag = None;
+        self.m92.brightness_dragging = false;
         if let Some(t) = theme_opt {
             self.set_theme(t);
         }
@@ -423,16 +426,17 @@ impl Desktop {
     }
 
     fn window_interaction_state(&self, win: &Window) -> WindowInteractionState {
-        let dragging = matches!(
-            self.drag,
-            Some(
-                DragMode::Move { .. }
-                    | DragMode::Resize { .. }
-                    | DragMode::CanvasSelect { .. }
-                    | DragMode::FileDrop { active: true, .. }
-                    | DragMode::VolumeSlider { .. }
-            )
-        );
+        let dragging = self.m92.brightness_dragging
+            || matches!(
+                self.drag,
+                Some(
+                    DragMode::Move { .. }
+                        | DragMode::Resize { .. }
+                        | DragMode::CanvasSelect { .. }
+                        | DragMode::FileDrop { active: true, .. }
+                        | DragMode::VolumeSlider { .. }
+                )
+            );
         let caret = self
             .text_caret
             .and_then(|(wid, nid, pos)| (wid == win.id).then_some((nid, pos)));
@@ -827,6 +831,7 @@ impl Desktop {
         self.m92.top_snap_bar_active = false;
         self.m92.top_snap_bar_hover = None;
         self.m92.overview_drag = None;
+        self.m92.brightness_dragging = false;
 
         let work = self.work_area();
         let work_h = work.h.max(80);

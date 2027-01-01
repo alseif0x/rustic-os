@@ -556,6 +556,115 @@ pub fn wifi_disconnect(bus: &mut impl SettingsBus, state: &mut SettingsState) {
     }
 }
 
+/// Removes a saved Wi-Fi profile from `/etc/net/wifi.cfg` (and `/etc/sys/wifi.cfg` if present),
+/// disconnecting first when forgetting the currently active SSID.
+pub fn wifi_forget(bus: &mut impl SettingsBus, state: &mut SettingsState) {
+    let target = if !state.wifi_ssid_input.trim().is_empty() {
+        String::from(state.wifi_ssid_input.trim())
+    } else if state.wifi_connected && !state.wifi_ssid.trim().is_empty() {
+        state.wifi_ssid.clone()
+    } else {
+        set_tab_status(state, String::from("Select a Wi-Fi network to forget"));
+        return;
+    };
+
+    if state.wifi_connected && state.wifi_ssid == target {
+        wifi_disconnect(bus, state);
+    }
+
+    for cfg_path in ["/etc/net/wifi.cfg", "/etc/sys/wifi.cfg"] {
+        let Ok(resp) = bus.call(&rbus_req(
+            "vfs",
+            "read",
+            cfg_path,
+            vec![(String::from("path"), Value::Str(String::from(cfg_path)))],
+        )) else {
+            continue;
+        };
+        if resp.status.is_err() {
+            continue;
+        }
+        let raw_opt = match resp.payload.get("content") {
+            Some(Value::Str(s)) => Some(s.clone()),
+            Some(Value::Bytes(b)) => core::str::from_utf8(b).ok().map(String::from),
+            _ => None,
+        };
+        let Some(raw) = raw_opt else {
+            continue;
+        };
+        let pruned = prune_wifi_cfg_ssid(&raw, &target);
+        let _ = bus.call(&rbus_req(
+            "vfs",
+            "write",
+            cfg_path,
+            vec![
+                (String::from("path"), Value::Str(String::from(cfg_path))),
+                (String::from("content"), Value::Str(pruned)),
+            ],
+        ));
+    }
+
+    state.wifi_flow.saved_ssids.retain(|s| s != &target);
+    if state.wifi_ssid_input.trim() == target {
+        state.wifi_pass_input.clear();
+        state.fields.wifi_pass.set_text("");
+    }
+    set_tab_status(state, format!("Forgot saved Wi-Fi profile '{target}'"));
+}
+
+/// Removes `target_ssid` from a `/etc/net/wifi.cfg` / `/etc/sys/wifi.cfg` file while preserving
+/// all other saved profiles.
+pub(crate) fn prune_wifi_cfg_ssid(raw: &str, target_ssid: &str) -> String {
+    let mut remaining_profiles: Vec<String> = Vec::new();
+    let mut header_ssid = String::new();
+    let mut header_sec = String::from("WPA3-SAE");
+    let mut header_ch = String::from("36");
+    let mut header_auto = String::from("true");
+
+    for line in raw.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        if let Some(v) = line.strip_prefix("ssid=") {
+            header_ssid = String::from(v.trim());
+        } else if let Some(v) = line.strip_prefix("security=") {
+            header_sec = String::from(v.trim());
+        } else if let Some(v) = line.strip_prefix("channel=") {
+            header_ch = String::from(v.trim());
+        } else if let Some(v) = line.strip_prefix("auto_connect=") {
+            header_auto = String::from(v.trim());
+        } else if let Some(v) = line.strip_prefix("profile=") {
+            let ssid = v.split('|').next().map(str::trim).unwrap_or("");
+            if !ssid.is_empty() && ssid != target_ssid {
+                remaining_profiles.push(String::from(line));
+            }
+        }
+    }
+
+    if header_ssid == target_ssid {
+        if let Some(first) = remaining_profiles.first()
+            && let Some(rest) = first.strip_prefix("profile=")
+        {
+            let mut parts = rest.split('|');
+            header_ssid = String::from(parts.next().unwrap_or("").trim());
+            header_sec = String::from(parts.next().unwrap_or("WPA3-SAE").trim());
+            header_ch = String::from(parts.next().unwrap_or("36").trim());
+            header_auto = String::from(parts.next().unwrap_or("true").trim());
+        } else {
+            header_ssid.clear();
+        }
+    }
+
+    let mut out = String::new();
+    if !header_ssid.is_empty() {
+        out.push_str(&format!(
+            "ssid={header_ssid}\nsecurity={header_sec}\nchannel={header_ch}\nauto_connect={header_auto}\n"
+        ));
+    }
+    for p in remaining_profiles {
+        out.push_str(&p);
+        out.push('\n');
+    }
+    out
+}
+
 pub fn wifi_restart(bus: &mut impl SettingsBus, state: &mut SettingsState) {
     match bus.call(&rbus_req("net", "wifi_restart", "service:net", Vec::new())) {
         Ok(r) if r.status.is_ok() => {
