@@ -4,10 +4,12 @@
 use alloc::{format, string::String, vec, vec::Vec};
 use rustic_sdk::rbus::{CallRequest, CallResponse, RBusError, Value};
 use rustic_sdk::ui_kit::{
-    ShellThemeSnapshot, ThemePack, parse_shell_config, query_shell_config_request,
+    ShellThemeSnapshot, TextFieldOutcome, TextFieldState, ThemePack, parse_shell_config,
+    query_shell_config_request,
 };
 
-use crate::scene::{STORE_CHROME_H, STORE_CHROME_W, build_scene_client};
+use crate::input::handle_store_text_event;
+use crate::scene::{STORE_CHROME_H, STORE_CHROME_W, build_scene_client_mut, visible_package_rows};
 
 #[path = "ota_config.rs"]
 pub mod ota_config;
@@ -36,7 +38,7 @@ pub const NODE_BTN_REBOOT_NOW: u64 = 16;
 pub const NODE_BTN_CANCEL_OTA: u64 = 17;
 pub const NODE_ROW_ACTION_BASE: u64 = 40;
 pub const NODE_ROW_LAUNCH_BASE: u64 = 80;
-pub const MAX_VISIBLE_ROWS: usize = 6;
+pub const MAX_VISIBLE_ROWS: usize = 28;
 /// Poll `pkg.ota_poll` every 6 idle iterations (~18 ticks / ~180 ms) while an OTA job runs.
 const OTA_POLL_INTERVAL_LOOPS: u64 = 6;
 
@@ -180,6 +182,7 @@ pub struct StoreState {
     pub theme: ShellThemeSnapshot,
     pub tab: StoreTab,
     pub repo_url: String,
+    pub repo_url_field: TextFieldState,
     pub repo_ip: String,
     pub ota_channel: String,
     pub public_repo_url: String,
@@ -188,7 +191,9 @@ pub struct StoreState {
     pub auto_check: bool,
     pub auto_confirm: bool,
     pub upgrade_path: String,
+    pub upgrade_path_field: TextFieldState,
     pub focused_input: u64,
+    pub window_focused: bool,
     pub list_scroll: usize,
     pub items: Vec<StoreItem>,
     pub slots: SlotInfo,
@@ -220,10 +225,14 @@ impl StoreState {
                 public_repo_url = cfg.repo_url.clone();
             }
         }
+        let repo_url_field = TextFieldState::with_text(&cfg.repo_url, DEFAULT_PUBLIC_REPO_URL);
+        let upgrade_path_field =
+            TextFieldState::with_text(&upgrade_path, "/packages/sys-update.rpkg");
         Self {
             theme: ShellThemeSnapshot::default(),
             tab: StoreTab::Apps,
             repo_url: cfg.repo_url.clone(),
+            repo_url_field,
             repo_ip: cfg.repo_ip.clone(),
             ota_channel,
             public_repo_url,
@@ -232,7 +241,9 @@ impl StoreState {
             auto_check: false,
             auto_confirm: false,
             upgrade_path,
+            upgrade_path_field,
             focused_input: 0,
+            window_focused: true,
             list_scroll: 0,
             items: Vec::new(),
             slots: SlotInfo::default(),
@@ -240,6 +251,18 @@ impl StoreState {
             status_line: String::from("Ready — Ed25519 package store & A/B updater"),
             status_is_error: false,
         }
+    }
+
+    pub(crate) fn sync_input_focus(&mut self) {
+        self.repo_url_field.focused =
+            self.window_focused && self.focused_input == NODE_INPUT_REPO_URL;
+        self.upgrade_path_field.focused =
+            self.window_focused && self.focused_input == NODE_INPUT_UPGRADE_PATH;
+    }
+
+    pub(crate) fn set_repo_url(&mut self, url: &str) {
+        self.repo_url_field.set_text(url);
+        self.repo_url = self.repo_url_field.text.clone();
     }
 
     fn apply_ota_config(&mut self, ota: OtaConfig) {
@@ -250,10 +273,12 @@ impl StoreState {
         self.auto_check = ota.auto_check;
         self.auto_confirm = ota.auto_confirm;
         if self.ota_channel == "lan" {
-            self.repo_url = self.lan_repo_url.clone();
+            let url = self.lan_repo_url.clone();
+            self.set_repo_url(&url);
             self.repo_ip = self.lan_repo_ip.clone();
         } else {
-            self.repo_url = self.public_repo_url.clone();
+            let url = self.public_repo_url.clone();
+            self.set_repo_url(&url);
             self.repo_ip.clear();
         }
     }
@@ -895,12 +920,14 @@ fn build_ota_args(state: &StoreState) -> Option<Vec<(String, Value)>> {
 fn toggle_ota_channel(state: &mut StoreState) {
     if state.ota_channel == "lan" {
         state.ota_channel = String::from("public");
-        state.repo_url = state.public_repo_url.clone();
+        let url = state.public_repo_url.clone();
+        state.set_repo_url(&url);
         state.repo_ip.clear();
         state.status_line = format!("OTA channel: Public ({})", state.repo_url);
     } else {
         state.ota_channel = String::from("lan");
-        state.repo_url = state.lan_repo_url.clone();
+        let url = state.lan_repo_url.clone();
+        state.set_repo_url(&url);
         state.repo_ip = state.lan_repo_ip.clone();
         state.status_line = if state.repo_ip.is_empty() {
             format!("OTA channel: LAN Dev ({})", state.repo_url)
@@ -1091,11 +1118,12 @@ fn install_ota_upgrade(
 fn push_scene(
     bus: &mut impl StoreBus,
     window_id: u64,
-    state: &StoreState,
+    state: &mut StoreState,
     client_w: u64,
     client_h: u64,
 ) -> Result<(), &'static str> {
-    let (nodes, cmds) = build_scene_client(state, client_w, client_h);
+    state.sync_input_focus();
+    let (nodes, cmds) = build_scene_client_mut(state, client_w, client_h);
     let resp = bus
         .call(&rbus_req(
             "ui",
@@ -1157,7 +1185,7 @@ pub fn execute(bus: &mut impl StoreBus, cfg: &StoreConfig) -> Result<(), &'stati
     // compositor `"resize"` events already deliver client-area `WxH`.
     let mut client_w = cfg.w.saturating_sub(STORE_CHROME_W).max(480);
     let mut client_h = cfg.h.saturating_sub(STORE_CHROME_H).max(360);
-    push_scene(bus, window_id, &state, client_w, client_h)?;
+    push_scene(bus, window_id, &mut state, client_w, client_h)?;
 
     let mut idle_polls = 0u64;
     let mut ota_poll_ticks = 0u64;
@@ -1214,19 +1242,37 @@ pub fn execute(bus: &mut impl StoreBus, cfg: &StoreConfig) -> Result<(), &'stati
                 {
                     client_w = nw.clamp(480, 3840);
                     client_h = nh.clamp(360, 2160);
+                    if matches!(state.tab, StoreTab::Apps | StoreTab::Installed) {
+                        let installed_only = state.tab == StoreTab::Installed;
+                        let total = state
+                            .items
+                            .iter()
+                            .filter(|it| !installed_only || it.kind == PkgKind::Installed)
+                            .count();
+                        let vis = visible_package_rows(client_h, installed_only);
+                        state.list_scroll = state.list_scroll.min(total.saturating_sub(vis));
+                    }
                 }
                 continue;
             }
             if action == "window_blur" {
+                state.window_focused = false;
                 state.focused_input = 0;
+                state.sync_input_focus();
                 continue;
             }
             if action == "focus_changed" {
                 let fid = arg.trim().parse::<u64>().unwrap_or(0);
+                let was_unfocused = !state.window_focused;
+                state.window_focused = fid != 0;
                 state.focused_input = match fid {
                     NODE_INPUT_REPO_URL | NODE_INPUT_UPGRADE_PATH => fid,
                     _ => 0,
                 };
+                state.sync_input_focus();
+                if state.window_focused && was_unfocused {
+                    refresh_theme(bus, &mut state);
+                }
                 continue;
             }
             if action == "scroll" {
@@ -1238,11 +1284,26 @@ pub fn execute(bus: &mut impl StoreBus, cfg: &StoreConfig) -> Result<(), &'stati
                         .iter()
                         .filter(|it| !installed_only || it.kind == PkgKind::Installed)
                         .count();
-                    let max_scroll = total.saturating_sub(MAX_VISIBLE_ROWS);
+                    let visible_rows = visible_package_rows(client_h, installed_only);
+                    let max_scroll = total.saturating_sub(visible_rows);
                     if delta < 0 {
                         state.list_scroll = (state.list_scroll + 1).min(max_scroll);
                     } else if delta > 0 {
                         state.list_scroll = state.list_scroll.saturating_sub(1);
+                    }
+                }
+                continue;
+            }
+
+            if let Some((target, outcome)) =
+                handle_store_text_event(&mut state, node_id, action, arg, bus)
+            {
+                if outcome == TextFieldOutcome::Submitted {
+                    if target == NODE_INPUT_REPO_URL {
+                        refresh_catalog(bus, &mut state, true);
+                    } else if target == NODE_INPUT_UPGRADE_PATH {
+                        apply_ab_upgrade(bus, &mut state);
+                        ota_poll_ticks = 0;
                     }
                 }
                 continue;
@@ -1253,46 +1314,33 @@ pub fn execute(bus: &mut impl StoreBus, cfg: &StoreConfig) -> Result<(), &'stati
                     state.tab = StoreTab::Apps;
                     state.list_scroll = 0;
                     state.focused_input = 0;
+                    state.sync_input_focus();
                     refresh_catalog(bus, &mut state, false);
                 }
                 (NODE_BTN_TAB_INSTALLED, "click") => {
                     state.tab = StoreTab::Installed;
                     state.list_scroll = 0;
                     state.focused_input = 0;
+                    state.sync_input_focus();
                     refresh_catalog(bus, &mut state, false);
                 }
                 (NODE_BTN_TAB_SYSTEM, "click") => {
                     state.tab = StoreTab::SystemAb;
                     state.focused_input = 0;
+                    state.sync_input_focus();
                     refresh_slots(bus, &mut state);
                 }
                 (NODE_BTN_TAB_REPOS, "click") => {
                     state.tab = StoreTab::Repos;
                     state.focused_input = 0;
+                    state.sync_input_focus();
                 }
                 (NODE_BTN_REFRESH, "click") => {
                     refresh_theme(bus, &mut state);
                     refresh_slots(bus, &mut state);
                     refresh_catalog(bus, &mut state, true);
                 }
-                (NODE_INPUT_REPO_URL, "focus" | "click") => {
-                    state.focused_input = NODE_INPUT_REPO_URL;
-                }
-                (NODE_INPUT_REPO_URL, "set_value") => {
-                    state.focused_input = NODE_INPUT_REPO_URL;
-                    state.repo_url = String::from(arg);
-                }
-                (NODE_INPUT_REPO_URL, "submit") => {
-                    refresh_catalog(bus, &mut state, true);
-                }
-                (NODE_INPUT_UPGRADE_PATH, "focus" | "click") => {
-                    state.focused_input = NODE_INPUT_UPGRADE_PATH;
-                }
-                (NODE_INPUT_UPGRADE_PATH, "set_value") => {
-                    state.focused_input = NODE_INPUT_UPGRADE_PATH;
-                    state.upgrade_path = String::from(arg);
-                }
-                (NODE_INPUT_UPGRADE_PATH, "submit") | (NODE_BTN_APPLY_UPGRADE, "click") => {
+                (NODE_BTN_APPLY_UPGRADE, "click") => {
                     apply_ab_upgrade(bus, &mut state);
                     ota_poll_ticks = 0;
                 }
@@ -1349,7 +1397,7 @@ pub fn execute(bus: &mut impl StoreBus, cfg: &StoreConfig) -> Result<(), &'stati
                     let _ = ota_config::poll_active_ota_job(bus, &mut state);
                 }
             }
-            push_scene(bus, window_id, &state, client_w, client_h)?;
+            push_scene(bus, window_id, &mut state, client_w, client_h)?;
             continue;
         }
 
@@ -1370,7 +1418,7 @@ pub fn execute(bus: &mut impl StoreBus, cfg: &StoreConfig) -> Result<(), &'stati
             needs_redraw = true;
         }
         if needs_redraw {
-            push_scene(bus, window_id, &state, client_w, client_h)?;
+            push_scene(bus, window_id, &mut state, client_w, client_h)?;
         }
         if cfg.max_idle_polls > 0 && idle_polls >= cfg.max_idle_polls {
             let _ = bus.call(&rbus_req(
@@ -1389,3 +1437,7 @@ pub fn execute(bus: &mut impl StoreBus, cfg: &StoreConfig) -> Result<(), &'stati
 #[cfg(test)]
 #[path = "app_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "tests_v6.rs"]
+mod tests_v6;

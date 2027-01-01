@@ -35,10 +35,12 @@ fn run_state_tone(state: &str) -> BadgeTone {
 }
 
 impl GuardState {
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn render_changes_tab(
         &self,
         sb: &mut SceneBuilder,
         pal: &ThemePalette,
+        feedback_field: &mut TextFieldState,
         x: u64,
         y0: u64,
         card_w: u64,
@@ -384,10 +386,11 @@ impl GuardState {
             let send_w = 64u64;
             let cancel_w = 60u64;
             let input_w = card_w.saturating_sub(24 + send_w + cancel_w + 12).max(90);
-            let mut tf =
-                TextFieldState::with_text(&self.feedback_note, "Enter feedback note for agent...");
-            tf.focused = self.feedback_focused;
-            tf.render(
+            if feedback_field.text != self.feedback_note {
+                feedback_field.set_text(&self.feedback_note);
+            }
+            feedback_field.focused = self.window_focused && self.feedback_focused;
+            feedback_field.render(
                 sb,
                 NODE_FEEDBACK_INPUT,
                 "feedback_note",
@@ -395,6 +398,9 @@ impl GuardState {
                 pal,
                 false,
             );
+            if self.pending_focus_request == Some(NODE_FEEDBACK_INPUT) {
+                super::feedback_input::append_focus_request_to_last_node(sb);
+            }
             let send_x = x + 12 + input_w + 6;
             sb.button(
                 NODE_MISSION_SEND_CHANGES,
@@ -442,7 +448,7 @@ impl GuardState {
         status_y: u64,
     ) {
         let total_h = status_y.saturating_sub(y0 + 6);
-        let list_h = ((total_h * 44) / 100).clamp(112, 210);
+        let list_h = ((total_h * 44) / 100).clamp(112, 620);
         let out_y = y0 + list_h + 8;
         let out_h = status_y.saturating_sub(out_y + 6).max(96);
 
@@ -537,13 +543,9 @@ impl GuardState {
                 } else {
                     0u64
                 };
-                for (slot, run) in self
-                    .runs
-                    .iter()
-                    .skip(self.run_offset)
-                    .take(MAX_VISIBLE_RUNS)
-                    .enumerate()
-                {
+                let max_off = self.runs.len().saturating_sub(run_fit);
+                let run_off = self.run_offset.min(max_off);
+                for (slot, run) in self.runs.iter().skip(run_off).take(run_fit).enumerate() {
                     let ry = y0 + 38 + (slot as u64) * 30;
                     if ry + 26 > y0 + list_h.saturating_sub(4) {
                         break;
@@ -691,7 +693,7 @@ impl GuardState {
                     );
                 } else {
                     let line_h = 16u64;
-                    let vis_lines = (box_h.saturating_sub(8) / line_h).clamp(1, 12) as usize;
+                    let vis_lines = (box_h.saturating_sub(8) / line_h).clamp(1, 48) as usize;
                     let max_off = out.lines.len().saturating_sub(vis_lines);
                     let start = out.scroll_offset.min(max_off);
                     let end = (start + vis_lines).min(out.lines.len());

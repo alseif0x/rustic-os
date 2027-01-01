@@ -11,12 +11,12 @@ use rustic_sdk::ui_kit::{
 };
 
 use crate::app::{
-    DEFAULT_PUBLIC_REPO_URL, MAX_VISIBLE_ROWS, NODE_BTN_APPLY_UPGRADE, NODE_BTN_CANCEL_OTA,
-    NODE_BTN_CHANNEL_TOGGLE, NODE_BTN_CHECK_OTA, NODE_BTN_CONFIRM_HEALTH, NODE_BTN_REBOOT_NOW,
-    NODE_BTN_REFRESH, NODE_BTN_ROLLBACK_SLOT, NODE_BTN_SYS_UPGRADE, NODE_BTN_TAB_APPS,
-    NODE_BTN_TAB_INSTALLED, NODE_BTN_TAB_REPOS, NODE_BTN_TAB_SYSTEM, NODE_HEADING,
-    NODE_INPUT_REPO_URL, NODE_INPUT_UPGRADE_PATH, NODE_ROW_ACTION_BASE, NODE_ROW_LAUNCH_BASE,
-    NODE_STATUS, PkgKind, StoreState, StoreTab,
+    MAX_VISIBLE_ROWS, NODE_BTN_APPLY_UPGRADE, NODE_BTN_CANCEL_OTA, NODE_BTN_CHANNEL_TOGGLE,
+    NODE_BTN_CHECK_OTA, NODE_BTN_CONFIRM_HEALTH, NODE_BTN_REBOOT_NOW, NODE_BTN_REFRESH,
+    NODE_BTN_ROLLBACK_SLOT, NODE_BTN_SYS_UPGRADE, NODE_BTN_TAB_APPS, NODE_BTN_TAB_INSTALLED,
+    NODE_BTN_TAB_REPOS, NODE_BTN_TAB_SYSTEM, NODE_HEADING, NODE_INPUT_REPO_URL,
+    NODE_INPUT_UPGRADE_PATH, NODE_ROW_ACTION_BASE, NODE_ROW_LAUNCH_BASE, NODE_STATUS, PkgKind,
+    StoreState, StoreTab,
 };
 
 const SIDEBAR_WIDE: u64 = 176;
@@ -25,6 +25,17 @@ const HEADER_H: u64 = 42;
 const PKG_ROW_H: u64 = 40;
 const PKG_ROW_GAP: u64 = 6;
 const PKG_ROW_STRIDE: u64 = PKG_ROW_H + PKG_ROW_GAP;
+
+/// Computes the dynamic visible package row count for a given client height so compact
+/// windows scroll to every package and tall `2560x1600` windows fill naturally.
+pub fn visible_package_rows(client_h: u64, installed_only: bool) -> usize {
+    let ch = client_h.max(360);
+    let list_y = if installed_only { 50 } else { 114 };
+    let list_h = ch.saturating_sub(list_y + 34).max(120);
+    let vp_h = list_h.saturating_sub(34);
+    let fits = (vp_h / PKG_ROW_STRIDE) as usize;
+    fits.clamp(1, MAX_VISIBLE_ROWS)
+}
 
 #[allow(clippy::too_many_arguments)]
 fn draw_text(
@@ -56,22 +67,24 @@ fn draw_text(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn draw_text_input(
+fn draw_persistent_text_input(
     sb: &mut SceneBuilder,
     pal: &ThemePalette,
+    field: &mut TextFieldState,
     id: u64,
     name: &str,
-    value: &str,
-    placeholder: &str,
+    synced_value: &str,
     focused: bool,
     x: u64,
     y: u64,
     w: u64,
     h: u64,
 ) {
-    let mut tf = TextFieldState::with_text(value, placeholder);
-    tf.focused = focused;
-    tf.render(sb, id, name, UiRect::new(x, y, w, h), pal, false);
+    if field.text != synced_value {
+        field.set_text(synced_value);
+    }
+    field.focused = focused;
+    field.render(sb, id, name, UiRect::new(x, y, w, h), pal, false);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -218,6 +231,44 @@ pub fn build_scene_client(
     client_w: u64,
     client_h: u64,
 ) -> (Vec<Value>, Vec<Value>) {
+    let mut repo_field = state.repo_url_field.clone();
+    let mut upgrade_field = state.upgrade_path_field.clone();
+    build_scene_client_with_fields(
+        state,
+        &mut repo_field,
+        &mut upgrade_field,
+        client_w,
+        client_h,
+    )
+}
+
+/// Builds the App Store scene while updating persistent [`TextFieldState`] scroll/hit metrics in place.
+pub fn build_scene_client_mut(
+    state: &mut StoreState,
+    client_w: u64,
+    client_h: u64,
+) -> (Vec<Value>, Vec<Value>) {
+    let mut repo_field = core::mem::take(&mut state.repo_url_field);
+    let mut upgrade_field = core::mem::take(&mut state.upgrade_path_field);
+    let out = build_scene_client_with_fields(
+        state,
+        &mut repo_field,
+        &mut upgrade_field,
+        client_w,
+        client_h,
+    );
+    state.repo_url_field = repo_field;
+    state.upgrade_path_field = upgrade_field;
+    out
+}
+
+fn build_scene_client_with_fields(
+    state: &StoreState,
+    repo_field: &mut TextFieldState,
+    upgrade_field: &mut TextFieldState,
+    client_w: u64,
+    client_h: u64,
+) -> (Vec<Value>, Vec<Value>) {
     let cw = client_w.max(480);
     let ch = client_h.max(360);
     let pal = state.theme.palette();
@@ -284,10 +335,16 @@ pub fn build_scene_client(
     );
 
     match state.tab {
-        StoreTab::Apps => render_packages_tab(&mut sb, &pal, state, main_x, card_w, ch, false),
-        StoreTab::Installed => render_packages_tab(&mut sb, &pal, state, main_x, card_w, ch, true),
-        StoreTab::SystemAb => render_system_ab_tab(&mut sb, &pal, state, main_x, card_w),
-        StoreTab::Repos => render_repos_tab(&mut sb, &pal, state, main_x, card_w),
+        StoreTab::Apps => {
+            render_packages_tab(&mut sb, &pal, state, repo_field, main_x, card_w, ch, false)
+        }
+        StoreTab::Installed => {
+            render_packages_tab(&mut sb, &pal, state, repo_field, main_x, card_w, ch, true)
+        }
+        StoreTab::SystemAb => {
+            render_system_ab_tab(&mut sb, &pal, state, upgrade_field, main_x, card_w)
+        }
+        StoreTab::Repos => render_repos_tab(&mut sb, &pal, state, repo_field, main_x, card_w),
     }
 
     // 3. Calm bottom status bar inside main column.
@@ -438,10 +495,12 @@ fn render_sidebar(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_packages_tab(
     sb: &mut SceneBuilder,
     pal: &ThemePalette,
     state: &StoreState,
+    repo_field: &mut TextFieldState,
     main_x: u64,
     card_w: u64,
     ch: u64,
@@ -461,14 +520,14 @@ fn render_packages_tab(
             pal.text_muted,
             "Ed25519 Signed Repository Index",
         );
-        draw_text_input(
+        draw_persistent_text_input(
             sb,
             pal,
+            repo_field,
             NODE_INPUT_REPO_URL,
             "RepoUrlInput",
             &state.repo_url,
-            DEFAULT_PUBLIC_REPO_URL,
-            state.focused_input == NODE_INPUT_REPO_URL,
+            state.window_focused && state.focused_input == NODE_INPUT_REPO_URL,
             main_x + 12,
             74,
             card_w.saturating_sub(24),
@@ -486,12 +545,13 @@ fn render_packages_tab(
         .filter(|(_, it)| !installed_only || it.kind == PkgKind::Installed)
         .collect();
     let total_matching = all_filtered.len();
-    let max_scroll = total_matching.saturating_sub(MAX_VISIBLE_ROWS);
+    let visible_rows = visible_package_rows(ch, installed_only);
+    let max_scroll = total_matching.saturating_sub(visible_rows);
     let scroll = state.list_scroll.min(max_scroll);
     let filtered: Vec<(usize, &_)> = all_filtered
         .into_iter()
         .skip(scroll)
-        .take(MAX_VISIBLE_ROWS)
+        .take(visible_rows)
         .collect();
 
     let list_h = ch.saturating_sub(list_y + 34).max(120);
@@ -683,6 +743,7 @@ fn render_system_ab_tab(
     sb: &mut SceneBuilder,
     pal: &ThemePalette,
     state: &StoreState,
+    upgrade_field: &mut TextFieldState,
     main_x: u64,
     card_w: u64,
 ) {
@@ -861,14 +922,14 @@ fn render_system_ab_tab(
         UiRect::new(ch_btn_x, 185, ch_btn_w, 26),
     );
 
-    draw_text_input(
+    draw_persistent_text_input(
         sb,
         pal,
+        upgrade_field,
         NODE_INPUT_UPGRADE_PATH,
         "UpgradePathInput",
         &state.upgrade_path,
-        "/packages/sys-update.rpkg",
-        state.focused_input == NODE_INPUT_UPGRADE_PATH,
+        state.window_focused && state.focused_input == NODE_INPUT_UPGRADE_PATH,
         main_x + 12,
         215,
         inner_w,
@@ -1059,6 +1120,7 @@ fn render_repos_tab(
     sb: &mut SceneBuilder,
     pal: &ThemePalette,
     state: &StoreState,
+    repo_field: &mut TextFieldState,
     main_x: u64,
     card_w: u64,
 ) {
@@ -1095,14 +1157,14 @@ fn render_repos_tab(
         pal.text_secondary,
         "All package indexes & .rpkg payloads require Ed25519 trust verification.",
     );
-    draw_text_input(
+    draw_persistent_text_input(
         sb,
         pal,
+        repo_field,
         NODE_INPUT_REPO_URL,
         "RepoUrlInput",
         &state.repo_url,
-        DEFAULT_PUBLIC_REPO_URL,
-        state.focused_input == NODE_INPUT_REPO_URL,
+        state.window_focused && state.focused_input == NODE_INPUT_REPO_URL,
         main_x + 12,
         106,
         inner_w,

@@ -317,7 +317,9 @@ impl GuardBus for MockAgentsBus {
                 if let Some(nodes) = req.arg("nodes").and_then(Value::as_list) {
                     self.last_scene_nodes = nodes.to_vec();
                 }
-                if let Some(cmds) = req.arg("cmds").and_then(Value::as_list) {
+                if let Some(Value::Bytes(bin)) = req.arg("scene_bin") {
+                    self.last_scene_cmds = super::tests_v6::decode_scene_bin(bin);
+                } else if let Some(cmds) = req.arg("cmds").and_then(Value::as_list) {
                     self.last_scene_cmds = cmds.to_vec();
                 }
                 ok(Value::Null)

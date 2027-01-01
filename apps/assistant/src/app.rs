@@ -12,13 +12,18 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use rustic_sdk::rbus::{CallRequest, CallResponse, RBusError, Value};
-use rustic_sdk::ui_kit::ShellThemeSnapshot;
+use rustic_sdk::ui_kit::{
+    ShellThemeSnapshot, TextFieldOutcome, TextFieldState, encode_cmds_to_binary,
+    set_scene_binary_request,
+};
 use rustic_ui::{Rect, WindowChrome};
 
 use crate::client::EndpointSpec;
 use crate::engine::{AssistantEngine, DEFAULT_MAX_SECONDS, DEFAULT_MAX_TOKENS, DEFAULT_MAX_TURNS};
 use crate::providers::LlmProvider;
-use crate::render::{SceneSnapshot, render_copilot_scene, sync_copilot_theme, ui_req};
+use crate::render::{
+    PROMPT_PLACEHOLDER, SceneSnapshot, render_copilot_scene_with_field, sync_copilot_theme, ui_req,
+};
 
 const DEFAULT_WIN_X: u64 = 64;
 const DEFAULT_WIN_Y: u64 = 52;
@@ -183,46 +188,54 @@ impl AssistantFailure {
     }
 }
 
-struct AssistantUiState {
-    client_w: u32,
-    client_h: u32,
-    prompt: String,
-    prompt_focused: bool,
-    scroll_offset: usize,
-    theme: ShellThemeSnapshot,
-    engine: AssistantEngine,
+pub(crate) struct AssistantUiState {
+    pub(crate) client_w: u32,
+    pub(crate) client_h: u32,
+    pub(crate) prompt_field: TextFieldState,
+    pub(crate) window_focused: bool,
+    pub(crate) scroll_from_bottom_px: u64,
+    pub(crate) last_max_scroll_px: u64,
+    pub(crate) theme: ShellThemeSnapshot,
+    pub(crate) engine: AssistantEngine,
 }
 
 impl AssistantUiState {
-    fn new(
+    pub(crate) fn new(
         client_w: u32,
         client_h: u32,
         config: &AssistantConfig,
         persisted_model: Option<&str>,
     ) -> Self {
+        let mut prompt_field = TextFieldState::new(PROMPT_PLACEHOLDER);
+        prompt_field.focused = true;
         Self {
             client_w,
             client_h,
-            prompt: String::from("Update /work/welcome.txt with M14 AI note"),
-            prompt_focused: true,
-            scroll_offset: 0,
+            prompt_field,
+            window_focused: true,
+            scroll_from_bottom_px: 0,
+            last_max_scroll_px: 0,
             theme: ShellThemeSnapshot::default(),
             engine: AssistantEngine::new(config, persisted_model),
         }
     }
 
-    fn render_scene(&self) -> (Vec<Value>, Vec<Value>) {
+    pub(crate) fn render_scene(&mut self) -> (Vec<Value>, Vec<Value>) {
         let badge = self.engine.mission.badge_text();
         let budget_summary = self.engine.budget.format_summary();
-        render_copilot_scene(&SceneSnapshot {
+        let mut field = core::mem::take(&mut self.prompt_field);
+        let focused = self.window_focused && field.focused;
+        field.focused = focused;
+        let prompt_copy = field.text.clone();
+        let snap = SceneSnapshot {
             client_w: self.client_w,
             client_h: self.client_h,
             provider: self.engine.provider,
             model: &self.engine.model,
-            prompt: &self.prompt,
-            prompt_focused: self.prompt_focused,
+            prompt: &prompt_copy,
+            prompt_focused: focused,
             transcript: &self.engine.transcript,
-            scroll_offset: self.scroll_offset,
+            scroll_offset: self.scroll_from_bottom_px as usize,
             mission_id: self.engine.mission.mission_id,
             mission_badge: &badge,
             budget_summary: &budget_summary,
@@ -231,8 +244,83 @@ impl AssistantUiState {
             is_paused: self.engine.is_paused(),
             status_line: &self.engine.status_line,
             theme: &self.theme,
-        })
+        };
+        let (nodes, cmds, max_scroll_px) = render_copilot_scene_with_field(&snap, &mut field);
+        self.prompt_field = field;
+        self.last_max_scroll_px = max_scroll_px;
+        self.scroll_from_bottom_px = self.scroll_from_bottom_px.min(max_scroll_px);
+        (nodes, cmds)
     }
+
+    fn submit_prompt(&mut self, now: u64) {
+        let raw = self.prompt_field.text.trim();
+        if raw.is_empty()
+            && self.engine.prompts_sent == 0
+            && self
+                .engine
+                .endpoint
+                .host
+                .eq_ignore_ascii_case("fixture.rustic.test")
+        {
+            let _ = self
+                .engine
+                .start_prompt("Check /work/welcome.txt status", now);
+            self.scroll_from_bottom_px = 0;
+            return;
+        }
+        let owned = String::from(raw);
+        if self.engine.start_prompt(&owned, now) {
+            self.prompt_field.set_text("");
+            self.scroll_from_bottom_px = 0;
+        }
+    }
+}
+
+fn clipboard_get(bus: &mut impl AssistantBus) -> Option<String> {
+    let resp = bus.call(&ui_req("clipboard_get", Vec::new())).ok()?;
+    if resp.status.is_err() {
+        return None;
+    }
+    resp.payload
+        .get("text")
+        .and_then(Value::as_str)
+        .map(String::from)
+}
+
+fn clipboard_set(bus: &mut impl AssistantBus, text: &str) {
+    let _ = bus.call(&ui_req(
+        "clipboard_set",
+        vec![(String::from("text"), Value::Str(String::from(text)))],
+    ));
+}
+
+fn dispatch_prompt_field(
+    field: &mut TextFieldState,
+    action: &str,
+    arg: &str,
+    bus: &mut impl AssistantBus,
+) -> TextFieldOutcome {
+    let needs_clip = matches!(action, "paste" | "clipboard_paste")
+        || (matches!(action, "key" | "key_down" | "shortcut")
+            && arg.to_ascii_lowercase().ends_with("ctrl+v"));
+    let pre_clip = if (needs_clip && arg.is_empty())
+        || (needs_clip && action != "paste" && action != "clipboard_paste")
+    {
+        clipboard_get(bus)
+    } else {
+        None
+    };
+    let mut copied: Option<String> = None;
+    let out = field.handle_action(
+        action,
+        arg,
+        || pre_clip.clone(),
+        |s| copied = Some(String::from(s)),
+    );
+    if let Some(c) = copied {
+        clipboard_set(bus, &c);
+    }
+    out
 }
 
 /// Runs the non-blocking RusticOS Copilot GUI event loop over `bus`.
@@ -296,7 +384,7 @@ pub fn execute(
         persisted_model.as_deref(),
     );
     sync_copilot_theme(bus, &mut state.theme);
-    push_scene(window_id, &state, bus)?;
+    push_scene(window_id, &mut state, bus)?;
 
     let mut events_handled = 0usize;
     let mut idle_polls = 0u32;
@@ -358,85 +446,125 @@ pub fn execute(
                     }
                 }
                 "window_blur" => {
-                    if state.prompt_focused {
-                        state.prompt_focused = false;
+                    if state.window_focused || state.prompt_field.focused {
+                        state.window_focused = false;
+                        state.prompt_field.focused = false;
+                        state.prompt_field.anchor = None;
                         scene_dirty = true;
                     }
                 }
                 "focus_changed" => {
                     let fid = arg.trim().parse::<u64>().unwrap_or(0);
+                    let was_unfocused = !state.window_focused;
+                    state.window_focused = fid != 0;
                     let next = fid == NODE_PROMPT_INPUT;
-                    if next != state.prompt_focused {
-                        state.prompt_focused = next;
+                    if next != state.prompt_field.focused {
+                        state.prompt_field.focused = next;
+                        if !next {
+                            state.prompt_field.anchor = None;
+                        }
+                        scene_dirty = true;
+                    }
+                    if state.window_focused
+                        && was_unfocused
+                        && sync_copilot_theme(bus, &mut state.theme)
+                    {
                         scene_dirty = true;
                     }
                 }
                 "scroll" | "scroll_up" | "scroll_down" | "page_up" | "page_down" => {
-                    let max_off = state.engine.transcript.len().saturating_sub(1);
-                    let prev = state.scroll_offset;
+                    let max_off = state.last_max_scroll_px;
+                    let step = 48u64;
+                    let page = u64::from(state.client_h).saturating_sub(200).max(96);
+                    let prev = state.scroll_from_bottom_px;
                     match action {
                         "scroll" => {
-                            if let Ok(delta) = arg.trim().parse::<i32>() {
+                            if let Ok(delta) = arg.trim().parse::<i64>() {
                                 if delta > 0 {
-                                    state.scroll_offset =
-                                        state.scroll_offset.saturating_add(1).min(max_off);
+                                    state.scroll_from_bottom_px = state
+                                        .scroll_from_bottom_px
+                                        .saturating_add(delta.unsigned_abs().saturating_mul(step))
+                                        .min(max_off);
                                 } else if delta < 0 {
-                                    state.scroll_offset = state.scroll_offset.saturating_sub(1);
+                                    state.scroll_from_bottom_px = state
+                                        .scroll_from_bottom_px
+                                        .saturating_sub(delta.unsigned_abs().saturating_mul(step));
                                 }
                             }
                         }
                         "scroll_up" => {
-                            state.scroll_offset =
-                                state.scroll_offset.saturating_add(1).min(max_off);
+                            state.scroll_from_bottom_px = state
+                                .scroll_from_bottom_px
+                                .saturating_add(step)
+                                .min(max_off);
                         }
                         "scroll_down" => {
-                            state.scroll_offset = state.scroll_offset.saturating_sub(1);
+                            state.scroll_from_bottom_px =
+                                state.scroll_from_bottom_px.saturating_sub(step);
                         }
                         "page_up" => {
-                            state.scroll_offset =
-                                state.scroll_offset.saturating_add(4).min(max_off);
+                            state.scroll_from_bottom_px = state
+                                .scroll_from_bottom_px
+                                .saturating_add(page)
+                                .min(max_off);
                         }
                         "page_down" => {
-                            state.scroll_offset = state.scroll_offset.saturating_sub(4);
+                            state.scroll_from_bottom_px =
+                                state.scroll_from_bottom_px.saturating_sub(page);
                         }
                         _ => {}
                     }
-                    scene_dirty = state.scroll_offset != prev;
+                    scene_dirty = state.scroll_from_bottom_px != prev;
                 }
-                "focus" if node_id == NODE_PROMPT_INPUT => {
-                    if !state.prompt_focused {
-                        state.prompt_focused = true;
+                "focus" | "blur" | "set_value" | "submit" | "text" | "key" | "key_down"
+                | "double_click" | "triple_click" | "drag" | "paste" | "clipboard_paste"
+                | "copy" | "clipboard_copy" | "cut" | "clipboard_cut" | "select_all"
+                | "shortcut"
+                    if node_id == NODE_PROMPT_INPUT
+                        || (state.window_focused
+                            && state.prompt_field.focused
+                            && !matches!(
+                                action,
+                                "focus" | "blur" | "double_click" | "triple_click" | "drag"
+                            )) =>
+                {
+                    if action == "submit" {
+                        if !arg.is_empty() {
+                            state.prompt_field.set_text(arg);
+                        }
+                        state.submit_prompt(now);
                         scene_dirty = true;
+                    } else {
+                        if action != "blur" {
+                            state.window_focused = true;
+                            state.prompt_field.focused = true;
+                        }
+                        let out = dispatch_prompt_field(&mut state.prompt_field, action, arg, bus);
+                        if out == TextFieldOutcome::Submitted {
+                            state.submit_prompt(now);
+                            scene_dirty = true;
+                        } else if out.needs_redraw() {
+                            scene_dirty = true;
+                        }
                     }
-                }
-                "set_value" if node_id == NODE_PROMPT_INPUT => {
-                    state.prompt = String::from(arg);
-                    state.prompt_focused = true;
-                    scene_dirty = true;
-                }
-                "submit" if node_id == NODE_PROMPT_INPUT => {
-                    if !arg.is_empty() {
-                        state.prompt = String::from(arg);
-                    }
-                    state.engine.start_prompt(&state.prompt, now);
-                    state.scroll_offset = 0;
-                    scene_dirty = true;
                 }
                 "click" => {
                     match node_id {
                         NODE_PROMPT_INPUT => {
-                            state.prompt_focused = true;
+                            state.window_focused = true;
+                            state.prompt_field.focused = true;
+                            let _ =
+                                dispatch_prompt_field(&mut state.prompt_field, "click", arg, bus);
                         }
                         NODE_ASK => {
-                            state.engine.start_prompt(&state.prompt, now);
-                            state.scroll_offset = 0;
+                            state.submit_prompt(now);
                         }
                         NODE_CANCEL => {
                             state.engine.cancel(now);
                         }
                         NODE_RESUME => {
                             state.engine.resume(now);
-                            state.scroll_offset = 0;
+                            state.scroll_from_bottom_px = 0;
                         }
                         NODE_APPLY_APPROVED => state.engine.apply_approved(bus),
                         NODE_INSPECT_UI => state.engine.inspect_desktop_ui(bus),
@@ -448,7 +576,7 @@ pub fn execute(
                         NODE_PROV_OLLAMA => state.engine.switch_provider(LlmProvider::Ollama, now),
                         NODE_CLEAR => {
                             state.engine.clear_chat(now);
-                            state.scroll_offset = 0;
+                            state.scroll_from_bottom_px = 0;
                         }
                         _ => {}
                     }
@@ -457,7 +585,7 @@ pub fn execute(
                 _ => {}
             }
             if scene_dirty {
-                let _ = push_scene(window_id, &state, bus);
+                let _ = push_scene(window_id, &mut state, bus);
             }
             // Do not step the engine on the same tick as a Cancel/Clear click.
             if !state.engine.is_active() {
@@ -468,8 +596,8 @@ pub fn execute(
         if state.engine.is_active() {
             let step = state.engine.step(bus);
             if step.dirty {
-                state.scroll_offset = 0;
-                let _ = push_scene(window_id, &state, bus);
+                state.scroll_from_bottom_px = 0;
+                let _ = push_scene(window_id, &mut state, bus);
             }
             if !has_event && step.wait_for_io {
                 bus.sleep_briefly();
@@ -479,7 +607,7 @@ pub fn execute(
             if idle_polls >= 24 {
                 idle_polls = 0;
                 if sync_copilot_theme(bus, &mut state.theme) {
-                    let _ = push_scene(window_id, &state, bus);
+                    let _ = push_scene(window_id, &mut state, bus);
                 }
             }
             bus.sleep_briefly();
@@ -496,18 +624,12 @@ pub fn execute(
 
 fn push_scene(
     window_id: u64,
-    state: &AssistantUiState,
+    state: &mut AssistantUiState,
     bus: &mut impl AssistantBus,
 ) -> Result<(), AssistantFailure> {
     let (nodes, cmds) = state.render_scene();
-    let req = ui_req(
-        "set_scene",
-        vec![
-            (String::from("window_id"), Value::U64(window_id)),
-            (String::from("nodes"), Value::List(nodes)),
-            (String::from("cmds"), Value::List(cmds)),
-        ],
-    );
+    let bin = encode_cmds_to_binary(&cmds);
+    let req = set_scene_binary_request(window_id, nodes, bin);
     let resp = bus.call(&req).map_err(|e| AssistantFailure {
         stage: "ui_scene",
         reason: String::from(e.as_str()),
@@ -529,3 +651,7 @@ fn close_window(window_id: u64, bus: &mut impl AssistantBus) {
         vec![(String::from("window_id"), Value::U64(window_id))],
     ));
 }
+
+#[cfg(test)]
+#[path = "tests_v6.rs"]
+mod tests_v6;

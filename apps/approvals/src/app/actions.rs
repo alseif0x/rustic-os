@@ -413,7 +413,8 @@ impl GuardState {
                 self.decisions += 1;
                 self.request_changes_open = false;
                 self.feedback_focused = false;
-                self.feedback_note.clear();
+                self.set_feedback_note("");
+                self.sync_feedback_focus();
                 self.refresh(bus);
                 let _ = self.load_mission_diff(mission_id, bus);
                 self.status_line = format!("Requested changes on {title}: {final_note}");

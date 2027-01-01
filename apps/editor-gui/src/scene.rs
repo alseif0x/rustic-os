@@ -3,12 +3,12 @@
 //! multi-line IDE renderer for `/bin/editor-gui.elf`.
 
 use alloc::{format, string::String, vec, vec::Vec};
-use rustic_sdk::rbus::Value;
+use rustic_sdk::rbus::{CallRequest, Value};
 use rustic_sdk::ui_kit::{
     BadgeTone, ButtonStyle, FAMILY_MONO, FAMILY_SANS, RADIUS_MD, RADIUS_SM, SceneBuilder,
     ScrollState, TEXT_ALIGN_LEFT, TYPE_BODY, TYPE_CAPTION, TYPE_SMALL, TextFieldState,
-    ThemePalette, UiRect, WEIGHT_MEDIUM, WEIGHT_REGULAR, WEIGHT_SEMIBOLD, center_text_y, icon,
-    text_width,
+    ThemePalette, UiRect, WEIGHT_MEDIUM, WEIGHT_REGULAR, WEIGHT_SEMIBOLD, center_text_y,
+    encode_cmds_to_binary, icon, set_scene_binary_request, text_width,
 };
 
 use crate::app::{
@@ -22,9 +22,9 @@ use crate::app::{
 use crate::buffer::{Pos, char_to_byte};
 use crate::highlight::{TokenKind, token_color_for_pack, tokenize_line};
 
-/// Hard command ceiling before `pop_clip` + scrollbar + 28dp status bar so `cmds.len()` stays
-/// strictly `< 160` across `320x240`..`3840x2160` and well inside the RBus payload budget.
-const CMD_BUDGET_BEFORE_FOOTER: usize = 142;
+/// Command ceiling before `pop_clip` + scrollbar + 28dp status bar for binary `scene_bin` frames
+/// (`MAX_CMDS = 2048` in compositor wire v6), eliminating legacy 142-cmd truncation on `2560x1600`.
+pub const CMD_BUDGET_BEFORE_FOOTER: usize = 1900;
 
 #[allow(clippy::too_many_arguments)]
 fn draw_text(
@@ -71,6 +71,20 @@ fn set_last_node_value(sb: &mut SceneBuilder, val: String) {
         for (k, v) in fields.iter_mut() {
             if k == "value" {
                 *v = Value::Str(val);
+                return;
+            }
+        }
+    }
+}
+
+fn append_focus_request_to_last_node(sb: &mut SceneBuilder) {
+    if let Some(Value::Map(fields)) = sb.nodes.last_mut() {
+        for (k, v) in fields.iter_mut() {
+            if k == "actions"
+                && let Value::List(list) = v
+                && !list.iter().any(|a| a.as_str() == Some("focus_request"))
+            {
+                list.push(Value::Str(String::from("focus_request")));
                 return;
             }
         }
@@ -442,7 +456,14 @@ fn render_tab_strip(
     }
 }
 
-fn render_subbar(sb: &mut SceneBuilder, pal: &ThemePalette, state: &EditorState, cw: u64) {
+fn render_subbar(
+    sb: &mut SceneBuilder,
+    pal: &ThemePalette,
+    state: &EditorState,
+    open_tf: &mut TextFieldState,
+    find_tf: &mut TextFieldState,
+    cw: u64,
+) {
     let sub_y = 68u64;
     if state.open_bar_open {
         sb.fill_rect(0, sub_y, cw, 30, pal.bg_surface);
@@ -461,9 +482,11 @@ fn render_subbar(sb: &mut SceneBuilder, pal: &ThemePalette, state: &EditorState,
         let open_w = cw.saturating_sub(150).max(110);
         let go_x = 56 + open_w + 6;
         let cancel_x = go_x + 54;
-        let mut tf = TextFieldState::with_text(&state.open_path_buf, "/work/file.rs");
-        tf.focused = state.open_bar_focused;
-        tf.render(
+        if open_tf.text != state.open_path_buf {
+            open_tf.set_text(&state.open_path_buf);
+        }
+        open_tf.focused = state.window_focused && state.open_bar_focused;
+        open_tf.render(
             sb,
             NODE_OPEN_INPUT,
             "OpenTabInput",
@@ -471,6 +494,9 @@ fn render_subbar(sb: &mut SceneBuilder, pal: &ThemePalette, state: &EditorState,
             pal,
             false,
         );
+        if state.pending_focus_request == Some(NODE_OPEN_INPUT) {
+            append_focus_request_to_last_node(sb);
+        }
         sb.button(
             NODE_BTN_OPEN_GO,
             "OpenTabGo",
@@ -521,9 +547,11 @@ fn render_subbar(sb: &mut SceneBuilder, pal: &ThemePalette, state: &EditorState,
                 state.find_matches.len()
             )
         };
-        let mut tf = TextFieldState::with_text(&state.find_query, "Search in file...");
-        tf.focused = state.find_focused;
-        tf.render(
+        if find_tf.text != state.find_query {
+            find_tf.set_text(&state.find_query);
+        }
+        find_tf.focused = state.window_focused && state.find_focused;
+        find_tf.render(
             sb,
             NODE_FIND_INPUT,
             "EditorFindInput",
@@ -531,6 +559,9 @@ fn render_subbar(sb: &mut SceneBuilder, pal: &ThemePalette, state: &EditorState,
             pal,
             true,
         );
+        if state.pending_focus_request == Some(NODE_FIND_INPUT) {
+            append_focus_request_to_last_node(sb);
+        }
         let mut bx = 54 + find_w + 6;
         if show_badge {
             let tone = if state.find_matches.is_empty() {
@@ -567,6 +598,40 @@ fn render_subbar(sb: &mut SceneBuilder, pal: &ThemePalette, state: &EditorState,
 }
 
 pub fn build_scene(state: &EditorState, w: u64, h: u64) -> (Vec<Value>, Vec<Value>) {
+    let mut open_tf = state.open_field.clone();
+    let mut find_tf = state.find_field.clone();
+    build_scene_with_fields(state, &mut open_tf, &mut find_tf, w, h)
+}
+
+pub fn build_scene_mut(state: &mut EditorState, w: u64, h: u64) -> (Vec<Value>, Vec<Value>) {
+    let mut open_tf = core::mem::take(&mut state.open_field);
+    let mut find_tf = core::mem::take(&mut state.find_field);
+    let out = build_scene_with_fields(state, &mut open_tf, &mut find_tf, w, h);
+    state.open_field = open_tf;
+    state.find_field = find_tf;
+    out
+}
+
+/// Encodes the editor scene into a compact wire-v6 `ui.set_scene` binary `scene_bin` request,
+/// supporting up to `MAX_CMDS = 2048` draw commands without truncating `2560x1600` syntax/caret.
+pub fn build_scene_binary_request(
+    window_id: u64,
+    state: &mut EditorState,
+    w: u64,
+    h: u64,
+) -> CallRequest {
+    let (nodes, cmds) = build_scene_mut(state, w, h);
+    let bin = encode_cmds_to_binary(&cmds);
+    set_scene_binary_request(window_id, nodes, bin)
+}
+
+fn build_scene_with_fields(
+    state: &EditorState,
+    open_tf: &mut TextFieldState,
+    find_tf: &mut TextFieldState,
+    w: u64,
+    h: u64,
+) -> (Vec<Value>, Vec<Value>) {
     let m = CanvasMetrics::compute(w, h, state.subbar_open());
     let cw = m.cw;
     let ch = m.ch;
@@ -584,7 +649,7 @@ pub fn build_scene(state: &EditorState, w: u64, h: u64) -> (Vec<Value>, Vec<Valu
 
     render_toolbar(&mut sb, &pal, state, cw, compact_nav_in_tabs);
     render_tab_strip(&mut sb, &pal, state, cw, compact_nav_in_tabs);
-    render_subbar(&mut sb, &pal, state, cw);
+    render_subbar(&mut sb, &pal, state, open_tf, find_tf, cw);
 
     // Code viewport container + gutter synchronized with `ThemePack::terminal_palette()`.
     let canvas_focused = state.canvas_focused();
@@ -839,6 +904,9 @@ pub fn build_scene(state: &EditorState, w: u64, h: u64) -> (Vec<Value>, Vec<Valu
         &["focus", "click", "drag", "key"],
     );
     set_last_node_children(&mut sb, &line_node_ids);
+    if state.pending_focus_request == Some(NODE_CANVAS) {
+        append_focus_request_to_last_node(&mut sb);
+    }
 
     // Calm 4dp floating overlay vertical scrollbar via `ScrollState`.
     if has_scrollbar && m.doc_h > 24 {
@@ -1034,7 +1102,11 @@ mod tests {
                 acts.iter().any(|a| a.as_str() == Some("self_caret")),
                 "Find input must declare self_caret via TextFieldState"
             );
-            assert!(cmds.len() < 160, "Editor cmds exceeded 160: {}", cmds.len());
+            assert!(
+                cmds.len() <= 2048,
+                "Editor cmds exceeded binary MAX_CMDS (2048): {}",
+                cmds.len()
+            );
         }
     }
 }

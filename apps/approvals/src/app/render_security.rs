@@ -90,7 +90,7 @@ impl GuardState {
         status_y: u64,
     ) {
         let total_h = status_y.saturating_sub(y0 + 6);
-        let appr_h = ((total_h * 58) / 100).clamp(198, 316);
+        let appr_h = ((total_h * 58) / 100).clamp(198, 860);
         let sec_y = y0 + appr_h + 8;
         let sec_h = status_y.saturating_sub(sec_y + 6).max(112);
 
@@ -170,21 +170,18 @@ impl GuardState {
             return;
         }
 
-        // Compact pending-first ticket list strip (up to 3 rows when height permits).
-        let max_rows = if card_h >= 278 {
-            MAX_VISIBLE_APPROVALS
-        } else {
-            2
-        };
+        // Dynamic pending-first ticket list strip scaling cleanly with tall viewports.
+        let det_min = if card_h >= 500 { card_h / 2 } else { 150 };
+        let list_budget = card_h.saturating_sub(36 + det_min);
+        let max_rows = (list_budget / 28).clamp(
+            if card_h >= 278 { 3 } else { 2 },
+            MAX_VISIBLE_APPROVALS as u64,
+        ) as usize;
+        let max_off = self.items.len().saturating_sub(max_rows);
+        let appr_off = self.approval_offset.min(max_off);
         let mut ry = y0 + 34;
         let sel_id = self.selected_approval().map(|a| a.id);
-        for (slot, item) in self
-            .items
-            .iter()
-            .skip(self.approval_offset)
-            .take(max_rows)
-            .enumerate()
-        {
+        for (slot, item) in self.items.iter().skip(appr_off).take(max_rows).enumerate() {
             let row_h = 24u64;
             let is_sel = sel_id == Some(item.id);
             // Calm tonal selection highlight (ZERO neon accent borders!).
@@ -379,7 +376,7 @@ impl GuardState {
         let all_lines = wrap_full_content_lines(content_raw, max_ch);
         let content_budget_h =
             (y + h).saturating_sub(cy + 14 + pre_reserve + reason_reserve + btn_reserve);
-        let vis_lines = (content_budget_h / 13).clamp(1, 10) as usize;
+        let vis_lines = (content_budget_h / 13).clamp(1, 40) as usize;
         let total_lines = all_lines.len();
         let max_off = total_lines.saturating_sub(vis_lines);
         let start_idx = self.approval_content_scroll.min(max_off);
@@ -993,9 +990,9 @@ impl GuardState {
         status_y: u64,
     ) {
         let total_h = status_y.saturating_sub(y0 + 6);
-        let hist_h = ((total_h * 26) / 100).clamp(84, 126);
+        let hist_h = ((total_h * 26) / 100).clamp(84, 340);
         let snap_y = y0 + hist_h + 8;
-        let snap_h = ((total_h * 28) / 100).clamp(92, 130);
+        let snap_h = ((total_h * 28) / 100).clamp(92, 340);
         let audit_y = snap_y + snap_h + 8;
         let audit_h = status_y.saturating_sub(audit_y + 6).max(112);
 
