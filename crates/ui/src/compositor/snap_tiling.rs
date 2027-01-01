@@ -12,7 +12,10 @@ use crate::semantic::WindowId;
 use crate::shadow::ShadowElevation;
 use crate::surface::Rect;
 
-use super::render::{draw_frosted_card, draw_vcentered, draw_window_thumbnail};
+use super::render::{
+    draw_frosted_card, draw_frosted_card_clipped, draw_vcentered, draw_vcentered_clipped,
+    draw_window_thumbnail,
+};
 use super::shell_bar_draw::draw_centered_icon;
 use super::shell_theme::{ShellPalette, dp};
 use super::{
@@ -462,6 +465,14 @@ impl Desktop {
             .map(|s| s.rect)
     }
 
+    /// Returns the shadow-expanded bounding rectangle of the Top-Edge Snap Bar when active.
+    pub(super) fn top_snap_bar_shadow_bounds(&self) -> Option<Rect> {
+        let bar = self.top_snap_bar_rect()?;
+        ShadowElevation::Floating
+            .expand_bounds_scaled(bar, self.display_scale)
+            .intersect(self.surface.bounds())
+    }
+
     pub(super) fn update_top_snap_bar_drag(&mut self, px: i32, py: i32) {
         let work = self.work_area();
         let s = self.chrome_scale_pct();
@@ -482,9 +493,16 @@ impl Desktop {
         if should_active != self.m92.top_snap_bar_active
             || next_hover != self.m92.top_snap_bar_hover
         {
+            let old_hover = self.m92.top_snap_bar_hover;
             self.m92.top_snap_bar_active = should_active;
             self.m92.top_snap_bar_hover = next_hover;
-            self.mark_full_dirty();
+            self.mark_shadowed_dirty(bar, ShadowElevation::Floating);
+            if let Some(z) = old_hover {
+                self.mark_clamped_dirty(self.extended_snap_bounds(z));
+            }
+            if let Some(z) = next_hover {
+                self.mark_clamped_dirty(self.extended_snap_bounds(z));
+            }
         }
     }
 
@@ -1087,15 +1105,20 @@ impl Desktop {
         }
     }
 
-    /// Renders the frosted preview rectangle for either Top-Edge Snap Bar hover or edge drag snap.
-    pub(super) fn render_extended_snap_preview(&mut self) -> bool {
+    /// Renders the frosted preview rectangle for Top-Edge Snap Bar hover clipped to `clip`.
+    pub(super) fn render_extended_snap_preview_clipped(&mut self, clip: Rect) -> bool {
         let Some(zone) = self.m92.top_snap_bar_hover else {
             return false;
         };
         let target = self.extended_snap_bounds(zone);
+        let Some(clip) = clip.intersect(self.surface.bounds()) else {
+            return true;
+        };
+        if target.intersect(clip).is_none() {
+            return true;
+        }
         let s = self.chrome_scale_pct();
         let pal = self.shell_palette();
-        let clip = self.surface.bounds();
         let r = dp(12, s);
         fill_rounded_rect_clipped(
             &mut self.surface,
@@ -1118,16 +1141,23 @@ impl Desktop {
             pw,
             ph,
         );
-        draw_frosted_card(self, pill, dp(10, s), ShadowElevation::Floating);
-        draw_vcentered(
-            self,
-            pill,
-            pill.x + (pill.w.saturating_sub(lw) / 2) as i32,
-            FontWeight::Medium,
-            px,
-            pal.text_primary,
-            label,
-        );
+        if ShadowElevation::Floating
+            .expand_bounds_scaled(pill, self.display_scale)
+            .intersect(clip)
+            .is_some()
+        {
+            draw_frosted_card_clipped(self, pill, dp(10, s), ShadowElevation::Floating, clip);
+            draw_vcentered_clipped(
+                self,
+                pill,
+                pill.x + (pill.w.saturating_sub(lw) / 2) as i32,
+                FontWeight::Medium,
+                px,
+                pal.text_primary,
+                label,
+                clip,
+            );
+        }
         true
     }
 }

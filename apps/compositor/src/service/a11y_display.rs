@@ -24,13 +24,13 @@ pub(super) fn encode_redacted_tree(
 }
 
 use crate::wire::{
-    ExtRequest, PresentZcArgs, Reply, SHELL_CTRL_QUERY, SHELL_CTRL_SET_BRIGHTNESS,
-    SHELL_CTRL_SET_DND, SHELL_CTRL_SET_OVERLAY, SHELL_CTRL_SET_PERF_HUD,
-    SHELL_CTRL_SET_REDUCED_MOTION, SHELL_CTRL_SET_TILING, UI_STATUS_BOUNDS, UI_STATUS_INVALID,
-    UI_STATUS_NO_VMO, UI_STATUS_NOT_FOUND, UI_STATUS_UNAUTHORIZED, encode_a11y_log,
-    encode_monitors, is_valid_shell_config_packed, is_valid_shell_telemetry_packed,
-    pack_shell_state, reply_a11y_status, reply_focus_cycle, reply_present_zc, reply_set_scale,
-    validate_vmo_range,
+    ExtRequest, PresentZcArgs, Reply, SHELL_CTRL_QUERY, SHELL_CTRL_QUERY_PERF,
+    SHELL_CTRL_SET_BRIGHTNESS, SHELL_CTRL_SET_DND, SHELL_CTRL_SET_OVERLAY, SHELL_CTRL_SET_PERF_HUD,
+    SHELL_CTRL_SET_REDUCED_MOTION, SHELL_CTRL_SET_TILING, SHELL_CTRL_WIPE_SESSION,
+    UI_STATUS_BOUNDS, UI_STATUS_INVALID, UI_STATUS_NO_VMO, UI_STATUS_NOT_FOUND,
+    UI_STATUS_UNAUTHORIZED, encode_a11y_log, encode_monitors, is_valid_shell_config_packed,
+    is_valid_shell_telemetry_packed, pack_shell_state, reply_a11y_status, reply_focus_cycle,
+    reply_present_zc, reply_set_scale, validate_vmo_range,
 };
 
 use super::{BlitSink, CompositorService, MAX_DESKTOP_HEIGHT, MAX_DESKTOP_WIDTH};
@@ -110,6 +110,15 @@ impl<S: BlitSink> CompositorService<S> {
                 if scale_pct != 0 {
                     if self.desktop.set_scale_pct(scale_pct).is_err() {
                         return Reply::error(UI_STATUS_INVALID);
+                    }
+                    let wids: alloc::vec::Vec<_> = self
+                        .desktop
+                        .list_windows()
+                        .into_iter()
+                        .map(|w| w.id)
+                        .collect();
+                    for wid in wids {
+                        self.push_window_resize_event(wid);
                     }
                     self.render_and_blit();
                 }
@@ -238,6 +247,22 @@ impl<S: BlitSink> CompositorService<S> {
                 self.sink.set_brightness_pct(pct);
                 self.desktop.mark_full_dirty();
             }
+            SHELL_CTRL_WIPE_SESSION if arg1 == 0 && arg2 == 0 => {
+                self.desktop.wipe_session_state();
+            }
+            SHELL_CTRL_QUERY_PERF if arg1 == 0 && arg2 == 0 => {
+                let avg_us = self
+                    .perf_total_frame_us
+                    .checked_div(u64::from(self.perf_frames_rendered))
+                    .map_or(0, |v| v.min(u64::from(u32::MAX)) as u32);
+                return Reply::shell_perf(
+                    avg_us,
+                    self.perf_last_frame_us,
+                    self.perf_frames_rendered,
+                    self.perf_last_dirty_pct,
+                    rustic_ui::active_simd_level(),
+                );
+            }
             _ => return Reply::error(UI_STATUS_INVALID),
         }
         self.render_and_blit();
@@ -259,6 +284,11 @@ impl<S: BlitSink> CompositorService<S> {
                 .map(|w| w.id)
                 .collect();
             for wid in wids {
+                self.enqueue_lifecycle_event(
+                    wid,
+                    "shell_config_changed",
+                    rustic_ui::InputOrigin::Synthetic,
+                );
                 self.push_window_resize_event(wid);
             }
             self.render_and_blit();
@@ -545,5 +575,214 @@ mod tests {
         assert_eq!(px, Some(Color::rgb(0x22, 0x44, 0x66)));
         let st = ext(&mut svc, &mut vmo, ExtRequest::A11yStatus);
         assert_eq!((st.status, st.w3, st.w4, st.w5, st.w6), (0, 150, 1, 1, 2));
+    }
+
+    #[test]
+    fn shell_ctrl_wipe_session_query_perf_and_config_scale_broadcasts() {
+        let mut svc = CompositorService::new(800, 600, HeadlessSink);
+        let mut vmo = vec![0u8; 65_536];
+        vmo[..4].copy_from_slice(b"Term");
+        let wid = svc
+            .dispatch(
+                Request::OpenWindow {
+                    owner_pid: 9,
+                    title_offset: 0,
+                    title_len: 4,
+                    bounds: Rect::new(20, 40, 400, 300),
+                    flags: 0,
+                },
+                Some(&mut vmo),
+            )
+            .w1 as u32;
+
+        // Populate clipboard + clipboard history + notification inbox + M92 overlay.
+        vmo[..5].copy_from_slice(b"hello");
+        assert_eq!(
+            svc.dispatch(
+                Request::ClipboardSet {
+                    in_offset: 0,
+                    in_len: 5,
+                },
+                Some(&mut vmo),
+            )
+            .status,
+            UI_STATUS_OK
+        );
+        vmo[..7].copy_from_slice(b"Title\nB");
+        assert_eq!(
+            svc.dispatch(
+                Request::Notify {
+                    in_offset: 0,
+                    in_len: 7,
+                },
+                Some(&mut vmo),
+            )
+            .status,
+            UI_STATUS_OK
+        );
+        assert_eq!(
+            svc.dispatch(
+                Request::Ext(ExtRequest::ShellControl(SHELL_CTRL_SET_OVERLAY, 1, 0)),
+                Some(&mut vmo),
+            )
+            .status,
+            UI_STATUS_OK
+        );
+        assert!(!svc.desktop().clipboard().is_empty());
+        assert!(!svc.desktop().clipboard_history().is_empty());
+        assert!(!svc.desktop().notification_inbox().is_empty());
+        assert_eq!(
+            svc.desktop().active_overlay(),
+            ShellOverlayKind::ControlCenter
+        );
+
+        // SHELL_CTRL_WIPE_SESSION wire roundtrip & full session state wipe.
+        let wipe_req = Request::Ext(ExtRequest::ShellControl(SHELL_CTRL_WIPE_SESSION, 0, 0));
+        assert_eq!(Request::decode(&wipe_req.encode()), Ok(wipe_req));
+        assert_eq!(svc.dispatch(wipe_req, Some(&mut vmo)).status, UI_STATUS_OK);
+        assert!(svc.desktop().clipboard().is_empty());
+        assert!(svc.desktop().clipboard_history().is_empty());
+        assert!(svc.desktop().notification_inbox().is_empty());
+        assert!(svc.desktop().notifications().is_empty());
+        assert_eq!(svc.desktop().active_overlay(), ShellOverlayKind::None);
+
+        // SHELL_CTRL_QUERY_PERF wire roundtrip & valid fields (frames > 0, dirty_pct <= 100, simd <= 2).
+        let perf_req = Request::Ext(ExtRequest::ShellControl(SHELL_CTRL_QUERY_PERF, 0, 0));
+        assert_eq!(Request::decode(&perf_req.encode()), Ok(perf_req));
+        let perf = svc.dispatch(perf_req, Some(&mut vmo));
+        assert_eq!(perf.status, UI_STATUS_OK);
+        let frames = (perf.w2 & 0xFFFF_FFFF) as u32;
+        let dirty_pct = ((perf.w2 >> 32) & 0xFF) as u8;
+        let simd_lvl = ((perf.w2 >> 40) & 0xFF) as u8;
+        assert!(frames >= 2);
+        assert!(dirty_pct <= 100);
+        assert_eq!(simd_lvl, rustic_ui::active_simd_level());
+
+        // SetShellConfig broadcasts `"shell_config_changed"` and `"resize"` to open windows.
+        let cfg_packed =
+            crate::wire::pack_shell_config(1, 0, 0, 0, 0, 0, crate::wire::SHELL_CFG_MASK_ACCENT);
+        assert_eq!(
+            svc.dispatch(
+                Request::Ext(ExtRequest::SetShellConfig(cfg_packed)),
+                Some(&mut vmo),
+            )
+            .status,
+            UI_STATUS_OK
+        );
+        let mut seen = alloc::vec::Vec::new();
+        for _ in 0..4 {
+            let ev = svc.dispatch(
+                Request::PollEvent {
+                    window_id: wid,
+                    caller_pid: 9,
+                    is_admin: false,
+                    out_offset: 0,
+                    out_cap: 1024,
+                },
+                Some(&mut vmo),
+            );
+            if ev.w1 == 0 {
+                break;
+            }
+            let (act, _) = crate::wire::decode_action_payload(&vmo[..ev.w3 as usize]).unwrap();
+            seen.push(act);
+        }
+        assert!(seen.iter().any(|a| a == "shell_config_changed"));
+        assert!(seen.iter().any(|a| a == "resize"));
+
+        // SetScale broadcasts `"resize"` to open windows.
+        assert_eq!(
+            svc.dispatch(Request::Ext(ExtRequest::SetScale(125)), Some(&mut vmo))
+                .status,
+            UI_STATUS_OK
+        );
+        let ev = svc.dispatch(
+            Request::PollEvent {
+                window_id: wid,
+                caller_pid: 9,
+                is_admin: false,
+                out_offset: 0,
+                out_cap: 1024,
+            },
+            Some(&mut vmo),
+        );
+        assert_eq!(ev.w1, 1);
+        let (act, _) = crate::wire::decode_action_payload(&vmo[..ev.w3 as usize]).unwrap();
+        assert_eq!(act, "resize");
+    }
+
+    #[test]
+    fn event_queue_coalesces_drag_and_never_evicts_lifecycle_events() {
+        use super::super::QueuedEvent;
+        use super::super::lifecycle::push_bounded_event;
+        use alloc::collections::VecDeque;
+        use rustic_ui::{ActionEvent, InputOrigin};
+
+        let mut q = VecDeque::new();
+        // Push protected lifecycle event first.
+        push_bounded_event(
+            &mut q,
+            QueuedEvent {
+                event: ActionEvent {
+                    window_id: 1,
+                    node_id: 0,
+                    action: String::from("window_focus"),
+                    arg: String::new(),
+                },
+                origin: InputOrigin::Hardware,
+                admin_synthetic: false,
+            },
+        );
+        // Flood with 40 non-lifecycle events: `window_focus` must survive!
+        for i in 0..40u32 {
+            push_bounded_event(
+                &mut q,
+                QueuedEvent {
+                    event: ActionEvent {
+                        window_id: 1,
+                        node_id: 2,
+                        action: String::from("click"),
+                        arg: alloc::format!("{i}"),
+                    },
+                    origin: InputOrigin::Hardware,
+                    admin_synthetic: false,
+                },
+            );
+        }
+        assert_eq!(q.len(), super::super::MAX_EVENTS_PER_WINDOW);
+        assert!(q.iter().any(|e| e.event.action == "window_focus"));
+
+        // Consecutive `"drag"` events on the same node coalesce in-place.
+        let before = q.len();
+        push_bounded_event(
+            &mut q,
+            QueuedEvent {
+                event: ActionEvent {
+                    window_id: 1,
+                    node_id: 5,
+                    action: String::from("drag"),
+                    arg: String::from("10,20"),
+                },
+                origin: InputOrigin::Hardware,
+                admin_synthetic: false,
+            },
+        );
+        push_bounded_event(
+            &mut q,
+            QueuedEvent {
+                event: ActionEvent {
+                    window_id: 1,
+                    node_id: 5,
+                    action: String::from("drag"),
+                    arg: String::from("30,40"),
+                },
+                origin: InputOrigin::Hardware,
+                admin_synthetic: false,
+            },
+        );
+        assert_eq!(q.len(), before);
+        assert_eq!(q.back().unwrap().event.action, "drag");
+        assert_eq!(q.back().unwrap().event.arg, "30,40");
+        assert!(q.iter().any(|e| e.event.action == "window_focus"));
     }
 }

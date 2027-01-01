@@ -162,14 +162,18 @@ impl Desktop {
                     }
                 }
 
-                // 1. Check active floating M92 popover internals, then shell bars, then M92
-                //    Mission Control / outside-dismiss / Snap Assist, then Floating Dock.
+                // 1. Check active floating M92 popover internals, then Top Bar, then Dock (for
+                //    both FullTaskbar and FloatingDock BEFORE M92 outside-dismiss so 1-click works
+                //    over open popovers, while Mission Control still handles card clicks first).
+                let mission_control = self.m92.active_overlay == ShellOverlayKind::MissionControl;
                 if self.handle_m92_popover_inner_click(px, py, &mut outcomes)
                     || self.handle_top_bar_click(px, py, &mut outcomes)
-                    || (self.shell_config.layout_mode == ShellLayoutMode::FullTaskbar
+                    || ((self.shell_config.layout_mode == ShellLayoutMode::FullTaskbar
+                        || !mission_control)
                         && self.handle_dock_click(px, py, &mut outcomes))
                     || self.handle_m92_pointer_down(px, py, &mut outcomes)
-                    || (self.shell_config.layout_mode == ShellLayoutMode::FloatingDock
+                    || (mission_control
+                        && self.shell_config.layout_mode == ShellLayoutMode::FloatingDock
                         && self.handle_dock_click(px, py, &mut outcomes))
                 {
                     self.last_titlebar_click = None;
@@ -897,6 +901,8 @@ impl Desktop {
                 return true;
             }
         }
+        self.dismiss_tray_popup();
+        self.set_shell_overlay(ShellOverlayKind::None);
         true
     }
 

@@ -5,7 +5,11 @@
 //! disjoint from HHDM and the kernel ELF image. Mapped physical device frames
 //! are never owned or released by the RAM frame allocator.
 
-use super::{Error, Memory, UserSpace, tables::DeviceCaching, user};
+use super::{
+    Error, Memory, UserSpace,
+    tables::{DeviceCaching, PAGE_SIZE_2M, PAGES_PER_2M},
+    user,
+};
 use alloc::vec::Vec;
 use rustic_kernel::memory::{FrameError, PAGE_SIZE};
 
@@ -182,18 +186,28 @@ impl Memory {
             return Err(Error::InvalidAddress);
         }
 
+        let allow_huge_2m = caching == DeviceCaching::WriteCombining;
         let mut mapped = 0u64;
         let result = (|| {
             while mapped < pages {
                 let page = user::page_of(base, mapped)?;
-                space.inner.map_mmio_page(
-                    &mut self.physical,
-                    page.address(),
-                    physical + mapped * PAGE_SIZE,
-                    true,
-                    caching,
-                )?;
-                mapped += 1;
+                let va = page.address();
+                let phys = physical + mapped * PAGE_SIZE;
+                if allow_huge_2m
+                    && pages - mapped >= PAGES_PER_2M
+                    && va.is_multiple_of(PAGE_SIZE_2M)
+                    && phys.is_multiple_of(PAGE_SIZE_2M)
+                {
+                    space
+                        .inner
+                        .map_mmio_page_2m(&mut self.physical, va, phys, true, caching)?;
+                    mapped += PAGES_PER_2M;
+                } else {
+                    space
+                        .inner
+                        .map_mmio_page(&mut self.physical, va, phys, true, caching)?;
+                    mapped += 1;
+                }
             }
             Ok(())
         })();
@@ -205,8 +219,8 @@ impl Memory {
         result
     }
 
-    /// Unmaps Ring-3 MMIO pages from an inactive `UserSpace` WITHOUT releasing
-    /// the underlying physical device addresses.
+    /// Unmaps Ring-3 MMIO/framebuffer pages (both 4 KiB PT and 2 MiB PD huge leaves) from an
+    /// inactive `UserSpace` WITHOUT releasing the underlying physical device addresses.
     pub(crate) fn unmap_user_mmio(
         &mut self,
         space: &mut UserSpace,
@@ -216,9 +230,15 @@ impl Memory {
         if space.inner.is_active() || pages == 0 {
             return Err(Error::InvalidAddress);
         }
-        for index in 0..pages {
-            let page = user::page_of(base, index)?;
-            space.inner.unmap_keep_frame(&mut self.physical, page)?;
+        let mut unmapped = 0u64;
+        while unmapped < pages {
+            let page = user::page_of(base, unmapped)?;
+            let step = space.inner.unmap_mmio_step_keep_frame(
+                &mut self.physical,
+                page.address(),
+                pages - unmapped,
+            )?;
+            unmapped += step;
         }
         Ok(())
     }

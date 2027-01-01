@@ -1003,6 +1003,30 @@ impl XhciDriver {
                     let _ = bar0.write32(portsc_off, (portsc & PORTSC_PP) | PORTSC_CSC);
                 }
                 self.probed_ports &= !bit;
+                let mut detached_events = Vec::new();
+                for dev in &mut self.devices {
+                    if dev.port_id != port_id {
+                        continue;
+                    }
+                    match &mut dev.state {
+                        HidDeviceState::Keyboard(kbd) => kbd.release_all(&mut detached_events),
+                        HidDeviceState::Mouse(mouse) => mouse.release_all(&mut detached_events),
+                        HidDeviceState::Report(translator) => {
+                            let mut raw = Vec::new();
+                            translator.release_all(&mut raw);
+                            for ev in raw {
+                                detached_events
+                                    .push(VirtioInputEvent::new(ev.ev_type, ev.code, ev.value));
+                            }
+                        }
+                    }
+                }
+                for item in detached_events {
+                    if self.queue.len() >= MAX_EVENT_QUEUE {
+                        let _ = self.queue.pop_front();
+                    }
+                    self.queue.push_back(item);
+                }
                 self.devices.retain(|d| d.port_id != port_id);
                 if self.msc_dev.as_ref().is_some_and(|m| m.port_id == port_id) {
                     self.msc_dev = None;

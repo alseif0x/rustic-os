@@ -306,7 +306,7 @@ impl Surface {
 
     /// Fills the entire surface with `color`.
     pub fn clear(&mut self, color: Color) {
-        self.pixels.fill(color.to_argb_u32());
+        rustic_simd_blit::fill_u32(&mut self.pixels, color.to_argb_u32());
     }
 
     /// Writes or alpha-blends a single pixel at `(x, y)`; out-of-bounds writes are ignored.
@@ -358,7 +358,9 @@ impl Surface {
             let row_start = (vis.y as usize + row) * stride;
             let span = &mut self.pixels[row_start + x0..row_start + x1];
             if color.a == 255 {
-                span.fill(argb);
+                rustic_simd_blit::fill_u32(span, argb);
+            } else if span_all_opaque(span) {
+                rustic_simd_blit::blend_solid_row(span, argb);
             } else {
                 for px in span.iter_mut() {
                     let dst = Color::from_argb_u32(*px);
@@ -454,7 +456,9 @@ impl Surface {
             let src_row = &src[src_start..src_start + vis_w];
             let dst_row = &mut self.pixels[dst_start..dst_start + vis_w];
             if span_all_opaque(src_row) {
-                dst_row.copy_from_slice(src_row);
+                rustic_simd_blit::copy_u32(dst_row, src_row);
+            } else if span_all_opaque(dst_row) {
+                rustic_simd_blit::blend_argb_over_opaque_row(dst_row, src_row);
             } else {
                 for (dst_px, &src_argb) in dst_row.iter_mut().zip(src_row.iter()) {
                     let alpha = src_argb >> 24;

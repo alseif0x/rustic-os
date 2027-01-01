@@ -2,7 +2,9 @@
 use super::{
     Error, cpu,
     physical::Physical,
-    tables::{self, ADDRESS, DeviceCaching, HUGE, NX, PRESENT, USER, WRITE},
+    tables::{
+        self, ADDRESS, DeviceCaching, HUGE, NX, PAGE_SIZE_2M, PAGES_PER_2M, PRESENT, USER, WRITE,
+    },
 };
 use core::marker::PhantomData;
 use rustic_kernel::memory::{PAGE_SIZE, PagePermissions, VirtualPage, canonical};
@@ -221,6 +223,136 @@ impl AddressSpace {
         result
     }
 
+    /// Maps one 2 MiB-aligned writable, non-executable device huge page with `caching` at
+    /// `address` backed by `physical` without allocating or owning `physical`.
+    /// On error, rolls back only newly allocated PML4/PDPT/PD page-table frames.
+    pub(super) fn map_mmio_page_2m(
+        &mut self,
+        memory: &mut Physical,
+        address: u64,
+        physical: u64,
+        user: bool,
+        caching: DeviceCaching,
+    ) -> Result<(), Error> {
+        if self.root == 0
+            || !canonical(address)
+            || !address.is_multiple_of(PAGE_SIZE_2M)
+            || !physical.is_multiple_of(PAGE_SIZE_2M)
+            || (physical & !ADDRESS) != 0
+        {
+            return Err(Error::InvalidAddress);
+        }
+        let valid_domain = if user {
+            !self.kernel
+                && VirtualPage::new(address).is_some()
+                && VirtualPage::new(address + PAGE_SIZE_2M - PAGE_SIZE).is_some()
+        } else {
+            self.kernel && address >= 0xffff_8000_0000_0000
+        };
+        if !valid_domain {
+            return Err(Error::InvalidAddress);
+        }
+        let branch_flags = PRESENT | WRITE | if user { USER } else { NX };
+        let leaf_flags =
+            PRESENT | WRITE | caching.leaf_bits_2m() | NX | if user { USER } else { 0 };
+        let mut created = [(0, 0, 0); 2];
+        let mut count = 0;
+        let result = (|| {
+            let mut table = self.root;
+            for level in (3..=4).rev() {
+                let slot = tables::index(address, level);
+                let entry = memory.read(table, slot);
+                if entry & PRESENT == 0 {
+                    let child = memory.allocate_zeroed()?;
+                    memory.write(table, slot, child | branch_flags);
+                    created[count] = (table, slot, child);
+                    count += 1;
+                    table = child;
+                } else {
+                    if entry & HUGE != 0 {
+                        return Err(Error::CorruptTable);
+                    }
+                    table = entry & ADDRESS;
+                }
+            }
+            let pd_slot = tables::index(address, 2);
+            if memory.read(table, pd_slot) & PRESENT != 0 {
+                return Err(Error::AlreadyMapped);
+            }
+            memory.write(table, pd_slot, physical | leaf_flags);
+            Ok(())
+        })();
+        if result.is_err() {
+            for &(parent, slot, child) in created[..count].iter().rev() {
+                memory.write(parent, slot, 0);
+                memory.release(child)?;
+            }
+        } else if cpu::root() == self.root {
+            cpu::invalidate(address);
+        }
+        result
+    }
+
+    /// Unmaps one MMIO/framebuffer entry at `address` (either a 2 MiB PD huge leaf covering
+    /// 512 4 KiB pages, or a 4 KiB PT leaf covering 1 page) WITHOUT releasing the underlying
+    /// physical device address, freeing empty intermediate tables and returning the number of
+    /// 4 KiB pages unmapped (`512` or `1`).
+    pub(super) fn unmap_mmio_step_keep_frame(
+        &mut self,
+        memory: &mut Physical,
+        address: u64,
+        max_pages: u64,
+    ) -> Result<u64, Error> {
+        if self.root == 0 || !canonical(address) || !address.is_multiple_of(PAGE_SIZE) {
+            return Err(Error::InvalidAddress);
+        }
+        let mut path = [(0, 0, 0); 2];
+        let mut table = self.root;
+        for (depth, level) in (3..=4).rev().enumerate() {
+            let slot = tables::index(address, level);
+            let entry = memory.read(table, slot);
+            if entry & PRESENT == 0 {
+                return Err(Error::NotMapped);
+            }
+            if entry & HUGE != 0 {
+                return Err(Error::CorruptTable);
+            }
+            let child = entry & ADDRESS;
+            path[depth] = (table, slot, child);
+            table = child;
+        }
+        let pd_slot = tables::index(address, 2);
+        let pd_entry = memory.read(table, pd_slot);
+        if pd_entry & PRESENT == 0 {
+            return Err(Error::NotMapped);
+        }
+        if pd_entry & HUGE != 0 {
+            if !address.is_multiple_of(PAGE_SIZE_2M) || max_pages < PAGES_PER_2M {
+                return Err(Error::InvalidAddress);
+            }
+            memory.write(table, pd_slot, 0);
+            if cpu::root() == self.root {
+                cpu::invalidate(address);
+            }
+            for &(parent, slot, child) in path.iter().rev() {
+                if !memory.empty(child) {
+                    break;
+                }
+                memory.write(parent, slot, 0);
+                memory.release(child)?;
+            }
+            if cpu::root() == self.root {
+                // SAFETY: Same live root and upper mappings; only unused lower tables removed.
+                unsafe {
+                    cpu::activate(self.root);
+                }
+            }
+            return Ok(PAGES_PER_2M);
+        }
+        self.unmap_address_keep_frame(memory, address)?;
+        Ok(1)
+    }
+
     /// Removes the leaf PTE for `page` and frees empty lower page-table levels
     /// WITHOUT releasing the underlying physical data frame. Returns that frame.
     pub(super) fn unmap_keep_frame(
@@ -315,10 +447,13 @@ fn release_tree(memory: &mut Physical, table: u64, level: usize) -> Result<(), E
         }
         if level == 1 {
             memory.release(entry & ADDRESS)?;
-        } else {
-            if entry & HUGE != 0 {
+        } else if entry & HUGE != 0 {
+            // User spaces only install 2 MiB leaves for non-owned WC device framebuffers;
+            // skip descending into a nonexistent PT and never free the device physical range.
+            if level != 2 {
                 return Err(Error::CorruptTable);
             }
+        } else {
             release_tree(memory, entry & ADDRESS, level - 1)?;
         }
     }

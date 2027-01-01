@@ -82,6 +82,7 @@ pub const KEY_COMMA: u16 = 51;
 pub const KEY_DOT: u16 = 52;
 pub const KEY_SLASH: u16 = 53;
 pub const KEY_RIGHTSHIFT: u16 = 54;
+pub const KEY_KPASTERISK: u16 = 55;
 pub const KEY_LEFTALT: u16 = 56;
 pub const KEY_SPACE: u16 = 57;
 pub const KEY_CAPSLOCK: u16 = 58;
@@ -95,11 +96,26 @@ pub const KEY_F7: u16 = 65;
 pub const KEY_F8: u16 = 66;
 pub const KEY_F9: u16 = 67;
 pub const KEY_F10: u16 = 68;
+pub const KEY_NUMLOCK: u16 = 69;
+pub const KEY_KP7: u16 = 71;
+pub const KEY_KP8: u16 = 72;
+pub const KEY_KP9: u16 = 73;
+pub const KEY_KPMINUS: u16 = 74;
+pub const KEY_KP4: u16 = 75;
+pub const KEY_KP5: u16 = 76;
+pub const KEY_KP6: u16 = 77;
+pub const KEY_KPPLUS: u16 = 78;
+pub const KEY_KP1: u16 = 79;
+pub const KEY_KP2: u16 = 80;
+pub const KEY_KP3: u16 = 81;
+pub const KEY_KP0: u16 = 82;
+pub const KEY_KPDOT: u16 = 83;
 pub const KEY_102ND: u16 = 86;
 pub const KEY_F11: u16 = 87;
 pub const KEY_F12: u16 = 88;
 pub const KEY_KPENTER: u16 = 96;
 pub const KEY_RIGHTCTRL: u16 = 97;
+pub const KEY_KPSLASH: u16 = 98;
 pub const KEY_SYSRQ: u16 = 99;
 pub const KEY_RIGHTALT: u16 = 100;
 pub const KEY_HOME: u16 = 102;
@@ -116,6 +132,7 @@ pub const KEY_VOLUMEDOWN: u16 = 114;
 pub const KEY_VOLUMEUP: u16 = 115;
 pub const KEY_LEFTMETA: u16 = 125;
 pub const KEY_RIGHTMETA: u16 = 126;
+pub const KEY_COMPOSE: u16 = 127;
 pub const KEY_BRIGHTNESSDOWN: u16 = 224;
 pub const KEY_BRIGHTNESSUP: u16 = 225;
 
@@ -171,6 +188,16 @@ pub enum DeadKey {
 }
 
 impl DeadKey {
+    /// Returns the standalone spacing accent character for this dead key.
+    pub const fn spacing_char(self) -> char {
+        match self {
+            Self::Acute => '´',
+            Self::Grave => '`',
+            Self::Diaeresis => '¨',
+            Self::Circumflex => '^',
+        }
+    }
+
     /// Combines this pending accent with a base vowel (or returns `None` if uncombinable).
     pub const fn combine(self, base: char) -> Option<char> {
         match (self, base) {
@@ -468,6 +495,21 @@ pub const fn evdev_key_to_kind(code: u16, shift: bool) -> Option<KeyKind> {
         KEY_DOT => Some(KeyKind::Char(if shift { '>' } else { '.' })),
         KEY_SLASH => Some(KeyKind::Char(if shift { '?' } else { '/' })),
         KEY_102ND => Some(KeyKind::Char(if shift { '>' } else { '<' })),
+        KEY_KP0 => Some(KeyKind::Char('0')),
+        KEY_KP1 => Some(KeyKind::Char('1')),
+        KEY_KP2 => Some(KeyKind::Char('2')),
+        KEY_KP3 => Some(KeyKind::Char('3')),
+        KEY_KP4 => Some(KeyKind::Char('4')),
+        KEY_KP5 => Some(KeyKind::Char('5')),
+        KEY_KP6 => Some(KeyKind::Char('6')),
+        KEY_KP7 => Some(KeyKind::Char('7')),
+        KEY_KP8 => Some(KeyKind::Char('8')),
+        KEY_KP9 => Some(KeyKind::Char('9')),
+        KEY_KPDOT => Some(KeyKind::Char('.')),
+        KEY_KPPLUS => Some(KeyKind::Char('+')),
+        KEY_KPMINUS => Some(KeyKind::Char('-')),
+        KEY_KPASTERISK => Some(KeyKind::Char('*')),
+        KEY_KPSLASH => Some(KeyKind::Char('/')),
         KEY_Q => Some(KeyKind::Char(if shift { 'Q' } else { 'q' })),
         KEY_W => Some(KeyKind::Char(if shift { 'W' } else { 'w' })),
         KEY_E => Some(KeyKind::Char(if shift { 'E' } else { 'e' })),
@@ -498,22 +540,24 @@ pub const fn evdev_key_to_kind(code: u16, shift: bool) -> Option<KeyKind> {
     }
 }
 
-/// Translates a Linux evdev keycode under `keymap`, [`Modifiers`], and stateful [`DeadKey`].
+/// Translates a Linux evdev keycode under `keymap`, [`Modifiers`], and stateful [`DeadKey`],
+/// returning up to two [`KeyKind`] outputs so a pending dead key followed by a non-combinable
+/// character emits both `(Some(Char(accent)), Some(Char(ch)))`, and `Backspace` cancels a pending
+/// dead key (`(None, None)`) without deleting the preceding character.
 ///
 /// Supports full Spanish ISO-ES (`ñ`/`Ñ`, `¡`/`¿`, `ç`/`Ç`, dead-key acute/grave/diaeresis/
-/// circumflex accents, and `AltGr` symbols `@#|~€\[]{}`) while preserving exact US QWERTY
-/// behavior under [`Keymap::Us`].
-pub fn translate_key(
+/// circumflex accents, and `AltGr` or `Ctrl+Alt` fallback symbols `@#|~€\[]{}`) and Numpad keys.
+pub fn translate_key_seq(
     keymap: Keymap,
     code: u16,
     mods: Modifiers,
     dead: &mut Option<DeadKey>,
-) -> Option<KeyKind> {
+) -> (Option<KeyKind>, Option<KeyKind>) {
     let alpha_upper = mods.shift ^ mods.caps_lock;
     if keymap == Keymap::Us {
         *dead = None;
         let kind = evdev_key_to_kind(code, mods.shift);
-        return match kind {
+        let mapped = match kind {
             Some(KeyKind::Char(c)) if c.is_ascii_alphabetic() => {
                 Some(KeyKind::Char(if alpha_upper {
                     c.to_ascii_uppercase()
@@ -523,11 +567,16 @@ pub fn translate_key(
             }
             other => other,
         };
+        return (mapped, None);
     }
 
-    // Spanish ISO-ES AltGr layer (`KEY_RIGHTALT`).
-    if mods.altgr {
-        *dead = None;
+    // Backspace cancels any pending dead key without deleting the prior character.
+    if code == KEY_BACKSPACE && dead.take().is_some() {
+        return (None, None);
+    }
+
+    // Spanish ISO-ES AltGr layer (`KEY_RIGHTALT`, or `Ctrl+Alt` fallback).
+    if mods.altgr || (mods.ctrl && mods.alt && !mods.meta) {
         let ch = match code {
             KEY_GRAVE => Some('\\'),
             KEY_1 => Some('|'),
@@ -545,37 +594,36 @@ pub fn translate_key(
             _ => None,
         };
         if let Some(c) = ch {
-            return Some(KeyKind::Char(c));
+            if let Some(pending) = dead.take() {
+                return (
+                    Some(KeyKind::Char(pending.spacing_char())),
+                    Some(KeyKind::Char(c)),
+                );
+            }
+            return (Some(KeyKind::Char(c)), None);
         }
     }
 
     // Spanish ISO-ES dead keys (`KEY_APOSTROPHE` -> ´ / ¨, `KEY_LEFTBRACE` -> ` / ^).
     // Pressing the same dead key twice emits the standalone spacing accent character.
-    if code == KEY_APOSTROPHE {
-        let next = if mods.shift {
-            DeadKey::Diaeresis
-        } else {
-            DeadKey::Acute
-        };
-        if *dead == Some(next) {
-            *dead = None;
-            return next.combine(' ').map(KeyKind::Char);
-        }
-        *dead = Some(next);
-        return None;
-    }
-    if code == KEY_LEFTBRACE {
-        let next = if mods.shift {
+    if code == KEY_APOSTROPHE || code == KEY_LEFTBRACE {
+        let next = if code == KEY_APOSTROPHE {
+            if mods.shift {
+                DeadKey::Diaeresis
+            } else {
+                DeadKey::Acute
+            }
+        } else if mods.shift {
             DeadKey::Circumflex
         } else {
             DeadKey::Grave
         };
         if *dead == Some(next) {
             *dead = None;
-            return next.combine(' ').map(KeyKind::Char);
+            return (Some(KeyKind::Char(next.spacing_char())), None);
         }
-        *dead = Some(next);
-        return None;
+        let prev = dead.replace(next);
+        return (prev.map(|p| KeyKind::Char(p.spacing_char())), None);
     }
 
     let mapped = match code {
@@ -613,14 +661,52 @@ pub fn translate_key(
 
     if let Some(KeyKind::Char(ch)) = mapped
         && let Some(pending) = dead.take()
-        && let Some(combined) = pending.combine(ch)
     {
-        return Some(KeyKind::Char(combined));
+        if let Some(combined) = pending.combine(ch) {
+            return (Some(KeyKind::Char(combined)), None);
+        }
+        return (
+            Some(KeyKind::Char(pending.spacing_char())),
+            Some(KeyKind::Char(ch)),
+        );
     }
     if mapped.is_some() {
         *dead = None;
     }
-    mapped
+    (mapped, None)
+}
+
+/// Returns `true` when `code` produces a Spanish ISO-ES third-level (`AltGr` / `Ctrl+Alt`)
+/// character in [`translate_key_seq`].
+pub const fn is_es_altgr_code(code: u16) -> bool {
+    matches!(
+        code,
+        KEY_GRAVE
+            | KEY_1
+            | KEY_2
+            | KEY_3
+            | KEY_4
+            | KEY_5
+            | KEY_6
+            | KEY_E
+            | KEY_LEFTBRACE
+            | KEY_RIGHTBRACE
+            | KEY_APOSTROPHE
+            | KEY_BACKSLASH
+            | KEY_102ND
+    )
+}
+
+/// Translates a Linux evdev keycode under `keymap`, [`Modifiers`], and stateful [`DeadKey`].
+///
+/// Single-output wrapper around [`translate_key_seq`].
+pub fn translate_key(
+    keymap: Keymap,
+    code: u16,
+    mods: Modifiers,
+    dead: &mut Option<DeadKey>,
+) -> Option<KeyKind> {
+    translate_key_seq(keymap, code, mods, dead).0
 }
 
 /// 12×16 arrow pointer sprite (`0` = transparent, `1` = black outline, `2` = white fill).

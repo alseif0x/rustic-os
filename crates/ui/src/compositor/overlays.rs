@@ -192,17 +192,36 @@ impl Desktop {
         );
     }
 
+    pub(super) fn snap_preview_bounds(&self) -> Option<Rect> {
+        let target = if let Some(zone) = self.m92.top_snap_bar_hover {
+            self.extended_snap_bounds(zone)
+        } else {
+            self.snap_bounds(self.snap_preview?)
+        };
+        target.intersect(self.surface.bounds())
+    }
+
     pub(super) fn render_snap_preview(&mut self) {
-        if self.render_extended_snap_preview() {
+        let clip = self.surface.bounds();
+        self.render_snap_preview_clipped(clip);
+    }
+
+    pub(super) fn render_snap_preview_clipped(&mut self, clip: Rect) {
+        if self.render_extended_snap_preview_clipped(clip) {
             return;
         }
         let Some(snap) = self.snap_preview else {
             return;
         };
         let target = self.snap_bounds(snap);
+        let Some(clip) = clip.intersect(self.surface.bounds()) else {
+            return;
+        };
+        if target.intersect(clip).is_none() {
+            return;
+        }
         let s = self.chrome_scale_pct();
         let pal = self.shell_palette();
-        let clip = self.surface.bounds();
         let r = dp(12, s);
         fill_rounded_rect_clipped(
             &mut self.surface,
@@ -228,16 +247,23 @@ impl Desktop {
             pw,
             ph,
         );
-        draw_frosted_card(self, pill, dp(10, s), ShadowElevation::Floating);
-        draw_vcentered(
-            self,
-            pill,
-            pill.x + (pill.w.saturating_sub(lw) / 2) as i32,
-            FontWeight::Medium,
-            px,
-            pal.text_primary,
-            label,
-        );
+        if ShadowElevation::Floating
+            .expand_bounds_scaled(pill, self.display_scale)
+            .intersect(clip)
+            .is_some()
+        {
+            draw_frosted_card_clipped(self, pill, dp(10, s), ShadowElevation::Floating, clip);
+            draw_vcentered_clipped(
+                self,
+                pill,
+                pill.x + (pill.w.saturating_sub(lw) / 2) as i32,
+                FontWeight::Medium,
+                px,
+                pal.text_primary,
+                label,
+                clip,
+            );
+        }
     }
 
     pub(super) fn render_file_drag_ghost(&mut self) {

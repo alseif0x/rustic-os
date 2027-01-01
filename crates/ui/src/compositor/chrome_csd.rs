@@ -216,9 +216,51 @@ pub(super) fn render_csd_window(
 
     let is_max = ctx.corner_mode == WindowCornerMode::Maximized;
     let client_rect = csd_client_rect(b, is_max);
-    // Always fill rounded window interior with `palette.window_bg` first so any exposed delta
-    // during live resize is clean theme background instead of black.
-    fill_rounded_rect_corners(surface, b, radii, ctx.palette.window_bg, ctx.clip);
+    let client_covers = ctx.client_opaque
+        && !ctx.scale_client
+        && !client_rect.is_empty()
+        && ctx
+            .win
+            .client_surface
+            .as_ref()
+            .is_some_and(|c| c.width() >= client_rect.w && c.height() >= client_rect.h);
+    if client_covers {
+        // Skip redundant full-window background fill whenever an opaque client covers the entire
+        // interior; only paint the thin corner/border strips outside the opaque interior rows so
+        // rounded-corner anti-aliasing and 1px frame edges stay bit-identical.
+        if !is_max {
+            let top_r = radii[0].max(radii[1]).max(1);
+            let bot_r = radii[2].max(radii[3]).max(1);
+            let top_h = top_r.min(b.h);
+            if let Some(top_clip) = Rect::new(b.x, b.y, b.w, top_h).intersect(ctx.clip) {
+                fill_rounded_rect_corners(surface, b, radii, ctx.palette.window_bg, top_clip);
+            }
+            let mid_y = b.y.saturating_add_unsigned(top_h);
+            let mid_h = b.h.saturating_sub(top_h).saturating_sub(bot_r);
+            if mid_h > 0 {
+                if let Some(left_edge) = Rect::new(b.x, mid_y, 1, mid_h).intersect(ctx.clip) {
+                    surface.fill_rect(left_edge, ctx.palette.window_bg);
+                }
+                if b.w >= 2
+                    && let Some(right_edge) =
+                        Rect::new(b.right() - 1, mid_y, 1, mid_h).intersect(ctx.clip)
+                {
+                    surface.fill_rect(right_edge, ctx.palette.window_bg);
+                }
+            }
+            let bot_y = mid_y.saturating_add_unsigned(mid_h);
+            let bot_h = b.bottom().saturating_sub(bot_y).max(0) as u32;
+            if bot_h > 0
+                && let Some(bot_clip) = Rect::new(b.x, bot_y, b.w, bot_h).intersect(ctx.clip)
+            {
+                fill_rounded_rect_corners(surface, b, radii, ctx.palette.window_bg, bot_clip);
+            }
+        }
+    } else {
+        // Fill rounded window interior with `palette.window_bg` whenever the client surface is
+        // missing, translucent, scaled, or smaller than `client_rect` (e.g. live resize delta).
+        fill_rounded_rect_corners(surface, b, radii, ctx.palette.window_bg, ctx.clip);
+    }
 
     if !client_rect.is_empty()
         && let Some(ref client) = ctx.win.client_surface

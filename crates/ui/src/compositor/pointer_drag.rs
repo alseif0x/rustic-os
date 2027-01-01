@@ -12,7 +12,7 @@ use crate::icons::CursorShape;
 
 use super::input::{hit_test_node, is_hoverable_client_node, semantic_cursor_for_node};
 use super::shell_bar::{
-    DOCK_EDGE_REVEAL_PX, dock_hover_dirty_rect, dock_nominal_top_y, has_active_fullscreen,
+    dock_edge_reveal_band_px, dock_hover_dirty_rect, dock_nominal_top_y, has_active_fullscreen,
     hit_dock_tile_index, hit_shell_bar_hover_item, is_window_maximized,
 };
 use super::shell_theme::{ShellLayoutMode, dp};
@@ -213,12 +213,11 @@ impl Desktop {
     pub(super) fn update_hover_states(&mut self, px: i32, py: i32) {
         let scale = self.chrome_scale_pct();
 
-        // 1. Intelligent Dodge bottom-edge reveal for FloatingDock.
+        // 1. Intelligent Dodge bottom-edge reveal for FloatingDock (`12dp`, i.e. 24px at 2x).
         if self.shell_config.layout_mode == ShellLayoutMode::FloatingDock
             && !has_active_fullscreen(self)
         {
-            let reveal_px =
-                (DOCK_EDGE_REVEAL_PX as u32).saturating_mul(u32::from(self.display_scale));
+            let reveal_px = dock_edge_reveal_band_px(scale);
             let edge_y = self.height().saturating_sub(reveal_px) as i32;
             let keep_y = dock_nominal_top_y(self).saturating_sub(dp(8, scale) as i32);
             if py >= edge_y {
@@ -630,8 +629,14 @@ impl Desktop {
                 self.update_top_snap_bar_drag(px, py);
                 let next_preview = edge_snap_at(px, py, self.work_area(), self.chrome_scale_pct());
                 if next_preview != self.snap_preview {
+                    let old_preview = self.snap_preview;
                     self.snap_preview = next_preview;
-                    self.mark_full_dirty();
+                    if let Some(old_s) = old_preview {
+                        self.mark_clamped_dirty(self.snap_bounds(old_s));
+                    }
+                    if let Some(new_s) = next_preview {
+                        self.mark_clamped_dirty(self.snap_bounds(new_s));
+                    }
                 }
             }
             Some(DragMode::Resize {
@@ -755,6 +760,73 @@ impl Desktop {
             }
             None => {
                 self.update_hover_states(px, py);
+            }
+        }
+    }
+
+    /// Cancels an in-progress window move, window resize, or file drag on `Esc`, restoring
+    /// the original window bounds and clearing any active snap preview / top snap bar.
+    pub(super) fn cancel_active_drag(&mut self, outcomes: &mut Vec<DesktopOutcome>) -> bool {
+        let Some(drag) = self.drag.take() else {
+            return false;
+        };
+        match drag {
+            DragMode::Move {
+                id, origin_bounds, ..
+            } => {
+                if let Some(old_s) = self.snap_preview.take() {
+                    self.mark_clamped_dirty(self.snap_bounds(old_s));
+                }
+                if self.m92.top_snap_bar_active || self.m92.top_snap_bar_hover.is_some() {
+                    let bar_rect = self.top_snap_bar_shadow_bounds();
+                    self.m92.top_snap_bar_active = false;
+                    self.m92.top_snap_bar_hover = None;
+                    if let Some(r) = bar_rect {
+                        self.mark_clamped_dirty(r);
+                    }
+                }
+                let prev_size = self.window(id).map(|w| (w.bounds.w, w.bounds.h));
+                if let Ok(actual) = self.resize_window_bounds(id, origin_bounds) {
+                    outcomes.push(DesktopOutcome::WindowMoved {
+                        id,
+                        x: actual.x,
+                        y: actual.y,
+                    });
+                    if prev_size != Some((actual.w, actual.h)) {
+                        self.emit_window_resize_outcomes(id, actual, outcomes);
+                    }
+                }
+                true
+            }
+            DragMode::Resize {
+                id, start_bounds, ..
+            } => {
+                self.paired_resize_partners.clear();
+                let prev_origin = self.window(id).map(|w| (w.bounds.x, w.bounds.y));
+                if let Ok(actual) = self.resize_window_bounds(id, start_bounds) {
+                    if let Some(flags) = self.window(id).map(|w| w.flags) {
+                        self.mark_window_dirty(actual, flags);
+                    }
+                    if prev_origin != Some((actual.x, actual.y)) {
+                        outcomes.push(DesktopOutcome::WindowMoved {
+                            id,
+                            x: actual.x,
+                            y: actual.y,
+                        });
+                    }
+                    self.emit_window_resize_outcomes(id, actual, outcomes);
+                }
+                true
+            }
+            DragMode::FileDrop { active, .. } => {
+                if active {
+                    self.mark_full_dirty();
+                }
+                true
+            }
+            other => {
+                self.drag = Some(other);
+                false
             }
         }
     }

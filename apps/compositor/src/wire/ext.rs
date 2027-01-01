@@ -52,6 +52,8 @@ pub const SHELL_CTRL_SET_PERF_HUD: u64 = 3;
 pub const SHELL_CTRL_SET_DND: u64 = 4;
 pub const SHELL_CTRL_SET_REDUCED_MOTION: u64 = 5;
 pub const SHELL_CTRL_SET_BRIGHTNESS: u64 = 6;
+pub const SHELL_CTRL_WIPE_SESSION: u64 = 7;
+pub const SHELL_CTRL_QUERY_PERF: u64 = 8;
 
 /// Flag bits packed into word 1 of `UI_OP_SHELL_CONTROL` replies.
 pub const SHELL_STATE_FLAG_TILING: u64 = 1 << 16;
@@ -91,7 +93,11 @@ pub const fn pack_shell_state(
 /// Validates `(sub_op, arg1, arg2)` for `UI_OP_SHELL_CONTROL` and returns the first trailing zero word index.
 pub const fn validate_shell_control_words(sub_op: u64, arg1: u64, arg2: u64) -> Option<usize> {
     match sub_op {
-        SHELL_CTRL_QUERY if arg1 == 0 && arg2 == 0 => Some(2),
+        SHELL_CTRL_QUERY | SHELL_CTRL_WIPE_SESSION | SHELL_CTRL_QUERY_PERF
+            if arg1 == 0 && arg2 == 0 =>
+        {
+            Some(2)
+        }
         SHELL_CTRL_SET_OVERLAY if arg1 <= 5 && arg2 <= 4 => {
             if ShellOverlayKind::from_u8(arg1 as u8).is_some()
                 && (arg2 == 0 || QuickDrawerTab::from_u8((arg2 - 1) as u8).is_some())
@@ -548,6 +554,23 @@ impl Reply {
     /// `UI_OP_SHELL_CONTROL`.
     pub const fn shell_state(packed: u64) -> Self {
         ok_words(packed, 0, 0, 0, 0, 0)
+    }
+
+    /// Builds an `OK` reply for `SHELL_CTRL_QUERY_PERF`:
+    /// - `word[1] = (avg_frame_us as u64) | ((last_frame_us as u64) << 32)`
+    /// - `word[2] = (frames_rendered as u64) | ((last_dirty_pct as u64) << 32) | ((simd_level as u64) << 40)`
+    pub const fn shell_perf(
+        avg_frame_us: u32,
+        last_frame_us: u32,
+        frames_rendered: u32,
+        last_dirty_pct: u8,
+        simd_level: u8,
+    ) -> Self {
+        let w1 = (avg_frame_us as u64) | ((last_frame_us as u64) << 32);
+        let w2 = (frames_rendered as u64)
+            | ((last_dirty_pct as u64) << 32)
+            | ((simd_level as u64) << 40);
+        ok_words(w1, w2, 0, 0, 0, 0)
     }
 }
 

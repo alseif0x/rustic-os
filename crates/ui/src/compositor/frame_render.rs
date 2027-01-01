@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Per-frame compositor rendering, partial-damage repainting, and client opacity helpers.
 
+use alloc::vec;
 use alloc::vec::Vec;
 
 use super::{
@@ -28,6 +29,75 @@ struct VisibleWindowPass {
 fn alpha_q16_to_u8(alpha_q16: i32) -> u8 {
     let clamped = alpha_q16.clamp(0, Q16_ONE);
     ((clamped * 255 + (Q16_ONE / 2)) / Q16_ONE).clamp(0, 255) as u8
+}
+
+/// Splits `rect \ occ` into up to 4 non-overlapping rectangular bands so occluded wallpaper and
+/// lower windows never overdraw underneath an opaque higher window's interior.
+fn subtract_rect(rect: Rect, occ: Rect) -> ([Rect; 4], usize) {
+    let Some(cut) = rect.intersect(occ) else {
+        return ([rect, Rect::default(), Rect::default(), Rect::default()], 1);
+    };
+    if cut == rect {
+        return ([Rect::default(); 4], 0);
+    }
+    let mut out = [Rect::default(); 4];
+    let mut n = 0usize;
+    if cut.y > rect.y {
+        out[n] = Rect::new(rect.x, rect.y, rect.w, (cut.y - rect.y) as u32);
+        n += 1;
+    }
+    if cut.bottom() < rect.bottom() {
+        out[n] = Rect::new(
+            rect.x,
+            cut.bottom(),
+            rect.w,
+            (rect.bottom() - cut.bottom()) as u32,
+        );
+        n += 1;
+    }
+    if cut.x > rect.x {
+        out[n] = Rect::new(rect.x, cut.y, (cut.x - rect.x) as u32, cut.h);
+        n += 1;
+    }
+    if cut.right() < rect.right() {
+        out[n] = Rect::new(
+            cut.right(),
+            cut.y,
+            (rect.right() - cut.right()) as u32,
+            cut.h,
+        );
+        n += 1;
+    }
+    (out, n)
+}
+
+/// Subtracts every intersecting opaque rectangle in `occluders` from `base`, returning the
+/// remaining non-overlapping visible sub-rectangles (capped at 16 fragments to stay O(1)).
+fn subtract_occluders(base: Rect, occluders: &[Rect]) -> Vec<Rect> {
+    const MAX_FRAGMENTS: usize = 16;
+    if base.is_empty() {
+        return Vec::new();
+    }
+    let mut visible = vec![base];
+    let mut next = Vec::with_capacity(8);
+    for &occ in occluders {
+        if visible.is_empty() {
+            break;
+        }
+        if base.intersect(occ).is_none() {
+            continue;
+        }
+        next.clear();
+        for &r in &visible {
+            let (parts, count) = subtract_rect(r, occ);
+            if next.len() + count > MAX_FRAGMENTS {
+                return visible;
+            }
+            next.extend_from_slice(&parts[..count]);
+        }
+        core::mem::swap(&mut visible, &mut next);
+    }
+    visible
 }
 
 fn save_surface_rect(surface: &Surface, rect: Rect) -> Vec<u32> {
@@ -153,11 +223,9 @@ impl Desktop {
             || self.m92.drawer_slide_q16() > 0
             || self.m92.perf_hud_enabled
             || self.alt_tab.is_some()
-            || self.snap_preview.is_some()
             || self.has_trusted_prompt()
             || matches!(self.drag, Some(DragMode::FileDrop { active: true, .. }))
             || self.snap_assist_rect().is_some()
-            || self.top_snap_bar_rect().is_some()
             || self.last_damage.is_empty()
         {
             return false;
@@ -168,6 +236,14 @@ impl Desktop {
                 .last_damage
                 .iter()
                 .any(|&clip| cc_b.intersect(clip).is_some() && !clip.contains_rect(cc_b))
+        {
+            return false;
+        }
+        if let Some(sb) = self.top_snap_bar_shadow_bounds()
+            && self
+                .last_damage
+                .iter()
+                .any(|&clip| sb.intersect(clip).is_some() && !clip.contains_rect(sb))
         {
             return false;
         }
@@ -273,6 +349,8 @@ impl Desktop {
             let dock_bounds = shell_bar::dock_shadow_bounds(self);
             let notif_bounds = self.notifications_shadow_bounds();
             let resize_pill_bounds = self.resize_dimension_pill_shadow_bounds();
+            let snap_preview_bounds = self.snap_preview_bounds();
+            let top_snap_bar_bounds = self.top_snap_bar_shadow_bounds();
             let cc_bounds = (self.m92.active_overlay == ShellOverlayKind::ControlCenter)
                 .then(|| self.control_center_visual_shadow_bounds())
                 .flatten();
@@ -298,6 +376,7 @@ impl Desktop {
                     .expand_bounds_scaled(r, self.display_scale)
                     .intersect(screen)
             });
+            let all_opaque_inners: Vec<Rect> = vis_windows.iter().filter_map(|p| p.inner).collect();
             let dirty_rects = self.last_damage.clone();
 
             for clip in dirty_rects {
@@ -313,60 +392,86 @@ impl Desktop {
                 if start_idx.is_none()
                     && let Some(ref wp) = self.wallpaper_cache
                 {
+                    let wp_bands = subtract_occluders(clip, &all_opaque_inners);
                     let stride = self.surface.width() as usize;
-                    let x0 = clip.x as usize;
-                    let cols = clip.w as usize;
-                    let y0 = clip.y as usize;
-                    let rows = clip.h as usize;
                     let src = wp.pixels();
                     let dst = self.surface.pixels_mut();
-                    for row in y0..(y0 + rows) {
-                        let start = row * stride + x0;
-                        dst[start..start + cols].copy_from_slice(&src[start..start + cols]);
+                    for band in wp_bands {
+                        let x0 = band.x as usize;
+                        let cols = band.w as usize;
+                        let y0 = band.y as usize;
+                        let rows = band.h as usize;
+                        for row in y0..(y0 + rows) {
+                            let start = row * stride + x0;
+                            rustic_simd_blit::copy_u32(
+                                &mut dst[start..start + cols],
+                                &src[start..start + cols],
+                            );
+                        }
                     }
                 }
                 let begin = start_idx.unwrap_or(0);
+                let mut higher_occs: Vec<Rect> = Vec::with_capacity(8);
                 for (pos, pass) in vis_windows.iter().enumerate().skip(begin) {
                     let Some(win_vis) = pass.shadow_b.intersect(clip) else {
                         continue;
                     };
-                    let occluded = vis_windows[pos + 1..]
-                        .iter()
-                        .any(|higher| higher.inner.is_some_and(|r| r.contains_rect(win_vis)));
-                    if occluded {
+                    higher_occs.clear();
+                    for higher in &vis_windows[pos + 1..] {
+                        if let Some(ir) = higher.inner
+                            && ir.intersect(win_vis).is_some()
+                        {
+                            higher_occs.push(ir);
+                        }
+                    }
+                    let exposed = subtract_occluders(win_vis, &higher_occs);
+                    if exposed.is_empty() {
                         continue;
                     }
-                    let saved_bg =
-                        (pass.alpha_u8 < 255).then(|| save_surface_rect(&self.surface, win_vis));
                     let orig_bounds = self.windows[pass.win_idx].bounds;
                     if pass.visual_bounds != orig_bounds {
                         self.windows[pass.win_idx].bounds = pass.visual_bounds;
                     }
-                    render_v5_window_complete(
-                        &mut self.surface,
-                        &mut self.typography,
-                        &mut self.icon_atlas,
-                        &mut self.shadow_cache,
-                        &palette,
-                        &self.windows[pass.win_idx],
-                        pass.corner_mode,
-                        controls_side,
-                        pass.interaction,
-                        a11y,
-                        scale_pct,
-                        pass.client_opaque,
-                        pass.animating,
-                        win_vis,
-                    );
+                    for sub_clip in exposed {
+                        let saved_bg = (pass.alpha_u8 < 255)
+                            .then(|| save_surface_rect(&self.surface, sub_clip));
+                        render_v5_window_complete(
+                            &mut self.surface,
+                            &mut self.typography,
+                            &mut self.icon_atlas,
+                            &mut self.shadow_cache,
+                            &palette,
+                            &self.windows[pass.win_idx],
+                            pass.corner_mode,
+                            controls_side,
+                            pass.interaction,
+                            a11y,
+                            scale_pct,
+                            pass.client_opaque,
+                            pass.animating,
+                            sub_clip,
+                        );
+                        if let Some(ref bg) = saved_bg {
+                            blend_surface_rect_alpha(
+                                &mut self.surface,
+                                sub_clip,
+                                bg,
+                                pass.alpha_u8,
+                            );
+                        }
+                    }
                     if pass.visual_bounds != orig_bounds {
                         self.windows[pass.win_idx].bounds = orig_bounds;
-                    }
-                    if let Some(ref bg) = saved_bg {
-                        blend_surface_rect_alpha(&mut self.surface, win_vis, bg, pass.alpha_u8);
                     }
                 }
                 if resize_pill_bounds.is_some_and(|b| b.intersect(clip).is_some()) {
                     self.render_resize_dimension_pill_clipped(clip);
+                }
+                if snap_preview_bounds.is_some_and(|b| b.intersect(clip).is_some()) {
+                    self.render_snap_preview_clipped(clip);
+                }
+                if top_snap_bar_bounds.is_some_and(|b| b.intersect(clip).is_some()) {
+                    self.render_top_snap_bar();
                 }
                 if top_bounds.is_some_and(|b| b.intersect(clip).is_some())
                     && self.shell_config.layout_mode == ShellLayoutMode::FloatingDock
@@ -413,12 +518,24 @@ impl Desktop {
         }
 
         self.cursor_save.clear();
-        if self.a11y.high_contrast {
-            self.surface.clear(palette.canvas_bg);
-        } else if let Some(ref wp) = self.wallpaper_cache {
-            self.surface.pixels_mut().copy_from_slice(wp.pixels());
-        } else {
-            self.surface.clear(palette.canvas_bg);
+        let fullscreen_occluded = self.m92.active_overlay != ShellOverlayKind::MissionControl
+            && self.windows.iter().rev().any(|w| {
+                w.visible
+                    && w.workspace == self.active_workspace
+                    && self.window_visual_alpha_q16(w.id) >= Q16_ONE
+                    && self.window_render_bounds(w) == w.bounds
+                    && self
+                        .window_opaque_inner_rect(w, self.window_corner_mode(w))
+                        .is_some_and(|inner| inner.contains_rect(screen))
+            });
+        if !fullscreen_occluded {
+            if self.a11y.high_contrast {
+                self.surface.clear(palette.canvas_bg);
+            } else if let Some(ref wp) = self.wallpaper_cache {
+                rustic_simd_blit::copy_u32(self.surface.pixels_mut(), wp.pixels());
+            } else {
+                self.surface.clear(palette.canvas_bg);
+            }
         }
 
         if self.m92.active_overlay == ShellOverlayKind::MissionControl {

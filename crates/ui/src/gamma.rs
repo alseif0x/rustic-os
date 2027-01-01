@@ -88,6 +88,19 @@ const fn build_linear_to_srgb() -> [u8; 4096] {
     lut
 }
 
+/// Exact division-free `diff / 4095` for `0 <= diff <= 256 * 4095` (`1_048_320`).
+#[inline]
+const fn div4095_exact(diff: u32) -> u32 {
+    (diff + 1 + (diff >> 12)) >> 12
+}
+
+/// Exact division-free `v / 255` for `0 <= v <= 4095 * 255 + 127` (`1_044_352`).
+#[inline]
+const fn div255_linear_exact(v: u32) -> u32 {
+    // ceil(2^32 / 255) = 16_843_010 (`0x0101_0102`); exact for all v <= 1_044_352.
+    ((v as u64 * 0x0101_0102) >> 32) as u32
+}
+
 /// Blends glyph foreground `fg` over opaque background `bg` with coverage `alpha` (`0..=255`)
 /// in 12-bit linear light (`gamma = 2.2`), always returning an opaque (`0xFF`) [`Color`].
 ///
@@ -118,20 +131,82 @@ pub fn blend_glyph_linear_srgb(bg: Color, fg: Color, alpha: u8) -> Color {
 
     let mut eff_a = u32::from(alpha);
     if fg_lum < bg_lum {
-        let contrast = (bg_lum - fg_lum) / 4095; // 0..=256
+        let contrast = div4095_exact(bg_lum - fg_lum); // 0..=256
         let boost = (contrast * 96) >> 8; // 0..=96
         let delta = (boost * eff_a * (255 - eff_a)) >> 16;
         eff_a = (eff_a + delta).min(255);
     }
 
     let inv_a = 255 - eff_a;
-    let out_r = ((fg_r * eff_a + bg_r * inv_a + 127) / 255).min(4095) as usize;
-    let out_g = ((fg_g * eff_a + bg_g * inv_a + 127) / 255).min(4095) as usize;
-    let out_b = ((fg_b * eff_a + bg_b * inv_a + 127) / 255).min(4095) as usize;
+    let out_r = div255_linear_exact(fg_r * eff_a + bg_r * inv_a + 127).min(4095) as usize;
+    let out_g = div255_linear_exact(fg_g * eff_a + bg_g * inv_a + 127).min(4095) as usize;
+    let out_b = div255_linear_exact(fg_b * eff_a + bg_b * inv_a + 127).min(4095) as usize;
 
     Color::rgb(
         LINEAR_TO_SRGB[out_r],
         LINEAR_TO_SRGB[out_g],
         LINEAR_TO_SRGB[out_b],
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn blend_glyph_linear_srgb_ref(bg: Color, fg: Color, alpha: u8) -> Color {
+        if alpha == 0 {
+            return bg;
+        }
+        if alpha == 255 {
+            return Color::rgb(fg.r, fg.g, fg.b);
+        }
+        let bg_r = u32::from(SRGB_TO_LINEAR[bg.r as usize]);
+        let bg_g = u32::from(SRGB_TO_LINEAR[bg.g as usize]);
+        let bg_b = u32::from(SRGB_TO_LINEAR[bg.b as usize]);
+        let fg_r = u32::from(SRGB_TO_LINEAR[fg.r as usize]);
+        let fg_g = u32::from(SRGB_TO_LINEAR[fg.g as usize]);
+        let fg_b = u32::from(SRGB_TO_LINEAR[fg.b as usize]);
+        let bg_lum = 54 * bg_r + 183 * bg_g + 19 * bg_b;
+        let fg_lum = 54 * fg_r + 183 * fg_g + 19 * fg_b;
+        let mut eff_a = u32::from(alpha);
+        if fg_lum < bg_lum {
+            let contrast = (bg_lum - fg_lum) / 4095;
+            let boost = (contrast * 96) >> 8;
+            let delta = (boost * eff_a * (255 - eff_a)) >> 16;
+            eff_a = (eff_a + delta).min(255);
+        }
+        let inv_a = 255 - eff_a;
+        let out_r = ((fg_r * eff_a + bg_r * inv_a + 127) / 255).min(4095) as usize;
+        let out_g = ((fg_g * eff_a + bg_g * inv_a + 127) / 255).min(4095) as usize;
+        let out_b = ((fg_b * eff_a + bg_b * inv_a + 127) / 255).min(4095) as usize;
+        Color::rgb(
+            LINEAR_TO_SRGB[out_r],
+            LINEAR_TO_SRGB[out_g],
+            LINEAR_TO_SRGB[out_b],
+        )
+    }
+
+    #[test]
+    fn fixed_point_div4095_and_div255_are_bit_exact_across_full_domain() {
+        for diff in 0..=(256 * 4095) {
+            assert_eq!(div4095_exact(diff), diff / 4095, "diff={diff}");
+        }
+        for v in 0..=(4095 * 255 + 127) {
+            assert_eq!(div255_linear_exact(v), v / 255, "v={v}");
+        }
+        // Check end-to-end blend_glyph_linear_srgb across representative grayscale & color sweeps.
+        for bg_v in (0..=255u8).step_by(5) {
+            for fg_v in (0..=255u8).step_by(5) {
+                let bg = Color::rgb(bg_v, bg_v.wrapping_mul(3), bg_v.wrapping_add(17));
+                let fg = Color::rgb(fg_v, fg_v.wrapping_mul(5), fg_v.wrapping_add(41));
+                for a in 0..=255u8 {
+                    assert_eq!(
+                        blend_glyph_linear_srgb(bg, fg, a),
+                        blend_glyph_linear_srgb_ref(bg, fg, a),
+                        "bg={bg:?} fg={fg:?} a={a}"
+                    );
+                }
+            }
+        }
+    }
 }

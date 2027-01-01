@@ -6,7 +6,7 @@
 use alloc::vec;
 use alloc::vec::Vec;
 
-use crate::color::Color;
+use crate::color::{Color, div255_round};
 use crate::gamma::blend_glyph_linear_srgb;
 use crate::surface::{Rect, Surface};
 use crate::ttf::{OutlinePoint, RasterizedGlyph};
@@ -332,7 +332,7 @@ pub(crate) fn blit_alpha_glyph(
             let eff_a = if fg_opaque {
                 a
             } else {
-                ((u16::from(color.a) * u16::from(a) + 127) / 255) as u8
+                div255_round(u32::from(color.a) * u32::from(a))
             };
             if eff_a == 0 {
                 continue;

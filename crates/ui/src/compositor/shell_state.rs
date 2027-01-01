@@ -569,6 +569,40 @@ impl Desktop {
         }
     }
 
+    /// Wipes all user session state (active clipboard + entire clipboard history, notification
+    /// inbox + active toasts, all M92 overlays, and all transient popups/menus) on logout/lock.
+    pub fn wipe_session_state(&mut self) {
+        wipe_string_buffer(&mut self.clipboard);
+        for mut item in self.m92.clipboard_history.drain(..) {
+            wipe_string_buffer(&mut item);
+        }
+        self.m92.notification_inbox.clear();
+        self.m92.notif_scroll_offset = 0;
+        self.notifications.clear();
+        self.set_shell_overlay(ShellOverlayKind::None);
+        self.m92.drawer_progress.current_val = 0;
+        self.m92.drawer_progress.end_val = 0;
+        self.m92.drawer_progress.active = false;
+        self.m92.top_snap_bar_active = false;
+        self.m92.top_snap_bar_hover = None;
+        self.m92.snap_assist = None;
+        self.m92.max_hover_dwell = None;
+        self.m92.overview_drag = None;
+        self.m92.overview_hover_win = None;
+        self.context_menu = None;
+        self.hovered_context_item = None;
+        self.window_menu = None;
+        self.hovered_window_menu_item = None;
+        self.dock_menu = None;
+        self.hovered_dock_menu_item = None;
+        self.tray_popup = None;
+        self.hovered_tray_popup_btn = None;
+        self.key_repeat.cancel();
+        self.alt_tab = None;
+        self.snap_preview = None;
+        self.mark_full_dirty();
+    }
+
     /// Returns the retained notification inbox entries (most recent first).
     pub fn notification_inbox(&self) -> &[DesktopNotification] {
         &self.m92.notification_inbox
@@ -587,6 +621,7 @@ impl Desktop {
             || self.m92.snap_assist.is_some();
         self.tray_popup = None;
         self.hovered_tray_popup_btn = None;
+        self.key_repeat.cancel();
         self.context_menu = None;
         self.hovered_context_item = None;
         self.window_menu = None;
@@ -704,6 +739,23 @@ impl Desktop {
         self.m92.notif_scroll_offset = 0;
         self.notifications.clear();
         if changed {
+            self.mark_full_dirty();
+        }
+    }
+
+    /// Dismisses any open context/window/dock/tray menu or M92 shell overlay before window switching.
+    pub(super) fn dismiss_transient_overlays_for_switch(&mut self) {
+        if let Some(menu) = self.context_menu.take() {
+            self.hovered_context_item = None;
+            self.mark_shadowed_dirty(menu.rect, crate::shadow::ShadowElevation::Floating);
+        }
+        let _ = self.dismiss_window_menu();
+        let _ = self.dismiss_dock_menu();
+        let _ = self.dismiss_tray_popup();
+        if self.m92.active_overlay != ShellOverlayKind::None {
+            self.set_shell_overlay(ShellOverlayKind::None);
+        }
+        if self.m92.snap_assist.take().is_some() {
             self.mark_full_dirty();
         }
     }

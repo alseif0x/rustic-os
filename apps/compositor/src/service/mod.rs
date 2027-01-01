@@ -78,6 +78,10 @@ pub trait BlitSink {
     }
     /// Adjusts hardware/OLED output luminance scaling (`15..=100%`, default `100%`).
     fn set_brightness_pct(&mut self, _pct: u8) {}
+    /// Optional monotonic nanosecond clock used for real frame-time telemetry (`SHELL_CTRL_QUERY_PERF`).
+    fn timestamp_ns(&self) -> Option<u64> {
+        None
+    }
     fn shutdown(&mut self) {}
 }
 
@@ -143,15 +147,23 @@ pub struct CompositorService<S: BlitSink> {
     abs_x: u16,
     abs_y: u16,
     abs_pending: bool,
+    abs_ready: bool,
+    abs_ready_x: u16,
+    abs_ready_y: u16,
     rel_dx: i32,
     rel_dy: i32,
     rel_wheel: i32,
     rel_hwheel: i32,
     row_u32: Vec<u32>,
     row_bytes: Vec<u8>,
+    scene_scratch: Option<Surface>,
     scene_v5: scene_v5::SceneV5State,
     shell_cfg_packed: u64,
     brightness_pct: u8,
+    perf_frames_rendered: u32,
+    perf_total_frame_us: u64,
+    perf_last_frame_us: u32,
+    perf_last_dirty_pct: u8,
 }
 
 impl<S: BlitSink> CompositorService<S> {
@@ -181,15 +193,23 @@ impl<S: BlitSink> CompositorService<S> {
             abs_x: 0,
             abs_y: 0,
             abs_pending: false,
+            abs_ready: false,
+            abs_ready_x: 0,
+            abs_ready_y: 0,
             rel_dx: 0,
             rel_dy: 0,
             rel_wheel: 0,
             rel_hwheel: 0,
             row_u32: Vec::new(),
             row_bytes: Vec::new(),
+            scene_scratch: None,
             scene_v5: scene_v5::SceneV5State::new(),
             shell_cfg_packed: ShellConfig::default().pack_u64(),
             brightness_pct: 100,
+            perf_frames_rendered: 0,
+            perf_total_frame_us: 0,
+            perf_last_frame_us: 0,
+            perf_last_dirty_pct: 0,
         };
         service.render_and_blit();
         service
@@ -205,6 +225,14 @@ impl<S: BlitSink> CompositorService<S> {
     /// coalesce into a single dirty-rect blit pass.
     fn handle_input_event_deferred_with_origin(&mut self, event: InputEvent, origin: InputOrigin) {
         let outcomes = self.desktop.handle_input_with_origin(event, origin);
+        self.apply_desktop_outcomes(outcomes, origin);
+    }
+
+    pub(super) fn apply_desktop_outcomes(
+        &mut self,
+        outcomes: Vec<DesktopOutcome>,
+        origin: InputOrigin,
+    ) {
         self.sync_active_window_focus_events(origin);
         for outcome in outcomes {
             match outcome {
@@ -301,7 +329,12 @@ impl<S: BlitSink> CompositorService<S> {
             return;
         }
         if ev_type == EV_SYN {
-            self.flush_pending_abs();
+            if self.abs_pending {
+                self.abs_ready_x = self.abs_x;
+                self.abs_ready_y = self.abs_y;
+                self.abs_ready = true;
+                self.abs_pending = false;
+            }
             return;
         }
         self.flush_pending_abs();
@@ -372,6 +405,11 @@ impl<S: BlitSink> CompositorService<S> {
         self.desktop.has_active_animations()
     }
 
+    /// Returns whether a repeatable key is currently held for software typematic key-repeat.
+    pub const fn has_active_key_repeat(&self) -> bool {
+        self.desktop.has_active_key_repeat()
+    }
+
     /// Advances active shell animations by `dt_ms` milliseconds, returning `true` when a frame
     /// repaint is needed.
     pub fn tick_animations(&mut self, dt_ms: u32) -> bool {
@@ -385,97 +423,108 @@ impl<S: BlitSink> CompositorService<S> {
 
     /// Renders pending desktop damage and blits dirty rects into the display sink when present.
     pub fn render_and_blit(&mut self) {
+        self.flush_pending_abs();
         self.flush_pending_rel();
+        let t0_ns = self.sink.timestamp_ns();
         let (surface, dirty) = self.desktop.render();
-        if dirty.is_empty() || !self.sink.is_gop() {
+        if dirty.is_empty() {
             return;
         }
-        let fmt = self.sink.pixel_format();
-        let bpp = usize::from(fmt.bytes_per_pixel);
-        let pitch = self.sink.pitch() as usize;
-        let fb_w = self.sink.fb_width();
-        let fb_h = self.sink.fb_height();
-        if bpp == 0 || pitch == 0 || fb_w == 0 || fb_h == 0 {
-            return;
-        }
-        let fb_bounds = Rect::new(0, 0, fb_w, fb_h);
-        let surf_bounds = surface.bounds();
-        let surf_w = surface.width() as usize;
-        let pixels = surface.pixels();
-
+        let screen_area = u64::from(surface.width()).saturating_mul(u64::from(surface.height()));
+        let dirty_area: u64 = dirty
+            .iter()
+            .map(|r| u64::from(r.w).saturating_mul(u64::from(r.h)))
+            .sum();
+        let dirty_pct = (dirty_area.saturating_mul(100) + screen_area / 2)
+            .checked_div(screen_area)
+            .map_or(0, |pct| pct.min(100) as u8);
         let mut blitted_any = false;
-        for &rect in dirty {
-            let Some(vis) = rect
-                .intersect(surf_bounds)
-                .and_then(|r| r.intersect(fb_bounds))
-            else {
-                continue;
-            };
-            if let Some(presented) = self.sink.present_rect(vis, surface) {
-                if presented {
-                    blitted_any = true;
-                }
-                continue;
-            }
-            let cols = vis.w as usize;
-            let x0 = vis.x as usize;
+        if self.sink.is_gop() {
+            let fmt = self.sink.pixel_format();
+            let bpp = usize::from(fmt.bytes_per_pixel);
+            let pitch = self.sink.pitch() as usize;
+            let fb_w = self.sink.fb_width();
+            let fb_h = self.sink.fb_height();
+            if bpp != 0 && pitch != 0 && fb_w != 0 && fb_h != 0 {
+                let fb_bounds = Rect::new(0, 0, fb_w, fb_h);
+                let surf_bounds = surface.bounds();
+                let surf_w = surface.width() as usize;
+                let pixels = surface.pixels();
 
-            if bpp == 4 {
-                let is_native_bgrx =
-                    fmt.red_shift == 16 && fmt.green_shift == 8 && fmt.blue_shift == 0;
-                if is_native_bgrx {
-                    for row in 0..(vis.h as usize) {
-                        let y = vis.y as usize + row;
-                        let src_start = y * surf_w + x0;
-                        let Some(byte_off) = y
-                            .checked_mul(pitch)
-                            .and_then(|r| x0.checked_mul(4).and_then(|x| r.checked_add(x)))
-                        else {
-                            break;
-                        };
-                        self.sink
-                            .write_row_u32(byte_off, &pixels[src_start..src_start + cols]);
-                    }
-                } else {
-                    self.row_u32.clear();
-                    self.row_u32.reserve(cols);
-                    for row in 0..(vis.h as usize) {
-                        let y = vis.y as usize + row;
-                        let src_start = y * surf_w + x0;
-                        self.row_u32.clear();
-                        for &argb in &pixels[src_start..src_start + cols] {
-                            self.row_u32.push(fmt.pack_u32(Color::from_argb_u32(argb)));
-                        }
-                        let Some(byte_off) = y
-                            .checked_mul(pitch)
-                            .and_then(|r| x0.checked_mul(4).and_then(|x| r.checked_add(x)))
-                        else {
-                            break;
-                        };
-                        self.sink.write_row_u32(byte_off, &self.row_u32);
-                    }
-                }
-                blitted_any = true;
-            } else if bpp == 3 {
-                self.row_bytes.clear();
-                self.row_bytes.reserve(cols * 3);
-                for row in 0..(vis.h as usize) {
-                    let y = vis.y as usize + row;
-                    let src_start = y * surf_w + x0;
-                    self.row_bytes.clear();
-                    for &argb in &pixels[src_start..src_start + cols] {
-                        let packed = fmt.pack_u32(Color::from_argb_u32(argb)).to_le_bytes();
-                        self.row_bytes.extend_from_slice(&packed[..3]);
-                    }
-                    let Some(byte_off) = y
-                        .checked_mul(pitch)
-                        .and_then(|r| x0.checked_mul(3).and_then(|x| r.checked_add(x)))
+                for &rect in dirty {
+                    let Some(vis) = rect
+                        .intersect(surf_bounds)
+                        .and_then(|r| r.intersect(fb_bounds))
                     else {
-                        break;
+                        continue;
                     };
-                    self.sink.write_row_bytes(byte_off, &self.row_bytes);
+                    if let Some(presented) = self.sink.present_rect(vis, surface) {
+                        if presented {
+                            blitted_any = true;
+                        }
+                        continue;
+                    }
+                    let cols = vis.w as usize;
+                    let x0 = vis.x as usize;
+
+                    if bpp == 4 {
+                        let is_native_bgrx =
+                            fmt.red_shift == 16 && fmt.green_shift == 8 && fmt.blue_shift == 0;
+                        if is_native_bgrx {
+                            for row in 0..(vis.h as usize) {
+                                let y = vis.y as usize + row;
+                                let src_start = y * surf_w + x0;
+                                let Some(byte_off) = y
+                                    .checked_mul(pitch)
+                                    .and_then(|r| x0.checked_mul(4).and_then(|x| r.checked_add(x)))
+                                else {
+                                    break;
+                                };
+                                self.sink
+                                    .write_row_u32(byte_off, &pixels[src_start..src_start + cols]);
+                            }
+                        } else {
+                            self.row_u32.clear();
+                            self.row_u32.reserve(cols);
+                            for row in 0..(vis.h as usize) {
+                                let y = vis.y as usize + row;
+                                let src_start = y * surf_w + x0;
+                                self.row_u32.clear();
+                                for &argb in &pixels[src_start..src_start + cols] {
+                                    self.row_u32.push(fmt.pack_u32(Color::from_argb_u32(argb)));
+                                }
+                                let Some(byte_off) = y
+                                    .checked_mul(pitch)
+                                    .and_then(|r| x0.checked_mul(4).and_then(|x| r.checked_add(x)))
+                                else {
+                                    break;
+                                };
+                                self.sink.write_row_u32(byte_off, &self.row_u32);
+                            }
+                        }
+                        blitted_any = true;
+                    } else if bpp == 3 {
+                        self.row_bytes.clear();
+                        self.row_bytes.reserve(cols * 3);
+                        for row in 0..(vis.h as usize) {
+                            let y = vis.y as usize + row;
+                            let src_start = y * surf_w + x0;
+                            self.row_bytes.clear();
+                            for &argb in &pixels[src_start..src_start + cols] {
+                                let packed = fmt.pack_u32(Color::from_argb_u32(argb)).to_le_bytes();
+                                self.row_bytes.extend_from_slice(&packed[..3]);
+                            }
+                            let Some(byte_off) = y
+                                .checked_mul(pitch)
+                                .and_then(|r| x0.checked_mul(3).and_then(|x| r.checked_add(x)))
+                            else {
+                                break;
+                            };
+                            self.sink.write_row_bytes(byte_off, &self.row_bytes);
+                        }
+                        blitted_any = true;
+                    }
                 }
-                blitted_any = true;
             }
         }
 
@@ -483,6 +532,20 @@ impl<S: BlitSink> CompositorService<S> {
             self.sink.flush_frame();
             self.blits = self.blits.saturating_add(1);
         }
+        let elapsed_us = t0_ns
+            .and_then(|t0| {
+                self.sink
+                    .timestamp_ns()
+                    .map(|t1| t1.saturating_sub(t0) / 1000)
+            })
+            .unwrap_or(0)
+            .min(u64::from(u32::MAX)) as u32;
+        self.perf_frames_rendered = self.perf_frames_rendered.saturating_add(1);
+        self.perf_last_frame_us = elapsed_us;
+        self.perf_total_frame_us = self
+            .perf_total_frame_us
+            .saturating_add(u64::from(elapsed_us));
+        self.perf_last_dirty_pct = dirty_pct;
     }
 
     /// Dispatches one decoded IPC [`Request`] (excluding `AttachVmo` and `Exit`)
@@ -998,9 +1061,10 @@ impl<S: BlitSink> CompositorService<S> {
         self.preserve_scene_focus_and_text(window_id, &mut tree);
 
         let mut replaced_chars: u64 = 0;
-        if !cmds.is_empty() {
+        let has_cmds = !cmds.is_empty();
+        if has_cmds {
             let bg = self.desktop.shell_palette().window_bg;
-            let mut surface = match self.desktop.take_window_surface(window_id) {
+            let mut surface = match self.scene_scratch.take() {
                 Some(mut existing)
                     if existing.width() == client_rect.w && existing.height() == client_rect.h =>
                 {
@@ -1016,12 +1080,18 @@ impl<S: BlitSink> CompositorService<S> {
                 cmds,
                 ds,
             );
-            if self.desktop.set_window_surface(window_id, surface).is_err() {
-                return Reply::error(UI_STATUS_NOT_FOUND);
+            match self.desktop.replace_window_surface_diff(window_id, surface) {
+                Ok(prev) => self.scene_scratch = prev,
+                Err(_) => return Reply::error(UI_STATUS_NOT_FOUND),
             }
         }
 
-        if self.desktop.set_window_tree(window_id, tree).is_err() {
+        let tree_res = if has_cmds {
+            self.desktop.set_window_tree_after_surface(window_id, tree)
+        } else {
+            self.desktop.set_window_tree(window_id, tree)
+        };
+        if tree_res.is_err() {
             return Reply::error(UI_STATUS_NOT_FOUND);
         }
         self.render_and_blit();

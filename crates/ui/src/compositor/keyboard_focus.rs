@@ -9,89 +9,82 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use crate::input::{
-    KEY_CAPSLOCK, KEY_F4, KEY_F10, KEY_F11, KEY_LEFTALT, KEY_LEFTCTRL, KEY_LEFTMETA, KEY_LEFTSHIFT,
-    KEY_RIGHTALT, KEY_RIGHTCTRL, KEY_RIGHTMETA, KEY_RIGHTSHIFT, KeyKind, translate_key,
+    KEY_F4, KEY_F10, KEY_F11, KEY_LEFTMETA, KEY_RIGHTMETA, KeyKind, is_es_altgr_code,
+    translate_key_seq,
 };
 use crate::semantic::{Role, SemanticNode, WindowId};
 
 use super::*;
 
 impl Desktop {
+    /// Advances software typematic key-repeat (`400 ms` initial delay, `33 ms` interval) and
+    /// returns any repeated [`DesktopOutcome`]s produced at `now_ms`.
+    pub fn tick_key_repeat(&mut self, now_ms: u64) -> Vec<DesktopOutcome> {
+        if now_ms > self.clock_ms {
+            self.clock_ms = now_ms;
+        }
+        if self.trusted_prompt.is_active() || self.hung_app.is_active() {
+            self.key_repeat.cancel();
+            return Vec::new();
+        }
+        let Some(code) = self.key_repeat.poll_due(now_ms) else {
+            return Vec::new();
+        };
+        let mut outcomes = Vec::new();
+        let (first, second) =
+            translate_key_seq(self.keymap, code, self.modifiers, &mut self.dead_key);
+        if let Some(kind) = first {
+            self.dispatch_translated_key(code, kind, &mut outcomes);
+        }
+        if let Some(kind) = second {
+            self.dispatch_translated_key(code, kind, &mut outcomes);
+        }
+        outcomes
+    }
+
     pub(super) fn handle_key_event(
         &mut self,
         code: u16,
         pressed: bool,
         outcomes: &mut Vec<DesktopOutcome>,
     ) {
-        match code {
-            KEY_LEFTSHIFT | KEY_RIGHTSHIFT => {
-                if pressed {
-                    self.super_tap_clean = false;
-                }
-                self.modifiers.shift = pressed;
-                return;
-            }
-            KEY_LEFTCTRL | KEY_RIGHTCTRL => {
-                if pressed {
-                    self.super_tap_clean = false;
-                }
-                self.modifiers.ctrl = pressed;
-                return;
-            }
-            KEY_LEFTALT => {
-                if pressed {
-                    self.super_tap_clean = false;
-                }
-                self.modifiers.alt = pressed;
-                if !pressed && self.alt_tab.take().is_some() {
-                    self.mark_full_dirty();
-                }
-                return;
-            }
-            KEY_RIGHTALT => {
-                if pressed {
-                    self.super_tap_clean = false;
-                }
-                self.modifiers.altgr = pressed;
-                return;
-            }
-            KEY_CAPSLOCK => {
-                if pressed {
-                    self.super_tap_clean = false;
-                    self.modifiers.caps_lock = !self.modifiers.caps_lock;
-                }
-                return;
-            }
-            KEY_LEFTMETA | KEY_RIGHTMETA => {
-                if pressed && !self.modifiers.meta {
+        let was_meta = self.modifiers.meta;
+        let was_alt = self.modifiers.alt;
+        if self.mod_keys.apply(code, pressed, &mut self.modifiers) {
+            if code == KEY_LEFTMETA || code == KEY_RIGHTMETA {
+                if pressed && !was_meta {
                     self.super_tap_clean = true;
-                } else if !pressed && self.super_tap_clean {
+                } else if !pressed && !self.modifiers.meta && self.super_tap_clean {
                     self.super_tap_clean = false;
-                    self.modifiers.meta = false;
                     self.toggle_shell_overlay(ShellOverlayKind::MissionControl);
-                    return;
                 }
-                self.modifiers.meta = pressed;
-                return;
+            } else if pressed {
+                self.super_tap_clean = false;
             }
-            _ => {
-                if pressed {
-                    self.super_tap_clean = false;
-                }
+            if was_alt && !self.modifiers.alt && self.alt_tab.take().is_some() {
+                self.mark_full_dirty();
             }
-        }
-        if !pressed {
+            if self.modifiers.ctrl || self.modifiers.alt || self.modifiers.meta {
+                self.key_repeat.cancel();
+            }
             return;
         }
+        if !pressed {
+            self.key_repeat.release(code);
+            return;
+        }
+        self.super_tap_clean = false;
         self.m92.max_hover_dwell = None;
         // Standard OS function-key shortcuts (handled directly on evdev keycode across all keymaps).
         if code == KEY_F4 && self.modifiers.alt && !self.modifiers.ctrl && !self.modifiers.meta {
+            self.key_repeat.cancel();
             if let Some(win_id) = self.active_window_id() {
                 self.request_user_close(win_id, outcomes);
             }
             return;
         }
         if code == KEY_F10 && self.modifiers.alt && !self.modifiers.ctrl && !self.modifiers.meta {
+            self.key_repeat.cancel();
             if let Some(win_id) = self.active_window_id()
                 && let Ok(bounds) = self.toggle_maximize_window(win_id)
             {
@@ -100,6 +93,7 @@ impl Desktop {
             return;
         }
         if code == KEY_F11 && !self.modifiers.ctrl && !self.modifiers.alt && !self.modifiers.meta {
+            self.key_repeat.cancel();
             if let Some(win_id) = self.active_window_id()
                 && let Ok(bounds) = self.toggle_fullscreen_window(win_id)
             {
@@ -107,10 +101,36 @@ impl Desktop {
             }
             return;
         }
-        let Some(kind) = translate_key(self.keymap, code, self.modifiers, &mut self.dead_key)
-        else {
+        let (first, second) =
+            translate_key_seq(self.keymap, code, self.modifiers, &mut self.dead_key);
+        let Some(first_kind) = first else {
+            self.key_repeat.cancel();
             return;
         };
+        let es_altgr = self.keymap == Keymap::Es
+            && self.modifiers.ctrl
+            && self.modifiers.alt
+            && !self.modifiers.meta
+            && is_es_altgr_code(code);
+        let repeat_mods_ok =
+            (!self.modifiers.ctrl && !self.modifiers.alt && !self.modifiers.meta) || es_altgr;
+        if repeat_mods_ok && is_repeatable_key_kind(first_kind) {
+            self.key_repeat.arm(code, self.clock_ms);
+        } else {
+            self.key_repeat.cancel();
+        }
+        self.dispatch_translated_key(code, first_kind, outcomes);
+        if let Some(second_kind) = second {
+            self.dispatch_translated_key(code, second_kind, outcomes);
+        }
+    }
+
+    fn dispatch_translated_key(
+        &mut self,
+        code: u16,
+        kind: KeyKind,
+        outcomes: &mut Vec<DesktopOutcome>,
+    ) {
         match kind {
             KeyKind::VolumeMute => {
                 if self.volume_pct == 0 {
@@ -172,6 +192,9 @@ impl Desktop {
             _ => {}
         }
         if kind == KeyKind::Escape {
+            if self.cancel_active_drag(outcomes) {
+                return;
+            }
             if let Some(menu) = self.context_menu.take() {
                 self.hovered_context_item = None;
                 self.mark_shadowed_dirty(menu.rect, crate::shadow::ShadowElevation::Floating);
@@ -216,6 +239,7 @@ impl Desktop {
             return;
         }
         if kind == KeyKind::Tab && self.modifiers.alt {
+            self.dismiss_transient_overlays_for_switch();
             if let Some(next_id) = self.step_alt_tab(self.modifiers.shift) {
                 outcomes.push(DesktopOutcome::WindowActivated(next_id));
             }
@@ -282,8 +306,11 @@ impl Desktop {
                 _ => {}
             }
         }
-        // Ctrl+Alt+1..4 or Super+1..4 switches virtual desktop; with Shift moves active window.
-        if (self.modifiers.ctrl && self.modifiers.alt && !self.modifiers.meta)
+        // Ctrl+Alt+1..4 (non-ES, preserving ISO-ES AltGr fallback |@#~) or Super+1..4 switches workspace.
+        if (self.keymap != Keymap::Es
+            && self.modifiers.ctrl
+            && self.modifiers.alt
+            && !self.modifiers.meta)
             || (self.modifiers.meta && !self.modifiers.ctrl && !self.modifiers.alt)
         {
             let target_ws = match code {
@@ -694,8 +721,14 @@ impl Desktop {
                 }));
             }
             KeyKind::Char(ch) => {
-                if self_caret {
-                    if !self.modifiers.ctrl && !self.modifiers.alt && !self.modifiers.meta {
+                let es_altgr = self.keymap == Keymap::Es
+                    && self.modifiers.ctrl
+                    && self.modifiers.alt
+                    && !self.modifiers.meta
+                    && is_es_altgr_code(code);
+                if (!self.modifiers.ctrl && !self.modifiers.alt && !self.modifiers.meta) || es_altgr
+                {
+                    if self_caret {
                         let node_id = self
                             .window(win_id)
                             .and_then(|w| w.tree.focused_node())
@@ -708,26 +741,26 @@ impl Desktop {
                             action: String::from("text"),
                             arg: s,
                         }));
-                    }
-                } else {
-                    let mut s = String::new();
-                    s.push(ch);
-                    if let Some(ev) = self.edit_focused_text_input_caret(
-                        win_id,
-                        |v, caret, select_all| {
-                            if *select_all {
-                                v.clear();
-                                *caret = 0;
-                                *select_all = false;
-                            }
-                            let byte_idx = char_to_byte_idx(v, *caret);
-                            v.insert(byte_idx, ch);
-                            *caret += 1;
-                        },
-                        "key",
-                        s,
-                    ) {
-                        outcomes.push(DesktopOutcome::Action(ev));
+                    } else {
+                        let mut s = String::new();
+                        s.push(ch);
+                        if let Some(ev) = self.edit_focused_text_input_caret(
+                            win_id,
+                            |v, caret, select_all| {
+                                if *select_all {
+                                    v.clear();
+                                    *caret = 0;
+                                    *select_all = false;
+                                }
+                                let byte_idx = char_to_byte_idx(v, *caret);
+                                v.insert(byte_idx, ch);
+                                *caret += 1;
+                            },
+                            "key",
+                            s,
+                        ) {
+                            outcomes.push(DesktopOutcome::Action(ev));
+                        }
                     }
                 }
             }
