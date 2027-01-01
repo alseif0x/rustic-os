@@ -11,11 +11,12 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use rustic_sdk::{
-    rbus::Value,
+    rbus::{CallRequest, Value},
     ui_kit::{
         FAMILY_MONO, FAMILY_SANS, RADIUS_SM, SceneBuilder, ScrollState, TEXT_ALIGN_LEFT,
         TYPE_CAPTION, TYPE_MONO, TYPE_SMALL, TerminalPalette, ThemePalette, UiRect, WEIGHT_MEDIUM,
-        WEIGHT_REGULAR, WEIGHT_SEMIBOLD, center_text_y, icon, text_width,
+        WEIGHT_REGULAR, WEIGHT_SEMIBOLD, center_text_y, encode_cmds_to_binary, icon,
+        set_scene_binary_request, text_width,
     },
 };
 
@@ -36,9 +37,9 @@ pub(super) const PTY_CANVAS_TOP_Y: u64 = TAB_STRIP_H + (PTY_STRIP_HEIGHT as u64)
 /// Crisp `19dp` visual row pitch paired with `13dp` `JetBrainsMonoNL`.
 pub(super) const VISUAL_ROW_H: u64 = 19;
 
-/// Upper bound on total draw commands emitted in a single `ui.set_scene` packet so colorful
-/// 256-color/TrueColor frames stay comfortably inside `RBusClient`'s 32 KiB wire budget.
-const MAX_SCENE_CMDS: usize = 260;
+/// Safety cap on draw commands per `scene_bin` frame (eliminates legacy 260-cmd truncation on
+/// `2560×1600` colorful multi-span screens while bounding worst-case allocation).
+const MAX_SCENE_CMDS: usize = 2048;
 
 struct TermVisuals {
     pal: ThemePalette,
@@ -117,7 +118,7 @@ fn semantic_document_node(
         (String::from("text"), Value::Str(String::new())),
         (String::from("value"), Value::Str(String::new())),
         (String::from("href"), Value::Str(String::new())),
-        (String::from("focused"), Value::Bool(false)),
+        (String::from("focused"), Value::Bool(true)),
         (String::from("x"), Value::U64(bounds.0)),
         (String::from("y"), Value::U64(bounds.1)),
         (String::from("w"), Value::U64(bounds.2)),
@@ -128,6 +129,8 @@ fn semantic_document_node(
                 Value::Str(String::from("focus")),
                 Value::Str(String::from("click")),
                 Value::Str(String::from("drag")),
+                Value::Str(String::from("key")),
+                Value::Str(String::from("tab_capture")),
             ]),
         ),
         (String::from("children"), Value::List(children)),
@@ -206,24 +209,26 @@ fn render_tab_strip(
             break;
         }
         let w = tab_w.min(cw.saturating_sub(cx + new_btn_w + 10));
-        let tab_y = 4u64;
-        let tab_h = TAB_STRIP_H - 5;
+        let tab_y = 3u64;
+        let tab_h = TAB_STRIP_H - 4;
+        let label_band_h = tab_h.saturating_sub(3);
 
         if meta.active {
             sb.rounded_rect(cx, tab_y, w, tab_h + 1, RADIUS_SM, vis.tp.bg);
-            sb.fill_rect(
-                cx + 8,
-                TAB_STRIP_H.saturating_sub(2),
-                w.saturating_sub(16),
+            sb.rounded_rect(
+                cx + 10,
+                TAB_STRIP_H.saturating_sub(3),
+                w.saturating_sub(20).max(12),
                 2,
+                1,
                 vis.pal.accent,
             );
         } else {
             sb.fill_rect(
                 cx + w.saturating_sub(1),
-                tab_y + 4,
+                tab_y + 5,
                 1,
-                tab_h.saturating_sub(8),
+                tab_h.saturating_sub(10),
                 vis.pal.border_subtle,
             );
         }
@@ -246,7 +251,7 @@ fn render_tab_strip(
 
         sb.icon(
             cx + 8,
-            tab_y + tab_h.saturating_sub(12) / 2,
+            tab_y + label_band_h.saturating_sub(12) / 2,
             12,
             icon::TERMINAL,
             icon_fg,
@@ -259,7 +264,7 @@ fn render_tab_strip(
         if label_w >= 8 {
             sb.text_v6(
                 label_x,
-                center_text_y(tab_y, tab_h, TYPE_SMALL),
+                center_text_y(tab_y, label_band_h, TYPE_SMALL),
                 label_w.min(u64::from(u16::MAX)) as u16,
                 TYPE_SMALL,
                 weight,
@@ -288,11 +293,11 @@ fn render_tab_strip(
         ));
 
         if show_close {
-            let close_x = cx + w.saturating_sub(18);
-            let close_y = tab_y + tab_h.saturating_sub(16) / 2;
+            let close_x = cx + w.saturating_sub(19);
+            let close_y = tab_y + label_band_h.saturating_sub(16) / 2;
             sb.icon(
                 close_x + 3,
-                close_y + 3,
+                tab_y + label_band_h.saturating_sub(10) / 2,
                 10,
                 icon::CLOSE,
                 vis.pal.text_muted,
@@ -806,7 +811,7 @@ fn encode_shell_scene(state: &TermState) -> (Vec<Value>, Vec<Value>) {
         "paragraph",
         "prompt",
         &prompt_text,
-        true,
+        false,
         (CANVAS_PAD_X, prompt_y, prompt_w, VISUAL_ROW_H),
         &[],
     ));
@@ -824,4 +829,24 @@ fn encode_shell_scene(state: &TermState) -> (Vec<Value>, Vec<Value>) {
     }
     nodes[0] = semantic_document_node(&state.title, (0, 0, cw, ch), child_ids);
     (nodes, cmds)
+}
+
+/// Encodes the terminal scene into a compact v6 `ui.set_scene` binary `scene_bin` request,
+/// eliminating legacy 260-command truncation on tall high-DPI `2560×1600` windows.
+pub(super) fn build_scene_binary_request(window_id: u64, state: &TermState) -> CallRequest {
+    let (nodes, cmds) = encode_scene(state);
+    let bin = encode_cmds_to_binary(&cmds);
+    set_scene_binary_request(window_id, nodes, bin)
+}
+
+/// Refreshes the terminal's live `ShellThemeSnapshot` from the compositor; returns `true` when
+/// the active Theme Pack / Dark-Light mode / Accent actually changed.
+pub(super) fn sync_live_theme(state: &mut TermState, bus: &mut impl super::TermBus) -> bool {
+    let next = super::query_live_shell_theme(bus);
+    if next != state.shell_theme {
+        state.set_shell_theme(next);
+        true
+    } else {
+        false
+    }
 }

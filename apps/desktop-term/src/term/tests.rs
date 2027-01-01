@@ -92,8 +92,11 @@ impl TermBus for MockTermBus {
                     Some(Value::List(items)) => items.clone(),
                     _ => Vec::new(),
                 };
-                let cmds = match req.arg("cmds") {
-                    Some(Value::List(items)) => items.clone(),
+                let cmds = match (req.arg("cmds"), req.arg("scene_bin")) {
+                    (Some(Value::List(items)), _) => items.clone(),
+                    (_, Some(Value::Bytes(bin))) if !bin.is_empty() => {
+                        vec![Value::Bytes(bin.clone())]
+                    }
                     _ => Vec::new(),
                 };
                 self.scenes.push((nodes, cmds));
@@ -992,7 +995,7 @@ fn full_terminal_commands_ping_net_fs_sys_pipes_redirection_and_tab_complete_wor
     assert!(
         all_texts
             .iter()
-            .any(|t| t.contains("RusticOS rustic-os 5.0.0"))
+            .any(|t| t.contains("RusticOS rustic-os 6.0.0"))
     );
     assert!(all_texts.iter().any(|t| t.contains("desktop-term")));
     assert!(all_texts.iter().any(|t| t.contains("Mem (MiB):")));

@@ -111,7 +111,10 @@ pub(super) fn parse_shortcut(action: &str, raw_arg: &str) -> Option<BrowserShort
         Some(BrowserShortcut::CloseTab)
     } else if key.eq_ignore_ascii_case("ctrl+l") {
         Some(BrowserShortcut::FocusOmnibox)
-    } else if key.eq_ignore_ascii_case("ctrl+r") || key.eq_ignore_ascii_case("f5") {
+    } else if key.eq_ignore_ascii_case("ctrl+r")
+        || key.eq_ignore_ascii_case("ctrl+shift+r")
+        || key.eq_ignore_ascii_case("f5")
+    {
         Some(BrowserShortcut::Reload)
     } else if key.eq_ignore_ascii_case("ctrl+f") {
         Some(BrowserShortcut::OpenFind)
@@ -129,16 +132,21 @@ pub(super) fn parse_shortcut(action: &str, raw_arg: &str) -> Option<BrowserShort
         || key.eq_ignore_ascii_case("ctrl+shift++")
     {
         Some(BrowserShortcut::ZoomIn)
-    } else if key.eq_ignore_ascii_case("ctrl+-") || key.eq_ignore_ascii_case("ctrl+minus") {
+    } else if key.eq_ignore_ascii_case("ctrl+-")
+        || key.eq_ignore_ascii_case("ctrl+_")
+        || key.eq_ignore_ascii_case("ctrl+shift+-")
+        || key.eq_ignore_ascii_case("ctrl+minus")
+    {
         Some(BrowserShortcut::ZoomOut)
     } else if key.eq_ignore_ascii_case("ctrl+0") {
         Some(BrowserShortcut::ZoomReset)
     } else if key.eq_ignore_ascii_case("ctrl+d") {
         Some(BrowserShortcut::ToggleBookmark)
-    } else if key.eq_ignore_ascii_case("ctrl+tab") {
+    } else if key.eq_ignore_ascii_case("ctrl+tab") || key.eq_ignore_ascii_case("ctrl+pagedown") {
         Some(BrowserShortcut::NextTab)
     } else if key.eq_ignore_ascii_case("ctrl+shift+tab")
         || key.eq_ignore_ascii_case("shift+ctrl+tab")
+        || key.eq_ignore_ascii_case("ctrl+pageup")
     {
         Some(BrowserShortcut::PrevTab)
     } else {

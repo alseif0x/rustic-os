@@ -379,7 +379,11 @@ fn ios_ipa_preview_without_vfs_read_renders_badges_and_dispatches_sys_open_file(
     bus.push_click(NODE_ENTRY_BASE);
     // Single-click `CrashKart.ipa` (preview via stat), then double-click -> `sys.open_file`.
     bus.push_click(NODE_ENTRY_BASE);
-    bus.push_click(NODE_ENTRY_BASE);
+    bus.events.push_back(CompatMockEvent {
+        node_id: NODE_ENTRY_BASE,
+        action: "double_click",
+        arg: String::new(),
+    });
     // Single-click `RetroSim.IPA` (preview via stat), then click `[Open]` -> `sys.open_file`.
     bus.push_click(NODE_ENTRY_BASE + 1);
     bus.push_click(NODE_OPEN_FILE);

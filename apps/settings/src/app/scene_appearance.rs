@@ -21,7 +21,9 @@ use rustic_sdk::{
     },
 };
 
-use super::scene_v6::{begin_v6_shell, clamped_scroll, finish_v6_shell, scrolled_item_y};
+use super::scene_v6::{
+    begin_v6_shell, clamped_scroll, clip_viewport_nodes, finish_v6_shell, scrolled_item_y,
+};
 use super::wifi_flow::tab_index;
 use super::*;
 
@@ -44,6 +46,7 @@ pub(super) fn build_appearance_scene(
     );
     let off = scroll.offset_y;
 
+    let vp_nodes_start = sb.nodes.len();
     sb.push_clip(vp.x, vp.y, vp.w, vp.h, 0);
 
     // ── Section 1: 5 Visual Theme Pack Cards (virt y = 2..88) ────────────────────────────────
@@ -59,6 +62,7 @@ pub(super) fn build_appearance_scene(
     draw_shell_chrome_group(&mut sb, &pal, state, x, cw, off, vp);
 
     sb.pop_clip();
+    clip_viewport_nodes(&mut sb, vp, vp_nodes_start);
     scroll.draw_scrollbar(&mut sb, vp, &pal);
 
     finish_v6_shell(sb, &pal, &lay, state)
@@ -132,6 +136,13 @@ fn draw_theme_packs_section(
         let cx = x + (idx as u64) * (card_w + gap);
         let is_cur = active_pack == pack;
         let preview = ThemePalette::for_pack(pack, state.shell_theme.accent);
+        let pack_dot_color = match pack {
+            ThemePack::Obsidian => 0xFF35_84E4,
+            ThemePack::Alabaster => 0xFF2B_74D4,
+            ThemePack::TokyoNight => 0xFF91_41AC,
+            ThemePack::CatppuccinMocha => 0xFFCB_A6F7,
+            ThemePack::Nord => 0xFF88_C0D0,
+        };
 
         // Mini desktop window swatch preview.
         sb.rounded_rect(cx, card_y, card_w, card_h, RADIUS_MD, preview.bg_window);
@@ -140,7 +151,7 @@ fn draw_theme_packs_section(
         let body_x = cx + 3 + side_w + 3;
         let body_w = card_w.saturating_sub(side_w + 10);
         sb.rounded_rect(body_x, card_y + 6, body_w, 26, 4, preview.bg_surface);
-        sb.circle(body_x + 9, card_y + 19, 4, preview.accent);
+        sb.circle(body_x + 9, card_y + 19, 4, pack_dot_color);
 
         // Clean label footer inside the preview card.
         sb.text_v6(

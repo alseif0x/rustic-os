@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Bounded telemetry polling cadence and failure backoff policy for `supervisor`.
 
+use alloc::string::String;
+
 /// Idle polling interval for `net.wifi_status` / `net.bt_status` / `net.info`
 /// (100 Hz kernel ticks -> 500 ticks = 5.0 s).
 pub const NET_TELEMETRY_IDLE_TICKS: u64 = 500;
@@ -14,12 +16,13 @@ pub const NET_TELEMETRY_BACKOFF_TICKS: u64 = 1_500;
 pub const POWER_TELEMETRY_IDLE_TICKS: u64 = 1_000;
 
 /// Cached shell-bar network/wireless status snapshot.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct NetTelemetrySnapshot {
     pub net_online: bool,
     pub bt_enabled: bool,
     pub wifi_connected: bool,
     pub wifi_rssi: i8,
+    pub wifi_ssid: String,
 }
 
 /// Rate limiter and backoff cache preventing `supervisor` from polling `net-srv`
@@ -48,7 +51,7 @@ impl NetTelemetryCache {
 
     /// Returns the most recently cached network/wireless snapshot.
     pub fn cached(&self) -> NetTelemetrySnapshot {
-        self.snapshot
+        self.snapshot.clone()
     }
 
     /// Stores a fresh successful snapshot and clears any active timeout backoff.
@@ -88,8 +91,9 @@ mod tests {
             bt_enabled: true,
             wifi_connected: true,
             wifi_rssi: -52,
+            wifi_ssid: String::from("HEMMET_AJ"),
         };
-        cache.record_success(100, snap);
+        cache.record_success(100, snap.clone());
         assert_eq!(cache.cached(), snap);
 
         // Within 500-tick idle window: suppressed unless forced.
@@ -116,8 +120,9 @@ mod tests {
             bt_enabled: false,
             wifi_connected: true,
             wifi_rssi: -61,
+            wifi_ssid: String::from("LabWiFi"),
         };
-        cache.record_success(1_000, initial);
+        cache.record_success(1_000, initial.clone());
         cache.record_failure(1_500);
 
         // Retains last known snapshot and stays backed off for 1500 ticks.

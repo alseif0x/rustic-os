@@ -22,7 +22,8 @@ use super::{
     CHROME_HEIGHT, FIND_BAR_HEIGHT, NODE_BACK, NODE_BOOKMARK, NODE_CLOSE_TAB, NODE_DOWNLOAD,
     NODE_FIND_CLOSE, NODE_FIND_INPUT, NODE_FIND_NEXT, NODE_FIND_TOGGLE, NODE_FORWARD, NODE_GO,
     NODE_LIBRARY, NODE_NEW_TAB, NODE_OPEN_DOWNLOAD_DIR, NODE_OPEN_FIREFOX, NODE_RELOAD,
-    NODE_TAB_BASE, NODE_TOAST_DISMISS, NODE_URL, TAB_BAR_HEIGHT, TOOLBAR_HEIGHT,
+    NODE_TAB_BASE, NODE_TAB_CLOSE_BASE, NODE_TOAST_DISMISS, NODE_URL, TAB_BAR_HEIGHT,
+    TOOLBAR_HEIGHT,
 };
 
 /// Height in logical `dp` of the optional bottom download/status toast strip.
@@ -57,6 +58,7 @@ pub(super) struct BrowserChromeView<'a> {
 /// Precomputed horizontal geometry for tab strip & navigation toolbar semantic nodes and draw calls.
 pub(super) struct ChromeLayout {
     pub(super) pill_w: u32,
+    pub(super) inline_tab_close: bool,
     pub(super) new_tab_x: u64,
     pub(super) close_tab_x: u64,
     pub(super) bookmark_x: u64,
@@ -84,16 +86,23 @@ impl ChromeLayout {
         let bookmark_x = download_x.saturating_sub(26 + 4);
 
         let right_edge = bookmark_x.saturating_sub(8);
-        let tab_btn_pair_w = 22 + 3 + 22 + 4;
-        let avail_for_tabs = right_edge.saturating_sub(6 + tab_btn_pair_w).max(24);
+        let new_tab_reserve = 10 + 22 + 4;
+        let avail_for_tabs = right_edge.saturating_sub(6 + new_tab_reserve).max(24);
         let n = tab_count.max(1) as u64;
         let gaps = n.saturating_sub(1).saturating_mul(4);
         let pill_w = (avail_for_tabs.saturating_sub(gaps) / n).clamp(24, 184) as u32;
+        let inline_tab_close = pill_w >= 48;
 
-        let tabs_end = 6 + n.saturating_mul(u64::from(pill_w) + 4);
-        let max_new_x = right_edge.saturating_sub(47);
-        let new_tab_x = tabs_end.min(max_new_x);
-        let close_tab_x = new_tab_x.saturating_add(25);
+        let tabs_end = 6 + n.saturating_mul(u64::from(pill_w) + 4).saturating_sub(4);
+        let (new_tab_x, close_tab_x) = if inline_tab_close {
+            let max_new_x = right_edge.saturating_sub(24);
+            let nx = tabs_end.saturating_add(10).min(max_new_x);
+            (nx, nx)
+        } else {
+            let max_new_x = right_edge.saturating_sub(50);
+            let nx = tabs_end.saturating_add(8).min(max_new_x);
+            (nx, nx.saturating_add(28))
+        };
 
         // Preserve exact M6 resize contract: url_w = client_w - 148, go_x = client_w - 44.
         let url_w = client_w.saturating_sub(148).max(60);
@@ -101,6 +110,7 @@ impl ChromeLayout {
 
         Self {
             pill_w,
+            inline_tab_close,
             new_tab_x,
             close_tab_x,
             bookmark_x,
@@ -119,12 +129,21 @@ impl ChromeLayout {
 }
 
 /// Appends semantic node IDs for browser chrome controls into `child_ids`.
-pub(super) fn push_chrome_child_ids(view: &BrowserChromeView<'_>, child_ids: &mut Vec<Value>) {
+pub(super) fn push_chrome_child_ids(
+    view: &BrowserChromeView<'_>,
+    layout: &ChromeLayout,
+    child_ids: &mut Vec<Value>,
+) {
     for idx in 0..view.tab_titles.len() {
         child_ids.push(Value::U64(NODE_TAB_BASE + idx as u64));
+        if layout.inline_tab_close {
+            child_ids.push(Value::U64(NODE_TAB_CLOSE_BASE + idx as u64));
+        }
     }
     child_ids.push(Value::U64(NODE_NEW_TAB));
-    child_ids.push(Value::U64(NODE_CLOSE_TAB));
+    if !layout.inline_tab_close {
+        child_ids.push(Value::U64(NODE_CLOSE_TAB));
+    }
     child_ids.push(Value::U64(NODE_BOOKMARK));
     child_ids.push(Value::U64(NODE_DOWNLOAD));
     child_ids.push(Value::U64(NODE_LIBRARY));
@@ -157,9 +176,16 @@ pub(super) fn push_chrome_nodes(
     let has_other_focus = view.url_field.focused || view.find_field.focused || view.has_page_focus;
     let mut tab_x = 6u64;
     for (idx, ttitle) in view.tab_titles.iter().enumerate() {
+        let pw = u64::from(layout.pill_w);
+        let close_reserve = if layout.inline_tab_close { 20u64 } else { 0 };
+        let label_reserve = if layout.inline_tab_close {
+            42u32
+        } else {
+            24u32
+        };
         let label = sanitize_and_truncate(
             ttitle,
-            ((layout.pill_w.saturating_sub(24)) / 7).max(3) as usize,
+            ((layout.pill_w.saturating_sub(label_reserve)) / 7).max(3) as usize,
         );
         let name = format!("tab_{}", idx + 1);
         nodes.push(chrome_node(
@@ -169,10 +195,23 @@ pub(super) fn push_chrome_nodes(
             &label,
             "",
             idx == view.active_tab && !has_other_focus,
-            (tab_x, 3, u64::from(layout.pill_w), 22),
+            (tab_x, 3, pw.saturating_sub(close_reserve), 22),
             &["focus", "click"],
         ));
-        tab_x += u64::from(layout.pill_w) + 4;
+        if layout.inline_tab_close {
+            let close_name = format!("close_tab_{}", idx + 1);
+            nodes.push(chrome_node(
+                NODE_TAB_CLOSE_BASE + idx as u64,
+                "button",
+                &close_name,
+                "x",
+                "",
+                false,
+                (tab_x + pw.saturating_sub(19), 3, 18, 22),
+                &["focus", "click"],
+            ));
+        }
+        tab_x += pw + 4;
     }
 
     let bm_label = if view.bookmark_count > 0 {
@@ -190,16 +229,18 @@ pub(super) fn push_chrome_nodes(
         (layout.new_tab_x, 3, 22, 22),
         &["focus", "click"],
     ));
-    nodes.push(chrome_node(
-        NODE_CLOSE_TAB,
-        "button",
-        "close_tab",
-        "x",
-        "",
-        false,
-        (layout.close_tab_x, 3, 22, 22),
-        &["focus", "click"],
-    ));
+    if !layout.inline_tab_close {
+        nodes.push(chrome_node(
+            NODE_CLOSE_TAB,
+            "button",
+            "close_tab",
+            "x",
+            "",
+            false,
+            (layout.close_tab_x, 3, 22, 22),
+            &["focus", "click"],
+        ));
+    }
     nodes.push(chrome_node(
         NODE_BOOKMARK,
         "button",
@@ -293,14 +334,20 @@ pub(super) fn push_chrome_nodes(
         &[
             "focus",
             "click",
+            "drag",
+            "double_click",
+            "triple_click",
             "set_value",
             "submit",
             "text",
             "key",
             "paste",
             "copy",
+            "clipboard_copy",
             "cut",
+            "clipboard_cut",
             "select_all",
+            "self_caret",
         ],
     ));
     nodes.push(chrome_node(
@@ -330,14 +377,20 @@ pub(super) fn push_chrome_nodes(
             &[
                 "focus",
                 "click",
+                "drag",
+                "double_click",
+                "triple_click",
                 "set_value",
                 "submit",
                 "text",
                 "key",
                 "paste",
                 "copy",
+                "clipboard_copy",
                 "cut",
+                "clipboard_cut",
                 "select_all",
+                "self_caret",
             ],
         ));
         nodes.push(chrome_node(
@@ -437,15 +490,16 @@ fn render_tab_strip_v6(view: &BrowserChromeView<'_>, layout: &ChromeLayout, sb: 
         } else {
             pal.text_muted
         };
-        let text_x = if pw >= 68 {
+        let text_x = if pw >= 84 {
             sb.icon(draw_tx + 7, 8, 12, icon::BROWSER, icon_color);
             draw_tx + 23
         } else {
             draw_tx + 7
         };
+        let right_reserve = if layout.inline_tab_close { 21u64 } else { 6u64 };
         let text_max_w = draw_tx
             .saturating_add(pw)
-            .saturating_sub(text_x + 6)
+            .saturating_sub(text_x + right_reserve)
             .min(u64::from(u16::MAX)) as u16;
         let clean = sanitize_control_chars(ttitle);
         if !clean.is_empty() && text_max_w >= 14 {
@@ -470,32 +524,36 @@ fn render_tab_strip_v6(view: &BrowserChromeView<'_>, layout: &ChromeLayout, sb: 
                 &clean,
             );
         }
+        if layout.inline_tab_close {
+            let close_fg = if view.tab_titles.len() > 1 {
+                if is_active {
+                    pal.text_secondary
+                } else {
+                    pal.text_muted
+                }
+            } else {
+                pal.border_subtle
+            };
+            sb.icon(draw_tx + pw - 16, 8, 12, icon::CLOSE, close_fg);
+        }
         draw_tx += pw + 4;
     }
 
-    // Tab strip left-adjacent actions: [+] new tab and [x] close tab.
-    draw_ghost_icon_btn(
-        sb,
-        layout.new_tab_x,
-        3,
-        22,
-        22,
-        icon::PLUS,
-        false,
-        true,
-        pal,
-    );
-    draw_ghost_icon_btn(
-        sb,
-        layout.close_tab_x,
-        3,
-        22,
-        22,
-        icon::CLOSE,
-        false,
-        view.tab_titles.len() > 1,
-        pal,
-    );
+    // New tab [+] pill cleanly separated from tab close buttons to avoid misclicks.
+    draw_pill_icon_btn(sb, layout.new_tab_x, 3, 22, 22, icon::PLUS, true, pal);
+    if !layout.inline_tab_close {
+        draw_ghost_icon_btn(
+            sb,
+            layout.close_tab_x,
+            3,
+            22,
+            22,
+            icon::CLOSE,
+            false,
+            view.tab_titles.len() > 1,
+            pal,
+        );
+    }
 
     // Right-aligned SDF utility buttons: Bookmark star, Download, Library, Find.
     let bm_icon = if view.is_bookmarked {
@@ -540,7 +598,7 @@ fn render_tab_strip_v6(view: &BrowserChromeView<'_>, layout: &ChromeLayout, sb: 
         3,
         24,
         22,
-        icon::BOOKMARK,
+        icon::OVERVIEW,
         view.is_library_page,
         true,
         pal,
@@ -609,37 +667,34 @@ fn render_toolbar_v6(view: &BrowserChromeView<'_>, layout: &ChromeLayout, sb: &m
         pal.border_subtle,
     );
 
-    // Vector navigation controls: Back, Forward, Reload.
-    draw_ghost_icon_btn(
+    // Vector navigation controls: Back, Forward, Reload (hoverable tonal pill targets).
+    draw_pill_icon_btn(
         sb,
         4,
         layout.nav_y,
         28,
         layout.nav_h,
         icon::BACK,
-        false,
         view.can_go_back,
         pal,
     );
-    draw_ghost_icon_btn(
+    draw_pill_icon_btn(
         sb,
         36,
         layout.nav_y,
         28,
         layout.nav_h,
         icon::FORWARD,
-        false,
         view.can_go_forward,
         pal,
     );
-    draw_ghost_icon_btn(
+    draw_pill_icon_btn(
         sb,
         68,
         layout.nav_y,
         28,
         layout.nav_h,
         icon::REFRESH,
-        false,
         true,
         pal,
     );
@@ -1002,6 +1057,34 @@ fn draw_text_field_viewport(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn draw_pill_icon_btn(
+    sb: &mut SceneBuilder,
+    x: u64,
+    y: u64,
+    w: u64,
+    h: u64,
+    icon_id: u16,
+    enabled: bool,
+    pal: &ThemePalette,
+) {
+    let fill = if enabled {
+        pal.bg_elevated
+    } else {
+        pal.bg_row_alt
+    };
+    let fg = if enabled {
+        pal.text_primary
+    } else {
+        pal.text_muted
+    };
+    sb.rounded_rect(x, y, w, h, RADIUS_MD, fill);
+    let sz = (h.min(w).saturating_sub(8)).clamp(12, 16) as u16;
+    let ix = x + w.saturating_sub(u64::from(sz)) / 2;
+    let iy = y + h.saturating_sub(u64::from(sz)) / 2;
+    sb.icon(ix, iy, sz, icon_id, fg);
+}
+
+#[allow(clippy::too_many_arguments)]
 fn draw_ghost_icon_btn(
     sb: &mut SceneBuilder,
     x: u64,
@@ -1127,18 +1210,24 @@ pub fn build_preview_scene(snap: ShellThemeSnapshot, w: u32, h: u32) -> (Vec<Val
     let muted = css_hex(pal.text_secondary);
     let accent = css_hex(pal.accent);
     let border = css_hex(pal.border_subtle);
+    let pre_bg = if pal.dark {
+        css_hex(pal.bg_elevated)
+    } else {
+        String::from("#eceff4")
+    };
 
     let sample_html = format!(
         "<!DOCTYPE html><html><head><title>RusticOS Docs</title><style>\
-         html, body {{ background-color: {bg}; color: {text}; margin: 0; padding: 16px; }}\
-         h1 {{ color: {text}; }}\
-         h2 {{ color: {accent}; }}\
-         p {{ color: {muted}; }}\
-         .card {{ background-color: {surface}; border: 1px solid {border}; padding: 12px; margin: 10px 0; }}\
+         html, body {{ background-color: {bg}; color: {text}; margin: 0; padding: 12px 16px; }}\
+         h1 {{ color: {text}; margin: 0 0 4px 0; }}\
+         h2 {{ color: {accent}; margin: 0 0 4px 0; }}\
+         p {{ color: {muted}; margin: 3px 0; }}\
+         .card {{ background-color: {surface}; border: 1px solid {border}; padding: 8px 12px; margin: 6px 0; }}\
+         pre {{ background-color: {pre_bg}; color: {text}; border: 1px solid {border}; padding: 6px 10px; margin: 4px 0; }}\
          a {{ color: {accent}; }}\
          </style></head><body>\
          <h1>RusticOS Desktop v6</h1>\
-         <p>Isolated Ring-3 process-per-tab native web engine with live ThemePack sync, TLS 1.3, HTTP/2, QuickJS, and seamless Linux Firefox handoff.</p>\
+         <p>Isolated Ring-3 process-per-tab web engine with live ThemePack sync, TLS 1.3, HTTP/2, QuickJS, and Linux Firefox handoff.</p>\
          <div class=\"card\">\
            <h2>Calm Craft Architecture</h2>\
            <p>Every browser tab runs inside strict ADR-0002 RBus capability grants with zero direct filesystem or kernel socket authority.</p>\

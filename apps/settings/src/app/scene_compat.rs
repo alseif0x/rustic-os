@@ -15,7 +15,6 @@ use rustic_sdk::{
     },
 };
 
-use super::SettingsState;
 pub use super::compat_model::{
     CompatAppRow, CompatState, MAX_VISIBLE_COMPAT_APPS, MAX_VISIBLE_WINE_PREFIXES,
     NODE_BTN_COMPAT_APP_LAUNCH_BASE, NODE_BTN_COMPAT_APP_NEXT, NODE_BTN_COMPAT_APP_PREV,
@@ -28,8 +27,16 @@ pub use super::compat_model::{
 pub(super) use super::compat_model::{
     apply_apps_status_payload, handle_compat_click, read_bool, read_str, read_u64, resp_err_detail,
 };
-use super::scene::{begin_settings_shell, choice_style, finish_settings_shell, fit_line};
+use super::scene::{choice_style, fit_line};
 use super::scene_compat_mac as mac;
+use super::scene_v6::{
+    begin_v6_shell, clamped_scroll, clip_viewport_nodes, finish_v6_shell, scrolled_item_y,
+};
+use super::wifi_flow::tab_index;
+use super::{SettingsState, SettingsTab};
+
+/// Virtual scrollable content height of the Compatibility tab.
+pub(super) const COMPAT_CONTENT_H: u64 = 424;
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn draw_pager(
@@ -557,11 +564,45 @@ pub(super) fn build_compat_scene(
     h: u64,
 ) -> (Vec<Value>, Vec<Value>) {
     let (mut sb, pal, lay) =
-        begin_settings_shell(state, w, h, "Compat (Linux/Win/macOS/Android/iOS)");
-    draw_linux_card(&mut sb, &pal, state, lay.main_x, lay.main_w, 32);
-    mac::draw_compat_domain_card(&mut sb, &pal, &state.compat, lay.main_x, lay.main_w, 148);
-    draw_apps_card(&mut sb, &pal, &state.compat, lay.main_x, lay.main_w, 292);
-    finish_settings_shell(sb, &pal, &lay, state)
+        begin_v6_shell(state, w, h, "Compat (Linux/Win/macOS/Android/iOS)", false);
+    let vp = lay.viewport;
+    let scroll = clamped_scroll(
+        state.scroll[tab_index(SettingsTab::Compat)],
+        COMPAT_CONTENT_H,
+        vp,
+    );
+    let off = scroll.offset_y;
+
+    let vp_nodes_start = sb.nodes.len();
+    sb.push_clip(vp.x, vp.y, vp.w, vp.h, 0);
+    if let Some(y1) = scrolled_item_y(2, 110, off, vp) {
+        draw_linux_card(&mut sb, &pal, state, lay.content.x, lay.content.w, y1);
+    }
+    if let Some(y2) = scrolled_item_y(118, 138, off, vp) {
+        mac::draw_compat_domain_card(
+            &mut sb,
+            &pal,
+            &state.compat,
+            lay.content.x,
+            lay.content.w,
+            y2,
+        );
+    }
+    if let Some(y3) = scrolled_item_y(262, 148, off, vp) {
+        draw_apps_card(
+            &mut sb,
+            &pal,
+            &state.compat,
+            lay.content.x,
+            lay.content.w,
+            y3,
+        );
+    }
+    sb.pop_clip();
+    clip_viewport_nodes(&mut sb, vp, vp_nodes_start);
+    scroll.draw_scrollbar(&mut sb, vp, &pal);
+
+    finish_v6_shell(sb, &pal, &lay, state)
 }
 
 #[cfg(test)]

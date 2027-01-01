@@ -406,3 +406,113 @@ fn all_theme_packs_render_60dp_clock_calm_card_and_non_overlapping_nodes() {
         }
     }
 }
+
+#[test]
+fn multi_char_hidden_password_self_caret_eye_refocus_and_spanish_diacritics() {
+    // 1. Multi-character hidden password typing via sequential "text"/"key" events never wipes
+    //    or leaks plaintext into `node.value`, and authenticates on Enter.
+    let mut pass_bus = V6LoginBus::new([
+        (NODE_INPUT_USER, "set_value", "alice"),
+        (NODE_INPUT_PASS, "text", "P"),
+        (NODE_INPUT_PASS, "text", "a"),
+        (NODE_INPUT_PASS, "text", "s"),
+        (NODE_INPUT_PASS, "text", "t"),
+        (NODE_INPUT_PASS, "text", "e"),
+        (NODE_INPUT_PASS, "text", "d"),
+        (NODE_INPUT_PASS, "text", "S"),
+        (NODE_INPUT_PASS, "text", "e"),
+        (NODE_INPUT_PASS, "text", "c"),
+        (NODE_INPUT_PASS, "text", "r"),
+        (NODE_INPUT_PASS, "text", "e"),
+        (NODE_INPUT_PASS, "text", "t"),
+        (NODE_INPUT_PASS, "text", "X"),
+        (NODE_INPUT_PASS, "key", "Backspace"),
+        (NODE_INPUT_PASS, "text", "!"),
+        (NODE_INPUT_PASS, "key", "Enter"),
+    ]);
+    let cfg = LoginConfig {
+        mode: LoginMode::Login,
+        max_idle_polls: 1,
+        ..LoginConfig::default()
+    };
+    execute(&mut pass_bus, &cfg).unwrap();
+    assert_eq!(
+        pass_bus.login_attempts,
+        vec![(String::from("alice"), String::from("PastedSecret!"))]
+    );
+
+    // 2. Clicking Eye toggle reveals password AND requests focus back to NODE_INPUT_PASS.
+    let mut eye_bus = V6LoginBus::new([
+        (NODE_INPUT_PASS, "text", "s3cr3t"),
+        (NODE_BTN_PASS_REVEAL, "click", ""),
+    ]);
+    execute(&mut eye_bus, &cfg).unwrap();
+    let pass_node = eye_bus
+        .last_nodes
+        .iter()
+        .find(|n| n.get("id").and_then(Value::as_u64) == Some(NODE_INPUT_PASS))
+        .expect("NODE_INPUT_PASS missing");
+    assert_eq!(
+        pass_node.get("focused").and_then(Value::as_bool),
+        Some(true)
+    );
+    let pass_acts: Vec<&str> = pass_node
+        .get("actions")
+        .and_then(Value::as_list)
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    for expected in ["self_caret", "password", "text", "key", "focus_request"] {
+        assert!(
+            pass_acts.contains(&expected),
+            "NODE_INPUT_PASS must advertise {expected}: {pass_acts:?}"
+        );
+    }
+
+    // 3. Hidden password never leaks plaintext in node.value.
+    let mut hidden_bus = V6LoginBus::new([(NODE_INPUT_PASS, "text", "hidden99")]);
+    execute(&mut hidden_bus, &cfg).unwrap();
+    let hidden_node = hidden_bus
+        .last_nodes
+        .iter()
+        .find(|n| n.get("id").and_then(Value::as_u64) == Some(NODE_INPUT_PASS))
+        .expect("NODE_INPUT_PASS missing");
+    assert_eq!(
+        hidden_node.get("value").and_then(Value::as_str),
+        Some(""),
+        "hidden password node.value must remain empty"
+    );
+
+    // 4. Spanish UI strings carry proper diacritics (sesión, contraseña, Mié, Sáb, ¿Reiniciar...).
+    let mut es_state = LoginState::new(LoginMode::Login);
+    es_state.lang = String::from("es");
+    es_state.username = String::from("joe");
+    // 2026-12-26 (Saturday) -> "Sáb", 2026-12-30 (Wednesday) -> "Mié"
+    es_state.wall_secs = 1_798_286_400; // 2026-12-26 12:00:00 UTC (Saturday)
+    let (_, sat_date) = crate::scene::format_clock_and_date(&es_state, true);
+    assert!(sat_date.starts_with("Sáb,"), "expected Sáb, got {sat_date}");
+    es_state.wall_secs = 1_798_632_000; // 2026-12-30 12:00:00 UTC (Wednesday)
+    let (_, wed_date) = crate::scene::format_clock_and_date(&es_state, true);
+    assert!(wed_date.starts_with("Mié,"), "expected Mié, got {wed_date}");
+
+    let (es_nodes, es_cmds) = crate::scene::build_scene(&es_state, 1280, 800);
+    assert!(es_nodes.iter().any(|n| {
+        n.get("text")
+            .and_then(Value::as_str)
+            .is_some_and(|t| t.contains("Iniciar sesión"))
+    }));
+    assert!(es_cmds.iter().any(|c| {
+        c.get("text")
+            .and_then(Value::as_str)
+            .is_some_and(|t| t.contains("Introduce tu contraseña"))
+    }));
+
+    es_state.mode = LoginMode::Lock;
+    let (lock_nodes, _) = crate::scene::build_scene(&es_state, 1280, 800);
+    assert!(lock_nodes.iter().any(|n| {
+        n.get("text")
+            .and_then(Value::as_str)
+            .is_some_and(|t| t.contains("Sesión bloqueada"))
+    }));
+}

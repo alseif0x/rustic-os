@@ -800,6 +800,7 @@ fn query_shell_net_telemetry(
 ) -> (watchdog::NetTelemetrySnapshot, bool) {
     let mut wifi_connected = false;
     let mut wifi_rssi: i8 = 0;
+    let mut wifi_ssid = String::new();
     let mut bt_enabled = false;
     let mut wifi_active_nic = false;
     let mut any_ok = false;
@@ -821,6 +822,12 @@ fn query_shell_net_telemetry(
             .get("connected")
             .and_then(Value::as_bool)
             .unwrap_or(false);
+        if wifi_connected
+            && let Some(ssid) = resp.payload.get("ssid").and_then(Value::as_str)
+            && !ssid.trim().is_empty()
+        {
+            wifi_ssid = String::from(ssid.trim());
+        }
         if let Some(raw_rssi) = resp.payload.get("rssi_dbm").and_then(Value::as_str)
             && let Ok(parsed) = raw_rssi.trim().parse::<i64>()
         {
@@ -908,6 +915,7 @@ fn query_shell_net_telemetry(
             bt_enabled,
             wifi_connected,
             wifi_rssi,
+            wifi_ssid,
         },
         any_ok,
     )
@@ -930,7 +938,7 @@ fn publish_ui_shell_telemetry(
     let net_snap = if desktop_session.net_poll.should_query(now, false) {
         let (snap, ok) = query_shell_net_telemetry(rbus, desktop_session);
         if ok {
-            desktop_session.net_poll.record_success(now, snap);
+            desktop_session.net_poll.record_success(now, snap.clone());
             snap
         } else {
             desktop_session.net_poll.record_failure(now);
@@ -938,6 +946,19 @@ fn publish_ui_shell_telemetry(
         }
     } else {
         desktop_session.net_poll.cached()
+    };
+    let brightness_pct = if desktop_session.backlight_pct == 0 {
+        super::desktop_actions::MAX_BRIGHTNESS_PCT
+    } else {
+        u64::from(desktop_session.backlight_pct).clamp(
+            super::desktop_actions::MIN_BRIGHTNESS_PCT,
+            super::desktop_actions::MAX_BRIGHTNESS_PCT,
+        )
+    };
+    let wifi_ssid = if net_snap.wifi_connected {
+        net_snap.wifi_ssid
+    } else {
+        String::new()
     };
     let _ = rbus.client.call(&CallRequest {
         service: String::from("ui"),
@@ -970,6 +991,8 @@ fn publish_ui_shell_telemetry(
                 String::from("wifi_rssi"),
                 Value::Str(format!("{}", net_snap.wifi_rssi)),
             ),
+            (String::from("wifi_ssid"), Value::Str(wifi_ssid)),
+            (String::from("brightness_pct"), Value::U64(brightness_pct)),
         ],
         expected_version: None,
         idempotency_key: None,
@@ -1044,6 +1067,8 @@ pub(super) fn publish_power_telemetry(
     desktop_session.ac_online = ac_online;
     desktop_session.battery_present = battery_present;
     desktop_session.battery_pct = battery_pct as u8;
+    desktop_session.backlight_pct =
+        super::desktop_actions::clamp_telemetry_brightness(has_backlight, backlight_pct) as u8;
     desktop_session.temp_deci_c = temp_deci_c as u16;
     desktop_session.power_profile = power_mode;
 

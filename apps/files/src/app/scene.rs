@@ -366,7 +366,7 @@ pub(super) fn render_v6_bottom_bar(
     );
     sb.divider(pal, status_rect.x, status_rect.y, status_rect.w);
 
-    let snap_btn_w = 64u64;
+    let snap_btn_w = 60u64;
     let snap_btn_x = status_rect.right().saturating_sub(snap_btn_w + 8);
     sb.button(
         NODE_SNAP_CREATE,
@@ -380,14 +380,33 @@ pub(super) fn render_v6_bottom_bar(
         pal,
     );
 
+    let toggle_w = if status_rect.w >= 280 { 52u64 } else { 24u64 };
+    let toggle_x = snap_btn_x.saturating_sub(toggle_w + 6);
+    let toggle_lbl = if toggle_w >= 50 { "Snaps" } else { "S" };
+    sb.button(
+        super::crud::NODE_SNAP_TOGGLE,
+        "snap_toggle",
+        toggle_lbl,
+        if state.snaps_expanded {
+            ButtonStyle::Primary
+        } else {
+            ButtonStyle::Secondary
+        },
+        toggle_x,
+        status_rect.y + 4,
+        toggle_w,
+        20,
+        pal,
+    );
+
     let total_bytes: u64 = state.entries.iter().map(|e| e.size).sum();
     let count = state.filtered_entry_indices().len();
     let summary = format!("{count} items · {}", format_file_size(total_bytes));
-    let summary_w = if status_rect.w >= 340 {
+    let summary_w = if status_rect.w >= 390 {
         let sw = text_width(&summary, TYPE_CAPTION, WEIGHT_REGULAR)
             .saturating_add(12)
-            .min(140);
-        let sx = snap_btn_x.saturating_sub(sw + 6);
+            .min(130);
+        let sx = toggle_x.saturating_sub(sw + 6);
         sb.text_v6(
             sx,
             center_text_y(status_rect.y, status_rect.h, TYPE_CAPTION),
@@ -406,7 +425,7 @@ pub(super) fn render_v6_bottom_bar(
     };
 
     let status_x = status_rect.x + 12;
-    let status_w = snap_btn_x.saturating_sub(status_x + summary_w + 8).max(40);
+    let status_w = toggle_x.saturating_sub(status_x + summary_w + 8).max(40);
     let status_color = if state.status.contains("error") || state.status.contains("Cannot") {
         pal.danger
     } else {
@@ -599,8 +618,23 @@ pub(super) fn render_v6_context_menu(
     ContextMenu::new(&items).render(sb, menu.x, menu.y, viewport, pal);
 }
 
+pub(super) fn append_focus_request_to_last_node(sb: &mut SceneBuilder) {
+    if let Some(Value::Map(entries)) = sb.nodes.last_mut() {
+        for (k, v) in entries.iter_mut() {
+            if k == "actions"
+                && let Value::List(list) = v
+                && !list.iter().any(|a| a.as_str() == Some("focus_request"))
+            {
+                list.push(Value::Str(String::from("focus_request")));
+                break;
+            }
+        }
+    }
+}
+
 pub(super) fn render_v6_modal(
     modal: &ActiveModal,
+    request_focus: bool,
     sb: &mut SceneBuilder,
     pal: &ThemePalette,
     viewport: UiRect,
@@ -620,13 +654,29 @@ pub(super) fn render_v6_modal(
             .render(sb, viewport, pal);
         }
         ActiveModal::NewFolder(field) => {
-            render_input_modal("New Folder", "Create", field, sb, pal, viewport);
+            render_input_modal(
+                "New Folder",
+                "Create",
+                field,
+                request_focus,
+                sb,
+                pal,
+                viewport,
+            );
         }
         ActiveModal::NewFile(field) => {
-            render_input_modal("New File", "Create", field, sb, pal, viewport);
+            render_input_modal(
+                "New File",
+                "Create",
+                field,
+                request_focus,
+                sb,
+                pal,
+                viewport,
+            );
         }
         ActiveModal::Rename { field, .. } => {
-            render_input_modal("Rename", "Rename", field, sb, pal, viewport);
+            render_input_modal("Rename", "Rename", field, request_focus, sb, pal, viewport);
         }
     }
 }
@@ -635,6 +685,7 @@ fn render_input_modal(
     title: &str,
     confirm_label: &str,
     field: &rustic_sdk::ui_kit::TextFieldState,
+    request_focus: bool,
     sb: &mut SceneBuilder,
     pal: &ThemePalette,
     viewport: UiRect,
@@ -679,6 +730,9 @@ fn render_input_modal(
     let mut cloned = field.clone();
     let input_rect = UiRect::new(card.x + pad, card.y + 52, inner_w, INPUT_FIELD_H);
     cloned.render(sb, NODE_MODAL_INPUT, "modal_input", input_rect, pal, false);
+    if request_focus {
+        append_focus_request_to_last_node(sb);
+    }
 
     let btn_y = card.bottom().saturating_sub(BUTTON_H + SPACE_MD + 4);
     let btn_w = 96u64.min(inner_w.saturating_sub(SPACE_SM) / 2);

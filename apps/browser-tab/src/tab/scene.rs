@@ -287,8 +287,8 @@ pub(super) fn encode_browser_scene_v6(
     let layout = ChromeLayout::compute(client_w, tab_titles.len());
 
     let sem_nodes = page.semantic_nodes();
-    let mut child_ids = Vec::with_capacity(sem_nodes.len() + tab_titles.len() + 20);
-    push_chrome_child_ids(&view, &mut child_ids);
+    let mut child_ids = Vec::with_capacity(sem_nodes.len() + tab_titles.len() * 2 + 20);
+    push_chrome_child_ids(&view, &layout, &mut child_ids);
     for n in sem_nodes {
         child_ids.push(Value::U64(n.node_id as u64));
     }

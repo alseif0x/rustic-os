@@ -821,7 +821,7 @@ fn all_tabs_zero_overlap_and_under_160_cmds_across_sizes_and_themes() {
             );
             assert_eq!(
                 win.get("h").and_then(Value::as_u64),
-                Some(h.saturating_sub(36).max(460))
+                Some(h.saturating_sub(SETTINGS_CHROME_H).max(460))
             );
         }
     }

@@ -24,11 +24,14 @@ struct V6SettingsBus {
     ui_scale_pct: u64,
     power_mode: String,
     suspended: bool,
+    last_suspend_dry_run: Option<bool>,
+    open_flags: u64,
     volume: u64,
     muted: bool,
     mic_active: bool,
     mic_reads: u64,
     theme_packs_set: Vec<String>,
+    accents_set: Vec<String>,
     wifi_scan_calls: u64,
     wifi_disconnected: bool,
     wifi_cfg: String,
@@ -52,11 +55,14 @@ impl Default for V6SettingsBus {
             ui_scale_pct: 100,
             power_mode: String::from("balanced"),
             suspended: false,
+            last_suspend_dry_run: None,
+            open_flags: 0,
             volume: 70,
             muted: false,
             mic_active: false,
             mic_reads: 0,
             theme_packs_set: Vec::new(),
+            accents_set: Vec::new(),
             wifi_scan_calls: 0,
             wifi_disconnected: false,
             wifi_cfg: String::from(
@@ -87,7 +93,10 @@ impl SettingsBus for V6SettingsBus {
             })
         };
         match (req.service.as_str(), req.action.as_str()) {
-            ("ui", "open") => ok(Value::Map(vec![(String::from("window_id"), Value::U64(9))])),
+            ("ui", "open") => {
+                self.open_flags = req.arg("flags").and_then(Value::as_u64).unwrap_or(0);
+                ok(Value::Map(vec![(String::from("window_id"), Value::U64(9))]))
+            }
             ("ui", "close") => {
                 self.closed = true;
                 ok(Value::Null)
@@ -134,6 +143,9 @@ impl SettingsBus for V6SettingsBus {
             ("ui", "set_shell_config") => {
                 if let Some(tp) = req.arg("theme_pack").and_then(Value::as_str) {
                     self.theme_packs_set.push(String::from(tp));
+                }
+                if let Some(ac) = req.arg("accent").and_then(Value::as_str) {
+                    self.accents_set.push(String::from(ac));
                 }
                 ok(Value::Map(vec![(
                     String::from("theme_pack"),
@@ -182,6 +194,7 @@ impl SettingsBus for V6SettingsBus {
             }
             ("sys", "power_sleep") => {
                 self.suspended = true;
+                self.last_suspend_dry_run = req.arg("dry_run").and_then(Value::as_bool);
                 ok(Value::Map(vec![
                     (String::from("has_s3"), Value::Bool(true)),
                     (String::from("status"), Value::Str(String::from("ready"))),
@@ -511,6 +524,16 @@ fn general_v6_brightness_zoom_power_suspend_audio_mute_mic_vu_and_scroll() {
     assert_eq!(bus.ui_scale_pct, 125);
     assert_eq!(bus.power_mode, "performance");
     assert!(bus.suspended);
+    assert_eq!(
+        bus.last_suspend_dry_run,
+        Some(false),
+        "Settings Suspend must pass dry_run=false for real ACPI S3 sleep"
+    );
+    assert_ne!(
+        bus.open_flags & rustic_sdk::ui_kit::WIN_FLAG_UNIFIED_HEADER,
+        0,
+        "Settings must opt into CSD WIN_FLAG_UNIFIED_HEADER"
+    );
     assert!(bus.muted);
     assert!(bus.mic_active);
     assert!(bus.mic_reads >= 1);
@@ -648,5 +671,89 @@ fn appearance_v6_theme_packs_and_updates_ota_end_to_end() {
         "verified {} tabs x {} packs",
         tabs.len(),
         ThemePack::ALL.len()
+    );
+}
+
+#[test]
+fn settings_v6_partial_clipping_rollback_icon_hidpi_resolution_and_hw_compat_scroll() {
+    // 1. scrolled_item_y emits partially-clipped bottom cards instead of dropping them entirely.
+    let vp = rustic_sdk::ui_kit::UiRect::new(216, 46, 580, 440);
+    assert_eq!(scene_v6::scrolled_item_y(398, 108, 0, vp), Some(444));
+    // Partially scrolled past top within header band also stays emitted inside push_clip.
+    assert_eq!(scene_v6::scrolled_item_y(2, 150, 20, vp), Some(28));
+    // Completely off-screen below or above viewport returns None.
+    assert_eq!(scene_v6::scrolled_item_y(450, 100, 0, vp), None);
+    assert_eq!(scene_v6::scrolled_item_y(0, 40, 50, vp), None);
+
+    // 2. Updates Rollback Slot uses refresh/undo arrow (NEVER camera icon::SNAPSHOT).
+    let upd_state = SettingsState {
+        active_tab: SettingsTab::Updates,
+        ..SettingsState::default()
+    };
+    let (_, upd_cmds) = build_scene_client(&upd_state, 800, 580);
+    let upd_icons: Vec<u64> = upd_cmds
+        .iter()
+        .filter(|c| c.get("kind").and_then(Value::as_str) == Some("icon"))
+        .filter_map(|c| c.get("icon_id").and_then(Value::as_u64))
+        .collect();
+    assert!(
+        !upd_icons.contains(&u64::from(icon::SNAPSHOT)),
+        "Rollback Slot must not use camera icon::SNAPSHOT"
+    );
+    assert!(upd_icons.contains(&u64::from(icon::REFRESH)));
+
+    // 3. General tab UI Zoom title is clean & 2560x1600 resolution highlights native option.
+    let gen_state = SettingsState {
+        active_tab: SettingsTab::General,
+        display_width: 2560,
+        display_height: 1600,
+        ..SettingsState::default()
+    };
+    let (gen_nodes, gen_cmds) = build_scene_client(&gen_state, 860, 620);
+    assert!(
+        gen_cmds
+            .iter()
+            .any(|c| { c.get("text").and_then(Value::as_str) == Some("UI Zoom") })
+    );
+    assert!(gen_nodes.iter().any(|n| {
+        n.get("id").and_then(Value::as_u64) == Some(NODE_BTN_DISP_2560)
+            && n.get("value").and_then(Value::as_str) == Some("selected")
+    }));
+    assert!(gen_nodes.iter().any(|n| {
+        n.get("id").and_then(Value::as_u64) == Some(NODE_BTN_DISP_1280)
+            && n.get("value").and_then(Value::as_str) == Some("")
+    }));
+
+    // 4. Hardware & Compat tabs use ScrollState on compact viewports (no header jump).
+    for tab in [SettingsTab::Hardware, SettingsTab::Compat] {
+        let mut st = SettingsState {
+            active_tab: tab,
+            ..SettingsState::default()
+        };
+        let idx = wifi_flow::tab_index(tab);
+        actions::handle_scroll_event(&mut st, "-3", 720, 460);
+        assert!(
+            st.scroll[idx].offset_y > 0,
+            "{tab:?} must scroll via ScrollState on compact viewports"
+        );
+        let (nodes, cmds) = build_scene_client(&st, 720, 460);
+        assert!(cmds.len() < 160);
+        assert!(!nodes.is_empty());
+    }
+
+    // 5. Switching to TokyoNight auto-pairs cohesive Amethyst accent when not manually overridden.
+    let mut bus = V6SettingsBus {
+        events: vec![
+            (NODE_TAB_APPEARANCE, "click", ""),
+            (NODE_BTN_PACK_TOKYO, "click", ""),
+            (NODE_BTN_CLOSE, "click", ""),
+        ],
+        ..V6SettingsBus::default()
+    };
+    execute(&mut bus, &SettingsConfig::default()).unwrap();
+    assert!(
+        bus.accents_set.iter().any(|a| a == "amethyst"),
+        "TokyoNight pack switch should sync Amethyst accent: {:?}",
+        bus.accents_set
     );
 }

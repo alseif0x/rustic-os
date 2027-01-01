@@ -179,12 +179,12 @@ pub(crate) fn password_placeholder(state: &LoginState) -> &'static str {
     let es = state.lang == "es";
     if state.initial_setup {
         if es {
-            "Crea contrasena de admin..."
+            "Crea contraseña de admin..."
         } else {
             "Create admin password..."
         }
     } else if es {
-        "Introduce tu contrasena..."
+        "Introduce tu contraseña..."
     } else {
         "Enter your password..."
     }

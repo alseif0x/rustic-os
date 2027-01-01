@@ -668,3 +668,130 @@ fn scroll_clip_overlay_scrollbar_usb_eject_and_all_v6_themes_render_cleanly() {
     let rep = execute(&FilesConfig::default(), &mut bus).unwrap();
     assert_eq!(rep.events_handled, 4);
 }
+
+#[test]
+fn files_v6_csd_ctx_delete_modal_folders_focus_request_shortcuts_and_no_accidental_launch() {
+    use super::crud::{NODE_MODAL_INPUT, NODE_NEW_FILE, NODE_SEARCH_INPUT, NODE_SNAP_TOGGLE};
+
+    let mut bus = V6MockBus::new();
+    let mut state = FilesState::new(String::from(DEFAULT_TITLE), String::from("/work"), 760, 460);
+    state.refresh_dir(&mut bus);
+
+    // 1. Both NODE_NEW_FILE and NODE_SNAP_TOGGLE are emitted in the v6 scene, and header buttons
+    //    stay clear of the CSD right-side CONTROLS_RESERVE_W (104dp) Forge Capsules region.
+    let (nodes, _) = state.encode_scene();
+    assert!(
+        nodes
+            .iter()
+            .any(|n| n.get("id").and_then(Value::as_u64) == Some(NODE_NEW_FILE)),
+        "NODE_NEW_FILE must be emitted in v6 Files toolbar"
+    );
+    assert!(
+        nodes
+            .iter()
+            .any(|n| n.get("id").and_then(Value::as_u64) == Some(NODE_SNAP_TOGGLE)),
+        "NODE_SNAP_TOGGLE must be emitted in v6 Files bottom bar"
+    );
+    let refresh_node = nodes
+        .iter()
+        .find(|n| n.get("id").and_then(Value::as_u64) == Some(NODE_REFRESH))
+        .expect("refresh node");
+    let rx = refresh_node.get("x").and_then(Value::as_u64).unwrap();
+    let rw = refresh_node.get("w").and_then(Value::as_u64).unwrap();
+    assert!(
+        rx + rw <= 760 - rustic_sdk::ui_kit::CONTROLS_RESERVE_W,
+        "header buttons must leave CONTROLS_RESERVE_W for CSD Forge Capsules"
+    );
+
+    // 2. Context-menu Delete opens ConfirmDelete modal for BOTH files and directories (never unlinks immediately).
+    bus.dirs.insert(String::from("/work/temp_dir"));
+    bus.files
+        .insert(String::from("/work/notes.txt"), b"hello v6\n".to_vec());
+    state.refresh_dir(&mut bus);
+    let dir_idx = state
+        .entries()
+        .iter()
+        .position(|e| e.name == "temp_dir" && e.is_dir)
+        .expect("temp_dir entry");
+    assert!(state.handle_context_menu(NODE_ENTRY_BASE + dir_idx as u64, "50,120"));
+    assert!(state.handle_click(NODE_CTX_DELETE, &mut bus));
+    assert!(
+        matches!(
+            state.active_modal(),
+            Some(ActiveModal::ConfirmDelete { is_dir: true, .. })
+        ),
+        "context-menu Delete on directory must open ConfirmDelete modal"
+    );
+    assert!(
+        bus.dirs.iter().any(|d| d == "/work/temp_dir"),
+        "directory must not be deleted before modal confirmation"
+    );
+    assert!(state.handle_click(NODE_MODAL_CONFIRM, &mut bus));
+    assert!(
+        !bus.dirs.iter().any(|d| d == "/work/temp_dir"),
+        "confirming ConfirmDelete must remove the directory via rmdir"
+    );
+
+    // 3. Ctrl+Shift+N -> NewFolder modal with "focus_request", Ctrl+N -> NewFile with "focus_request",
+    //    F2 -> Rename with "focus_request", and Search toggle emits "focus_request".
+    assert!(state.handle_v6_event(0, "shortcut", "ctrl+shift+n", &mut bus));
+    assert!(matches!(
+        state.active_modal(),
+        Some(ActiveModal::NewFolder(_))
+    ));
+    let (m_nodes, _) = state.encode_scene();
+    let m_in = m_nodes
+        .iter()
+        .find(|n| n.get("id").and_then(Value::as_u64) == Some(NODE_MODAL_INPUT))
+        .expect("modal input node");
+    assert!(
+        m_in.get("actions")
+            .and_then(Value::as_list)
+            .is_some_and(|a| a.iter().any(|v| v.as_str() == Some("focus_request"))),
+        "NewFolder modal input must emit focus_request"
+    );
+    assert!(state.handle_click(NODE_MODAL_CANCEL, &mut bus));
+
+    assert!(state.handle_v6_event(0, "shortcut", "ctrl+n", &mut bus));
+    assert!(matches!(
+        state.active_modal(),
+        Some(ActiveModal::NewFile(_))
+    ));
+    assert!(state.handle_click(NODE_MODAL_CANCEL, &mut bus));
+
+    let file_idx = state
+        .entries()
+        .iter()
+        .position(|e| !e.is_dir)
+        .expect("file entry");
+    state.handle_click(NODE_ENTRY_BASE + file_idx as u64, &mut bus);
+    assert!(state.handle_v6_event(0, "key", "F2", &mut bus));
+    assert!(matches!(
+        state.active_modal(),
+        Some(ActiveModal::Rename { .. })
+    ));
+    assert!(state.handle_click(NODE_MODAL_CANCEL, &mut bus));
+
+    state.toggle_search();
+    let (s_nodes, _) = state.encode_scene();
+    let s_in = s_nodes
+        .iter()
+        .find(|n| n.get("id").and_then(Value::as_u64) == Some(NODE_SEARCH_INPUT))
+        .expect("search input node");
+    assert!(
+        s_in.get("actions")
+            .and_then(Value::as_list)
+            .is_some_and(|a| a.iter().any(|v| v.as_str() == Some("focus_request"))),
+        "Search input must emit focus_request on activation"
+    );
+    state.close_search();
+
+    // 4. Clicking an already-selected file a second time MUST NOT launch it (requires double_click).
+    assert!(state.handle_click(NODE_ENTRY_BASE + file_idx as u64, &mut bus));
+    assert!(state.handle_click(NODE_ENTRY_BASE + file_idx as u64, &mut bus));
+    assert!(
+        !state.status().contains("Opening"),
+        "repeated single-click on file must not launch it: {}",
+        state.status()
+    );
+}

@@ -673,13 +673,14 @@ fn right_click_context_menu_duplicates_copies_path_and_deletes_file() {
         arg: String::from("40,92"),
     });
     bus.push_click(NODE_CTX_COPY_PATH);
-    // Right-click `welcome.txt.copy` -> Delete.
+    // Right-click `welcome.txt.copy` -> Delete opens ConfirmDelete modal -> Confirm deletes file.
     bus.steps.push_back(MockStep::Event {
         node_id: NODE_ENTRY_BASE + 1,
         action: "context_menu",
         arg: String::from("40,92"),
     });
     bus.push_click(NODE_CTX_DELETE);
+    bus.push_click(super::crud::NODE_MODAL_CONFIRM);
     // Ctrl+W closes cleanly.
     bus.steps.push_back(MockStep::Event {
         node_id: 0,
@@ -854,7 +855,11 @@ fn compat_files_render_badges_hints_and_dispatch_sys_open_file() {
     bus.push_click(NODE_ENTRY_BASE + 1);
     // Select `notepad.exe` (preview), then double-click to dispatch `sys.open_file`.
     bus.push_click(NODE_ENTRY_BASE + 2);
-    bus.push_click(NODE_ENTRY_BASE + 2);
+    bus.steps.push_back(MockStep::Event {
+        node_id: NODE_ENTRY_BASE + 2,
+        action: "double_click",
+        arg: String::new(),
+    });
     // Select `installer.msi` (preview), then click `[Open]` button.
     bus.push_click(NODE_ENTRY_BASE + 1);
     bus.push_click(NODE_OPEN_FILE);
@@ -1104,9 +1109,13 @@ fn macos_app_dir_dmg_and_pkg_preview_without_dir_read_launch_and_render_badges()
     // Single-click regular directory `subdir` -> navigates into `/work/subdir`, then `[Up]` back.
     bus.push_click(NODE_ENTRY_BASE + 1);
     bus.push_click(NODE_UP);
-    // Single-click `Demo.app` (dir) -> previews metadata (no `vfs.read`!), second click launches it!
+    // Single-click `Demo.app` (dir) -> previews metadata (no `vfs.read`!), double-click launches it!
     bus.push_click(NODE_ENTRY_BASE);
-    bus.push_click(NODE_ENTRY_BASE);
+    bus.steps.push_back(MockStep::Event {
+        node_id: NODE_ENTRY_BASE,
+        action: "double_click",
+        arg: String::new(),
+    });
     // Right-click `Demo.app` (dir) -> Open also launches via `sys.open_file` instead of navigating.
     bus.steps.push_back(MockStep::Event {
         node_id: NODE_ENTRY_BASE,
@@ -1119,7 +1128,11 @@ fn macos_app_dir_dmg_and_pkg_preview_without_dir_read_launch_and_render_badges()
     bus.push_click(NODE_OPEN_FILE);
     // Single-click `Setup.pkg` (index 3) -> preview, then double-click to launch.
     bus.push_click(NODE_ENTRY_BASE + 3);
-    bus.push_click(NODE_ENTRY_BASE + 3);
+    bus.steps.push_back(MockStep::Event {
+        node_id: NODE_ENTRY_BASE + 3,
+        action: "double_click",
+        arg: String::new(),
+    });
     // Single-click `Single.app` (file, index 4) -> preview, then `[Open]` button.
     bus.push_click(NODE_ENTRY_BASE + 4);
     bus.push_click(NODE_OPEN_FILE);
@@ -1342,7 +1355,11 @@ fn android_apk_xapk_and_aab_preview_without_vfs_read_render_badges_and_dispatch_
     bus.push_click(NODE_ENTRY_BASE + 1);
     // Single-click `F-Droid.apk` (preview), then double-click to dispatch `sys.open_file`.
     bus.push_click(NODE_ENTRY_BASE);
-    bus.push_click(NODE_ENTRY_BASE);
+    bus.steps.push_back(MockStep::Event {
+        node_id: NODE_ENTRY_BASE,
+        action: "double_click",
+        arg: String::new(),
+    });
     // Single-click `SplitGame.xapk` (preview), then click `[Open]` button.
     bus.push_click(NODE_ENTRY_BASE + 2);
     bus.push_click(NODE_OPEN_FILE);

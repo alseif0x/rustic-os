@@ -588,15 +588,20 @@ pub fn encode_key_for_pty(arg: &str) -> Option<Vec<u8>> {
 /// Encodes a compositor `"shortcut"` string (`"ctrl+s"`, `"ctrl+q"`, ...) into its ASCII control byte.
 pub fn encode_shortcut_for_pty(arg: &str) -> Option<u8> {
     match arg {
-        "ctrl+s" => Some(0x13),
-        "ctrl+q" => Some(0x11),
+        "ctrl+a" => Some(0x01),
         "ctrl+d" => Some(0x04),
-        "ctrl+l" => Some(0x0C),
-        "ctrl+z" => Some(0x1A),
-        "ctrl+r" => Some(0x12),
+        "ctrl+e" => Some(0x05),
         "ctrl+f" => Some(0x06),
+        "ctrl+g" => Some(0x07),
+        "ctrl+l" => Some(0x0C),
         "ctrl+n" => Some(0x0E),
+        "ctrl+q" => Some(0x11),
+        "ctrl+r" => Some(0x12),
+        "ctrl+s" => Some(0x13),
         "ctrl+t" => Some(0x14),
+        "ctrl+u" => Some(0x15),
+        "ctrl+w" => Some(0x17),
+        "ctrl+z" => Some(0x1A),
         _ => None,
     }
 }

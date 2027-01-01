@@ -994,33 +994,9 @@ pub fn cmd_term(
         .map_err(|_| format!("term: supervisor refused to spawn {elf_path}"))?;
     let subject = SubjectId::new(DEFAULT_BOOT_GEN, child_pid);
 
-    // 2. Grant strictly minimal `service:ui` + read-only `workspace:/` scopes.
-    let ui_grant = GrantIssuePayload {
-        subject,
-        scope: ResourceScope::service("ui").expect("valid ui service scope"),
-        actions: ActionMask::READ | ActionMask::WRITE | ActionMask::CREATE | ActionMask::DELETE,
-        autonomy: AutonomyMode::Delegated,
-        confirmation: ConfirmationPolicy::None,
-        expires_tick: None,
-        snapshot_name: None,
-    };
-    let vfs_ro_grant = GrantIssuePayload {
-        subject,
-        scope: ResourceScope::workspace("/").expect("valid root workspace scope"),
-        actions: ActionMask::READ,
-        autonomy: AutonomyMode::Delegated,
-        confirmation: ConfirmationPolicy::None,
-        expires_tick: None,
-        snapshot_name: None,
-    };
-    if let Err(err) = rbus
-        .grant_issue(&ui_grant)
-        .and_then(|_| rbus.grant_issue(&vfs_ro_grant))
-    {
-        let _ = rbus.revoke_subject(subject);
-        let _ = sup.kill_child(child_pid);
-        return Err(format!("term: failed to issue scoped grants: {err}"));
-    }
+    // 2. Mirror Supervisor's desktop-term RBus capability grants.
+    let grants = crate::m5_grants::term_grants();
+    crate::m5_grants::issue_child_grants("term", subject, child_pid, &grants, sup, rbus)?;
 
     // 3. Start either in background (`flags = 0`, tracked in `state.jobs`) or foreground.
     if background {
@@ -1105,38 +1081,9 @@ pub fn cmd_files(
         .map_err(|_| format!("files: supervisor refused to spawn {elf_path}"))?;
     let subject = SubjectId::new(DEFAULT_BOOT_GEN, child_pid);
 
-    // 2. Grant scoped `service:ui` + `workspace:/` file/CoW-snapshot capabilities.
-    let ui_grant = GrantIssuePayload {
-        subject,
-        scope: ResourceScope::service("ui").expect("valid ui service scope"),
-        actions: ActionMask::READ | ActionMask::WRITE | ActionMask::CREATE | ActionMask::DELETE,
-        autonomy: AutonomyMode::Delegated,
-        confirmation: ConfirmationPolicy::None,
-        expires_tick: None,
-        snapshot_name: None,
-    };
-    let vfs_cow_grant = GrantIssuePayload {
-        subject,
-        scope: ResourceScope::workspace("/").expect("valid root workspace scope"),
-        actions: ActionMask::READ
-            | ActionMask::WRITE
-            | ActionMask::CREATE
-            | ActionMask::DELETE
-            | ActionMask::SNAPSHOT
-            | ActionMask::ROLLBACK,
-        autonomy: AutonomyMode::Delegated,
-        confirmation: ConfirmationPolicy::None,
-        expires_tick: None,
-        snapshot_name: None,
-    };
-    if let Err(err) = rbus
-        .grant_issue(&ui_grant)
-        .and_then(|_| rbus.grant_issue(&vfs_cow_grant))
-    {
-        let _ = rbus.revoke_subject(subject);
-        let _ = sup.kill_child(child_pid);
-        return Err(format!("files: failed to issue scoped grants: {err}"));
-    }
+    // 2. Grant scoped `service:ui`, `service:sys`, `service:session`, and `workspace:/` CoW actions.
+    let grants = crate::m5_grants::files_grants();
+    crate::m5_grants::issue_child_grants("files", subject, child_pid, &grants, sup, rbus)?;
 
     // 3. Start either in background (`flags = 0`, tracked in `state.jobs`) or foreground.
     if background {
@@ -1562,53 +1509,13 @@ pub fn cmd_settings(
     rbus: &mut impl ShellRBus,
     out: &mut Vec<u8>,
 ) -> Result<(), String> {
+    let grants = crate::m5_grants::settings_grants();
     launch_scoped_gui_app(
         "settings",
         "/bin/settings.elf",
         cwd,
         args,
-        &[
-            (
-                ResourceScope::service("ui").expect("valid ui scope"),
-                ActionMask::READ
-                    | ActionMask::WRITE
-                    | ActionMask::CREATE
-                    | ActionMask::DELETE
-                    | ActionMask::ADMIN,
-            ),
-            (
-                ResourceScope::service("audio").expect("valid audio scope"),
-                ActionMask::READ | ActionMask::WRITE,
-            ),
-            (
-                ResourceScope::service("audio_capture").expect("valid audio_capture scope"),
-                ActionMask::READ | ActionMask::WRITE,
-            ),
-            (
-                ResourceScope::workspace("/vault").expect("valid vault scope"),
-                ActionMask::READ | ActionMask::WRITE,
-            ),
-            (
-                ResourceScope::service("session").expect("valid session scope"),
-                ActionMask::READ | ActionMask::WRITE | ActionMask::ADMIN,
-            ),
-            (
-                ResourceScope::service("sys").expect("valid sys scope"),
-                ActionMask::READ | ActionMask::ADMIN,
-            ),
-            (
-                ResourceScope::service("net").expect("valid net scope"),
-                ActionMask::READ | ActionMask::WRITE | ActionMask::ADMIN,
-            ),
-            (
-                ResourceScope::service("ssh").expect("valid ssh scope"),
-                ActionMask::READ | ActionMask::WRITE,
-            ),
-            (
-                ResourceScope::service("pkg").expect("valid pkg scope"),
-                ActionMask::READ | ActionMask::WRITE | ActionMask::ADMIN,
-            ),
-        ],
+        &grants,
         jobs,
         sup,
         vfs,
@@ -1628,33 +1535,13 @@ pub fn cmd_store(
     rbus: &mut impl ShellRBus,
     out: &mut Vec<u8>,
 ) -> Result<(), String> {
+    let grants = crate::m5_grants::store_grants();
     launch_scoped_gui_app(
         "store",
         "/bin/store.elf",
         cwd,
         args,
-        &[
-            (
-                ResourceScope::service("ui").expect("valid ui scope"),
-                ActionMask::READ | ActionMask::WRITE | ActionMask::CREATE | ActionMask::DELETE,
-            ),
-            (
-                ResourceScope::service("pkg").expect("valid pkg scope"),
-                ActionMask::READ | ActionMask::ADMIN | ActionMask::ROLLBACK,
-            ),
-            (
-                ResourceScope::service("session").expect("valid session scope"),
-                ActionMask::READ,
-            ),
-            (
-                ResourceScope::workspace("/packages").expect("valid packages scope"),
-                ActionMask::READ,
-            ),
-            (
-                ResourceScope::workspace("/etc/pkg").expect("valid pkg cfg scope"),
-                ActionMask::READ,
-            ),
-        ],
+        &grants,
         jobs,
         sup,
         vfs,
@@ -2462,20 +2349,39 @@ mod tests {
         assert_eq!(jobs.entries()[0].pid, 30);
         assert!(rbus.revoked.is_empty());
 
-        assert_eq!(rbus.issued.len(), 2);
-        assert_eq!(
-            rbus.issued[0].scope,
-            ResourceScope::Service(String::from("ui"))
+        assert_eq!(rbus.issued.len(), 10);
+        assert!(
+            rbus.issued
+                .iter()
+                .any(|g| g.scope == ResourceScope::Service(String::from("audio"))
+                    && g.actions == (ActionMask::READ | ActionMask::WRITE | ActionMask::EXEC))
         );
-        assert_eq!(
-            rbus.issued[0].actions,
-            ActionMask::READ | ActionMask::WRITE | ActionMask::CREATE | ActionMask::DELETE
+        assert!(
+            rbus.issued
+                .iter()
+                .any(|g| g.scope == ResourceScope::Service(String::from("sys"))
+                    && g.actions
+                        == (ActionMask::READ
+                            | ActionMask::WRITE
+                            | ActionMask::EXEC
+                            | ActionMask::ADMIN))
         );
-        assert_eq!(
-            rbus.issued[1].scope,
-            ResourceScope::Workspace(String::from("/"))
+        assert!(
+            rbus.issued
+                .iter()
+                .any(|g| g.scope == ResourceScope::Service(String::from("net"))
+                    && g.actions == (ActionMask::READ | ActionMask::WRITE | ActionMask::ADMIN))
         );
-        assert_eq!(rbus.issued[1].actions, ActionMask::READ);
+        assert!(
+            rbus.issued
+                .iter()
+                .any(|g| g.scope == ResourceScope::Workspace(String::from("/"))
+                    && g.actions
+                        == (ActionMask::READ
+                            | ActionMask::WRITE
+                            | ActionMask::CREATE
+                            | ActionMask::DELETE))
+        );
 
         // Foreground mode runs with FOREGROUND|CONSOLE and immediately revokes subject grants.
         let mut out = Vec::new();
@@ -2538,27 +2444,37 @@ mod tests {
         assert_eq!(jobs.entries()[0].pid, 30);
         assert!(rbus.revoked.is_empty());
 
-        assert_eq!(rbus.issued.len(), 2);
-        assert_eq!(
-            rbus.issued[0].scope,
-            ResourceScope::Service(String::from("ui"))
+        assert_eq!(rbus.issued.len(), 4);
+        assert!(
+            rbus.issued
+                .iter()
+                .any(|g| g.scope == ResourceScope::Service(String::from("ui"))
+                    && g.actions
+                        == (ActionMask::READ
+                            | ActionMask::WRITE
+                            | ActionMask::CREATE
+                            | ActionMask::DELETE))
         );
-        assert_eq!(
-            rbus.issued[0].actions,
-            ActionMask::READ | ActionMask::WRITE | ActionMask::CREATE | ActionMask::DELETE
+        assert!(
+            rbus.issued
+                .iter()
+                .any(|g| g.scope == ResourceScope::Service(String::from("sys"))
+                    && g.actions == (ActionMask::WRITE | ActionMask::EXEC | ActionMask::ADMIN))
         );
-        assert_eq!(
-            rbus.issued[1].scope,
-            ResourceScope::Workspace(String::from("/"))
-        );
-        assert_eq!(
-            rbus.issued[1].actions,
-            ActionMask::READ
-                | ActionMask::WRITE
-                | ActionMask::CREATE
-                | ActionMask::DELETE
-                | ActionMask::SNAPSHOT
-                | ActionMask::ROLLBACK
+        assert!(rbus.issued.iter().any(|g| g.scope
+            == ResourceScope::Service(String::from("session"))
+            && g.actions == ActionMask::READ));
+        assert!(
+            rbus.issued
+                .iter()
+                .any(|g| g.scope == ResourceScope::Workspace(String::from("/"))
+                    && g.actions
+                        == (ActionMask::READ
+                            | ActionMask::WRITE
+                            | ActionMask::CREATE
+                            | ActionMask::DELETE
+                            | ActionMask::SNAPSHOT
+                            | ActionMask::ROLLBACK))
         );
 
         // Foreground mode runs with FOREGROUND|CONSOLE and immediately revokes subject grants.

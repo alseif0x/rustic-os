@@ -29,16 +29,36 @@ use crate::{
 pub(crate) const LIST_ROW_H: u64 = 44;
 pub(crate) const LIST_ROW_GAP: u64 = 4;
 pub(crate) const LIST_ROW_STRIDE: u64 = LIST_ROW_H + LIST_ROW_GAP;
+pub(crate) const MIN_MODAL_H: u64 = 166;
 const STATUS_BAR_H: u64 = 32;
 
-const fn search_bar_height(ch: u64) -> u64 {
-    if ch <= 320 { 40 } else { 48 }
+const fn search_bar_height(ch: u64, grid_mode: bool) -> u64 {
+    if grid_mode && ch <= 320 { 40 } else { 48 }
+}
+
+/// Computes the shrink-to-fit modal height for the active launcher mode and result count,
+/// keeping 1-2 result searches tight without empty glass space while capping at `max_h`.
+pub(crate) fn desired_modal_height(state: &LauncherState, max_h: u64) -> u64 {
+    let cap = max_h.max(MIN_MODAL_H);
+    if state.is_grid_mode() {
+        return cap;
+    }
+    let chrome_h = 14 + 48 + 12 + 4 + STATUS_BAR_H;
+    let content_h = if state.results.is_empty() {
+        56
+    } else {
+        (state.results.len() as u64)
+            .saturating_mul(LIST_ROW_STRIDE)
+            .saturating_sub(LIST_ROW_GAP)
+            .saturating_add(8)
+    };
+    chrome_h.saturating_add(content_h).clamp(MIN_MODAL_H, cap)
 }
 
 /// Computes the scrollable vertical list viewport for `(cw, ch)`.
 pub(crate) fn list_viewport_rect(cw: u64, ch: u64) -> UiRect {
     let bar_y = 14u64;
-    let bar_h = search_bar_height(ch);
+    let bar_h = search_bar_height(ch, false);
     let list_y = bar_y + bar_h + 12;
     let status_y = ch.saturating_sub(STATUS_BAR_H);
     let list_h = status_y.saturating_sub(list_y + 4);
@@ -197,13 +217,15 @@ fn draw_compact_pill_button(
     );
 }
 
-fn append_focus_request_to_last_node(sb: &mut SceneBuilder) {
+fn append_action_to_last_node(sb: &mut SceneBuilder, action: &str) {
     if let Some(Value::Map(entries)) = sb.nodes.last_mut() {
         for (k, v) in entries.iter_mut() {
             if k == "actions"
                 && let Value::List(acts) = v
             {
-                acts.push(Value::Str(String::from("focus_request")));
+                if !acts.iter().any(|a| a.as_str() == Some(action)) {
+                    acts.push(Value::Str(String::from(action)));
+                }
                 break;
             }
         }
@@ -723,7 +745,7 @@ fn render_launcher_scene(
     win_h: u64,
 ) -> (Vec<Value>, Vec<Value>) {
     let cw = win_w.max(440);
-    let ch = win_h.max(300);
+    let ch = win_h.max(MIN_MODAL_H);
     let pal = state.shell_theme.palette();
     let grid_mode = state.is_grid_mode();
 
@@ -748,7 +770,7 @@ fn render_launcher_scene(
 
     // Prominent 48dp SearchEntry bar backed by TextFieldState + compact Open/Esc pills.
     let bar_y = 14u64;
-    let bar_h = search_bar_height(ch);
+    let bar_h = search_bar_height(ch, grid_mode);
     let close_w = 46u64;
     let launch_w = 58u64;
     let btn_h = 34u64.min(bar_h);
@@ -766,8 +788,9 @@ fn render_launcher_scene(
         &pal,
         true,
     );
+    append_action_to_last_node(&mut sb, "tab_capture");
     if state.refocus_query {
-        append_focus_request_to_last_node(&mut sb);
+        append_action_to_last_node(&mut sb, "focus_request");
     }
 
     draw_compact_pill_button(

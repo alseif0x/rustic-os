@@ -212,7 +212,7 @@ pub fn trigger_suspend(bus: &mut impl SettingsBus, state: &mut SettingsState) {
         "service:sys",
         vec![
             (String::from("mode"), Value::Str(String::from("s3"))),
-            (String::from("dry_run"), Value::Bool(true)),
+            (String::from("dry_run"), Value::Bool(false)),
         ],
     )) {
         Ok(resp) if resp.status.is_ok() => {

@@ -17,8 +17,8 @@ use rustic_sdk::{
 };
 
 use super::scene_v6::{
-    begin_v6_shell, clamped_scroll, draw_pill_btn, draw_text_field_v6, finish_v6_shell,
-    scrolled_item_y,
+    begin_v6_shell, clamped_scroll, clip_viewport_nodes, draw_pill_btn, draw_text_field_v6,
+    finish_v6_shell, scrolled_item_y,
 };
 use super::wifi_flow::tab_index;
 use super::{
@@ -26,7 +26,7 @@ use super::{
     NODE_BTN_OTA_ROLLBACK, NODE_BTN_OTA_START, NODE_OTA_HOST_INPUT, SettingsState, SettingsTab,
 };
 
-pub(super) const UPDATES_CONTENT_H: u64 = 454;
+pub(super) const UPDATES_CONTENT_H: u64 = 384;
 
 /// Renders the Desktop v6 System Updates & A/B OTA Settings tab.
 pub(super) fn build_updates_scene(
@@ -45,18 +45,20 @@ pub(super) fn build_updates_scene(
     );
     let off = scroll.offset_y;
 
+    let vp_nodes_start = sb.nodes.len();
     sb.push_clip(vp.x, vp.y, vp.w, vp.h, 0);
 
-    // ── Group 1: System & A/B Boot Slots (virt y = 4..122) ───────────────────────────────────
+    // ── Group 1: System & A/B Boot Slots (virt y = 4..116) ───────────────────────────────────
     draw_slots_group(&mut sb, &pal, state, x, cw, off, vp);
 
-    // ── Group 2: Over-The-Air Updates (virt y = 134..304) ────────────────────────────────────
+    // ── Group 2: Over-The-Air Updates (virt y = 126..290) ────────────────────────────────────
     draw_ota_group(&mut sb, &pal, state, x, cw, off, vp);
 
-    // ── Group 3: Slot Recovery & Reboot (virt y = 316..428) ──────────────────────────────────
+    // ── Group 3: Slot Recovery & Reboot (virt y = 300..374) ──────────────────────────────────
     draw_recovery_group(&mut sb, &pal, state, x, cw, off, vp);
 
     sb.pop_clip();
+    clip_viewport_nodes(&mut sb, vp, vp_nodes_start);
     scroll.draw_scrollbar(&mut sb, vp, &pal);
 
     finish_v6_shell(sb, &pal, &lay, state)
@@ -204,9 +206,9 @@ fn draw_ota_group(
         title: Some("Over-The-Air Updates"),
         description: None,
         row_count: 3,
-        row_h: 48,
+        row_h: 46,
     };
-    let Some(sy) = scrolled_item_y(134, grp.total_height(), off, vp) else {
+    let Some(sy) = scrolled_item_y(126, grp.total_height(), off, vp) else {
         return;
     };
     let rows = grp.render(sb, UiRect::new(x, sy, cw, grp.total_height()), pal);
@@ -384,16 +386,16 @@ fn draw_recovery_group(
         title: Some("Slot Recovery & Activation"),
         description: None,
         row_count: 1,
-        row_h: 52,
+        row_h: 48,
     };
-    let Some(sy) = scrolled_item_y(316, grp.total_height(), off, vp) else {
+    let Some(sy) = scrolled_item_y(300, grp.total_height(), off, vp) else {
         return;
     };
     let rows = grp.render(sb, UiRect::new(x, sy, cw, grp.total_height()), pal);
     let r0 = rows[0];
     let gap = 8u64;
     let btn_w = (r0.w.saturating_sub(28 + gap * 2)) / 3;
-    let by = r0.y + 11;
+    let by = r0.y + 9;
     let bh = 30u64;
     draw_pill_btn(
         sb,
@@ -411,7 +413,7 @@ fn draw_recovery_group(
         NODE_BTN_OTA_ROLLBACK,
         "OtaRollback",
         "Rollback Slot",
-        Some(icon::SNAPSHOT),
+        Some(icon::REFRESH),
         ButtonStyle::Warning,
         UiRect::new(r0.x + 14 + btn_w + gap, by, btn_w, bh),
     );

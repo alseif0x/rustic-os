@@ -9,13 +9,13 @@ use alloc::{string::String, vec::Vec};
 use rustic_sdk::{
     rbus::Value,
     ui_kit::{
-        ButtonStyle, Clamp, FAMILY_SANS, RADIUS_MD, SceneBuilder, ScrollState, SplitHeaderBar,
-        SplitView, TEXT_ALIGN_LEFT, TextFieldState, ThemePalette, UiRect, WEIGHT_MEDIUM,
-        WEIGHT_REGULAR, WEIGHT_SEMIBOLD, center_text_y, icon,
+        ButtonStyle, CONTROLS_RESERVE_W, Clamp, FAMILY_SANS, RADIUS_MD, SceneBuilder, ScrollState,
+        SplitHeaderBar, SplitView, TEXT_ALIGN_LEFT, TextFieldState, ThemePalette, UiRect,
+        WEIGHT_MEDIUM, WEIGHT_REGULAR, WEIGHT_SEMIBOLD, center_text_y, icon, text_width,
     },
 };
 
-use super::scene::{SettingsLayout, active_palette, fit_line};
+use super::scene::{active_palette, fit_line};
 use super::{
     NODE_BTN_CLOSE, NODE_BTN_SWITCH_USER, NODE_HEADING, NODE_STATUS, NODE_TAB_APPEARANCE,
     NODE_TAB_BLUETOOTH, NODE_TAB_COMPAT, NODE_TAB_GENERAL, NODE_TAB_HARDWARE, NODE_TAB_NETWORK,
@@ -26,8 +26,8 @@ use super::{
 pub const SIDEBAR_WIDE_W: u64 = 216;
 /// Compact responsive sidebar width on narrow (`< 760dp`) windows so 560/600dp tests fit cleanly.
 pub const SIDEBAR_COMPACT_W: u64 = 118;
-/// Unified top headerbar height for v6 Settings tabs.
-pub const SETTINGS_HEADER_H: u64 = 42;
+/// Unified top CSD headerbar height for v6 Settings tabs (matches `CSD_HEADER_HEIGHT_DP`).
+pub const SETTINGS_HEADER_H: u64 = 46;
 /// Calm bottom status & close bar height.
 pub const SETTINGS_FOOTER_H: u64 = 38;
 
@@ -65,17 +65,6 @@ impl SettingsV6Layout {
             viewport,
             content,
             footer,
-        }
-    }
-
-    pub(super) fn to_legacy(self) -> SettingsLayout {
-        SettingsLayout {
-            cw: self.cw,
-            ch: self.ch,
-            sidebar_w: self.sidebar.w,
-            main_x: self.content.x,
-            main_w: self.content.w,
-            footer_y: self.footer.y + 4,
         }
     }
 }
@@ -152,14 +141,21 @@ pub(super) fn begin_v6_shell(
             &[],
         );
     } else {
-        // Unified v6 SplitHeaderBar spanning sidebar + content header.
+        // Unified v6 CSD SplitHeaderBar spanning sidebar + content header.
+        let controls_on_left = state.shell_theme.controls_side.eq_ignore_ascii_case("left");
         let mut hdr =
             SplitHeaderBar::new(UiRect::new(0, 0, lay.cw, SETTINGS_HEADER_H), section_title);
         hdr.sidebar_w = Some(lay.sidebar.w);
         hdr.sidebar_title = Some(if wide { "Settings" } else { "Config" });
-        hdr.controls_on_left = state.shell_theme.controls_side.eq_ignore_ascii_case("left");
-        hdr.controls_reserve_w = 0;
+        hdr.controls_on_left = controls_on_left;
+        hdr.controls_reserve_w = CONTROLS_RESERVE_W;
         hdr.render(&mut sb, &pal);
+        let head_x = lay.header.x + 12;
+        let head_w = if controls_on_left {
+            lay.header.w.saturating_sub(24)
+        } else {
+            lay.header.w.saturating_sub(CONTROLS_RESERVE_W + 24)
+        };
         sb.push_node(
             NODE_HEADING,
             "heading",
@@ -167,12 +163,7 @@ pub(super) fn begin_v6_shell(
             "RusticOS Settings",
             "",
             false,
-            (
-                lay.header.x + 12,
-                8,
-                lay.header.w.saturating_sub(24),
-                SETTINGS_HEADER_H.saturating_sub(14),
-            ),
+            (head_x, 8, head_w, SETTINGS_HEADER_H.saturating_sub(14)),
             &[],
         );
     }
@@ -397,38 +388,75 @@ pub(super) fn finish_v6_shell(
         (status_x, lay.footer.y + 8, status_w, 20),
         &[],
     );
-    sb.button(
+    draw_pill_btn(
+        &mut sb,
+        pal,
         NODE_BTN_CLOSE,
         "Close",
         "Close",
+        None,
         ButtonStyle::Secondary,
-        close_x,
-        close_y,
-        close_w,
-        close_h,
-        pal,
+        UiRect::new(close_x, close_y, close_w, close_h),
     );
     sb.finish("Settings", lay.cw, lay.ch)
 }
 
 /// Maps a virtual Y position (`0`-based inside scroll content) to screen Y inside `viewport`,
-/// returning `Some(screen_y)` ONLY when the item `[virt_y, virt_y + item_h)` fits strictly inside
-/// `[viewport.y, viewport.bottom())`. This ensures zero out-of-bounds or overlapping semantic nodes
-/// AND keeps emitted command count lean (`< 160`).
+/// returning `Some(screen_y)` for EVERY item whose `[virt_y, virt_y + item_h)` intersects the
+/// visible viewport (as long as its top coordinate fits in non-negative `u64` scene space) so
+/// partially scrolled cards render cleanly inside `push_clip(viewport)` / `pop_clip()`.
 pub(super) fn scrolled_item_y(
     virt_y: u64,
     item_h: u64,
     scroll_offset_y: u64,
     viewport: UiRect,
 ) -> Option<u64> {
-    if virt_y < scroll_offset_y {
+    let virt_bottom = virt_y.saturating_add(item_h);
+    let view_bottom = scroll_offset_y.saturating_add(viewport.h);
+    if virt_bottom <= scroll_offset_y || virt_y >= view_bottom {
         return None;
     }
-    let rel_y = virt_y - scroll_offset_y;
-    if rel_y.saturating_add(item_h) > viewport.h {
+    let signed_y = (viewport.y as i64) + (virt_y as i64) - (scroll_offset_y as i64);
+    if signed_y < 0 {
         return None;
     }
-    Some(viewport.y.saturating_add(rel_y))
+    Some(signed_y as u64)
+}
+
+/// Clips all semantic nodes pushed after `start_idx` strictly to the vertical scroll `viewport`
+/// `[vp.y, vp.bottom())`, pruning fully clipped slivers so partially visible cards never overlap
+/// header/footer nodes or overflow window bounds.
+pub(super) fn clip_viewport_nodes(sb: &mut SceneBuilder, vp: UiRect, start_idx: usize) {
+    let vp_top = vp.y;
+    let vp_bot = vp.bottom();
+    let mut i = start_idx;
+    while i < sb.nodes.len() {
+        let rect_opt = sb.nodes[i].as_map().and_then(|_| {
+            let y = sb.nodes[i].get("y").and_then(Value::as_u64)?;
+            let h = sb.nodes[i].get("h").and_then(Value::as_u64)?;
+            Some((y, h))
+        });
+        let Some((ny, nh)) = rect_opt else {
+            i += 1;
+            continue;
+        };
+        let cy0 = ny.max(vp_top);
+        let cy1 = ny.saturating_add(nh).min(vp_bot);
+        if cy1 <= cy0.saturating_add(3) {
+            sb.nodes.remove(i);
+            continue;
+        }
+        if let Value::Map(entries) = &mut sb.nodes[i] {
+            for (k, v) in entries.iter_mut() {
+                if k == "y" {
+                    *v = Value::U64(cy0);
+                } else if k == "h" {
+                    *v = Value::U64(cy1 - cy0);
+                }
+            }
+        }
+        i += 1;
+    }
 }
 
 /// Builds a clamped [`ScrollState`] snapshot for the active viewport & virtual content height.
@@ -508,22 +536,30 @@ pub(super) fn draw_pill_btn(
 ) {
     let (bg, fg, border) = match style {
         ButtonStyle::Primary | ButtonStyle::ActivePill => (pal.accent, pal.text_on_accent, None),
-        ButtonStyle::Success => (pal.success_soft, pal.success, Some(pal.border_subtle)),
-        ButtonStyle::Warning => (pal.warning_soft, pal.warning, Some(pal.border_subtle)),
-        ButtonStyle::Danger => (pal.danger_soft, pal.danger, Some(pal.border_subtle)),
+        ButtonStyle::Success => (pal.success_soft, pal.success, None),
+        ButtonStyle::Warning => (pal.warning_soft, pal.warning, None),
+        ButtonStyle::Danger => (pal.danger_soft, pal.danger, None),
         ButtonStyle::Ghost => (pal.bg_row_alt, pal.text_muted, None),
-        ButtonStyle::Secondary => (pal.bg_elevated, pal.text_primary, Some(pal.border_subtle)),
+        ButtonStyle::Secondary => (pal.bg_elevated, pal.text_primary, None),
     };
     sb.rounded_rect(rect.x, rect.y, rect.w, rect.h, RADIUS_MD, bg);
     if let Some(bc) = border {
         sb.rounded_border(rect.x, rect.y, rect.w, rect.h, RADIUS_MD, 1, bc);
     }
     if let Some(icon_id) = ico {
-        let ix = rect.x + 8;
-        let iy = rect.y + rect.h.saturating_sub(14) / 2;
-        sb.icon(ix, iy, 14, icon_id, fg);
-        let tx = ix + 18;
-        let tw = rect.right().saturating_sub(tx + 6);
+        let icon_sz = 14u64;
+        let gap = 5u64;
+        let max_text_w = rect.w.saturating_sub(icon_sz + gap + 12);
+        let label_w = text_width(label, 11, WEIGHT_MEDIUM).min(max_text_w);
+        let group_w = icon_sz + gap + label_w;
+        let ix = rect
+            .x
+            .saturating_add(rect.w.saturating_sub(group_w) / 2)
+            .max(rect.x + 6);
+        let iy = rect.y + rect.h.saturating_sub(icon_sz) / 2;
+        sb.icon(ix, iy, icon_sz as u16, icon_id, fg);
+        let tx = ix + icon_sz + gap;
+        let tw = rect.right().saturating_sub(tx + 4);
         sb.text_v6(
             tx,
             center_text_y(rect.y, rect.h, 11),

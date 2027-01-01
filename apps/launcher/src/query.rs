@@ -608,6 +608,9 @@ pub(crate) fn rebuild_results(bus: &mut impl LauncherBus, state: &mut LauncherSt
 
     // 4. Built-in first-party desktop applications.
     for app in BUILTIN_APPS {
+        if app.id == "browser-fallback" && !state.firefox_available {
+            continue;
+        }
         let (title, subtitle) = builtin_display(app, state.firefox_available);
         let primary = best_opt(
             fuzzy_score_primary(title, q),

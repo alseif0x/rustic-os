@@ -86,6 +86,7 @@ pub const NODE_OPEN_FIREFOX: u64 = 9015;
 pub const NODE_OPEN_DOWNLOAD_DIR: u64 = 9016;
 pub const NODE_TOAST_DISMISS: u64 = 9017;
 pub const NODE_TAB_BASE: u64 = 9100;
+pub const NODE_TAB_CLOSE_BASE: u64 = 9200;
 
 pub(super) const MAX_HISTORY_BACK: usize = 32;
 
@@ -715,6 +716,23 @@ pub fn execute(config: &TabConfig, bus: &mut impl TabBus) -> Result<TabReport, T
                             let idx = (id - NODE_TAB_BASE) as usize;
                             if idx < browser.tabs.len() && idx != browser.active {
                                 browser.active = idx;
+                                true
+                            } else {
+                                false
+                            }
+                        }
+                        id if (NODE_TAB_CLOSE_BASE..NODE_TAB_CLOSE_BASE + MAX_TABS as u64)
+                            .contains(&id) =>
+                        {
+                            let idx = (id - NODE_TAB_CLOSE_BASE) as usize;
+                            if browser.tabs.len() > 1 && idx < browser.tabs.len() {
+                                browser.tabs.remove(idx);
+                                if browser.active > idx || browser.active >= browser.tabs.len() {
+                                    browser.active = browser
+                                        .active
+                                        .saturating_sub(1)
+                                        .min(browser.tabs.len() - 1);
+                                }
                                 true
                             } else {
                                 false

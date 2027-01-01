@@ -19,8 +19,8 @@ use rustic_sdk::{
 
 use super::scene::choice_style;
 use super::scene_v6::{
-    begin_v6_shell, clamped_scroll, draw_pill_btn, draw_text_field_v6, finish_v6_shell,
-    scrolled_item_y,
+    begin_v6_shell, clamped_scroll, clip_viewport_nodes, draw_pill_btn, draw_text_field_v6,
+    finish_v6_shell, scrolled_item_y,
 };
 use super::wifi_flow::tab_index;
 use super::*;
@@ -43,6 +43,7 @@ pub(super) fn build_users_scene(state: &SettingsState, w: u64, h: u64) -> (Vec<V
     );
     let off = scroll.offset_y;
 
+    let vp_nodes_start = sb.nodes.len();
     sb.push_clip(vp.x, vp.y, vp.w, vp.h, 0);
 
     // ── Card 1: Configured Accounts (virt y = 2..164, h = 162) ───────────────────────────────
@@ -337,6 +338,7 @@ pub(super) fn build_users_scene(state: &SettingsState, w: u64, h: u64) -> (Vec<V
     }
 
     sb.pop_clip();
+    clip_viewport_nodes(&mut sb, vp, vp_nodes_start);
     scroll.draw_scrollbar(&mut sb, vp, &pal);
 
     finish_v6_shell(sb, &pal, &lay, state)
@@ -359,6 +361,7 @@ pub(super) fn build_network_scene(
     );
     let off = scroll.offset_y;
 
+    let vp_nodes_start = sb.nodes.len();
     sb.push_clip(vp.x, vp.y, vp.w, vp.h, 0);
 
     draw_net_interface_card(&mut sb, &pal, state, x, cw, off, vp);
@@ -368,6 +371,7 @@ pub(super) fn build_network_scene(
     draw_net_ssh_card(&mut sb, &pal, state, x, cw, off, vp);
 
     sb.pop_clip();
+    clip_viewport_nodes(&mut sb, vp, vp_nodes_start);
     scroll.draw_scrollbar(&mut sb, vp, &pal);
 
     finish_v6_shell(sb, &pal, &lay, state)

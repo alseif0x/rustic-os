@@ -9,16 +9,16 @@ use alloc::vec::Vec;
 
 use rustic_sdk::rbus::Value;
 use rustic_sdk::ui_kit::{
-    BadgeTone, ButtonStyle, FAMILY_SANS, HStack, HeaderButton, RADIUS_MD, RADIUS_SM, SceneBuilder,
-    ScrollState, TEXT_ALIGN_LEFT, TEXT_ALIGN_RIGHT, TYPE_BODY, TYPE_CAPTION, TYPE_HEADING,
-    TYPE_SMALL, ThemePalette, UiRect, WEIGHT_MEDIUM, WEIGHT_REGULAR, WEIGHT_SEMIBOLD,
-    center_text_y, icon, text_width,
+    BadgeTone, ButtonStyle, CONTROLS_RESERVE_W, FAMILY_SANS, HStack, HeaderButton, RADIUS_MD,
+    RADIUS_SM, SceneBuilder, ScrollState, TEXT_ALIGN_LEFT, TEXT_ALIGN_RIGHT, TYPE_BODY,
+    TYPE_CAPTION, TYPE_HEADING, TYPE_SMALL, ThemePalette, UiRect, WEIGHT_MEDIUM, WEIGHT_REGULAR,
+    WEIGHT_SEMIBOLD, center_text_y, icon, text_width,
 };
 
 use super::crud::{
-    NODE_CRUMB_BASE, NODE_NEW_FOLDER, NODE_PLACE_DOCS, NODE_PLACE_DOWNLOADS, NODE_SEARCH_INPUT,
-    NODE_SEARCH_TOGGLE, NODE_SORT_CYCLE, NODE_USB_EJECT, SortOrder, V6_ROW_H, breadcrumb_segments,
-    format_file_size, sort_short_label,
+    NODE_CRUMB_BASE, NODE_NEW_FILE, NODE_NEW_FOLDER, NODE_PLACE_DOCS, NODE_PLACE_DOWNLOADS,
+    NODE_SEARCH_INPUT, NODE_SEARCH_TOGGLE, NODE_SORT_CYCLE, NODE_USB_EJECT, SortOrder, V6_ROW_H,
+    breadcrumb_segments, format_file_size, sort_short_label,
 };
 use super::paths::{compat_file_badge, file_badge_color, file_icon_id, is_macos_app_bundle};
 use super::scene::{
@@ -79,7 +79,8 @@ pub(super) fn encode_v6_scene(state: &FilesState) -> (Vec<Value>, Vec<Value>) {
 
     // 6. Floating v6 ModalDialog overlay (New Folder / New File / Rename / Delete confirmation).
     if let Some(modal) = &state.active_modal {
-        render_v6_modal(modal, &mut sb, &pal, UiRect::from_size(cw, ch));
+        let req_focus = state.pending_focus_request == Some(super::crud::NODE_MODAL_INPUT);
+        render_v6_modal(modal, req_focus, &mut sb, &pal, UiRect::from_size(cw, ch));
     }
 
     sb.finish(&state.title, cw, ch)
@@ -118,20 +119,43 @@ fn render_places_sidebar(
     sb.fill_rect(sidebar_w.saturating_sub(1), 0, 1, ch, pal.border_subtle);
     sb.fill_rect(0, tb_h.saturating_sub(1), sidebar_w, 1, pal.border_subtle);
 
-    // Sidebar header title aligned with the 44dp SplitHeaderBar.
-    sb.icon(14, center_text_y(0, tb_h, 16), 16, icon::FILES, pal.accent);
-    sb.text_v6(
-        36,
-        center_text_y(0, tb_h, TYPE_HEADING),
-        sidebar_w.saturating_sub(44).min(u64::from(u16::MAX)) as u16,
-        TYPE_HEADING,
-        WEIGHT_SEMIBOLD,
-        FAMILY_SANS,
-        TEXT_ALIGN_LEFT,
-        true,
-        pal.text_primary,
-        "Files",
-    );
+    // Sidebar header title aligned with the 46dp CSD SplitHeaderBar (reserves left controls if needed).
+    let controls_on_left = state.theme.controls_side.eq_ignore_ascii_case("left");
+    let title_pad_left = if controls_on_left {
+        CONTROLS_RESERVE_W.min(sidebar_w.saturating_sub(36))
+    } else {
+        0
+    };
+    if title_pad_left == 0 {
+        sb.icon(14, center_text_y(0, tb_h, 16), 16, icon::FILES, pal.accent);
+        sb.text_v6(
+            36,
+            center_text_y(0, tb_h, TYPE_HEADING),
+            sidebar_w.saturating_sub(44).min(u64::from(u16::MAX)) as u16,
+            TYPE_HEADING,
+            WEIGHT_SEMIBOLD,
+            FAMILY_SANS,
+            TEXT_ALIGN_LEFT,
+            true,
+            pal.text_primary,
+            "Files",
+        );
+    } else if sidebar_w > title_pad_left + 32 {
+        sb.text_v6(
+            title_pad_left + 6,
+            center_text_y(0, tb_h, TYPE_HEADING),
+            sidebar_w
+                .saturating_sub(title_pad_left + 12)
+                .min(u64::from(u16::MAX)) as u16,
+            TYPE_HEADING,
+            WEIGHT_SEMIBOLD,
+            FAMILY_SANS,
+            TEXT_ALIGN_LEFT,
+            true,
+            pal.text_primary,
+            "Files",
+        );
+    }
 
     let item_x = 8u64;
     let item_w = sidebar_w.saturating_sub(17);
@@ -336,10 +360,16 @@ fn render_v6_header_bar(
         pal.border_subtle,
     );
 
-    let bar = UiRect::new(sidebar_w, 0, main_w, tb_h).inset_xy(10, 0);
+    let controls_on_left = state.theme.controls_side.eq_ignore_ascii_case("left");
+    let right_reserve = if controls_on_left {
+        0
+    } else {
+        CONTROLS_RESERVE_W.min(main_w.saturating_sub(140))
+    };
+    let bar = UiRect::new(sidebar_w, 0, main_w.saturating_sub(right_reserve), tb_h).inset_xy(10, 0);
     let btn_sz = 28u64;
     let btn_y = (tb_h.saturating_sub(btn_sz)) / 2;
-    let mut hs = HStack::new(bar, 6);
+    let mut hs = HStack::new(bar, 5);
 
     // Leading: Back / Up navigation button (`NODE_UP`).
     let up_slot = hs.take(btn_sz);
@@ -356,7 +386,7 @@ fn render_v6_header_bar(
         pal,
     );
 
-    // Trailing: Refresh, New Folder (`+`), Sort pill, Search toggle.
+    // Trailing: Refresh, New Folder (`+`), New File, Sort pill, Search toggle.
     let refresh_slot = hs.take_right(btn_sz);
     draw_v6_header_icon(
         sb,
@@ -385,8 +415,22 @@ fn render_v6_header_bar(
         pal,
     );
 
+    let new_file_slot = hs.take_right(btn_sz);
+    draw_v6_header_icon(
+        sb,
+        &HeaderButton {
+            id: NODE_NEW_FILE,
+            name: "new_file",
+            label: "New File",
+            icon_id: icon::FILE,
+            active: false,
+        },
+        UiRect::new(new_file_slot.x, btn_y, btn_sz, btn_sz),
+        pal,
+    );
+
     let sort_lbl = sort_short_label(state.sort_field);
-    let sort_w = if main_w >= 340 { 66u64 } else { btn_sz };
+    let sort_w = if bar.w >= 390 { 64u64 } else { btn_sz };
     let sort_slot = hs.take_right(sort_w);
     draw_sort_button(
         sb,
@@ -430,6 +474,9 @@ fn render_v6_header_bar(
     if state.search_active {
         let mut field = state.search_field.clone();
         field.render(sb, NODE_SEARCH_INPUT, "search_input", path_rect, pal, true);
+        if state.pending_focus_request == Some(NODE_SEARCH_INPUT) {
+            super::scene::append_focus_request_to_last_node(sb);
+        }
     } else {
         render_breadcrumb_bar(sb, &state.cwd, path_rect, pal);
     }
@@ -807,7 +854,7 @@ fn render_v6_file_list(
                     row_w,
                     hit_h.saturating_sub(2).max(12),
                     RADIUS_SM,
-                    pal.bg_row_alt,
+                    subtle_zebra_color(pal),
                 );
             }
 
@@ -890,6 +937,18 @@ fn render_v6_file_list(
 
     sb.pop_clip();
     scroll.draw_scrollbar(sb, vp, pal);
+}
+
+fn subtle_zebra_color(pal: &ThemePalette) -> u32 {
+    if !pal.dark {
+        return pal.bg_row_alt;
+    }
+    // Keep dark-mode zebra tint ultra-subtle (+5 RGB from bg_window) so odd rows never read as selected.
+    let base = pal.bg_window;
+    let r = (((base >> 16) & 0xFF) + 5).min(255);
+    let g = (((base >> 8) & 0xFF) + 5).min(255);
+    let b = ((base & 0xFF) + 6).min(255);
+    0xFF00_0000 | (r << 16) | (g << 8) | b
 }
 
 fn icon_tint(entry: &DirRow, pal: &ThemePalette) -> u32 {

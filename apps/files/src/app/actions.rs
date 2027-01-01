@@ -536,44 +536,6 @@ impl FilesState {
         }
     }
 
-    fn delete_entry(&mut self, idx: usize, bus: &mut impl FilesBus) {
-        let Some(entry) = self.entries.get(idx).cloned() else {
-            return;
-        };
-        if entry.is_dir {
-            self.status = String::from("Cannot delete directory");
-            return;
-        }
-        let full_path = join_path(&self.cwd, &entry.name);
-        let req = CallRequest {
-            service: String::from("vfs"),
-            action: String::from("unlink"),
-            resource: full_path.clone(),
-            args: vec![(String::from("path"), Value::Str(full_path.clone()))],
-            expected_version: None,
-            idempotency_key: None,
-            confirmed: false,
-        };
-        match bus.call(&req) {
-            Ok(resp) if resp.status.is_ok() => {
-                if self.preview_path.as_deref() == Some(full_path.as_str()) {
-                    self.preview_path = None;
-                    self.preview_lines.clear();
-                }
-                self.refresh_dir(bus);
-                self.status = format!("Deleted {}", entry.name);
-            }
-            Ok(resp) => {
-                let detail =
-                    call_error_detail(&resp, resp.status.err().unwrap_or(RBusError::Denied));
-                self.status = format!("Delete error: {detail}");
-            }
-            Err(err) => {
-                self.status = format!("Delete error: {err}");
-            }
-        }
-    }
-
     /// Handles a right-click `"context_menu"` action routed by the compositor.
     pub fn handle_context_menu(&mut self, node_id: u64, arg: &str) -> bool {
         if (NODE_ENTRY_BASE..NODE_PREVIEW_BASE).contains(&node_id) {
@@ -749,7 +711,7 @@ impl FilesState {
                     self.archive_or_extract_entry(menu.entry_idx, bus);
                 }
                 NODE_CTX_DELETE => {
-                    self.delete_entry(menu.entry_idx, bus);
+                    self.open_delete_modal(menu.entry_idx);
                 }
                 _ => {}
             }
@@ -837,13 +799,12 @@ impl FilesState {
                     self.preview_lines.clear();
                     self.refresh_dir(bus);
                     self.status = format!("Opened {}", self.cwd);
-                } else if self.preview_path.as_deref() == Some(full_path.as_str()) {
-                    // Second click (double-click) on selected file or .app bundle opens it in associated app!
-                    self.open_file_in_app(&full_path, bus);
                 } else {
-                    self.load_preview(&full_path, bus);
+                    if self.preview_path.as_deref() != Some(full_path.as_str()) {
+                        self.load_preview(&full_path, bus);
+                    }
                     if self.preview_path.is_some() && !self.status.starts_with("Read error:") {
-                        self.status = format!("Previewing {} (click again or Open)", entry.name);
+                        self.status = format!("Previewing {} (Enter or Open)", entry.name);
                     }
                 }
                 true

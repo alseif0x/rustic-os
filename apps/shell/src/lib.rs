@@ -26,6 +26,7 @@ pub mod m22_cmds;
 pub mod m4_cmds;
 pub mod m58_cmds;
 pub mod m5_cmds;
+pub(crate) mod m5_grants;
 pub mod m61_cmds;
 pub mod m63_cmds;
 pub mod mobile_cmds;

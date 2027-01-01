@@ -96,10 +96,26 @@ pub(super) fn set_shell_theme_pack(
     pack: ThemePack,
 ) {
     let mode = if pack.is_dark() { "dark" } else { "light" };
-    let resp = bus.call(&set_shell_config_request(vec![(
+    let mut cfg_args = vec![(
         String::from("theme_pack"),
         Value::Str(String::from(pack.as_str())),
-    )]));
+    )];
+    let paired_accent = if !state.accent_user_picked {
+        match pack {
+            ThemePack::TokyoNight => Some(AccentKind::Amethyst),
+            ThemePack::Obsidian | ThemePack::Alabaster => Some(AccentKind::Azure),
+            _ => None,
+        }
+    } else {
+        None
+    };
+    if let Some(acc) = paired_accent {
+        cfg_args.push((
+            String::from("accent"),
+            Value::Str(String::from(accent_wire_name(acc))),
+        ));
+    }
+    let resp = bus.call(&set_shell_config_request(cfg_args));
     let _ = bus.call(&rbus_req(
         "ui",
         "theme",
@@ -115,12 +131,18 @@ pub(super) fn set_shell_theme_pack(
             state.shell_theme.theme_pack = pack;
             state.shell_theme.dark = pack.is_dark();
             state.theme = String::from(mode);
+            if let Some(acc) = paired_accent {
+                state.shell_theme.accent = acc;
+            }
             state.status_line = format!("Theme pack set to {}", pack.label());
         }
         _ => {
             state.shell_theme.theme_pack = pack;
             state.shell_theme.dark = pack.is_dark();
             state.theme = String::from(mode);
+            if let Some(acc) = paired_accent {
+                state.shell_theme.accent = acc;
+            }
             state.status_line = format!("Theme pack switched to {}", pack.label());
         }
     }
@@ -131,6 +153,7 @@ pub(super) fn set_shell_accent(
     state: &mut SettingsState,
     accent: AccentKind,
 ) {
+    state.accent_user_picked = true;
     let wire = accent_wire_name(accent);
     match bus.call(&set_shell_config_request(vec![(
         String::from("accent"),
@@ -866,6 +889,8 @@ pub(super) fn sync_tab_scroll_metrics(state: &mut SettingsState, client_w: u64, 
         SettingsTab::Appearance => super::scene_appearance::APPEARANCE_CONTENT_H,
         SettingsTab::Users => super::scene_tabs::USERS_CONTENT_H,
         SettingsTab::Network => super::scene_tabs::NETWORK_CONTENT_H,
+        SettingsTab::Hardware => super::scene_hardware::HARDWARE_CONTENT_H,
+        SettingsTab::Compat => super::scene_compat::COMPAT_CONTENT_H,
         SettingsTab::Updates => super::scene_updates::UPDATES_CONTENT_H,
         _ => lay.viewport.h,
     };

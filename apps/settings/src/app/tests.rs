@@ -1140,8 +1140,11 @@ fn settings_resize_uses_client_dimensions_without_double_chrome_subtraction() {
     // Run resize + blur first (without closing in the same batch so we observe resized scene).
     bus.events.pop();
     execute(&mut bus, &cfg).unwrap();
-    // Initial open subtracts chrome (2, 36) ONCE: (800-2, 588-36) = (798, 552).
-    assert_eq!(bus.scene_sizes[0], (798, 552));
+    // Initial open subtracts CSD chrome (2, 2) ONCE: (800-2, 588-2) = (798, 586).
+    assert_eq!(
+        bus.scene_sizes[0],
+        (800 - SETTINGS_CHROME_W, 588 - SETTINGS_CHROME_H)
+    );
     // Compositor resize arg "760x540" is already client size -> MUST NOT subtract (2, 36) again!
     assert_eq!(bus.scene_sizes[1], (760, 540));
     // After window_blur, zero nodes declare focused: true.

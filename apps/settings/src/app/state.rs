@@ -139,6 +139,7 @@ pub const NODE_BTN_PACK_TOKYO: u64 = 287;
 pub const NODE_BTN_PACK_CATPPUCCIN: u64 = 288;
 pub const NODE_BTN_PACK_NORD: u64 = 289;
 pub const NODE_BTN_WIFI_FORGET: u64 = 290;
+pub const NODE_BTN_DISP_2560: u64 = 291;
 
 pub const SETTINGS_TAB_COUNT: usize = 9;
 
@@ -392,6 +393,7 @@ pub struct SettingsState {
     pub keymap: String,
     pub theme: String,
     pub shell_theme: ShellThemeSnapshot,
+    pub accent_user_picked: bool,
     pub timezone: String,
     pub username: String,
     pub role: String,
@@ -499,6 +501,7 @@ impl Default for SettingsState {
             keymap: String::from("us"),
             theme: String::from("dark"),
             shell_theme: ShellThemeSnapshot::default(),
+            accent_user_picked: false,
             timezone: String::from("UTC"),
             username: String::from("user"),
             role: String::from("admin"),

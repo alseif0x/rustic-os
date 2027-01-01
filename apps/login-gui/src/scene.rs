@@ -64,7 +64,7 @@ pub(crate) fn format_clock_and_date(state: &LoginState, es: bool) -> (String, St
     // 1970-01-01 was Thursday (index 4 where 0 = Sunday).
     let dow = ((days_since_epoch + 4) % 7) as usize;
     let weekday = if es {
-        ["Dom", "Lun", "Mar", "Mie", "Jue", "Vie", "Sab"][dow]
+        ["Dom", "Lun", "Mar", "Mié", "Jue", "Vie", "Sáb"][dow]
     } else {
         ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"][dow]
     };
@@ -132,6 +132,33 @@ const fn battery_icon_for_view(ui: &LoginViewState) -> u16 {
         icon::BATTERY_25
     } else {
         icon::BATTERY_0
+    }
+}
+
+fn append_node_actions(sb: &mut SceneBuilder, target_id: u64, extra: &[&str]) {
+    for node in sb.nodes.iter_mut() {
+        let Some(Value::Map(entries)) = Some(node) else {
+            continue;
+        };
+        let is_target = entries
+            .iter()
+            .any(|(k, v)| k == "id" && v.as_u64() == Some(target_id));
+        if !is_target {
+            continue;
+        }
+        for (k, v) in entries.iter_mut() {
+            if k == "actions"
+                && let Value::List(acts) = v
+            {
+                for &act in extra {
+                    if !acts.iter().any(|a| a.as_str() == Some(act)) {
+                        acts.push(Value::Str(String::from(act)));
+                    }
+                }
+                break;
+            }
+        }
+        break;
     }
 }
 
@@ -305,8 +332,8 @@ fn emit_power_confirm_bar(
     pal: &ThemePalette,
 ) {
     let prompt = match pending {
-        PowerConfirmAction::Reboot => tr(es, "Reiniciar ahora?", "Reboot now?"),
-        PowerConfirmAction::PowerOff => tr(es, "Apagar ahora?", "Power off now?"),
+        PowerConfirmAction::Reboot => tr(es, "¿Reiniciar ahora?", "Reboot now?"),
+        PowerConfirmAction::PowerOff => tr(es, "¿Apagar ahora?", "Power off now?"),
     };
     let confirm_lbl = tr(es, "Confirmar", "Confirm");
     let cancel_lbl = tr(es, "Cancelar", "Cancel");
@@ -555,12 +582,12 @@ pub fn build_scene_with_ui(
             LoginMode::Login => format!(
                 "{} · {}",
                 state.username,
-                tr(es, "Iniciar sesion", "Sign in")
+                tr(es, "Iniciar sesión", "Sign in")
             ),
             LoginMode::Lock => format!(
                 "{} · {}",
                 state.username,
-                tr(es, "Sesion bloqueada", "Session Locked")
+                tr(es, "Sesión bloqueada", "Session Locked")
             ),
         }
     };
@@ -608,6 +635,10 @@ pub fn build_scene_with_ui(
             &pal,
             false,
         );
+        append_node_actions(&mut sb, NODE_INPUT_USER, &["text", "key", "triple_click"]);
+        if state.refocus && state.focused_input == NODE_INPUT_USER {
+            append_node_actions(&mut sb, NODE_INPUT_USER, &["focus_request"]);
+        }
     } else {
         // Calm read-only username surface in Lock mode (no editable caret, preserves NODE_INPUT_USER).
         sb.rounded_rect(
@@ -670,6 +701,10 @@ pub fn build_scene_with_ui(
         &pal,
         false,
     );
+    append_node_actions(&mut sb, NODE_INPUT_PASS, &["text", "key", "triple_click"]);
+    if state.refocus && state.focused_input == NODE_INPUT_PASS {
+        append_node_actions(&mut sb, NODE_INPUT_PASS, &["focus_request"]);
+    }
 
     // 5. Full-width clean primary Sign In / Unlock CTA (40dp high, accent fill, ZERO neon outline!).
     let btn_y = pass_y

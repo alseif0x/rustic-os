@@ -440,7 +440,7 @@ fn v6_all_five_theme_packs_sync_chrome_icons_and_preview_scene() {
                 && c.get("color").and_then(Value::as_u64) == Some(u64::from(pal.accent))
         }));
 
-        // Verify real SDF vector icons (back, forward, refresh, lock, star_filled, download, bookmark, search, plus, close, browser).
+        // Verify real SDF vector icons (back, forward, refresh, lock, star_filled, download, overview/library, search, plus, close, browser).
         for expected_icon in [
             icon::BACK,
             icon::FORWARD,
@@ -448,7 +448,7 @@ fn v6_all_five_theme_packs_sync_chrome_icons_and_preview_scene() {
             icon::LOCK,
             icon::STAR_FILLED,
             icon::DOWNLOAD,
-            icon::BOOKMARK,
+            icon::OVERVIEW,
             icon::SEARCH,
             icon::PLUS,
             icon::CLOSE,
@@ -841,5 +841,124 @@ fn v6_open_in_firefox_handoff_success_and_graceful_unavailable_fallback() {
     assert!(
         unavail.find_node_by_id(NODE_TOAST_DISMISS).is_none(),
         "dismissing toast must remove NODE_TOAST_DISMISS"
+    );
+}
+
+#[test]
+fn v6_self_caret_inline_tab_close_alabaster_pre_and_welcome_bounds() {
+    // 1. Alabaster preview scene: soft #ECEFF4 `<pre>` block (not dark navy),
+    //    self_caret on NODE_URL, per-tab close inside each tab with gap before [+],
+    //    and zero bottom card mid-line clip at preview viewport (998x612).
+    let alabaster = ShellThemeSnapshot {
+        dark: false,
+        theme_pack: ThemePack::Alabaster,
+        accent: AccentKind::Azure,
+        ..ShellThemeSnapshot::default()
+    };
+    let (nodes, cmds) = build_preview_scene(alabaster, 998, 612);
+
+    // self_caret advertised on NODE_URL so compositor never draws duplicate caret over TLS lock.
+    let url_node = nodes
+        .iter()
+        .find(|n| n.get("id").and_then(Value::as_u64) == Some(NODE_URL))
+        .expect("NODE_URL missing");
+    let url_acts: Vec<&str> = url_node
+        .get("actions")
+        .and_then(Value::as_list)
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(
+        url_acts.contains(&"self_caret"),
+        "NODE_URL must advertise self_caret: {url_acts:?}"
+    );
+
+    // Per-tab close buttons live inside each tab pill with a >= 10dp gap before [+].
+    let close_0 = nodes
+        .iter()
+        .find(|n| n.get("id").and_then(Value::as_u64) == Some(NODE_TAB_CLOSE_BASE))
+        .expect("inline tab 0 close node missing");
+    let close_2 = nodes
+        .iter()
+        .find(|n| n.get("id").and_then(Value::as_u64) == Some(NODE_TAB_CLOSE_BASE + 2))
+        .expect("inline tab 2 close node missing");
+    let new_tab = nodes
+        .iter()
+        .find(|n| n.get("id").and_then(Value::as_u64) == Some(NODE_NEW_TAB))
+        .expect("NODE_NEW_TAB missing");
+    let c2_right = close_2.get("x").and_then(Value::as_u64).unwrap()
+        + close_2.get("w").and_then(Value::as_u64).unwrap();
+    let new_x = new_tab.get("x").and_then(Value::as_u64).unwrap();
+    assert!(
+        new_x >= c2_right + 10,
+        "new tab [+] (x={new_x}) must have clean gap from last tab close (right={c2_right})"
+    );
+    assert!(close_0.get("x").and_then(Value::as_u64).unwrap() > 100);
+
+    // Alabaster `<pre>` renders with soft #ECEFF4 tinted fill (never harsh #182230 navy).
+    assert!(
+        cmds.iter().any(|c| {
+            c.get("kind").and_then(Value::as_str) == Some("fill_rect")
+                && c.get("color").and_then(Value::as_u64) == Some(0xFFEC_EFF4)
+        }),
+        "Alabaster <pre> must use soft #ECEFF4 tinted surface"
+    );
+    assert!(
+        !cmds.iter().any(|c| {
+            c.get("kind").and_then(Value::as_str) == Some("fill_rect")
+                && c.get("color").and_then(Value::as_u64) == Some(0xFF18_2230)
+        }),
+        "Alabaster <pre> must not fall back to dark navy #182230"
+    );
+
+    // Welcome/preview page cards fit cleanly inside 998x612 without clipping bottom card text.
+    for cmd in &cmds {
+        if matches!(
+            cmd.get("kind").and_then(Value::as_str),
+            Some("text" | "text_mono" | "text_scaled")
+        ) {
+            let y = cmd.get("y").and_then(Value::as_u64).unwrap_or(0);
+            assert!(
+                y + 16 <= 612,
+                "welcome page text at y={y} clips past 612px bottom viewport: {cmd:?}"
+            );
+        }
+    }
+
+    // 2. Interactive test: per-tab close button closes the exact clicked tab + Find input advertises self_caret.
+    let mut bus = V6MockBus::new();
+    bus.pages.insert(
+        String::from("/one"),
+        Value::Str(String::from(
+            "<html><head><title>TabOne</title></head><body><h1>One</h1></body></html>",
+        )),
+    );
+    bus.push(0, "shortcut", "ctrl+t"); // now 2 tabs: [0: /one, 1: about:home], active = 1
+    bus.push(NODE_TAB_CLOSE_BASE + 1, "click", ""); // close tab 1 directly via inline ×
+    bus.push(0, "shortcut", "ctrl+f"); // open Find bar to check self_caret
+    bus.push(0, "close", "");
+
+    let cfg =
+        TabConfig::parse("url=https://fixture.rustic.test:8443/one mode=interactive").unwrap();
+    let report = execute(&cfg, &mut bus).unwrap();
+    assert_eq!(report.final_url, "https://fixture.rustic.test:8443/one");
+    assert!(
+        bus.find_node_by_id(NODE_TAB_BASE + 1).is_none(),
+        "clicking inline tab close button must close tab 1"
+    );
+    let find_node = bus
+        .find_node_by_id(NODE_FIND_INPUT)
+        .expect("NODE_FIND_INPUT missing");
+    let find_acts: Vec<&str> = find_node
+        .get("actions")
+        .and_then(Value::as_list)
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(
+        find_acts.contains(&"self_caret"),
+        "NODE_FIND_INPUT must advertise self_caret: {find_acts:?}"
     );
 }

@@ -89,7 +89,7 @@ pub(super) fn exec_uname(state: &mut TermState, args: &[String], bus: &mut impl 
         profile = String::from(ed);
     }
     state.push_line(&format!(
-        "RusticOS rustic-os 5.0.0 ({profile}) x86_64 UEFI-64 Ring-3 Microkernel"
+        "RusticOS rustic-os 6.0.0 ({profile}) x86_64 UEFI-64 Ring-3 Microkernel"
     ));
 }
 
@@ -685,7 +685,7 @@ pub(super) fn exec_env(state: &mut TermState) {
         format!("PWD={}", state.cwd),
         String::from("TERM=xterm-256color"),
         String::from("SHELL=/bin/desktop-term.elf"),
-        String::from("OS=RusticOS 5.0"),
+        String::from("OS=RusticOS 6.0"),
     ];
     for line in &lines {
         state.push_line(line);

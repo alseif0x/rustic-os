@@ -9,9 +9,9 @@ use alloc::vec::Vec;
 
 use rustic_sdk::rbus::{CallRequest, CallResponse, RBusError, Value};
 use rustic_sdk::ui_kit::{
-    ScrollState, ShellThemeSnapshot, TextFieldState, parse_shell_config, query_shell_config_request,
+    ScrollState, ShellThemeSnapshot, TextFieldState, WIN_FLAG_UNIFIED_HEADER, parse_shell_config,
+    query_shell_config_request,
 };
-use rustic_ui::{Rect, WindowChrome};
 
 /// Default window title for the file manager.
 pub const DEFAULT_TITLE: &str = "RusticOS Files";
@@ -80,7 +80,7 @@ pub const BADGE_BIN_COLOR: u32 = 0xFF94_A3B8;
 pub const PREVIEW_MIN_CLIENT_W: u32 = 680;
 
 const MIN_WIN_DIM: u64 = 48;
-pub(super) const TOOLBAR_HEIGHT: u32 = 44;
+pub(super) const TOOLBAR_HEIGHT: u32 = 46;
 const SIDEBAR_WIDTH_WIDE: u32 = 184;
 const SIDEBAR_WIDTH_COMPACT: u32 = 128;
 pub(super) const LINE_HEIGHT: u32 = 16;
@@ -271,6 +271,7 @@ pub struct FilesState {
     pub(super) search_field: TextFieldState,
     pub(super) file_clipboard: Option<FileClipboard>,
     pub(super) active_modal: Option<ActiveModal>,
+    pub(super) pending_focus_request: Option<u64>,
     pub(super) snaps_expanded: bool,
     pub(super) usb_mounted: bool,
 }
@@ -293,7 +294,7 @@ impl FilesState {
             preview_path: None,
             preview_lines: Vec::new(),
             snapshots: Vec::new(),
-            status: String::from("RusticFS CoW Snapshots Ready"),
+            status: String::from("RusticFS CoW · Ready"),
             context_menu: None,
             theme: ShellThemeSnapshot::default(),
             sort_field: SortField::Name,
@@ -302,6 +303,7 @@ impl FilesState {
             search_field: TextFieldState::new("Filter files..."),
             file_clipboard: None,
             active_modal: None,
+            pending_focus_request: None,
             snaps_expanded: false,
             usb_mounted: false,
         };
@@ -604,6 +606,7 @@ fn open_files_window(config: &FilesConfig, bus: &mut impl FilesBus) -> Result<u6
             (String::from("y"), Value::U64(config.win_y)),
             (String::from("w"), Value::U64(config.win_w)),
             (String::from("h"), Value::U64(config.win_h)),
+            (String::from("flags"), Value::U64(WIN_FLAG_UNIFIED_HEADER)),
         ],
     );
     let resp = bus.call(&req).map_err(|err| FilesFailure {
@@ -645,15 +648,15 @@ fn close_files_window(window_id: u64, bus: &mut impl FilesBus) {
 /// Runs the native graphical file manager and CoW snapshot event loop over `bus`.
 pub fn execute(config: &FilesConfig, bus: &mut impl FilesBus) -> Result<FilesReport, FilesFailure> {
     let start_tick = bus.clock_ticks();
-    let win_rect = Rect::new(
-        i32::try_from(config.win_x).unwrap_or(0),
-        i32::try_from(config.win_y).unwrap_or(0),
-        u32::try_from(config.win_w).unwrap_or(DEFAULT_WIN_W as u32),
-        u32::try_from(config.win_h).unwrap_or(DEFAULT_WIN_H as u32),
-    );
-    let client_rect = WindowChrome::client_rect(win_rect);
-    let client_w = client_rect.w.max(160);
-    let client_h = client_rect.h.max(140);
+    // CSD unified-header windows (`WIN_FLAG_UNIFIED_HEADER`) inset client area by 1px per edge.
+    let client_w = u32::try_from(config.win_w)
+        .unwrap_or(DEFAULT_WIN_W as u32)
+        .saturating_sub(2)
+        .max(160);
+    let client_h = u32::try_from(config.win_h)
+        .unwrap_or(DEFAULT_WIN_H as u32)
+        .saturating_sub(2)
+        .max(140);
 
     let window_id = open_files_window(config, bus)?;
     let mut state = FilesState::new(
@@ -808,7 +811,8 @@ pub fn execute(config: &FilesConfig, bus: &mut impl FilesBus) -> Result<FilesRep
                     break;
                 }
                 "shortcut" | "key" | "key_down" | "text" | "set_value" | "submit"
-                | "triple_click" | "drag" | "clipboard_cut" | "clipboard_paste"
+                | "triple_click" | "drag" | "clipboard_cut" | "clipboard_paste" | "paste"
+                | "select_all"
                     if state.handle_v6_event(node_id, action, arg, bus) =>
                 {
                     redraw = true;
@@ -830,7 +834,9 @@ pub fn execute(config: &FilesConfig, bus: &mut impl FilesBus) -> Result<FilesRep
         }
         if redraw {
             match push_files_scene(window_id, &state, bus) {
-                Ok(ScenePushOutcome::Ok) => {}
+                Ok(ScenePushOutcome::Ok) => {
+                    state.pending_focus_request = None;
+                }
                 Ok(ScenePushOutcome::WindowClosed) => {
                     close_files_window(window_id, bus);
                     break;

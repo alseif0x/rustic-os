@@ -1004,15 +1004,7 @@ fn push_term_scene(
     state: &TermState,
     bus: &mut impl TermBus,
 ) -> Result<ScenePushOutcome, TermFailure> {
-    let (nodes, cmds) = state.encode_scene();
-    let req = ui_request(
-        "set_scene",
-        vec![
-            (String::from("window_id"), Value::U64(window_id)),
-            (String::from("nodes"), Value::List(nodes)),
-            (String::from("cmds"), Value::List(cmds)),
-        ],
-    );
+    let req = scene::build_scene_binary_request(window_id, state);
     let resp = bus.call(&req).map_err(|err| TermFailure {
         stage: "ui_scene",
         reason: String::from(err.as_str()),
@@ -1104,6 +1096,7 @@ pub fn execute(config: &TermConfig, bus: &mut impl TermBus) -> Result<TermReport
     }
 
     let mut events_handled = 0usize;
+    let mut idle_polls = 0u32;
     loop {
         if config.max_events > 0 && events_handled >= config.max_events {
             close_term_window(window_id, &state, bus);
@@ -1168,6 +1161,7 @@ pub fn execute(config: &TermConfig, bus: &mut impl TermBus) -> Result<TermReport
                 break;
             }
             handled_any = true;
+            idle_polls = 0;
             events_handled = events_handled.saturating_add(1);
             let node_id = poll_resp
                 .payload
@@ -1189,6 +1183,11 @@ pub fn execute(config: &TermConfig, bus: &mut impl TermBus) -> Result<TermReport
                 "close" => {
                     should_close = true;
                     break;
+                }
+                "focus_changed" => {
+                    if scene::sync_live_theme(&mut state, bus) {
+                        needs_redraw = true;
+                    }
                 }
                 "window_blur" => {
                     if state.context_menu.take().is_some() {
@@ -1262,7 +1261,7 @@ pub fn execute(config: &TermConfig, bus: &mut impl TermBus) -> Result<TermReport
                         }
                     }
                 }
-                "clipboard_paste" => {
+                "clipboard_paste" | "paste" => {
                     if let Some(pty) = state.active_pty.clone() {
                         if !arg.is_empty() {
                             let _ = pty_write_master(bus, pty.pty_id, arg.as_bytes());
@@ -1430,6 +1429,19 @@ pub fn execute(config: &TermConfig, bus: &mut impl TermBus) -> Result<TermReport
         }
         if handled_any {
             continue;
+        }
+        idle_polls = idle_polls.saturating_add(1);
+        if idle_polls >= 120 {
+            idle_polls = 0;
+            if scene::sync_live_theme(&mut state, bus)
+                && matches!(
+                    push_term_scene(window_id, &state, bus),
+                    Ok(ScenePushOutcome::WindowClosed)
+                )
+            {
+                close_term_window(window_id, &state, bus);
+                break;
+            }
         }
         bus.sleep_briefly();
     }

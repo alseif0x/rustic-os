@@ -34,6 +34,7 @@ struct MockV6TermBus {
     bt_paired: Option<String>,
     audio_volume: u64,
     audio_muted: bool,
+    shell_theme_pack: String,
     yielded_frame: bool,
     tick: u64,
 }
@@ -75,6 +76,7 @@ impl MockV6TermBus {
             bt_paired: None,
             audio_volume: 65,
             audio_muted: false,
+            shell_theme_pack: String::from("obsidian"),
             yielded_frame: false,
             tick: 200,
         }
@@ -147,13 +149,31 @@ impl TermBus for MockV6TermBus {
         };
         match (req.service.as_str(), req.action.as_str()) {
             ("ui", "open") => ok(Value::Map(vec![(String::from("window_id"), Value::U64(9))])),
+            ("ui", "shell_config") => ok(Value::Map(vec![
+                (
+                    String::from("theme"),
+                    Value::Str(String::from(if self.shell_theme_pack == "alabaster" {
+                        "light"
+                    } else {
+                        "dark"
+                    })),
+                ),
+                (
+                    String::from("theme_pack"),
+                    Value::Str(self.shell_theme_pack.clone()),
+                ),
+                (String::from("accent"), Value::Str(String::from("azure"))),
+            ])),
             ("ui", "set_scene") => {
                 let nodes = match req.arg("nodes") {
                     Some(Value::List(items)) => items.clone(),
                     _ => Vec::new(),
                 };
-                let cmds = match req.arg("cmds") {
-                    Some(Value::List(items)) => items.clone(),
+                let cmds = match (req.arg("cmds"), req.arg("scene_bin")) {
+                    (Some(Value::List(items)), _) => items.clone(),
+                    (_, Some(Value::Bytes(bin))) if !bin.is_empty() => {
+                        vec![Value::Bytes(bin.clone())]
+                    }
                     _ => Vec::new(),
                 };
                 self.scenes.push((nodes, cmds));
@@ -750,4 +770,92 @@ fn all_five_theme_packs_use_terminal_palette_clipping_beam_cursor_and_overlay_sc
             Some(PROMPT_NODE_ID)
         );
     }
+}
+
+#[test]
+fn terminal_v6_scene_bin_live_theme_sync_tab_capture_shortcuts_and_uname6() {
+    // 1. Node 0 (Role::Document) is focused and declares "key" + "tab_capture", while PROMPT_NODE_ID is unfocused.
+    let mut state = TermState::new(String::from("RusticOS Terminal"), 1280, 1400);
+    let (nodes, _) = state.encode_scene();
+    assert_eq!(nodes[0].get("focused").and_then(Value::as_bool), Some(true));
+    let doc_actions = nodes[0]
+        .get("actions")
+        .and_then(Value::as_list)
+        .expect("document actions");
+    assert!(doc_actions.iter().any(|a| a.as_str() == Some("key")));
+    assert!(
+        doc_actions
+            .iter()
+            .any(|a| a.as_str() == Some("tab_capture"))
+    );
+    assert_eq!(
+        nodes
+            .last()
+            .and_then(|n| n.get("focused"))
+            .and_then(Value::as_bool),
+        Some(false),
+        "PROMPT_NODE_ID (paragraph) must not steal focus from Node 0 Document"
+    );
+
+    // 2. High-res colorful screen exceeds old 260-cmd cap without truncating and encodes to scene_bin!
+    for i in 0..65 {
+        state.push_line(&format!(
+            "\x1b[32mrow-{i:02}\x1b[0m \x1b[33mok\x1b[0m \x1b[31mwarn\x1b[0m \x1b[34merr\x1b[0m \x1b[36minfo\x1b[0m \x1b[35mtag\x1b[0m \x1b[32ma\x1b[0m \x1b[33mb\x1b[0m"
+        ));
+    }
+    let (_, big_cmds) = state.encode_scene();
+    assert!(
+        big_cmds.len() > 260,
+        "tall colorful screen should not truncate at legacy 260-cmd cap, got {}",
+        big_cmds.len()
+    );
+    let bin_req = super::scene::build_scene_binary_request(7, &state);
+    let bin = bin_req
+        .arg("scene_bin")
+        .and_then(Value::as_bytes)
+        .expect("scene_bin payload");
+    assert!(bin.len() > 16);
+
+    // 3. Live theme sync updates running terminal when shell_config changes on focus_changed.
+    let mut bus = MockV6TermBus::new();
+    bus.shell_theme_pack = String::from("tokyo-night");
+    assert!(super::scene::sync_live_theme(&mut state, &mut bus));
+    assert_eq!(state.shell_theme.theme_pack, ThemePack::TokyoNight);
+    assert!(!super::scene::sync_live_theme(&mut state, &mut bus));
+
+    // 4. Ctrl+Shift+T / Ctrl+Shift+W / Ctrl+Shift+C (never SIGINT!) / Ctrl+Tab / Ctrl+U / Ctrl+E / uname 6.0.
+    let mut e2e = MockV6TermBus::new();
+    e2e.push_shortcut("ctrl+shift+t");
+    e2e.push_shortcut("ctrl+tab");
+    e2e.push_shortcut("ctrl+shift+tab");
+    e2e.push_text("hel");
+    e2e.push_key("Tab");
+    e2e.push_shortcut("ctrl+u");
+    e2e.push_text("env");
+    e2e.push_key("Enter");
+    e2e.push_shortcut("ctrl+shift+c");
+    e2e.push_shortcut("ctrl+shift+w");
+    e2e.push_close();
+    let rep = execute(&TermConfig::default(), &mut e2e).unwrap();
+    assert!(rep.commands_run >= 1);
+    assert!(
+        e2e.scenes.iter().any(|(_, cmds)| {
+            cmds.first()
+                .and_then(Value::as_bytes)
+                .is_some_and(|b| !b.is_empty())
+        }),
+        "execute must transmit binary scene_bin requests"
+    );
+    assert!(
+        e2e.scenes.iter().any(|(ns, _)| {
+            ns.iter()
+                .any(|n| n.get("text").and_then(Value::as_str) == Some("OS=RusticOS 6.0"))
+        }),
+        "env must report OS=RusticOS 6.0"
+    );
+
+    // 5. PTY shortcut encoder maps Ctrl+U, Ctrl+E, Ctrl+G cleanly.
+    assert_eq!(encode_shortcut_for_pty("ctrl+u"), Some(0x15));
+    assert_eq!(encode_shortcut_for_pty("ctrl+e"), Some(0x05));
+    assert_eq!(encode_shortcut_for_pty("ctrl+g"), Some(0x07));
 }

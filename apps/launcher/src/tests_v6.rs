@@ -19,6 +19,7 @@ struct V6MockBus {
     screenshots: usize,
     reject_settings_colon: bool,
     extra_files: Vec<String>,
+    resized_sizes: Vec<(u64, u64)>,
     last_nodes: Vec<Value>,
     last_cmds: Vec<Value>,
 }
@@ -38,6 +39,7 @@ impl V6MockBus {
             screenshots: 0,
             reject_settings_colon: false,
             extra_files: Vec::new(),
+            resized_sizes: Vec::new(),
             last_nodes: Vec::new(),
             last_cmds: Vec::new(),
         }
@@ -80,6 +82,15 @@ impl LauncherBus for V6MockBus {
                 String::from("window_id"),
                 Value::U64(42),
             )])),
+            ("ui", "resize") => {
+                let w = req.arg("w").and_then(Value::as_u64).unwrap_or(0);
+                let h = req.arg("h").and_then(Value::as_u64).unwrap_or(0);
+                self.resized_sizes.push((w, h));
+                ok(Value::Map(vec![
+                    (String::from("w"), Value::U64(w)),
+                    (String::from("h"), Value::U64(h)),
+                ]))
+            }
             ("ui", "set_scene") => {
                 if let Some(Value::List(nodes)) = req.arg("nodes") {
                     self.last_nodes = nodes.clone();
@@ -459,4 +470,76 @@ fn v6_scene_uses_borderless_grid_tiles_clipped_scrollable_list_and_all_theme_pac
             "grid mode for {pack:?} must only border the outer window and search entry (0 tile wireframes), got {border_cmds}"
         );
     }
+}
+
+#[test]
+fn spotlight_shrinks_modal_height_dedups_browser_fallback_and_captures_grid_tab_arrows() {
+    // 1. Single-result calc query shrinks modal height via ui.resize instead of leaving 320dp void.
+    let mut shrink_bus = V6MockBus::new([("set_value", NODE_QUERY, "= 1280 * 2")]);
+    let cfg = LauncherConfig {
+        max_idle_polls: 1,
+        ..LauncherConfig::default()
+    };
+    execute(&mut shrink_bus, &cfg).unwrap();
+    assert_eq!(
+        shrink_bus.resized_sizes,
+        vec![(700, crate::scene::MIN_MODAL_H)],
+        "single-result Spotlight query must shrink modal window height"
+    );
+    let root_h = shrink_bus.last_nodes[0]
+        .get("h")
+        .and_then(Value::as_u64)
+        .unwrap();
+    assert_eq!(
+        root_h,
+        crate::scene::MIN_MODAL_H,
+        "rendered scene height must match shrunk modal height"
+    );
+    // Clearing back to grid mode restores full modal height.
+    let mut st = LauncherState::default();
+    crate::query::rebuild_results(&mut shrink_bus, &mut st);
+    assert_eq!(crate::scene::desired_modal_height(&st, 480), 480);
+
+    // 2. Duplicate browser-fallback is omitted in search when Firefox is unavailable.
+    let mut dedup_bus = V6MockBus::new([("set_value", NODE_QUERY, "browser")]);
+    execute(&mut dedup_bus, &cfg).unwrap();
+    let browser_result_nodes: Vec<&str> = dedup_bus
+        .last_nodes
+        .iter()
+        .filter_map(|n| n.get("name").and_then(Value::as_str))
+        .filter(|name| name.starts_with("Result:APP:") && name.contains("Browser"))
+        .collect();
+    assert_eq!(
+        browser_result_nodes,
+        vec!["Result:APP:RusticBrowser"],
+        "browser-fallback must not duplicate RusticBrowser when Firefox is unavailable"
+    );
+
+    // 3. NODE_QUERY advertises tab_capture and App Grid navigates with Right/Tab/Left/Enter.
+    let query_node = dedup_bus
+        .last_nodes
+        .iter()
+        .find(|n| n.get("id").and_then(Value::as_u64) == Some(NODE_QUERY))
+        .expect("query node missing");
+    let query_acts: Vec<&str> = query_node
+        .get("actions")
+        .and_then(Value::as_list)
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(
+        query_acts.contains(&"tab_capture"),
+        "SpotlightQuery must advertise tab_capture so compositor forwards Tab: {query_acts:?}"
+    );
+
+    // Grid navigation: index 0 (Terminal) -> Right (1: Browser) -> Tab (2: Files) -> Left (1: Browser) -> Enter.
+    let mut nav_bus = V6MockBus::new([
+        ("key", NODE_QUERY, "Right"),
+        ("key", NODE_QUERY, "Tab"),
+        ("key", NODE_QUERY, "Left"),
+        ("key", NODE_QUERY, "Enter"),
+    ]);
+    execute(&mut nav_bus, &LauncherConfig::default()).unwrap();
+    assert_eq!(nav_bus.launched_apps, vec![String::from("browser")]);
 }

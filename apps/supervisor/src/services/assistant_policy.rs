@@ -185,7 +185,7 @@ pub(crate) fn assistant_grants() -> Vec<(ResourceScope, ActionMask, Confirmation
         ),
         (
             ResourceScope::Service(String::from("sys")),
-            ActionMask::READ,
+            ActionMask::READ | ActionMask::WRITE,
             ConfirmationPolicy::None,
         ),
         (
@@ -319,6 +319,15 @@ mod tests {
         assert!(matches!(
             work_write,
             Some((_, _, ConfirmationPolicy::Required))
+        ));
+        // ToolCall::EditorOpen requires service:sys READ|WRITE.
+        let sys_grant = grants
+            .iter()
+            .find(|(scope, _, _)| matches!(scope, ResourceScope::Service(s) if s == "sys"));
+        assert!(matches!(
+            sys_grant,
+            Some((_, mask, ConfirmationPolicy::None))
+                if mask.contains(ActionMask::READ | ActionMask::WRITE)
         ));
     }
 

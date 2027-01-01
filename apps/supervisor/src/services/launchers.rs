@@ -422,74 +422,7 @@ pub(super) fn launch_terminal_app(
     // full read/write/create/delete inside the user's writable scope, plus
     // diagnostic and network services needed for ping, ip, curl, wifi, ps, dmesg, etc.
     let (_, home, is_admin) = query_active_session(rbus);
-    let edit_scope = if is_admin { String::from("/") } else { home };
-    let net_mask = if is_admin {
-        ActionMask::READ | ActionMask::WRITE
-    } else {
-        ActionMask::READ
-    };
-    let sys_mask = if is_admin {
-        ActionMask::READ | ActionMask::WRITE
-    } else {
-        ActionMask::READ
-    };
-    let ssh_mask = if is_admin {
-        ActionMask::READ | ActionMask::WRITE
-    } else {
-        ActionMask::READ
-    };
-    let grants = [
-        (
-            ResourceScope::Service(String::from("ui")),
-            ActionMask::READ | ActionMask::WRITE | ActionMask::CREATE | ActionMask::DELETE,
-            ConfirmationPolicy::None,
-        ),
-        (
-            ResourceScope::Service(String::from("pty")),
-            ActionMask::READ | ActionMask::WRITE | ActionMask::CREATE | ActionMask::DELETE,
-            ConfirmationPolicy::None,
-        ),
-        (
-            ResourceScope::Service(String::from("session")),
-            ActionMask::READ,
-            ConfirmationPolicy::None,
-        ),
-        (
-            ResourceScope::Service(String::from("net")),
-            net_mask,
-            ConfirmationPolicy::None,
-        ),
-        (
-            ResourceScope::Service(String::from("sys")),
-            sys_mask,
-            ConfirmationPolicy::None,
-        ),
-        (
-            ResourceScope::Service(String::from("pkg")),
-            ActionMask::READ,
-            ConfirmationPolicy::None,
-        ),
-        (
-            ResourceScope::Service(String::from("apps")),
-            ActionMask::READ,
-            ConfirmationPolicy::None,
-        ),
-        (
-            ResourceScope::Service(String::from("ssh")),
-            ssh_mask,
-            ConfirmationPolicy::None,
-        ),
-        (
-            ResourceScope::Workspace(String::from("/")),
-            ActionMask::READ,
-            ConfirmationPolicy::None,
-        ),
-        (
-            ResourceScope::Workspace(edit_scope),
-            ActionMask::READ | ActionMask::WRITE | ActionMask::CREATE | ActionMask::DELETE,
-            ConfirmationPolicy::None,
-        ),
-    ];
+    let grants = super::desktop_actions::terminal_grants(is_admin, home);
     spawn_launcher_elf(
         me,
         vfs,
@@ -524,52 +457,7 @@ pub(super) fn launch_files_app(
     } else {
         String::from(args)
     };
-    let mut grants = vec![
-        (
-            ResourceScope::Service(String::from("ui")),
-            ActionMask::READ | ActionMask::WRITE | ActionMask::CREATE | ActionMask::DELETE,
-            ConfirmationPolicy::None,
-        ),
-        (
-            ResourceScope::Service(String::from("sys")),
-            LAUNCH_SURFACE_SYS,
-            ConfirmationPolicy::None,
-        ),
-        (
-            ResourceScope::Service(String::from("session")),
-            ActionMask::READ,
-            ConfirmationPolicy::None,
-        ),
-    ];
-    if is_admin {
-        grants.push((
-            ResourceScope::Workspace(String::from("/")),
-            ActionMask::READ
-                | ActionMask::WRITE
-                | ActionMask::CREATE
-                | ActionMask::DELETE
-                | ActionMask::SNAPSHOT
-                | ActionMask::ROLLBACK,
-            ConfirmationPolicy::None,
-        ));
-    } else {
-        // Confine standard users strictly to their own `/home/<user>` and `/mnt/usb`.
-        grants.push((
-            ResourceScope::Workspace(home),
-            ActionMask::READ
-                | ActionMask::WRITE
-                | ActionMask::CREATE
-                | ActionMask::DELETE
-                | ActionMask::SNAPSHOT
-                | ActionMask::ROLLBACK,
-            ConfirmationPolicy::None,
-        ));
-        grants.push((
-            ResourceScope::Workspace(String::from("/mnt/usb")),
-            ActionMask::READ | ActionMask::WRITE | ActionMask::CREATE | ActionMask::DELETE,
-            ConfirmationPolicy::None,
-        ));
-    }
+    let grants = super::desktop_actions::files_grants(is_admin, home);
     spawn_launcher_elf(
         me,
         vfs,
@@ -655,27 +543,7 @@ pub(super) fn launch_login_gui_app(
         return;
     }
     let args = format!("mode={mode} win_x=370 win_y=190 win_w=540 win_h=380");
-    let grants = [
-        (
-            ResourceScope::Service(String::from("ui")),
-            ActionMask::READ
-                | ActionMask::WRITE
-                | ActionMask::CREATE
-                | ActionMask::DELETE
-                | ActionMask::ADMIN,
-            ConfirmationPolicy::None,
-        ),
-        (
-            ResourceScope::Service(String::from("session")),
-            ActionMask::READ | ActionMask::WRITE,
-            ConfirmationPolicy::None,
-        ),
-        (
-            ResourceScope::Service(String::from("sys")),
-            ActionMask::READ | ActionMask::ADMIN,
-            ConfirmationPolicy::None,
-        ),
-    ];
+    let grants = super::desktop_actions::login_gui_grants();
     desktop_session.login_gui_pid = spawn_launcher_elf(
         me,
         vfs,
@@ -1046,36 +914,7 @@ pub(super) fn launch_editor_gui_app(
         }
         _ => String::from("win_x=160 win_y=72 win_w=660 win_h=460 path=/work/notes.txt"),
     };
-    let mut grants = vec![
-        (
-            ResourceScope::Service(String::from("ui")),
-            ActionMask::READ | ActionMask::WRITE | ActionMask::CREATE | ActionMask::DELETE,
-            ConfirmationPolicy::None,
-        ),
-        (
-            ResourceScope::Service(String::from("session")),
-            ActionMask::READ,
-            ConfirmationPolicy::None,
-        ),
-    ];
-    if is_admin {
-        grants.push((
-            ResourceScope::Workspace(String::from("/")),
-            ActionMask::READ | ActionMask::WRITE | ActionMask::CREATE | ActionMask::SNAPSHOT,
-            ConfirmationPolicy::None,
-        ));
-    } else {
-        grants.push((
-            ResourceScope::Workspace(home),
-            ActionMask::READ | ActionMask::WRITE | ActionMask::CREATE | ActionMask::SNAPSHOT,
-            ConfirmationPolicy::None,
-        ));
-        grants.push((
-            ResourceScope::Workspace(String::from("/mnt/usb")),
-            ActionMask::READ | ActionMask::WRITE | ActionMask::CREATE,
-            ConfirmationPolicy::None,
-        ));
-    }
+    let grants = super::desktop_actions::editor_gui_grants(is_admin, home);
     let _ = spawn_launcher_elf(
         me,
         vfs,
@@ -1192,51 +1031,7 @@ pub(super) fn launch_spotlight_app(
         home.clone()
     };
     let args = format!("win_x=290 win_y=90 win_w=700 win_h=480 scope={scope}");
-    let mut grants = vec![
-        (
-            ResourceScope::Service(String::from("ui")),
-            ActionMask::READ | ActionMask::WRITE | ActionMask::CREATE | ActionMask::DELETE,
-            ConfirmationPolicy::None,
-        ),
-        (
-            ResourceScope::Service(String::from("session")),
-            ActionMask::READ,
-            ConfirmationPolicy::None,
-        ),
-        (
-            ResourceScope::Service(String::from("sys")),
-            LAUNCH_SURFACE_SYS,
-            ConfirmationPolicy::None,
-        ),
-        (
-            ResourceScope::Service(String::from("apps")),
-            ActionMask::READ | ActionMask::WRITE,
-            ConfirmationPolicy::None,
-        ),
-    ];
-    if is_admin {
-        grants.push((
-            ResourceScope::Workspace(String::from("/")),
-            ActionMask::READ,
-            ConfirmationPolicy::None,
-        ));
-    } else {
-        grants.push((
-            ResourceScope::Workspace(home),
-            ActionMask::READ,
-            ConfirmationPolicy::None,
-        ));
-        grants.push((
-            ResourceScope::Workspace(String::from("/apps")),
-            ActionMask::READ,
-            ConfirmationPolicy::None,
-        ));
-        grants.push((
-            ResourceScope::Workspace(String::from("/opt")),
-            ActionMask::READ,
-            ConfirmationPolicy::None,
-        ));
-    }
+    let grants = super::desktop_actions::launcher_grants(is_admin, home);
     desktop_session.launcher_pid = spawn_launcher_elf(
         me,
         vfs,
@@ -1343,8 +1138,13 @@ pub(super) fn dispatch_desktop_app_launch(
             rbus,
             jobs,
             pending_rbus,
-            "win_x=120 win_y=64 win_w=620 win_h=440",
+            &super::desktop_actions::format_files_launch_args(None),
         ),
+        s if s.starts_with("files:") => {
+            let launch_args =
+                super::desktop_actions::format_files_launch_args(s.strip_prefix("files:"));
+            launch_files_app(me, vfs, rbus, jobs, pending_rbus, &launch_args);
+        }
         "guard" | "approvals" | "agents" | "shield" => {
             let (_, _, is_admin) = query_active_session(rbus);
             if !is_admin {

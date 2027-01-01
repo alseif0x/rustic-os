@@ -4,7 +4,7 @@
 use alloc::{string::String, vec::Vec};
 use rustic_sdk::{
     rbus::Value,
-    ui_kit::{ButtonStyle, SceneBuilder, ThemePalette},
+    ui_kit::{ButtonStyle, ThemePalette},
 };
 
 use super::scene_appearance::build_appearance_scene;
@@ -14,7 +14,6 @@ use super::scene_general_v6::build_general_scene_v6;
 use super::scene_hardware::build_hardware_scene;
 use super::scene_tabs::{build_network_scene, build_users_scene};
 use super::scene_updates::build_updates_scene;
-use super::scene_v6::{SettingsV6Layout, begin_v6_shell, finish_v6_shell};
 use super::scene_wifi::build_wifi_scene;
 use super::*;
 
@@ -23,18 +22,7 @@ pub const NODE_BTN_BROWSER_FIREFOX: u64 = 141;
 pub const NODE_BTN_BROWSER_LITE: u64 = 142;
 
 pub const SETTINGS_CHROME_W: u64 = 2;
-pub const SETTINGS_CHROME_H: u64 = 36;
-
-pub(super) struct SettingsLayout {
-    pub(super) cw: u64,
-    pub(super) ch: u64,
-    #[allow(dead_code)]
-    pub(super) sidebar_w: u64,
-    pub(super) main_x: u64,
-    pub(super) main_w: u64,
-    #[allow(dead_code)]
-    pub(super) footer_y: u64,
-}
+pub const SETTINGS_CHROME_H: u64 = 2;
 
 pub(super) fn active_palette(state: &SettingsState) -> ThemePalette {
     let mut snap = state.shell_theme.clone();
@@ -69,27 +57,6 @@ pub(super) fn fit_line(text: &str, max_px: u64) -> String {
     let mut out: String = text.chars().take(max_chars - 3).collect();
     out.push_str("...");
     out
-}
-
-/// Renders the shared v6 Settings chrome with compact header band for Hardware & Compat tabs.
-pub(super) fn begin_settings_shell(
-    state: &SettingsState,
-    client_w: u64,
-    client_h: u64,
-    section_title: &str,
-) -> (SceneBuilder, ThemePalette, SettingsLayout) {
-    let (sb, pal, lay) = begin_v6_shell(state, client_w, client_h, section_title, true);
-    (sb, pal, lay.to_legacy())
-}
-
-pub(super) fn finish_settings_shell(
-    sb: SceneBuilder,
-    pal: &ThemePalette,
-    lay: &SettingsLayout,
-    state: &SettingsState,
-) -> (Vec<Value>, Vec<Value>) {
-    let v6_lay = SettingsV6Layout::from_client(lay.cw, lay.ch);
-    finish_v6_shell(sb, pal, &v6_lay, state)
 }
 
 /// Builds the Settings scene from client-area dimensions `(client_w, client_h)` without

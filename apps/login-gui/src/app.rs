@@ -329,12 +329,12 @@ fn refresh_session_meta(bus: &mut impl LoginBus, state: &mut LoginState) {
     state.wall_secs = bus.wall_secs();
     state.status_line = if state.initial_setup {
         if state.lang == "es" {
-            String::from("Configuracion inicial: crea una contrasena de administrador")
+            String::from("Configuración inicial: crea una contraseña de administrador")
         } else {
             String::from("Initial Admin Setup: create an administrator password")
         }
     } else if state.lang == "es" {
-        String::from("Introduce tu contrasena para acceder y desbloquear /vault")
+        String::from("Introduce tu contraseña para acceder y desbloquear /vault")
     } else {
         String::from("Enter password to sign in and unlock /vault")
     };
@@ -367,8 +367,9 @@ fn attempt_login(bus: &mut impl LoginBus, state: &mut LoginState) {
         state.error_flash = true;
         state.password.clear();
         state.focused_input = NODE_INPUT_PASS;
+        state.refocus = true;
         state.status_line = if state.lang == "es" {
-            String::from("Contrasena requerida. No se permite acceso vacio.")
+            String::from("Contraseña requerida. No se permite acceso vacío.")
         } else {
             String::from("Password required. Empty login is not allowed.")
         };
@@ -397,8 +398,9 @@ fn attempt_login(bus: &mut impl LoginBus, state: &mut LoginState) {
                 state.error_flash = true;
                 state.password.clear();
                 state.focused_input = NODE_INPUT_PASS;
+                state.refocus = true;
                 state.status_line = if state.lang == "es" {
-                    String::from("No se pudo crear la contrasena inicial de admin.")
+                    String::from("No se pudo crear la contraseña inicial de admin.")
                 } else {
                     String::from("Failed to initialize administrator password.")
                 };
@@ -447,7 +449,7 @@ fn attempt_login(bus: &mut impl LoginBus, state: &mut LoginState) {
             state.focused_input = NODE_INPUT_PASS;
             state.refocus = true;
             state.status_line = if state.lang == "es" {
-                String::from("Credenciales incorrectas. Intentalo de nuevo.")
+                String::from("Credenciales incorrectas. Inténtalo de nuevo.")
             } else {
                 String::from("Invalid credentials. Please try again.")
             };
@@ -590,7 +592,7 @@ pub fn execute(bus: &mut impl LoginBus, cfg: &LoginConfig) -> Result<(), &'stati
                     if ui.pending_power_confirm.take().is_some() {
                         state.error_flash = false;
                         state.status_line = if state.lang == "es" {
-                            String::from("Accion de energia cancelada.")
+                            String::from("Acción de energía cancelada.")
                         } else {
                             String::from("Power action cancelled.")
                         };
@@ -604,6 +606,7 @@ pub fn execute(bus: &mut impl LoginBus, cfg: &LoginConfig) -> Result<(), &'stati
                         } else {
                             NODE_INPUT_USER
                         };
+                        state.refocus = true;
                         ui.sync_from_state(&state);
                     }
                 }
@@ -611,6 +614,7 @@ pub fn execute(bus: &mut impl LoginBus, cfg: &LoginConfig) -> Result<(), &'stati
                     ui.pending_power_confirm = None;
                     ui.toggle_password_reveal();
                     state.focused_input = NODE_INPUT_PASS;
+                    state.refocus = true;
                     ui.sync_from_state(&state);
                 }
                 (NODE_INPUT_USER, act)
@@ -643,12 +647,14 @@ pub fn execute(bus: &mut impl LoginBus, cfg: &LoginConfig) -> Result<(), &'stati
                     ui.sync_to_state(&mut state);
                     if out == TextFieldOutcome::Submitted {
                         state.focused_input = NODE_INPUT_PASS;
+                        state.refocus = true;
                         ui.sync_from_state(&state);
                     }
                 }
                 (NODE_INPUT_USER, "submit") => {
                     ui.pending_power_confirm = None;
                     state.focused_input = NODE_INPUT_PASS;
+                    state.refocus = true;
                     ui.sync_from_state(&state);
                 }
                 (NODE_INPUT_PASS, act)
@@ -786,7 +792,7 @@ pub fn execute(bus: &mut impl LoginBus, cfg: &LoginConfig) -> Result<(), &'stati
                     ui.pending_power_confirm = None;
                     state.error_flash = false;
                     state.status_line = if state.lang == "es" {
-                        String::from("Accion de energia cancelada.")
+                        String::from("Acción de energía cancelada.")
                     } else {
                         String::from("Power action cancelled.")
                     };
@@ -812,7 +818,7 @@ pub fn execute(bus: &mut impl LoginBus, cfg: &LoginConfig) -> Result<(), &'stati
                     window_id = new_id;
                     state.error_flash = true;
                     state.status_line = if state.lang == "es" {
-                        String::from("Autenticacion requerida para acceder al sistema.")
+                        String::from("Autenticación requerida para acceder al sistema.")
                     } else {
                         String::from("Authentication required to unlock desktop.")
                     };
@@ -869,15 +875,18 @@ pub fn execute(bus: &mut impl LoginBus, cfg: &LoginConfig) -> Result<(), &'stati
             }
         }
 
-        if core::mem::take(&mut state.refocus) {
-            // The compositor leaves focus where the user put it while the declared focus is
-            // unchanged; releasing it first makes the next declaration a real request.
+        let refocusing = core::mem::take(&mut state.refocus);
+        if refocusing {
+            // Release focus once for legacy compositors, then push the target with
+            // explicit `focus_request` so the compositor immediately restores input focus.
             let target = core::mem::take(&mut state.focused_input);
             push_scene(bus, window_id, &state, &mut ui, w, h)?;
             state.focused_input = target;
+            state.refocus = true;
         }
-        if handled_any || clock_changed {
+        if handled_any || clock_changed || refocusing {
             push_scene(bus, window_id, &state, &mut ui, w, h)?;
+            state.refocus = false;
             continue;
         }
 

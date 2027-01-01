@@ -16,7 +16,10 @@ use crate::query::{
     collect_dir_files, discover_installed_apps, discover_linux_apps, rebuild_results,
 };
 pub use crate::query::{parse_app_manifest, parse_guest_apps_tsv, parse_linux_apps_tsv};
-use crate::scene::{LIST_ROW_H, LIST_ROW_STRIDE, build_scene_mut, list_viewport_rect};
+use crate::scene::{
+    LIST_ROW_H, LIST_ROW_STRIDE, MIN_MODAL_H, build_scene_mut, desired_modal_height,
+    list_viewport_rect,
+};
 
 pub const NODE_WINDOW: u64 = 0;
 pub const NODE_HEADING: u64 = 1;
@@ -554,6 +557,41 @@ fn activate_result(
     }
 }
 
+fn sync_modal_height(
+    bus: &mut impl LauncherBus,
+    window_id: u64,
+    state: &mut LauncherState,
+    w: u64,
+    max_h: u64,
+    h: &mut u64,
+) {
+    let target_h = desired_modal_height(state, max_h);
+    if target_h == *h {
+        return;
+    }
+    if let Ok(resp) = bus.call(&rbus_req(
+        "ui",
+        "resize",
+        "service:ui",
+        vec![
+            (String::from("window_id"), Value::U64(window_id)),
+            (String::from("w"), Value::U64(w)),
+            (String::from("h"), Value::U64(target_h)),
+        ],
+    )) && resp.status.is_ok()
+    {
+        *h = resp
+            .payload
+            .get("h")
+            .and_then(Value::as_u64)
+            .unwrap_or(target_h)
+            .clamp(MIN_MODAL_H, max_h.max(MIN_MODAL_H));
+    } else {
+        *h = target_h;
+    }
+    state.sync_list_scroll_metrics(w, *h);
+}
+
 fn push_scene(
     bus: &mut impl LauncherBus,
     window_id: u64,
@@ -636,7 +674,8 @@ pub fn execute(bus: &mut impl LauncherBus, cfg: &LauncherConfig) -> Result<(), &
         .ok_or("missing_window_id")?;
 
     let mut w = cfg.w;
-    let mut h = cfg.h;
+    let mut max_h = cfg.h;
+    let mut h = desired_modal_height(&state, max_h);
     state.sync_list_scroll_metrics(w, h);
     push_scene(bus, window_id, &mut state, w, h)?;
 
@@ -702,10 +741,17 @@ pub fn execute(bus: &mut impl LauncherBus, cfg: &LauncherConfig) -> Result<(), &
                     if let Some((rw, rh)) = arg.split_once('x')
                         && let (Ok(nw), Ok(nh)) = (rw.parse::<u64>(), rh.parse::<u64>())
                     {
-                        w = nw.clamp(440, 1200);
-                        h = nh.clamp(300, 800);
-                        state.sync_list_scroll_metrics(w, h);
-                        dirty = true;
+                        let next_w = nw.clamp(440, 1200);
+                        let next_h = nh.clamp(MIN_MODAL_H, 800);
+                        if next_w != w || next_h != h {
+                            w = next_w;
+                            if next_h >= 300 {
+                                max_h = next_h;
+                            }
+                            h = next_h;
+                            state.sync_list_scroll_metrics(w, h);
+                            dirty = true;
+                        }
                     }
                 }
                 "focus_changed" => {
@@ -897,7 +943,7 @@ pub fn execute(bus: &mut impl LauncherBus, cfg: &LauncherConfig) -> Result<(), &
                             dirty = true;
                         }
                     }
-                    "Shift+Tab" => {
+                    "Shift+Tab" | "shift+tab" | "BackTab" => {
                         if move_selection_prev(&mut state, w, h) {
                             dirty = true;
                         }
@@ -1001,6 +1047,7 @@ pub fn execute(bus: &mut impl LauncherBus, cfg: &LauncherConfig) -> Result<(), &
         }
         if should_close {
             if flush_before_close {
+                sync_modal_height(bus, window_id, &mut state, w, max_h, &mut h);
                 push_scene(bus, window_id, &mut state, w, h)?;
             }
             let _ = bus.call(&rbus_req(
@@ -1012,6 +1059,7 @@ pub fn execute(bus: &mut impl LauncherBus, cfg: &LauncherConfig) -> Result<(), &
             break;
         }
         if dirty {
+            sync_modal_height(bus, window_id, &mut state, w, max_h, &mut h);
             push_scene(bus, window_id, &mut state, w, h)?;
             state.refocus_query = false;
         }

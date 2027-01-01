@@ -598,6 +598,19 @@ pub(super) fn poll_sys_control(
         && !desktop_session.login_gate_active
         && !query_session_locked(rbus)
     {
+        let launch_target = if launch_app == "files"
+            && let Some(path) = resp
+                .payload
+                .get("launch_app_path")
+                .or_else(|| resp.payload.get("path"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|p| !p.is_empty())
+        {
+            format!("files:{path}")
+        } else {
+            String::from(launch_app)
+        };
         dispatch_desktop_launch(
             me,
             vfs,
@@ -605,7 +618,7 @@ pub(super) fn poll_sys_control(
             jobs,
             pending_rbus,
             desktop_session,
-            launch_app,
+            &launch_target,
         );
         publish_live_telemetry(rbus, jobs, desktop_session, true);
     }
@@ -1167,34 +1180,11 @@ pub(super) fn poll_and_launch_gui_app(
                 .ok()
                 .and_then(|r| r.payload.get("volume").and_then(Value::as_u64))
                 .unwrap_or(80);
-            let next = match app {
-                "vol_up" => cur.saturating_add(10).min(100),
-                "vol_down" => cur.saturating_sub(10),
-                "vol_mute" => {
-                    if cur == 0 {
-                        if desktop_session.last_unmuted_volume > 0 {
-                            desktop_session.last_unmuted_volume
-                        } else {
-                            80
-                        }
-                    } else {
-                        desktop_session.last_unmuted_volume = cur;
-                        0
-                    }
-                }
-                _ => {
-                    if cur >= 75 {
-                        50
-                    } else if cur >= 25 {
-                        0
-                    } else {
-                        100
-                    }
-                }
-            };
-            if next > 0 {
-                desktop_session.last_unmuted_volume = next;
-            }
+            let next = desktop_actions::compute_next_volume(
+                cur,
+                app,
+                &mut desktop_session.last_unmuted_volume,
+            );
             let set_req = CallRequest {
                 service: String::from("audio"),
                 action: String::from("volume"),
@@ -1215,36 +1205,7 @@ pub(super) fn poll_and_launch_gui_app(
             eject_usb_drive(vfs, rbus, desktop_session);
         }
         "toggle_theme" => {
-            let cur = rbus
-                .client
-                .call(&CallRequest {
-                    service: String::from("session"),
-                    action: String::from("status"),
-                    resource: String::from("service:session"),
-                    args: Vec::new(),
-                    expected_version: None,
-                    idempotency_key: None,
-                    confirmed: false,
-                })
-                .ok()
-                .and_then(|r| {
-                    r.payload
-                        .get("theme")
-                        .and_then(Value::as_str)
-                        .map(String::from)
-                })
-                .unwrap_or_else(|| String::from("dark"));
-            let next = if cur == "light" { "dark" } else { "light" };
-            let _ = rbus.client.call(&CallRequest {
-                service: String::from("ui"),
-                action: String::from("theme"),
-                resource: String::from("service:ui"),
-                args: vec![(String::from("mode"), Value::Str(String::from(next)))],
-                expected_version: None,
-                idempotency_key: None,
-                confirmed: false,
-            });
-            update_taskbar_status(rbus, desktop_session, true);
+            desktop_actions::toggle_theme_preserving_dark_pack(rbus, desktop_session);
         }
         "cow_snapshot" => {
             desktop_session.cow_snap_seq = desktop_session.cow_snap_seq.saturating_add(1);
@@ -1276,122 +1237,28 @@ pub(super) fn poll_and_launch_gui_app(
             notify_desktop_toast(rbus, "CoW Snapshot", &body);
         }
         "toggle_net" => {
-            let cur_profile = rbus
-                .client
-                .call(&CallRequest {
-                    service: String::from("net"),
-                    action: String::from("info"),
-                    resource: String::from("service:net"),
-                    args: Vec::new(),
-                    expected_version: None,
-                    idempotency_key: None,
-                    confirmed: false,
-                })
-                .ok()
-                .filter(|r| r.status.is_ok())
-                .and_then(|r| {
-                    r.payload
-                        .get("profile")
-                        .and_then(Value::as_str)
-                        .map(String::from)
-                })
-                .unwrap_or_else(|| String::from("offline"));
-            let (next_profile, toast) = if cur_profile == "offline" {
-                ("public_web", "Firewall: Public Web enabled")
-            } else {
-                ("offline", "Firewall: Offline (egress blocked)")
-            };
-            let ok = rbus
-                .client
-                .call(&CallRequest {
-                    service: String::from("net"),
-                    action: String::from("set_profile"),
-                    resource: String::from("service:net"),
-                    args: vec![(
-                        String::from("profile"),
-                        Value::Str(String::from(next_profile)),
-                    )],
-                    expected_version: None,
-                    idempotency_key: None,
-                    confirmed: false,
-                })
-                .is_ok_and(|r| r.status.is_ok());
-            notify_desktop_toast(
+            dispatch_desktop_launch(
+                me,
+                vfs,
                 rbus,
-                "Network",
-                if ok {
-                    toast
-                } else {
-                    "Network profile change failed"
-                },
+                jobs,
+                pending_rbus,
+                desktop_session,
+                "settings:wifi",
             );
             desktop_session.net_poll.invalidate();
             update_taskbar_status(rbus, desktop_session, true);
         }
         "toggle_bt" => {
-            let bt_resp = rbus
-                .client
-                .call(&CallRequest {
-                    service: String::from("net"),
-                    action: String::from("bt_status"),
-                    resource: String::from("service:net"),
-                    args: Vec::new(),
-                    expected_version: None,
-                    idempotency_key: None,
-                    confirmed: false,
-                })
-                .ok()
-                .filter(|r| r.status.is_ok());
-            let paired_addr = bt_resp
-                .as_ref()
-                .and_then(|r| r.payload.get("paired_addr").and_then(Value::as_str))
-                .map(String::from)
-                .unwrap_or_default();
-            let paired_name = bt_resp
-                .as_ref()
-                .and_then(|r| r.payload.get("paired_name").and_then(Value::as_str))
-                .map(String::from)
-                .unwrap_or_default();
-            let bt_enabled = bt_resp
-                .as_ref()
-                .and_then(|r| r.payload.get("enabled").and_then(Value::as_bool))
-                .unwrap_or(false);
-            if !paired_addr.is_empty() {
-                let _ = rbus.client.call(&CallRequest {
-                    service: String::from("net"),
-                    action: String::from("bt_disconnect"),
-                    resource: String::from("service:net"),
-                    args: vec![(String::from("addr"), Value::Str(paired_addr.clone()))],
-                    expected_version: None,
-                    idempotency_key: None,
-                    confirmed: false,
-                });
-                let label = if paired_name.is_empty() {
-                    paired_addr.as_str()
-                } else {
-                    paired_name.as_str()
-                };
-                notify_desktop_toast(rbus, "Bluetooth", &format!("Disconnected '{label}'"));
-            } else {
-                notify_desktop_toast(
-                    rbus,
-                    "Bluetooth",
-                    if bt_enabled {
-                        "Opening Bluetooth Settings"
-                    } else {
-                        "Bluetooth standby — opening Settings"
-                    },
-                );
-                dispatch_desktop_launch(
-                    me,
-                    vfs,
-                    rbus,
-                    jobs,
-                    pending_rbus,
-                    desktop_session,
-                    "settings:bluetooth",
-                );
-            }
+            dispatch_desktop_launch(
+                me,
+                vfs,
+                rbus,
+                jobs,
+                pending_rbus,
+                desktop_session,
+                "settings:bluetooth",
+            );
             desktop_session.net_poll.invalidate();
             update_taskbar_status(rbus, desktop_session, true);
         }

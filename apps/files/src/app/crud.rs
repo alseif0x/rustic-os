@@ -347,10 +347,12 @@ impl FilesState {
             self.search_active = false;
             self.search_field.set_text("");
             self.search_field.focused = false;
+            self.pending_focus_request = None;
             self.reset_list_scroll();
         } else {
             self.search_active = true;
             self.search_field.focused = true;
+            self.pending_focus_request = Some(NODE_SEARCH_INPUT);
             self.context_menu = None;
             self.active_modal = None;
             self.reset_list_scroll();
@@ -365,6 +367,7 @@ impl FilesState {
         self.search_active = false;
         self.search_field.set_text("");
         self.search_field.focused = false;
+        self.pending_focus_request = None;
         self.reset_list_scroll();
         true
     }
@@ -376,6 +379,7 @@ impl FilesState {
         self.context_menu = None;
         self.search_field.focused = false;
         self.active_modal = Some(ActiveModal::NewFolder(field));
+        self.pending_focus_request = Some(NODE_MODAL_INPUT);
     }
 
     /// Opens the New File creation modal (`Ctrl+N`).
@@ -385,6 +389,7 @@ impl FilesState {
         self.context_menu = None;
         self.search_field.focused = false;
         self.active_modal = Some(ActiveModal::NewFile(field));
+        self.pending_focus_request = Some(NODE_MODAL_INPUT);
     }
 
     /// Opens the Inline Rename modal (`F2` or Context Menu -> Rename) pre-filled with entry name.
@@ -402,6 +407,7 @@ impl FilesState {
             original_name: entry.name.clone(),
             field,
         });
+        self.pending_focus_request = Some(NODE_MODAL_INPUT);
         true
     }
 

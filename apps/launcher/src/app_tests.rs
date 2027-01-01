@@ -339,6 +339,8 @@ fn spotlight_firefox_default_and_lite_browser_fallback_search() {
         ("set_value", NODE_QUERY, "lite"),
         ("submit", NODE_QUERY, "lite"),
     ]);
+    bus_lite.linux_apps_tsv =
+        String::from("firefox\tFirefox Web Browser\t/usr/bin/firefox\tlinux\tfirefox\tNetwork\n");
     execute(&mut bus_lite, &LauncherConfig::default()).unwrap();
     assert_eq!(
         bus_lite.launched_apps,

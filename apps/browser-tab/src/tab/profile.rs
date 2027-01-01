@@ -74,12 +74,18 @@ pub(super) fn render_about_page_themed(
     let muted = css_hex(pal.text_secondary);
     let accent = css_hex(pal.accent);
     let border = css_hex(pal.border_subtle);
+    let pre_bg = if pal.dark {
+        css_hex(pal.bg_elevated)
+    } else {
+        String::from("#eceff4")
+    };
 
     let mut html = format!(
         "<!DOCTYPE html><html><head><title>{page_title}</title><style>\
          body {{ background-color: {bg}; color: {text}; margin: 12px; }}\
          h1 {{ color: {text}; }} h2 {{ color: {accent}; }} p {{ color: {muted}; }}\
          a {{ color: {accent}; }}\
+         pre {{ background-color: {pre_bg}; color: {text}; border: 1px solid {border}; padding: 6px 10px; }}\
          .card {{ background-color: {surface}; border: 1px solid {border}; padding: 10px; margin: 8px 0; }}\
          </style></head><body>\
          <h1>RusticBrowser v6</h1>\

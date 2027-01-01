@@ -24,23 +24,24 @@ use rustic_sdk::{
 };
 
 use super::scene_v6::{
-    begin_v6_shell, clamped_scroll, draw_pill_btn, draw_text_field_v6, finish_v6_shell,
-    scrolled_item_y, volume_icon_for_level,
+    begin_v6_shell, clamped_scroll, clip_viewport_nodes, draw_pill_btn, draw_text_field_v6,
+    finish_v6_shell, scrolled_item_y, volume_icon_for_level,
 };
 use super::wifi_flow::tab_index;
 use super::{
     NODE_AUDIO_LABEL, NODE_BTN_BROWSER_AUTO, NODE_BTN_BROWSER_FIREFOX, NODE_BTN_BROWSER_LITE,
-    NODE_BTN_DISP_1024, NODE_BTN_DISP_1280, NODE_BTN_DISP_1920, NODE_BTN_EJECT_USB, NODE_BTN_ES,
-    NODE_BTN_MIC_TEST, NODE_BTN_PASSWD, NODE_BTN_POWER_BALANCED, NODE_BTN_POWER_PERF,
-    NODE_BTN_POWER_SAVER, NODE_BTN_SUSPEND, NODE_BTN_TONE, NODE_BTN_TZ_MADRID, NODE_BTN_TZ_NY,
-    NODE_BTN_TZ_TOKYO, NODE_BTN_TZ_UTC, NODE_BTN_US, NODE_BTN_VAULT_LOCK, NODE_BTN_VAULT_UNLOCK,
-    NODE_BTN_VOL_MUTE, NODE_BTN_ZOOM_100, NODE_BTN_ZOOM_125, NODE_BTN_ZOOM_150, NODE_DISPLAY_LABEL,
-    NODE_KEYMAP_LABEL, NODE_NEW_PASS_INPUT, NODE_OLD_PASS_INPUT, NODE_SLIDER_BRIGHTNESS,
-    NODE_SLIDER_VOLUME, NODE_VAULT_INPUT, NODE_VAULT_LABEL, SettingsState, SettingsTab,
+    NODE_BTN_DISP_1024, NODE_BTN_DISP_1280, NODE_BTN_DISP_1920, NODE_BTN_DISP_2560,
+    NODE_BTN_EJECT_USB, NODE_BTN_ES, NODE_BTN_MIC_TEST, NODE_BTN_PASSWD, NODE_BTN_POWER_BALANCED,
+    NODE_BTN_POWER_PERF, NODE_BTN_POWER_SAVER, NODE_BTN_SUSPEND, NODE_BTN_TONE, NODE_BTN_TZ_MADRID,
+    NODE_BTN_TZ_NY, NODE_BTN_TZ_TOKYO, NODE_BTN_TZ_UTC, NODE_BTN_US, NODE_BTN_VAULT_LOCK,
+    NODE_BTN_VAULT_UNLOCK, NODE_BTN_VOL_MUTE, NODE_BTN_ZOOM_100, NODE_BTN_ZOOM_125,
+    NODE_BTN_ZOOM_150, NODE_DISPLAY_LABEL, NODE_KEYMAP_LABEL, NODE_NEW_PASS_INPUT,
+    NODE_OLD_PASS_INPUT, NODE_SLIDER_BRIGHTNESS, NODE_SLIDER_VOLUME, NODE_VAULT_INPUT,
+    NODE_VAULT_LABEL, SettingsState, SettingsTab,
 };
 
 /// Total virtual height of the General tab content inside the scrollable viewport.
-pub(super) const GENERAL_CONTENT_H: u64 = 758;
+pub(super) const GENERAL_CONTENT_H: u64 = 800;
 
 /// Computes the exact Brightness and Volume slider track rects for pointer hit-testing.
 pub(super) fn general_slider_tracks(
@@ -57,14 +58,14 @@ pub(super) fn general_slider_tracks(
     let x = lay.content.x;
     let cw = lay.content.w;
 
-    // Brightness slider is Group 1 row 0 (virt_y = 26, h = 42).
-    let br_track = scrolled_item_y(26, 42, scroll.offset_y, lay.viewport)
-        .map(|sy| slider_track_rect(UiRect::new(x, sy, cw, 42), true))
+    // Brightness slider is Group 1 row 0 (virt_y = 28, h = 44).
+    let br_track = scrolled_item_y(28, 44, scroll.offset_y, lay.viewport)
+        .map(|sy| slider_track_rect(UiRect::new(x, sy, cw, 44), true))
         .unwrap_or_else(UiRect::zero);
 
-    // Volume slider is Group 2 row 0 (virt_y = 186, h = 42), leaving 36dp on right for Mute btn.
-    let vol_track = scrolled_item_y(186, 42, scroll.offset_y, lay.viewport)
-        .map(|sy| slider_track_rect(UiRect::new(x, sy, cw.saturating_sub(42), 42), true))
+    // Volume slider is Group 2 row 0 (virt_y = 202, h = 44), leaving 42dp on right for Mute btn.
+    let vol_track = scrolled_item_y(202, 44, scroll.offset_y, lay.viewport)
+        .map(|sy| slider_track_rect(UiRect::new(x, sy, cw.saturating_sub(42), 44), true))
         .unwrap_or_else(UiRect::zero);
 
     (br_track, vol_track)
@@ -96,6 +97,7 @@ pub(super) fn build_general_scene_v6(
     );
     let off = scroll.offset_y;
 
+    let vp_nodes_start = sb.nodes.len();
     sb.push_clip(vp.x, vp.y, vp.w, vp.h, 0);
 
     // ── Group 1: Display & Power (virt y = 2..152, 3 rows × 42dp) ────────────────────────────
@@ -115,6 +117,7 @@ pub(super) fn build_general_scene_v6(
     draw_security_storage_group(&mut sb, &pal, state, x, cw, off, vp);
 
     sb.pop_clip();
+    clip_viewport_nodes(&mut sb, vp, vp_nodes_start);
     scroll.draw_scrollbar(&mut sb, vp, &pal);
 
     finish_v6_shell(sb, &pal, &lay, state)
@@ -129,12 +132,27 @@ fn draw_display_power_group(
     off: u64,
     vp: UiRect,
 ) {
-    let grp_y = 2u64;
+    let grp_y = 4u64;
+    let grp_title = if state.power.battery_present {
+        format!(
+            "Display & Power  ·  Bat {}%{}  ·  {}.{}C",
+            state.power.battery_pct,
+            if state.power.charging { " (AC)" } else { "" },
+            state.power.temp_deci_c / 10,
+            state.power.temp_deci_c % 10,
+        )
+    } else {
+        format!(
+            "Display & Power  ·  AC Power  ·  {}.{}C",
+            state.power.temp_deci_c / 10,
+            state.power.temp_deci_c % 10,
+        )
+    };
     let grp = PreferencesGroup {
-        title: Some("Display & Power"),
+        title: Some(&grp_title),
         description: None,
         row_count: 3,
-        row_h: 42,
+        row_h: 44,
     };
     let Some(sy) = scrolled_item_y(grp_y, grp.total_height(), off, vp) else {
         return;
@@ -171,21 +189,6 @@ fn draw_display_power_group(
         150 => 2,
         _ => 0,
     };
-    let pwr_summary = if state.power.battery_present {
-        format!(
-            "UI Zoom  ·  Bat {}%{}  ·  {}.{}C",
-            state.power.battery_pct,
-            if state.power.charging { " (AC)" } else { "" },
-            state.power.temp_deci_c / 10,
-            state.power.temp_deci_c % 10,
-        )
-    } else {
-        format!(
-            "UI Zoom  ·  AC Power  ·  {}.{}C",
-            state.power.temp_deci_c / 10,
-            state.power.temp_deci_c % 10,
-        )
-    };
     sb.text_v6(
         r1.x + 14,
         center_text_y(r1.y, r1.h, 12),
@@ -196,7 +199,7 @@ fn draw_display_power_group(
         TEXT_ALIGN_LEFT,
         true,
         pal.text_primary,
-        &pwr_summary,
+        "UI Zoom",
     );
     let zoom_opts = [
         SegmentOption {
@@ -293,12 +296,12 @@ fn draw_audio_group(
     off: u64,
     vp: UiRect,
 ) {
-    let grp_y = 162u64;
+    let grp_y = 178u64;
     let grp = PreferencesGroup {
         title: Some("Audio"),
         description: None,
         row_count: 2,
-        row_h: 42,
+        row_h: 44,
     };
     let Some(sy) = scrolled_item_y(grp_y, grp.total_height(), off, vp) else {
         return;
@@ -469,12 +472,12 @@ fn draw_browser_input_group(
     off: u64,
     vp: UiRect,
 ) {
-    let grp_y = 280u64;
+    let grp_y = 308u64;
     let grp = PreferencesGroup {
         title: Some("Browser & Keyboard"),
         description: None,
         row_count: 2,
-        row_h: 42,
+        row_h: 44,
     };
     let Some(sy) = scrolled_item_y(grp_y, grp.total_height(), off, vp) else {
         return;
@@ -596,12 +599,12 @@ fn draw_region_display_group(
     off: u64,
     vp: UiRect,
 ) {
-    let grp_y = 398u64;
+    let grp_y = 438u64;
     let grp = PreferencesGroup {
         title: Some("Timezone & Display Mode"),
         description: None,
         row_count: 2,
-        row_h: 42,
+        row_h: 44,
     };
     let Some(sy) = scrolled_item_y(grp_y, grp.total_height(), off, vp) else {
         return;
@@ -664,7 +667,7 @@ fn draw_region_display_group(
 
     // Row 1: Display Resolution.
     let r1 = rows[1];
-    let res_w = (r1.w * 56 / 100).clamp(200, 280);
+    let res_w = (r1.w * 64 / 100).clamp(220, 340);
     let res_rect = UiRect::new(r1.right().saturating_sub(14 + res_w), r1.y + 7, res_w, 28);
     let disp_lbl = format!(
         "{}x{} @ {}Hz",
@@ -695,26 +698,35 @@ fn draw_region_display_group(
     );
     let d_idx = match (state.display_width, state.display_height) {
         (1024, 768) => 0,
+        (1280, 800) => 1,
         (1920, 1080) => 2,
-        _ => 1,
+        (2560, 1600) => 3,
+        _ => usize::MAX,
     };
+    let wide_res = res_w >= 300;
     let d_opts = [
         SegmentOption {
             id: NODE_BTN_DISP_1024,
             name: "Disp1024",
-            label: "1024x768",
+            label: if wide_res { "1024x768" } else { "1024" },
             icon_id: None,
         },
         SegmentOption {
             id: NODE_BTN_DISP_1280,
             name: "Disp1280",
-            label: "1280x800",
+            label: if wide_res { "1280x800" } else { "1280" },
             icon_id: None,
         },
         SegmentOption {
             id: NODE_BTN_DISP_1920,
             name: "Disp1920",
-            label: "1920x1080",
+            label: if wide_res { "1920x1080" } else { "1920" },
+            icon_id: None,
+        },
+        SegmentOption {
+            id: NODE_BTN_DISP_2560,
+            name: "Disp2560",
+            label: if wide_res { "2560x1600" } else { "2560" },
             icon_id: None,
         },
     ];
@@ -734,7 +746,7 @@ fn draw_security_storage_group(
     off: u64,
     vp: UiRect,
 ) {
-    let grp_y = 516u64;
+    let grp_y = 568u64;
     let grp = PreferencesGroup {
         title: Some("Security & Storage"),
         description: None,
@@ -748,163 +760,169 @@ fn draw_security_storage_group(
 
     // Row 0: Encrypted Vault (/vault).
     let r0 = rows[0];
-    let v_lbl = if state.vault_unlocked {
-        "Encrypted Vault (/vault): UNLOCKED"
-    } else {
-        "Encrypted Vault (/vault): LOCKED"
-    };
-    sb.text_v6(
-        r0.x + 14,
-        r0.y + 6,
-        r0.w.saturating_sub(28) as u16,
-        11,
-        WEIGHT_SEMIBOLD,
-        FAMILY_SANS,
-        TEXT_ALIGN_LEFT,
-        true,
-        if state.vault_unlocked {
-            pal.success
+    if r0.bottom() > vp.y && r0.y < vp.bottom() {
+        let v_lbl = if state.vault_unlocked {
+            "Encrypted Vault (/vault): UNLOCKED"
         } else {
-            pal.text_primary
-        },
-        v_lbl,
-    );
-    sb.push_node(
-        NODE_VAULT_LABEL,
-        "label",
-        "VaultLabel",
-        v_lbl,
-        "",
-        false,
-        (r0.x + 14, r0.y + 6, r0.w.saturating_sub(28), 16),
-        &[],
-    );
-    let btn_w = 78u64;
-    let in_w = r0.w.saturating_sub(28 + btn_w * 2 + 16).max(110);
-    draw_text_field_v6(
-        sb,
-        pal,
-        &state.fields.vault_pass,
-        &state.passphrase,
-        "Vault passphrase",
-        NODE_VAULT_INPUT,
-        "VaultPassphrase",
-        state.focused_input == NODE_VAULT_INPUT,
-        true,
-        false,
-        false,
-        UiRect::new(r0.x + 14, r0.y + 28, in_w, 28),
-    );
-    draw_pill_btn(
-        sb,
-        pal,
-        NODE_BTN_VAULT_UNLOCK,
-        "UnlockVault",
-        "Unlock",
-        None,
-        ButtonStyle::Success,
-        UiRect::new(r0.x + 14 + in_w + 8, r0.y + 28, btn_w, 28),
-    );
-    draw_pill_btn(
-        sb,
-        pal,
-        NODE_BTN_VAULT_LOCK,
-        "LockVault",
-        "Lock",
-        None,
-        ButtonStyle::Warning,
-        UiRect::new(r0.x + 14 + in_w + btn_w + 16, r0.y + 28, btn_w, 28),
-    );
+            "Encrypted Vault (/vault): LOCKED"
+        };
+        sb.text_v6(
+            r0.x + 14,
+            r0.y + 6,
+            r0.w.saturating_sub(28) as u16,
+            11,
+            WEIGHT_SEMIBOLD,
+            FAMILY_SANS,
+            TEXT_ALIGN_LEFT,
+            true,
+            if state.vault_unlocked {
+                pal.success
+            } else {
+                pal.text_primary
+            },
+            v_lbl,
+        );
+        sb.push_node(
+            NODE_VAULT_LABEL,
+            "label",
+            "VaultLabel",
+            v_lbl,
+            "",
+            false,
+            (r0.x + 14, r0.y + 6, r0.w.saturating_sub(28), 16),
+            &[],
+        );
+        let btn_w = 78u64;
+        let in_w = r0.w.saturating_sub(28 + btn_w * 2 + 16).max(110);
+        draw_text_field_v6(
+            sb,
+            pal,
+            &state.fields.vault_pass,
+            &state.passphrase,
+            "Vault passphrase",
+            NODE_VAULT_INPUT,
+            "VaultPassphrase",
+            state.focused_input == NODE_VAULT_INPUT,
+            true,
+            false,
+            false,
+            UiRect::new(r0.x + 14, r0.y + 28, in_w, 28),
+        );
+        draw_pill_btn(
+            sb,
+            pal,
+            NODE_BTN_VAULT_UNLOCK,
+            "UnlockVault",
+            "Unlock",
+            None,
+            ButtonStyle::Success,
+            UiRect::new(r0.x + 14 + in_w + 8, r0.y + 28, btn_w, 28),
+        );
+        draw_pill_btn(
+            sb,
+            pal,
+            NODE_BTN_VAULT_LOCK,
+            "LockVault",
+            "Lock",
+            None,
+            ButtonStyle::Warning,
+            UiRect::new(r0.x + 14 + in_w + btn_w + 16, r0.y + 28, btn_w, 28),
+        );
+    }
 
     // Row 1: Account Shadow Password.
     let r1 = rows[1];
-    let pw_hdr = format!("Password for {} ({})", state.username, state.home);
-    sb.text_v6(
-        r1.x + 14,
-        r1.y + 6,
-        r1.w.saturating_sub(28) as u16,
-        11,
-        WEIGHT_SEMIBOLD,
-        FAMILY_SANS,
-        TEXT_ALIGN_LEFT,
-        true,
-        pal.text_primary,
-        &pw_hdr,
-    );
-    let save_w = 90u64;
-    let pw_w = (r1.w.saturating_sub(28 + save_w + 16)) / 2;
-    draw_text_field_v6(
-        sb,
-        pal,
-        &state.fields.old_pass,
-        &state.old_pass,
-        "Current password",
-        NODE_OLD_PASS_INPUT,
-        "OldPassInput",
-        state.focused_input == NODE_OLD_PASS_INPUT,
-        true,
-        false,
-        false,
-        UiRect::new(r1.x + 14, r1.y + 28, pw_w, 28),
-    );
-    draw_text_field_v6(
-        sb,
-        pal,
-        &state.fields.new_pass,
-        &state.new_pass,
-        "New password",
-        NODE_NEW_PASS_INPUT,
-        "NewPassInput",
-        state.focused_input == NODE_NEW_PASS_INPUT,
-        true,
-        false,
-        false,
-        UiRect::new(r1.x + 14 + pw_w + 8, r1.y + 28, pw_w, 28),
-    );
-    draw_pill_btn(
-        sb,
-        pal,
-        NODE_BTN_PASSWD,
-        "UpdatePassword",
-        "Save Pass",
-        None,
-        ButtonStyle::Primary,
-        UiRect::new(r1.x + 14 + 2 * pw_w + 16, r1.y + 28, save_w, 28),
-    );
+    if r1.bottom() > vp.y && r1.y < vp.bottom() {
+        let pw_hdr = format!("Password for {} ({})", state.username, state.home);
+        sb.text_v6(
+            r1.x + 14,
+            r1.y + 6,
+            r1.w.saturating_sub(28) as u16,
+            11,
+            WEIGHT_SEMIBOLD,
+            FAMILY_SANS,
+            TEXT_ALIGN_LEFT,
+            true,
+            pal.text_primary,
+            &pw_hdr,
+        );
+        let save_w = 90u64;
+        let pw_w = (r1.w.saturating_sub(28 + save_w + 16)) / 2;
+        draw_text_field_v6(
+            sb,
+            pal,
+            &state.fields.old_pass,
+            &state.old_pass,
+            "Current password",
+            NODE_OLD_PASS_INPUT,
+            "OldPassInput",
+            state.focused_input == NODE_OLD_PASS_INPUT,
+            true,
+            false,
+            false,
+            UiRect::new(r1.x + 14, r1.y + 28, pw_w, 28),
+        );
+        draw_text_field_v6(
+            sb,
+            pal,
+            &state.fields.new_pass,
+            &state.new_pass,
+            "New password",
+            NODE_NEW_PASS_INPUT,
+            "NewPassInput",
+            state.focused_input == NODE_NEW_PASS_INPUT,
+            true,
+            false,
+            false,
+            UiRect::new(r1.x + 14 + pw_w + 8, r1.y + 28, pw_w, 28),
+        );
+        draw_pill_btn(
+            sb,
+            pal,
+            NODE_BTN_PASSWD,
+            "UpdatePassword",
+            "Save Pass",
+            None,
+            ButtonStyle::Primary,
+            UiRect::new(r1.x + 14 + 2 * pw_w + 16, r1.y + 28, save_w, 28),
+        );
+    }
 
     // Row 2: Removable USB Storage Eject.
     let r2 = rows[2];
-    let usb_lbl = if state.usb_mounted {
-        "USB Drive Mounted (/mnt/usb)"
-    } else {
-        "Removable USB Storage (none mounted)"
-    };
-    let ej_w = 104u64;
-    let ej_rect = UiRect::new(r2.right().saturating_sub(14 + ej_w), r2.y + 18, ej_w, 28);
-    sb.text_v6(
-        r2.x + 14,
-        center_text_y(r2.y, r2.h, 12),
-        ej_rect.x.saturating_sub(r2.x + 22) as u16,
-        12,
-        WEIGHT_MEDIUM,
-        FAMILY_SANS,
-        TEXT_ALIGN_LEFT,
-        true,
-        pal.text_primary,
-        usb_lbl,
-    );
-    draw_pill_btn(
-        sb,
-        pal,
-        NODE_BTN_EJECT_USB,
-        "EjectUsb",
-        "Eject USB",
-        Some(icon::USB),
-        if state.usb_mounted {
-            ButtonStyle::Success
+    if r2.bottom() > vp.y && r2.y < vp.bottom() {
+        let usb_lbl = if state.usb_mounted {
+            "USB Drive Mounted (/mnt/usb)"
         } else {
-            ButtonStyle::Secondary
-        },
-        ej_rect,
-    );
+            "Removable USB Storage (none mounted)"
+        };
+        let ej_w = 104u64;
+        let ej_rect = UiRect::new(r2.right().saturating_sub(14 + ej_w), r2.y + 18, ej_w, 28);
+        sb.text_v6(
+            r2.x + 14,
+            center_text_y(r2.y, r2.h, 12),
+            ej_rect.x.saturating_sub(r2.x + 22) as u16,
+            12,
+            WEIGHT_MEDIUM,
+            FAMILY_SANS,
+            TEXT_ALIGN_LEFT,
+            true,
+            pal.text_primary,
+            usb_lbl,
+        );
+        draw_pill_btn(
+            sb,
+            pal,
+            NODE_BTN_EJECT_USB,
+            "EjectUsb",
+            "Eject USB",
+            Some(icon::USB),
+            if state.usb_mounted {
+                ButtonStyle::Success
+            } else {
+                ButtonStyle::Secondary
+            },
+            ej_rect,
+        );
+    }
 }

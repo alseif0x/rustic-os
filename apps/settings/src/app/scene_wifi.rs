@@ -23,7 +23,6 @@ use rustic_sdk::{
     },
 };
 
-use super::scene::fit_line;
 use super::scene_v6::{
     SettingsV6Layout, begin_v6_shell, draw_pill_btn, draw_text_field_v6, finish_v6_shell,
     wifi_icon_for_rssi,
@@ -235,20 +234,32 @@ pub(super) fn build_wifi_scene(state: &SettingsState, w: u64, h: u64) -> (Vec<Va
         }
     }
 
-    // ── Card 2: Paginated Available Networks (44dp ActionRow-style) ──────────────────────────
+    // ── Card 2: Paginated Available Networks (44dp ActionRow-style, hugs content neatly) ─────
     let list_y = vp.y + if show_banner { 126 } else { 88 };
-    let footer_card_y = vp.bottom().saturating_sub(90);
-    let list_h = footer_card_y.saturating_sub(list_y + 6).max(110);
-    let row_h = if list_h >= 176 { 44u64 } else { 38u64 };
-
-    sb.rounded_rect(x, list_y, cw, list_h, RADIUS_LG, pal.bg_surface);
-    sb.rounded_border(x, list_y, cw, list_h, RADIUS_LG, 1, pal.border_subtle);
+    let max_footer_y = vp.bottom().saturating_sub(90);
+    let max_list_h = max_footer_y.saturating_sub(list_y + 8).max(76);
+    let row_h = if max_list_h >= 176 { 44u64 } else { 38u64 };
 
     let sorted = sorted_wifi_aps(&state.wifi_aps, state.wifi_connected, &state.wifi_ssid);
     let per_page = wifi_rows_per_page(state, w, h);
     let pages = total_pages(sorted.len(), per_page);
     let page = state.wifi_flow.wifi_page.min(pages.saturating_sub(1));
     let show_pager = pages > 1;
+    let start = page * per_page;
+    let slice = sorted
+        .get(start..)
+        .map(|s| &s[..s.len().min(per_page)])
+        .unwrap_or(&[]);
+    let content_list_h = if slice.is_empty() {
+        66u64
+    } else {
+        32 + (slice.len() as u64) * row_h + 6
+    };
+    let list_h = content_list_h.min(max_list_h).max(66);
+    let footer_card_y = (list_y + list_h + 8).min(max_footer_y);
+
+    sb.rounded_rect(x, list_y, cw, list_h, RADIUS_LG, pal.bg_surface);
+    sb.rounded_border(x, list_y, cw, list_h, RADIUS_LG, 1, pal.border_subtle);
     let ap_hdr = if show_pager {
         format!(
             "Available Networks ({}) — Page {}/{}",
@@ -308,12 +319,6 @@ pub(super) fn build_wifi_scene(state: &SettingsState, w: u64, h: u64) -> (Vec<Va
             UiRect::new(next_x, list_y + 5, 50, 20),
         );
     }
-
-    let start = page * per_page;
-    let slice = sorted
-        .get(start..)
-        .map(|s| &s[..s.len().min(per_page)])
-        .unwrap_or(&[]);
 
     if slice.is_empty() {
         let empty_msg = if scanning {
@@ -668,13 +673,19 @@ fn draw_wifi_connect_card(
         &["focus", "click"],
     );
 
-    let hint = if state.vault_unlocked {
-        "Auto-DHCP + Firewall + TLS · Encrypted in /vault"
-    } else {
-        "Auto-DHCP + Firewall + TLS · Unlock /vault to save keys"
-    };
     let hint_x = inner_x + sw_hit_w + 8;
     let hint_w = inner_w.saturating_sub(sw_hit_w + 8);
+    let hint = if hint_w >= 290 {
+        if state.vault_unlocked {
+            "Auto-DHCP + Firewall + TLS · Encrypted in /vault"
+        } else {
+            "Auto-DHCP + Firewall + TLS · Unlock /vault to save keys"
+        }
+    } else if state.vault_unlocked {
+        "Auto-DHCP · Keys encrypted in /vault"
+    } else {
+        "Auto-DHCP · Unlock /vault to save"
+    };
     if hint_w >= 60 {
         sb.text_v6(
             hint_x,
@@ -686,7 +697,7 @@ fn draw_wifi_connect_card(
             TEXT_ALIGN_LEFT,
             true,
             pal.text_muted,
-            &fit_line(hint, hint_w),
+            hint,
         );
     }
 }

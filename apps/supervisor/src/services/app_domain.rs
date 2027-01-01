@@ -853,33 +853,7 @@ mod guest {
         let user_home = normalize_app_vm_home(&active_home);
         let _ = vfs.client.mkdir("/home");
         let _ = vfs.client.mkdir(&user_home);
-        let grants = [
-            (
-                ResourceScope::Service(String::from("net")),
-                ActionMask::READ | ActionMask::WRITE,
-                ConfirmationPolicy::None,
-            ),
-            (
-                ResourceScope::Service(String::from("ui")),
-                ActionMask::READ | ActionMask::WRITE | ActionMask::CREATE | ActionMask::DELETE,
-                ConfirmationPolicy::None,
-            ),
-            (
-                ResourceScope::Service(String::from("js")),
-                ActionMask::READ | ActionMask::WRITE,
-                ConfirmationPolicy::None,
-            ),
-            (
-                ResourceScope::Service(String::from("session")),
-                ActionMask::READ,
-                ConfirmationPolicy::None,
-            ),
-            (
-                ResourceScope::Workspace(user_home),
-                ActionMask::READ | ActionMask::WRITE | ActionMask::CREATE,
-                ConfirmationPolicy::None,
-            ),
-        ];
+        let grants = super::super::desktop_actions::browser_tab_grants(user_home);
         if let Some(pid) = spawn_launcher_elf(
             me,
             vfs,

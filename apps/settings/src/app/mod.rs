@@ -14,7 +14,8 @@ use rustic_sdk::{
     rbus::{CallRequest, Value},
     ui_kit::{
         AccentKind, ShellThemeSnapshot, TextFieldOutcome, ThemePack, WIN_FLAG_CENTERED,
-        open_window_request, parse_shell_config, query_shell_config_request,
+        WIN_FLAG_UNIFIED_HEADER, open_window_request, parse_shell_config,
+        query_shell_config_request,
     },
 };
 
@@ -293,7 +294,7 @@ pub fn execute(bus: &mut impl SettingsBus, cfg: &SettingsConfig) -> Result<(), &
             cfg.y,
             cfg.w,
             cfg.h,
-            WIN_FLAG_CENTERED,
+            WIN_FLAG_CENTERED | WIN_FLAG_UNIFIED_HEADER,
         ))
         .map_err(|_| "open_failed")?;
     if open.status.is_err() {
@@ -510,6 +511,7 @@ pub fn execute(bus: &mut impl SettingsBus, cfg: &SettingsConfig) -> Result<(), &
                 (NODE_BTN_DISP_1024, "click") => set_display_mode(bus, &mut state, 1024, 768),
                 (NODE_BTN_DISP_1280, "click") => set_display_mode(bus, &mut state, 1280, 800),
                 (NODE_BTN_DISP_1920, "click") => set_display_mode(bus, &mut state, 1920, 1080),
+                (NODE_BTN_DISP_2560, "click") => set_display_mode(bus, &mut state, 2560, 1600),
                 (NODE_BTN_TZ_UTC, "click") => set_timezone(bus, &mut state, "UTC", "0"),
                 (NODE_BTN_TZ_MADRID, "click") => {
                     set_timezone(bus, &mut state, "Europe/Madrid", "60")
