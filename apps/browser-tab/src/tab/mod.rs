@@ -8,6 +8,10 @@ mod quickjs;
 mod scene;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_v6;
+mod v6_actions;
+mod v6_chrome;
 
 use alloc::format;
 use alloc::string::{String, ToString};
@@ -23,9 +27,18 @@ use profile::*;
 use quickjs::{OriginStorageStore, dispatch_quickjs_click};
 use scene::page_window_title;
 pub use scene::{
-    encode_browser_scene, encode_page_scene, encode_page_scene_with_toolbar, normalize_role,
-    verify_local_text_glyphs,
+    encode_browser_scene, encode_browser_scene_with_theme, encode_page_scene,
+    encode_page_scene_with_toolbar, normalize_role, verify_local_text_glyphs,
 };
+use v6_actions::{
+    BrowserToast, ShortcutResult, dispatch_browser_shortcut, focus_field_on_click,
+    handoff_current_tab_to_firefox, navigate_active_tab, navigate_back, navigate_forward,
+    open_downloads_in_files, parse_shortcut, rbus_clipboard_set, reload_active_tab,
+    trigger_toolbar_download, try_handle_text_field_event,
+};
+pub use v6_actions::{DEFAULT_ZOOM_PCT, MAX_ZOOM_PCT, MIN_ZOOM_PCT, ZOOM_STEP_PCT};
+use v6_chrome::{FIND_TEXT_X, OMNIBOX_TEXT_X};
+pub use v6_chrome::{TOAST_BAR_HEIGHT, build_preview_scene};
 
 /// Default window bounds for browser tab windows.
 pub const DEFAULT_WIN_X: u64 = 40;
@@ -69,6 +82,9 @@ pub const NODE_FIND_TOGGLE: u64 = 9011;
 pub const NODE_FIND_INPUT: u64 = 9012;
 pub const NODE_FIND_NEXT: u64 = 9013;
 pub const NODE_FIND_CLOSE: u64 = 9014;
+pub const NODE_OPEN_FIREFOX: u64 = 9015;
+pub const NODE_OPEN_DOWNLOAD_DIR: u64 = 9016;
+pub const NODE_TOAST_DISMISS: u64 = 9017;
 pub const NODE_TAB_BASE: u64 = 9100;
 
 pub(super) const MAX_HISTORY_BACK: usize = 32;
@@ -397,7 +413,9 @@ pub fn execute(config: &TabConfig, bus: &mut impl TabBus) -> Result<TabReport, T
         home_dir,
         origin_storage,
     );
-    browser.sync_theme(bus);
+    if browser.sync_theme(bus) {
+        browser.refresh_about_tabs_for_theme();
+    }
     if !is_about_url(&config.url) {
         browser.record_visit(&config.url, bus);
     }
@@ -462,8 +480,10 @@ pub fn execute(config: &TabConfig, bus: &mut impl TabBus) -> Result<TabReport, T
         let bms = browser.bookmarks.clone();
         let hist = browser.recent_history.clone();
         let home = browser.home_dir.clone();
+        let pal = browser.theme.palette();
         let mut dls = core::mem::take(&mut browser.downloads);
         let mut storage = core::mem::take(&mut browser.origin_storage);
+        let prev_dl = downloads_saved;
         let click_apply = apply_click_outcome(
             outcome,
             browser.current_mut(),
@@ -475,9 +495,19 @@ pub fn execute(config: &TabConfig, bus: &mut impl TabBus) -> Result<TabReport, T
             &hist,
             &mut dls,
             home.as_deref(),
+            &pal,
         );
         browser.origin_storage = storage;
+        let newly_saved = if downloads_saved > prev_dl {
+            dls.first().map(|e| (e.saved_path.clone(), e.bytes))
+        } else {
+            None
+        };
         browser.downloads = dls;
+        if let Some((dest, bytes)) = newly_saved {
+            browser.last_download_path = Some(dest.clone());
+            browser.toast = Some(BrowserToast::download_saved(&dest, bytes));
+        }
         if let Err(err) = click_apply {
             close_tab_window(window_id, bus);
             return Err(err);
@@ -538,6 +568,7 @@ pub fn execute(config: &TabConfig, bus: &mut impl TabBus) -> Result<TabReport, T
                 if idle_polls >= 24 {
                     idle_polls = 0;
                     if browser.sync_theme(bus) {
+                        browser.refresh_about_tabs_for_theme();
                         pending_redraw = true;
                     }
                 }
@@ -585,614 +616,402 @@ pub fn execute(config: &TabConfig, bus: &mut impl TabBus) -> Result<TabReport, T
                 .and_then(Value::as_str)
                 .unwrap_or("");
 
-            let redraw = match action {
-                "close" => {
-                    close_tab_window(window_id, bus);
-                    closed_cleanly = true;
-                    break;
-                }
-                "resize" => {
-                    if let Some((new_w, new_h)) = parse_size_arg(arg) {
-                        browser.resize_all(new_w, new_h);
-                        true
-                    } else {
-                        false
-                    }
-                }
-                "scroll" => {
-                    if let Ok(delta) = arg.trim().parse::<i32>() {
-                        // Positive wheel delta scrolls up (decreases scroll_y); negative scrolls down.
-                        browser.current_mut().scroll_by(delta.saturating_mul(-32))
-                    } else {
-                        false
-                    }
-                }
-                "key" if matches!(arg, "PageUp" | "PageDown") => {
-                    let cur = browser.current_mut();
-                    let step = (cur.page_h() as i32 / 2).max(64);
-                    cur.scroll_by(if arg == "PageUp" { -step } else { step })
-                }
-                "clipboard_copy" => {
-                    if node_id != NODE_URL {
-                        let url = String::from(browser.current().page.base_url());
-                        let _ = bus.call(&CallRequest {
-                            service: String::from("ui"),
-                            action: String::from("clipboard_set"),
-                            resource: String::from("service:ui"),
-                            args: vec![(String::from("text"), Value::Str(url))],
-                            expected_version: None,
-                            idempotency_key: None,
-                            confirmed: false,
-                        });
-                    }
+            let redraw = if action == "close" {
+                close_tab_window(window_id, bus);
+                closed_cleanly = true;
+                break;
+            } else if action == "resize" {
+                if let Some((new_w, new_h)) = parse_size_arg(arg) {
+                    browser.resize_all(new_w, new_h);
+                    true
+                } else {
                     false
                 }
-                "shortcut" if arg == "ctrl+r" => {
-                    let bms = browser.bookmarks.clone();
-                    let hist = browser.recent_history.clone();
-                    let home = browser.home_dir.clone();
-                    let mut dls = core::mem::take(&mut browser.downloads);
-                    let mut storage = core::mem::take(&mut browser.origin_storage);
-                    let cur = browser.current_mut();
-                    let current = String::from(cur.page.base_url());
-                    let ok = cur.try_navigate_url(
-                        &current,
-                        false,
-                        config.ip.as_deref(),
-                        &mut storage,
-                        bus,
-                        &mut downloads_saved,
-                        &bms,
-                        &hist,
-                        &mut dls,
-                        home.as_deref(),
-                    );
-                    browser.origin_storage = storage;
-                    browser.downloads = dls;
-                    ok
+            } else if action == "scroll" {
+                if let Ok(delta) = arg.trim().parse::<i32>() {
+                    // Positive wheel delta scrolls up (decreases scroll_y); negative scrolls down.
+                    browser.current_mut().scroll_by(delta.saturating_mul(-32))
+                } else {
+                    false
                 }
-                "shortcut" if arg == "ctrl+w" => {
-                    if browser.tabs.len() > 1 {
-                        browser.tabs.remove(browser.active);
-                        if browser.active >= browser.tabs.len() {
-                            browser.active = browser.tabs.len() - 1;
-                        }
-                        true
-                    } else {
-                        close_tab_window(window_id, bus);
+            } else if action == "key" && matches!(arg, "PageUp" | "PageDown") {
+                let cur = browser.current_mut();
+                let step = (cur.page_h() as i32 / 2).max(64);
+                cur.scroll_by(if arg == "PageUp" { -step } else { step })
+            } else if let Some(shortcut) = parse_shortcut(action, arg) {
+                match dispatch_browser_shortcut(
+                    shortcut,
+                    window_id,
+                    &mut browser,
+                    config,
+                    bus,
+                    &mut downloads_saved,
+                ) {
+                    ShortcutResult::Redraw => true,
+                    ShortcutResult::NoChange => false,
+                    ShortcutResult::CloseWindow => {
                         closed_cleanly = true;
                         break;
                     }
                 }
-                "shortcut" if arg == "ctrl+f" => {
-                    let cur = browser.current_mut();
-                    cur.find_open = true;
-                    cur.find_focused = true;
-                    cur.url_focused = false;
-                    true
-                }
-                "shortcut" if arg == "ctrl+l" => {
-                    let cur = browser.current_mut();
-                    cur.url_focused = true;
-                    cur.find_focused = false;
-                    true
-                }
-                "shortcut" if arg == "ctrl+t" => {
-                    if browser.tabs.len() < MAX_TABS {
-                        let cw = browser.current().client_w;
-                        let ch = browser.current().client_h;
-                        let ph = browser.current().page_h();
-                        let html = render_about_page(
-                            "about:home",
-                            &browser.bookmarks,
-                            &browser.recent_history,
-                            &browser.downloads,
-                            browser.home_dir.as_deref(),
-                        );
-                        let page = WebPage::load("about:home", &html, cw, ph);
-                        let mut session = TabSession::new(
-                            LoadedDocument {
-                                page,
-                                html,
-                                cached_stylesheets: Vec::new(),
-                                cached_scripts: Vec::new(),
-                                cached_images: Vec::new(),
-                            },
-                            cw,
-                            ch,
-                        );
-                        session.url_focused = true;
-                        browser.tabs.push(session);
-                        browser.active = browser.tabs.len() - 1;
-                        true
-                    } else {
+            } else if let Some(field_redraw) = try_handle_text_field_event(
+                node_id,
+                action,
+                arg,
+                &mut browser,
+                config,
+                bus,
+                &mut downloads_saved,
+            ) {
+                field_redraw
+            } else {
+                match action {
+                    "clipboard_copy" => {
+                        if node_id != NODE_URL {
+                            let url = String::from(browser.current().page.base_url());
+                            rbus_clipboard_set(bus, &url);
+                        }
                         false
                     }
-                }
-                "focus" => {
-                    let cur = browser.current_mut();
-                    if node_id == NODE_URL {
-                        cur.url_focused = true;
-                        cur.find_focused = false;
-                    } else if node_id == NODE_FIND_INPUT {
-                        cur.find_open = true;
-                        cur.find_focused = true;
-                        cur.url_focused = false;
-                    } else {
-                        cur.url_focused = false;
-                        cur.find_focused = false;
-                        let _ = cur.page.focus_node(node_id as usize);
-                    }
-                    true
-                }
-                "set_value" => {
-                    let cur = browser.current_mut();
-                    if node_id == NODE_URL {
-                        cur.url_input = String::from(arg);
-                        cur.url_focused = true;
-                        cur.find_focused = false;
+                    "focus" => {
+                        let cur = browser.current_mut();
+                        if node_id == NODE_URL {
+                            cur.url_field.focused = true;
+                            cur.find_field.focused = false;
+                        } else if node_id == NODE_FIND_INPUT {
+                            cur.find_open = true;
+                            cur.find_field.focused = true;
+                            cur.url_field.focused = false;
+                        } else {
+                            cur.url_field.focused = false;
+                            cur.find_field.focused = false;
+                            let _ = cur.page.focus_node(node_id as usize);
+                        }
                         true
-                    } else if node_id == NODE_FIND_INPUT {
-                        cur.find_open = true;
-                        cur.find_focused = true;
-                        cur.url_focused = false;
-                        cur.find_query = String::from(arg);
-                        cur.find_index = 0;
-                        cur.scroll_to_active_match();
-                        true
-                    } else {
-                        cur.url_focused = false;
-                        cur.find_focused = false;
-                        cur.page.set_value(node_id as usize, arg).is_ok()
                     }
-                }
-                "click" => match node_id {
-                    id if (NODE_TAB_BASE..NODE_TAB_BASE + MAX_TABS as u64).contains(&id) => {
-                        let idx = (id - NODE_TAB_BASE) as usize;
-                        if idx < browser.tabs.len() && idx != browser.active {
-                            browser.active = idx;
+                    "set_value" => {
+                        let cur = browser.current_mut();
+                        if node_id == NODE_URL {
+                            cur.url_field.set_text(arg);
+                            cur.url_field.focused = true;
+                            cur.find_field.focused = false;
+                            true
+                        } else if node_id == NODE_FIND_INPUT {
+                            cur.find_open = true;
+                            cur.find_field.focused = true;
+                            cur.url_field.focused = false;
+                            cur.find_field.set_text(arg);
+                            cur.find_index = 0;
+                            cur.scroll_to_active_match();
                             true
                         } else {
-                            false
+                            cur.url_field.focused = false;
+                            cur.find_field.focused = false;
+                            cur.page.set_value(node_id as usize, arg).is_ok()
                         }
                     }
-                    NODE_NEW_TAB => {
-                        if browser.tabs.len() < MAX_TABS {
-                            let target_url = if !arg.trim().is_empty() {
-                                String::from(arg.trim())
+                    "click" => match node_id {
+                        id if (NODE_TAB_BASE..NODE_TAB_BASE + MAX_TABS as u64).contains(&id) => {
+                            let idx = (id - NODE_TAB_BASE) as usize;
+                            if idx < browser.tabs.len() && idx != browser.active {
+                                browser.active = idx;
+                                true
                             } else {
-                                String::from(browser.current().page.base_url())
-                            };
-                            let cw = browser.current().client_w;
-                            let ch = browser.current().client_h;
-                            let ph = browser.current().page_h();
-                            let doc_opt = if is_about_url(&target_url) {
-                                let html = render_about_page(
-                                    &target_url,
-                                    &browser.bookmarks,
-                                    &browser.recent_history,
-                                    &browser.downloads,
-                                    browser.home_dir.as_deref(),
-                                );
-                                let page = WebPage::load(&target_url, &html, cw, ph);
-                                Some(LoadedDocument {
-                                    page,
-                                    html,
-                                    cached_stylesheets: Vec::new(),
-                                    cached_scripts: Vec::new(),
-                                    cached_images: Vec::new(),
-                                })
-                            } else {
-                                fetch_html_document(
-                                    &target_url,
-                                    config.ip.as_deref(),
-                                    HttpMethod::Get,
-                                    None,
-                                    bus,
-                                )
-                                .ok()
-                                .and_then(|html| {
-                                    load_page_with_assets(
+                                false
+                            }
+                        }
+                        NODE_NEW_TAB => {
+                            if browser.tabs.len() < MAX_TABS {
+                                let target_url = if !arg.trim().is_empty() {
+                                    String::from(arg.trim())
+                                } else {
+                                    String::from(browser.current().page.base_url())
+                                };
+                                let cw = browser.current().client_w;
+                                let ch = browser.current().client_h;
+                                let ph = browser.current().page_h();
+                                let pal = browser.theme.palette();
+                                let doc_opt = if is_about_url(&target_url) {
+                                    let html = render_about_page_themed(
                                         &target_url,
+                                        &browser.bookmarks,
+                                        &browser.recent_history,
+                                        &browser.downloads,
+                                        browser.home_dir.as_deref(),
+                                        &pal,
+                                    );
+                                    let page = WebPage::load(&target_url, &html, cw, ph);
+                                    Some(LoadedDocument {
+                                        page,
                                         html,
-                                        cw,
-                                        ph,
+                                        cached_stylesheets: Vec::new(),
+                                        cached_scripts: Vec::new(),
+                                        cached_images: Vec::new(),
+                                    })
+                                } else {
+                                    fetch_html_document(
+                                        &target_url,
                                         config.ip.as_deref(),
-                                        &mut browser.origin_storage,
+                                        HttpMethod::Get,
+                                        None,
                                         bus,
                                     )
                                     .ok()
-                                })
-                            };
-                            if let Some(doc) = doc_opt {
-                                browser.tabs.push(TabSession::new(doc, cw, ch));
-                                browser.active = browser.tabs.len() - 1;
+                                    .and_then(|html| {
+                                        load_page_with_assets(
+                                            &target_url,
+                                            html,
+                                            cw,
+                                            ph,
+                                            config.ip.as_deref(),
+                                            &mut browser.origin_storage,
+                                            bus,
+                                        )
+                                        .ok()
+                                    })
+                                };
+                                if let Some(doc) = doc_opt {
+                                    browser.tabs.push(TabSession::new(doc, cw, ch));
+                                    browser.active = browser.tabs.len() - 1;
+                                    true
+                                } else {
+                                    false
+                                }
+                            } else {
+                                false
+                            }
+                        }
+                        NODE_CLOSE_TAB => {
+                            if browser.tabs.len() > 1 {
+                                browser.tabs.remove(browser.active);
+                                if browser.active >= browser.tabs.len() {
+                                    browser.active = browser.tabs.len() - 1;
+                                }
                                 true
                             } else {
                                 false
                             }
-                        } else {
-                            false
                         }
-                    }
-                    NODE_CLOSE_TAB => {
-                        if browser.tabs.len() > 1 {
-                            browser.tabs.remove(browser.active);
-                            if browser.active >= browser.tabs.len() {
-                                browser.active = browser.tabs.len() - 1;
-                            }
+                        NODE_BOOKMARK => {
+                            browser.toggle_bookmark(bus);
                             true
-                        } else {
-                            false
                         }
-                    }
-                    NODE_BOOKMARK => {
-                        browser.toggle_bookmark(bus);
-                        true
-                    }
-                    NODE_LIBRARY => {
-                        let bms = browser.bookmarks.clone();
-                        let hist = browser.recent_history.clone();
-                        let home = browser.home_dir.clone();
-                        let mut dls = core::mem::take(&mut browser.downloads);
-                        let mut storage = core::mem::take(&mut browser.origin_storage);
-                        let ok = browser.current_mut().try_navigate_url(
+                        NODE_LIBRARY => navigate_active_tab(
+                            &mut browser,
                             "about:home",
                             true,
-                            config.ip.as_deref(),
-                            &mut storage,
+                            config,
                             bus,
                             &mut downloads_saved,
-                            &bms,
-                            &hist,
-                            &mut dls,
-                            home.as_deref(),
-                        );
-                        browser.origin_storage = storage;
-                        browser.downloads = dls;
-                        ok
-                    }
-                    NODE_DOWNLOAD => {
-                        let target = {
-                            let cur = browser.current();
-                            let trimmed = cur.url_input.trim();
-                            if trimmed.is_empty() {
-                                String::from(cur.page.base_url())
-                            } else {
-                                String::from(trimmed)
+                        ),
+                        NODE_DOWNLOAD => trigger_toolbar_download(
+                            &mut browser,
+                            config,
+                            bus,
+                            &mut downloads_saved,
+                        ),
+                        NODE_OPEN_FIREFOX => handoff_current_tab_to_firefox(&mut browser, bus),
+                        NODE_OPEN_DOWNLOAD_DIR => open_downloads_in_files(&mut browser, bus),
+                        NODE_TOAST_DISMISS => {
+                            browser.toast = None;
+                            true
+                        }
+                        NODE_FIND_TOGGLE => {
+                            let cur = browser.current_mut();
+                            cur.find_open = !cur.find_open;
+                            cur.find_field.focused = cur.find_open;
+                            cur.url_field.focused = false;
+                            if cur.find_open {
+                                cur.scroll_to_active_match();
                             }
-                        };
-                        if is_about_url(&target) {
+                            true
+                        }
+                        NODE_FIND_INPUT => {
+                            let cur = browser.current_mut();
+                            cur.find_open = true;
+                            focus_field_on_click(&mut cur.find_field, arg, FIND_TEXT_X);
+                            cur.url_field.focused = false;
+                            true
+                        }
+                        NODE_FIND_NEXT => {
+                            let cur = browser.current_mut();
+                            if cur.find_open && !cur.find_field.text.trim().is_empty() {
+                                cur.find_index = cur.find_index.saturating_add(1);
+                                cur.scroll_to_active_match();
+                                true
+                            } else {
+                                false
+                            }
+                        }
+                        NODE_FIND_CLOSE => {
+                            let cur = browser.current_mut();
+                            cur.find_open = false;
+                            cur.find_field.focused = false;
+                            true
+                        }
+                        NODE_BACK => navigate_back(&mut browser, config, bus, &mut downloads_saved),
+                        NODE_FORWARD => {
+                            navigate_forward(&mut browser, config, bus, &mut downloads_saved)
+                        }
+                        NODE_RELOAD => {
+                            reload_active_tab(&mut browser, config, bus, &mut downloads_saved)
+                        }
+                        NODE_URL => {
+                            let cur = browser.current_mut();
+                            focus_field_on_click(&mut cur.url_field, arg, OMNIBOX_TEXT_X);
+                            cur.find_field.focused = false;
+                            true
+                        }
+                        NODE_GO => {
+                            let target = browser.current().url_field.text.clone();
+                            let ok = navigate_active_tab(
+                                &mut browser,
+                                &target,
+                                true,
+                                config,
+                                bus,
+                                &mut downloads_saved,
+                            );
+                            if ok {
+                                browser.record_visit(&target, bus);
+                            }
+                            ok
+                        }
+                        _ => {
                             let bms = browser.bookmarks.clone();
                             let hist = browser.recent_history.clone();
                             let home = browser.home_dir.clone();
+                            let pal = browser.theme.palette();
                             let mut dls = core::mem::take(&mut browser.downloads);
                             let mut storage = core::mem::take(&mut browser.origin_storage);
-                            let ok = browser.current_mut().try_navigate_url(
-                                "about:downloads",
-                                true,
+                            let prev_dl = downloads_saved;
+                            let cur = browser.current_mut();
+                            cur.url_field.focused = false;
+                            let click_res = if dispatch_quickjs_click(
+                                &mut cur.page,
+                                node_id as usize,
                                 config.ip.as_deref(),
                                 &mut storage,
                                 bus,
-                                &mut downloads_saved,
-                                &bms,
-                                &hist,
-                                &mut dls,
-                                home.as_deref(),
-                            );
-                            browser.origin_storage = storage;
-                            browser.downloads = dls;
-                            ok
-                        } else if let Ok((dest, len)) =
-                            download_url_to_home(&target, "", config.ip.as_deref(), bus)
-                        {
-                            downloads_saved = downloads_saved.saturating_add(1);
-                            let home = browser.home_dir.clone();
-                            record_download_entry(
-                                &mut browser.downloads,
-                                &target,
-                                &dest,
-                                len,
-                                "Saved",
-                                home.as_deref(),
-                                bus,
-                            );
-                            true
-                        } else {
-                            false
-                        }
-                    }
-                    NODE_FIND_TOGGLE => {
-                        let cur = browser.current_mut();
-                        cur.find_open = !cur.find_open;
-                        cur.find_focused = cur.find_open;
-                        cur.url_focused = false;
-                        if cur.find_open {
-                            cur.scroll_to_active_match();
-                        }
-                        true
-                    }
-                    NODE_FIND_INPUT => {
-                        let cur = browser.current_mut();
-                        cur.find_open = true;
-                        cur.find_focused = true;
-                        cur.url_focused = false;
-                        true
-                    }
-                    NODE_FIND_NEXT => {
-                        let cur = browser.current_mut();
-                        if cur.find_open && !cur.find_query.trim().is_empty() {
-                            cur.find_index = cur.find_index.saturating_add(1);
-                            cur.scroll_to_active_match();
-                            true
-                        } else {
-                            false
-                        }
-                    }
-                    NODE_FIND_CLOSE => {
-                        let cur = browser.current_mut();
-                        cur.find_open = false;
-                        cur.find_focused = false;
-                        true
-                    }
-                    NODE_BACK => {
-                        let bms = browser.bookmarks.clone();
-                        let hist = browser.recent_history.clone();
-                        let home = browser.home_dir.clone();
-                        let mut dls = core::mem::take(&mut browser.downloads);
-                        let mut storage = core::mem::take(&mut browser.origin_storage);
-                        let cur = browser.current_mut();
-                        let ok = if let Some(prev_url) = cur.history_back.pop() {
-                            let cur_url = String::from(cur.page.base_url());
-                            if cur.try_navigate_url(
-                                &prev_url,
-                                false,
-                                config.ip.as_deref(),
-                                &mut storage,
-                                bus,
-                                &mut downloads_saved,
-                                &bms,
-                                &hist,
-                                &mut dls,
-                                home.as_deref(),
                             ) {
-                                cur.push_forward(&cur_url);
-                                true
+                                Ok(ClickOutcome::DomUpdated)
                             } else {
-                                cur.history_back.push(prev_url);
-                                false
-                            }
-                        } else {
-                            false
-                        };
-                        browser.origin_storage = storage;
-                        browser.downloads = dls;
-                        ok
-                    }
-                    NODE_FORWARD => {
-                        let bms = browser.bookmarks.clone();
-                        let hist = browser.recent_history.clone();
-                        let home = browser.home_dir.clone();
-                        let mut dls = core::mem::take(&mut browser.downloads);
-                        let mut storage = core::mem::take(&mut browser.origin_storage);
-                        let cur = browser.current_mut();
-                        let ok = if let Some(next_url) = cur.history_forward.pop() {
-                            let cur_url = String::from(cur.page.base_url());
-                            if cur.try_navigate_url(
-                                &next_url,
-                                false,
-                                config.ip.as_deref(),
-                                &mut storage,
-                                bus,
-                                &mut downloads_saved,
-                                &bms,
-                                &hist,
-                                &mut dls,
-                                home.as_deref(),
-                            ) {
-                                cur.push_history(&cur_url);
-                                true
-                            } else {
-                                cur.history_forward.push(next_url);
-                                false
-                            }
-                        } else {
-                            false
-                        };
-                        browser.origin_storage = storage;
-                        browser.downloads = dls;
-                        ok
-                    }
-                    NODE_RELOAD => {
-                        browser.sync_theme(bus);
-                        let bms = browser.bookmarks.clone();
-                        let hist = browser.recent_history.clone();
-                        let home = browser.home_dir.clone();
-                        let mut dls = core::mem::take(&mut browser.downloads);
-                        let mut storage = core::mem::take(&mut browser.origin_storage);
-                        let cur = browser.current_mut();
-                        let current = String::from(cur.page.base_url());
-                        let ok = cur.try_navigate_url(
-                            &current,
-                            false,
-                            config.ip.as_deref(),
-                            &mut storage,
-                            bus,
-                            &mut downloads_saved,
-                            &bms,
-                            &hist,
-                            &mut dls,
-                            home.as_deref(),
-                        );
-                        browser.origin_storage = storage;
-                        browser.downloads = dls;
-                        ok
-                    }
-                    NODE_URL => {
-                        let cur = browser.current_mut();
-                        cur.url_focused = true;
-                        cur.find_focused = false;
-                        true
-                    }
-                    NODE_GO => {
-                        let bms = browser.bookmarks.clone();
-                        let hist = browser.recent_history.clone();
-                        let home = browser.home_dir.clone();
-                        let mut dls = core::mem::take(&mut browser.downloads);
-                        let mut storage = core::mem::take(&mut browser.origin_storage);
-                        let target = browser.current().url_input.clone();
-                        let ok = browser.current_mut().try_navigate_url(
-                            &target,
-                            true,
-                            config.ip.as_deref(),
-                            &mut storage,
-                            bus,
-                            &mut downloads_saved,
-                            &bms,
-                            &hist,
-                            &mut dls,
-                            home.as_deref(),
-                        );
-                        browser.origin_storage = storage;
-                        browser.downloads = dls;
-                        if ok {
-                            browser.record_visit(&target, bus);
-                        }
-                        ok
-                    }
-                    _ => {
-                        let bms = browser.bookmarks.clone();
-                        let hist = browser.recent_history.clone();
-                        let home = browser.home_dir.clone();
-                        let mut dls = core::mem::take(&mut browser.downloads);
-                        let mut storage = core::mem::take(&mut browser.origin_storage);
-                        let cur = browser.current_mut();
-                        cur.url_focused = false;
-                        let click_res = if dispatch_quickjs_click(
-                            &mut cur.page,
-                            node_id as usize,
-                            config.ip.as_deref(),
-                            &mut storage,
-                            bus,
-                        ) {
-                            Ok(ClickOutcome::DomUpdated)
-                        } else {
-                            let mut bridge = TabFetchBridge {
-                                base_url: String::from(cur.page.base_url()),
-                                ip: config.ip.clone(),
-                                bus,
+                                let mut bridge = TabFetchBridge {
+                                    base_url: String::from(cur.page.base_url()),
+                                    ip: config.ip.clone(),
+                                    bus,
+                                };
+                                cur.page
+                                    .click_with_fetcher(node_id as usize, Some(&mut bridge))
                             };
-                            cur.page
-                                .click_with_fetcher(node_id as usize, Some(&mut bridge))
-                        };
-                        if let Ok(outcome) = click_res {
-                            let navigated_url = match &outcome {
-                                ClickOutcome::Navigate(u) if u.starts_with("https://") => {
-                                    Some(u.clone())
-                                }
-                                _ => None,
-                            };
-                            if let Err(err) = apply_click_outcome(
-                                outcome,
-                                cur,
-                                config.ip.as_deref(),
-                                &mut storage,
-                                bus,
-                                &mut downloads_saved,
-                                &bms,
-                                &hist,
-                                &mut dls,
-                                home.as_deref(),
-                            ) {
-                                browser.origin_storage = storage;
-                                browser.downloads = dls;
-                                close_tab_window(window_id, bus);
-                                return Err(err);
-                            }
-                            browser.origin_storage = storage;
-                            browser.downloads = dls;
-                            if let Some(u) = navigated_url {
-                                browser.record_visit(&u, bus);
-                            }
-                            true
-                        } else {
-                            browser.origin_storage = storage;
-                            browser.downloads = dls;
-                            false
-                        }
-                    }
-                },
-                "submit" => {
-                    if node_id == NODE_FIND_INPUT {
-                        let cur = browser.current_mut();
-                        if !arg.is_empty() {
-                            cur.find_query = String::from(arg);
-                        }
-                        cur.find_open = true;
-                        cur.find_focused = true;
-                        cur.find_index = cur.find_index.saturating_add(1);
-                        cur.scroll_to_active_match();
-                        true
-                    } else if node_id == NODE_URL {
-                        let bms = browser.bookmarks.clone();
-                        let hist = browser.recent_history.clone();
-                        let home = browser.home_dir.clone();
-                        let mut dls = core::mem::take(&mut browser.downloads);
-                        let mut storage = core::mem::take(&mut browser.origin_storage);
-                        let cur = browser.current_mut();
-                        if !arg.trim().is_empty() {
-                            cur.url_input = String::from(arg.trim());
-                        }
-                        let target = cur.url_input.clone();
-                        let ok = cur.try_navigate_url(
-                            &target,
-                            true,
-                            config.ip.as_deref(),
-                            &mut storage,
-                            bus,
-                            &mut downloads_saved,
-                            &bms,
-                            &hist,
-                            &mut dls,
-                            home.as_deref(),
-                        );
-                        browser.origin_storage = storage;
-                        browser.downloads = dls;
-                        if ok {
-                            browser.record_visit(&target, bus);
-                        }
-                        ok
-                    } else {
-                        let mut storage = core::mem::take(&mut browser.origin_storage);
-                        let cur = browser.current_mut();
-                        cur.url_focused = false;
-                        let ok = if let Ok(sub) = cur.page.submit_form(node_id as usize) {
-                            match dispatch_submission(
-                                &sub,
-                                cur.client_w,
-                                cur.page_h(),
-                                config.ip.as_deref(),
-                                &mut storage,
-                                bus,
-                            ) {
-                                Ok(doc) => {
-                                    cur.install_document(doc, true);
-                                    true
-                                }
-                                Err(err) => {
+                            if let Ok(outcome) = click_res {
+                                let navigated_url = match &outcome {
+                                    ClickOutcome::Navigate(u) if u.starts_with("https://") => {
+                                        Some(u.clone())
+                                    }
+                                    _ => None,
+                                };
+                                if let Err(err) = apply_click_outcome(
+                                    outcome,
+                                    cur,
+                                    config.ip.as_deref(),
+                                    &mut storage,
+                                    bus,
+                                    &mut downloads_saved,
+                                    &bms,
+                                    &hist,
+                                    &mut dls,
+                                    home.as_deref(),
+                                    &pal,
+                                ) {
                                     browser.origin_storage = storage;
+                                    browser.downloads = dls;
                                     close_tab_window(window_id, bus);
                                     return Err(err);
                                 }
+                                browser.origin_storage = storage;
+                                let newly_saved = if downloads_saved > prev_dl {
+                                    dls.first().map(|e| (e.saved_path.clone(), e.bytes))
+                                } else {
+                                    None
+                                };
+                                browser.downloads = dls;
+                                if let Some((dest, bytes)) = newly_saved {
+                                    browser.last_download_path = Some(dest.clone());
+                                    browser.toast =
+                                        Some(BrowserToast::download_saved(&dest, bytes));
+                                }
+                                if let Some(u) = navigated_url {
+                                    browser.record_visit(&u, bus);
+                                }
+                                true
+                            } else {
+                                browser.origin_storage = storage;
+                                browser.downloads = dls;
+                                false
                             }
+                        }
+                    },
+                    "submit" => {
+                        if node_id == NODE_FIND_INPUT {
+                            let cur = browser.current_mut();
+                            if !arg.is_empty() {
+                                cur.find_field.set_text(arg);
+                            }
+                            cur.find_open = true;
+                            cur.find_field.focused = true;
+                            cur.find_index = cur.find_index.saturating_add(1);
+                            cur.scroll_to_active_match();
+                            true
+                        } else if node_id == NODE_URL {
+                            if !arg.trim().is_empty() {
+                                browser.current_mut().url_field.set_text(arg.trim());
+                            }
+                            let target = browser.current().url_field.text.clone();
+                            let ok = navigate_active_tab(
+                                &mut browser,
+                                &target,
+                                true,
+                                config,
+                                bus,
+                                &mut downloads_saved,
+                            );
+                            if ok {
+                                browser.record_visit(&target, bus);
+                            }
+                            ok
                         } else {
-                            false
-                        };
-                        browser.origin_storage = storage;
-                        ok
+                            let mut storage = core::mem::take(&mut browser.origin_storage);
+                            let cur = browser.current_mut();
+                            cur.url_field.focused = false;
+                            let ok = if let Ok(sub) = cur.page.submit_form(node_id as usize) {
+                                match dispatch_submission(
+                                    &sub,
+                                    cur.client_w,
+                                    cur.page_h(),
+                                    config.ip.as_deref(),
+                                    &mut storage,
+                                    bus,
+                                ) {
+                                    Ok(doc) => {
+                                        cur.install_document(doc, true);
+                                        true
+                                    }
+                                    Err(err) => {
+                                        browser.origin_storage = storage;
+                                        close_tab_window(window_id, bus);
+                                        return Err(err);
+                                    }
+                                }
+                            } else {
+                                false
+                            };
+                            browser.origin_storage = storage;
+                            ok
+                        }
                     }
+                    _ => false,
                 }
-                _ => false,
             };
 
             if redraw {

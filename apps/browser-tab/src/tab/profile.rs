@@ -6,9 +6,11 @@ use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 
-use rustic_sdk::rbus::{CallRequest, Value};
+use rustic_sdk::rbus::{CallRequest, RBusError, Value};
+use rustic_sdk::ui_kit::ThemePalette;
 
 use super::network::{DownloadEntry, call_error_detail, fetch_https_raw};
+use super::v6_chrome::css_hex;
 use super::*;
 
 pub(super) fn is_about_url(url: &str) -> bool {
@@ -39,6 +41,24 @@ pub(super) fn render_about_page(
     downloads: &[DownloadEntry],
     home_dir: Option<&str>,
 ) -> String {
+    render_about_page_themed(
+        about_url,
+        bookmarks,
+        recent_history,
+        downloads,
+        home_dir,
+        &ThemePalette::dark(),
+    )
+}
+
+pub(super) fn render_about_page_themed(
+    about_url: &str,
+    bookmarks: &[String],
+    recent_history: &[String],
+    downloads: &[DownloadEntry],
+    home_dir: Option<&str>,
+    pal: &ThemePalette,
+) -> String {
     let dl_path = match home_dir {
         Some(h) => format!("{}/Downloads", h.trim_end_matches('/')),
         None => String::from("/home/rustic/Downloads"),
@@ -48,24 +68,36 @@ pub(super) fn render_about_page(
     } else {
         "RusticBrowser Library"
     };
+    let bg = css_hex(pal.bg_window);
+    let surface = css_hex(pal.bg_surface);
+    let text = css_hex(pal.text_primary);
+    let muted = css_hex(pal.text_secondary);
+    let accent = css_hex(pal.accent);
+    let border = css_hex(pal.border_subtle);
+
     let mut html = format!(
-        "<!DOCTYPE html><html><head><title>{page_title}</title></head><body>\
-         <h1>RusticBrowser v7</h1>\
+        "<!DOCTYPE html><html><head><title>{page_title}</title><style>\
+         body {{ background-color: {bg}; color: {text}; margin: 12px; }}\
+         h1 {{ color: {text}; }} h2 {{ color: {accent}; }} p {{ color: {muted}; }}\
+         a {{ color: {accent}; }}\
+         .card {{ background-color: {surface}; border: 1px solid {border}; padding: 10px; margin: 8px 0; }}\
+         </style></head><body>\
+         <h1>RusticBrowser v6</h1>\
          <p>Isolated Ring-3 Web Engine (Dual-Stack IPv4/IPv6 TLS 1.3, Gzip, External CSS, Forms, Tables, Find &amp; Downloads)</p>\
-         <p>Built-in native browser (install Linux App-Domain under /var/pkg/app-domain for full Firefox).</p>\
+         <p>Built-in native browser (use Firefox in the top bar for Linux App-Domain sites).</p>\
          <p><a id=\"nav_home\" href=\"about:home\">Library</a> | \
          <a id=\"nav_downloads\" href=\"about:downloads\">Downloads ({})</a></p>",
         downloads.len()
     );
     if about_url == "about:downloads" {
         html.push_str(&format!(
-            "<h2>Download Manager ({})</h2>\
+            "<div class=\"card\"><h2>Download Manager ({})</h2>\
              <table><thead><tr><th>File</th><th>Size</th><th>Status</th><th>Path</th></tr></thead><tbody>",
             downloads.len()
         ));
         if downloads.is_empty() {
             html.push_str(
-                "<tr><td>(none)</td><td>0 B</td><td>Idle</td><td>Click [DL] on any HTTPS page</td></tr>",
+                "<tr><td>(none)</td><td>0 B</td><td>Idle</td><td>Click Download on any HTTPS page</td></tr>",
             );
         } else {
             for dl in downloads.iter().take(16) {
@@ -78,12 +110,15 @@ pub(super) fn render_about_page(
                 ));
             }
         }
-        html.push_str("</tbody></table>");
+        html.push_str("</tbody></table></div>");
     } else {
         if about_url != "about:history" {
-            html.push_str(&format!("<h2>Bookmarks ({})</h2><ul>", bookmarks.len()));
+            html.push_str(&format!(
+                "<div class=\"card\"><h2>Bookmarks ({})</h2><ul>",
+                bookmarks.len()
+            ));
             if bookmarks.is_empty() {
-                html.push_str("<li>No saved bookmarks yet. Click [*] on any HTTPS page.</li>");
+                html.push_str("<li>No saved bookmarks yet. Click the star icon or press Ctrl+D on any HTTPS page.</li>");
             } else {
                 for (idx, bm) in bookmarks.iter().enumerate() {
                     let esc = html_escape(bm);
@@ -92,11 +127,11 @@ pub(super) fn render_about_page(
                     ));
                 }
             }
-            html.push_str("</ul>");
+            html.push_str("</ul></div>");
         }
         if about_url != "about:bookmarks" {
             html.push_str(&format!(
-                "<h2>Recent History ({})</h2><ul>",
+                "<div class=\"card\"><h2>Recent History ({})</h2><ul>",
                 recent_history.len()
             ));
             if recent_history.is_empty() {
@@ -109,7 +144,7 @@ pub(super) fn render_about_page(
                     ));
                 }
             }
-            html.push_str("</ul>");
+            html.push_str("</ul></div>");
         }
     }
     html.push_str(&format!(
@@ -397,12 +432,67 @@ pub(super) fn resolve_downloads_dir(bus: &mut impl TabBus) -> String {
     };
     if let Ok(resp) = bus.call(&req)
         && resp.status.is_ok()
-        && let Some(home) = resp.payload.get("home").and_then(Value::as_str)
-        && home.starts_with("/home/")
     {
-        return format!("{}/Downloads", home.trim_end_matches('/'));
+        if let Some(home) = resp.payload.get("home").and_then(Value::as_str)
+            && home.starts_with("/home/")
+        {
+            return format!("{}/Downloads", home.trim_end_matches('/'));
+        }
+        if let Some(user) = resp
+            .payload
+            .get("username")
+            .or_else(|| resp.payload.get("user"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|u| {
+                !u.is_empty()
+                    && u.len() <= 32
+                    && u.bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+            })
+        {
+            return format!("/home/{user}/Downloads");
+        }
     }
     String::from("/home/rustic/Downloads")
+}
+
+fn try_write_download_to_dir(
+    dir: &str,
+    filename: &str,
+    content_val: Value,
+    bus: &mut impl TabBus,
+) -> Result<String, (RBusError, String)> {
+    let dest = format!("{}/{filename}", dir.trim_end_matches('/'));
+    let _ = bus.call(&CallRequest {
+        service: String::from("vfs"),
+        action: String::from("mkdir"),
+        resource: String::from(dir),
+        args: vec![(String::from("path"), Value::Str(String::from(dir)))],
+        expected_version: None,
+        idempotency_key: None,
+        confirmed: false,
+    });
+    let write_req = CallRequest {
+        service: String::from("vfs"),
+        action: String::from("write"),
+        resource: dest.clone(),
+        args: vec![
+            (String::from("path"), Value::Str(dest.clone())),
+            (String::from("content"), content_val),
+        ],
+        expected_version: None,
+        idempotency_key: None,
+        confirmed: false,
+    };
+    let resp = bus
+        .call(&write_req)
+        .map_err(|e| (e, String::from(e.as_str())))?;
+    if let Err(err) = resp.status {
+        let reason = String::from(call_error_detail(&resp, err));
+        return Err((err, reason));
+    }
+    Ok(dest)
 }
 
 pub(super) fn download_url_to_home(
@@ -421,42 +511,30 @@ pub(super) fn download_url_to_home(
 
     let dl_dir = resolve_downloads_dir(bus);
     let filename = sanitize_download_filename(url, suggested_name);
-    let dest = format!("{dl_dir}/{filename}");
-
-    let mkdir_req = CallRequest {
-        service: String::from("vfs"),
-        action: String::from("mkdir"),
-        resource: dl_dir.clone(),
-        args: vec![(String::from("path"), Value::Str(dl_dir.clone()))],
-        expected_version: None,
-        idempotency_key: None,
-        confirmed: false,
-    };
-    let _ = bus.call(&mkdir_req);
-
     let len = bytes.len();
     let content_val = match String::from_utf8(bytes) {
         Ok(s) => Value::Str(s),
         Err(err) => Value::Bytes(err.into_bytes()),
     };
-    let write_req = CallRequest {
-        service: String::from("vfs"),
-        action: String::from("write"),
-        resource: dest.clone(),
-        args: vec![
-            (String::from("path"), Value::Str(dest.clone())),
-            (String::from("content"), content_val),
-        ],
-        expected_version: None,
-        idempotency_key: None,
-        confirmed: false,
+
+    let dest = match try_write_download_to_dir(&dl_dir, &filename, content_val.clone(), bus) {
+        Ok(path) => path,
+        Err((RBusError::Denied, primary_reason)) => {
+            // Fallback strictly to `/work/downloads` only on VFS denial of user home;
+            // never probes `/etc/ssl/ca.der` or any privileged path.
+            match try_write_download_to_dir("/work/downloads", &filename, content_val, bus) {
+                Ok(fallback_path) => fallback_path,
+                Err(_) => {
+                    notify_toast("Download Failed", &primary_reason, bus);
+                    return Err(primary_reason);
+                }
+            }
+        }
+        Err((_, reason)) => {
+            notify_toast("Download Failed", &reason, bus);
+            return Err(reason);
+        }
     };
-    let resp = bus.call(&write_req).map_err(|e| String::from(e.as_str()))?;
-    if let Err(err) = resp.status {
-        let reason = String::from(call_error_detail(&resp, err));
-        notify_toast("Download Failed", &reason, bus);
-        return Err(reason);
-    }
 
     let summary = format!("{dest} ({len} B)");
     notify_toast("Download Complete", &summary, bus);

@@ -7,14 +7,20 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use rustic_sdk::rbus::{CallRequest, CallResponse, RBusError, Value};
-use rustic_sdk::ui_kit::{ShellThemeSnapshot, parse_shell_config, query_shell_config_request};
+use rustic_sdk::ui_kit::{
+    ShellThemeSnapshot, TextFieldState, ThemePalette, parse_shell_config,
+    query_shell_config_request,
+};
 use rustic_web::{
     ClickOutcome, FormSubmission, HttpMethod, JsFetchHandler, WebPage, parse_url, resolve_url,
 };
 
 use super::profile::*;
 use super::quickjs::{OriginStorageStore, run_page_scripts};
-use super::scene::{encode_browser_scene_v6, find_text_matches, page_window_title};
+use super::scene::{
+    encode_browser_scene_v6, find_text_matches, page_window_title, scale_i32, scale_u32,
+};
+use super::v6_actions::{BrowserToast, DEFAULT_ZOOM_PCT};
 use super::*;
 
 /// Hard memory bound on a single streamed HTTPS GET page (2 MiB).
@@ -494,12 +500,11 @@ pub(super) struct TabSession {
     pub(super) cached_images: Vec<(String, Vec<u8>)>,
     pub(super) history_back: Vec<String>,
     pub(super) history_forward: Vec<String>,
-    pub(super) url_input: String,
-    pub(super) url_focused: bool,
+    pub(super) url_field: TextFieldState,
     pub(super) find_open: bool,
-    pub(super) find_focused: bool,
-    pub(super) find_query: String,
+    pub(super) find_field: TextFieldState,
     pub(super) find_index: usize,
+    pub(super) zoom_pct: u16,
     pub(super) client_w: u32,
     pub(super) client_h: u32,
     pub(super) scroll_y: i32,
@@ -508,7 +513,8 @@ pub(super) struct TabSession {
 
 impl TabSession {
     pub(super) fn new(doc: LoadedDocument, client_w: u32, client_h: u32) -> Self {
-        let url_input = String::from(doc.page.base_url());
+        let url_field =
+            TextFieldState::with_text(doc.page.base_url(), "Search or enter HTTPS address...");
         let total_images = doc.cached_images.len();
         Self {
             page: doc.page,
@@ -518,12 +524,11 @@ impl TabSession {
             cached_images: doc.cached_images,
             history_back: Vec::new(),
             history_forward: Vec::new(),
-            url_input,
-            url_focused: false,
+            url_field,
             find_open: false,
-            find_focused: false,
-            find_query: String::new(),
+            find_field: TextFieldState::new("Find in page..."),
             find_index: 0,
+            zoom_pct: DEFAULT_ZOOM_PCT,
             client_w,
             client_h,
             scroll_y: 0,
@@ -535,26 +540,33 @@ impl TabSession {
         CHROME_HEIGHT + if self.find_open { FIND_BAR_HEIGHT } else { 0 }
     }
 
+    pub(super) fn max_scroll_y(&self) -> i32 {
+        let scaled_h = scale_u32(self.page.layout().content_height, self.zoom_pct) as i32;
+        scaled_h.saturating_sub(self.page_h() as i32).max(0)
+    }
+
+    pub(super) fn clamp_scroll(&mut self) {
+        self.scroll_y = self.scroll_y.clamp(0, self.max_scroll_y());
+    }
+
     pub(super) fn scroll_to_active_match(&mut self) {
-        if !self.find_open || self.find_query.trim().is_empty() {
+        if !self.find_open || self.find_field.text.trim().is_empty() {
             return;
         }
-        let matches = find_text_matches(&self.page, &self.find_query);
+        let matches = find_text_matches(&self.page, &self.find_field.text);
         if matches.is_empty() {
             return;
         }
         let (_, my, _, _) = matches[self.find_index % matches.len()];
+        let scaled_y = scale_i32(my, self.zoom_pct);
         let vh = self.page_h() as i32;
-        let max_scroll = (self.page.layout().content_height as i32)
-            .saturating_sub(vh)
-            .max(0);
-        let desired = my.saturating_sub(vh / 3).clamp(0, max_scroll);
+        let max_scroll = self.max_scroll_y();
+        let desired = scaled_y.saturating_sub(vh / 3).clamp(0, max_scroll);
         self.scroll_y = desired;
     }
 
     pub(super) fn scroll_by(&mut self, dy: i32) -> bool {
-        let content_h = self.page.layout().content_height as i32;
-        let max_scroll = content_h.saturating_sub(self.page_h() as i32).max(0);
+        let max_scroll = self.max_scroll_y();
         let next = self.scroll_y.saturating_add(dy).clamp(0, max_scroll);
         if next != self.scroll_y {
             self.scroll_y = next;
@@ -595,9 +607,9 @@ impl TabSession {
             self.history_forward.clear();
         }
         self.total_images = self.total_images.saturating_add(doc.cached_images.len());
-        self.url_input = String::from(doc.page.base_url());
-        self.url_focused = false;
-        self.find_focused = false;
+        self.url_field.set_text(doc.page.base_url());
+        self.url_field.focused = false;
+        self.find_field.focused = false;
         self.find_index = 0;
         self.scroll_y = 0;
         self.page = doc.page;
@@ -631,6 +643,7 @@ impl TabSession {
             let _ = resized.focus_node(fid);
         }
         self.page = resized;
+        self.clamp_scroll();
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -646,10 +659,18 @@ impl TabSession {
         recent_history: &[String],
         downloads: &mut Vec<DownloadEntry>,
         home_dir: Option<&str>,
+        pal: &ThemePalette,
     ) -> bool {
         let target = raw_url.trim();
         if is_about_url(target) {
-            let html = render_about_page(target, bookmarks, recent_history, downloads, home_dir);
+            let html = render_about_page_themed(
+                target,
+                bookmarks,
+                recent_history,
+                downloads,
+                home_dir,
+                pal,
+            );
             let page = WebPage::load(target, &html, self.client_w, self.page_h());
             self.install_document(
                 LoadedDocument {
@@ -677,8 +698,8 @@ impl TabSession {
                         record_download_entry(
                             downloads, target, &dest, len, "Saved", home_dir, bus,
                         );
-                        self.url_input = String::from(self.page.base_url());
-                        self.url_focused = false;
+                        self.url_field.set_text(self.page.base_url());
+                        self.url_field.focused = false;
                         return true;
                     }
                     Err(_) => return false,
@@ -716,6 +737,8 @@ pub(super) struct BrowserWindow {
     pub(super) home_dir: Option<String>,
     pub(super) origin_storage: OriginStorageStore,
     pub(super) theme: ShellThemeSnapshot,
+    pub(super) last_download_path: Option<String>,
+    pub(super) toast: Option<BrowserToast>,
 }
 
 impl BrowserWindow {
@@ -727,6 +750,7 @@ impl BrowserWindow {
         home_dir: Option<String>,
         origin_storage: OriginStorageStore,
     ) -> Self {
+        let last_download_path = downloads.first().map(|d| d.saved_path.clone());
         Self {
             tabs: vec![first],
             active: 0,
@@ -736,6 +760,8 @@ impl BrowserWindow {
             home_dir,
             origin_storage,
             theme: ShellThemeSnapshot::default(),
+            last_download_path,
+            toast: None,
         }
     }
 
@@ -745,7 +771,12 @@ impl BrowserWindow {
         if let Ok(resp) = bus.call(&query_shell_config_request())
             && resp.status.is_ok()
         {
-            got_theme_from_shell = resp.payload.get("theme").and_then(Value::as_str).is_some();
+            got_theme_from_shell = resp.payload.get("theme").and_then(Value::as_str).is_some()
+                || resp
+                    .payload
+                    .get("theme_pack")
+                    .and_then(Value::as_str)
+                    .is_some();
             next = parse_shell_config(&resp.payload);
         }
         if !got_theme_from_shell
@@ -784,6 +815,31 @@ impl BrowserWindow {
             true
         } else {
             false
+        }
+    }
+
+    pub(super) fn is_current_bookmarked(&self) -> bool {
+        let cur_url = self.current().page.base_url();
+        self.bookmarks.iter().any(|u| u == cur_url)
+    }
+
+    pub(super) fn refresh_about_tabs_for_theme(&mut self) {
+        let pal = self.theme.palette();
+        for tab in &mut self.tabs {
+            let url = String::from(tab.page.base_url());
+            if is_about_url(&url) {
+                let html = render_about_page_themed(
+                    &url,
+                    &self.bookmarks,
+                    &self.recent_history,
+                    &self.downloads,
+                    self.home_dir.as_deref(),
+                    &pal,
+                );
+                let page = WebPage::load(&url, &html, tab.client_w, tab.page_h());
+                tab.page = page;
+                tab.current_html = html;
+            }
         }
     }
 
@@ -867,12 +923,16 @@ pub(super) fn push_scene(
         &titles,
         browser.active,
         browser.bookmarks.len(),
-        &session.url_input,
-        session.url_focused,
+        browser.is_current_bookmarked(),
+        !session.history_back.is_empty(),
+        !session.history_forward.is_empty(),
+        &session.url_field,
         session.find_open,
-        session.find_focused,
-        &session.find_query,
+        &session.find_field,
         session.find_index,
+        session.zoom_pct,
+        browser.downloads.len(),
+        browser.toast.as_ref(),
         session.client_w,
         session.client_h,
         session.scroll_y,
@@ -966,6 +1026,7 @@ pub(super) fn apply_click_outcome(
     recent_history: &[String],
     downloads: &mut Vec<DownloadEntry>,
     home_dir: Option<&str>,
+    pal: &ThemePalette,
 ) -> Result<bool, TabFailure> {
     match outcome {
         ClickOutcome::None | ClickOutcome::DomUpdated => Ok(true),
@@ -981,8 +1042,14 @@ pub(super) fn apply_click_outcome(
         }
         ClickOutcome::Navigate(next_url) => {
             if is_about_url(&next_url) {
-                let html =
-                    render_about_page(&next_url, bookmarks, recent_history, downloads, home_dir);
+                let html = render_about_page_themed(
+                    &next_url,
+                    bookmarks,
+                    recent_history,
+                    downloads,
+                    home_dir,
+                    pal,
+                );
                 let page = WebPage::load(&next_url, &html, session.client_w, session.page_h());
                 session.install_document(
                     LoadedDocument {

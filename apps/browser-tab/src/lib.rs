@@ -11,6 +11,7 @@
 extern crate alloc;
 
 pub mod tab;
+pub use tab::build_preview_scene;
 
 use alloc::string::String;
 
