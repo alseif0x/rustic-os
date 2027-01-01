@@ -1581,6 +1581,10 @@ pub fn cmd_settings(
                 ActionMask::READ | ActionMask::WRITE,
             ),
             (
+                ResourceScope::service("audio_capture").expect("valid audio_capture scope"),
+                ActionMask::READ | ActionMask::WRITE,
+            ),
+            (
                 ResourceScope::workspace("/vault").expect("valid vault scope"),
                 ActionMask::READ | ActionMask::WRITE,
             ),
@@ -1599,6 +1603,10 @@ pub fn cmd_settings(
             (
                 ResourceScope::service("ssh").expect("valid ssh scope"),
                 ActionMask::READ | ActionMask::WRITE,
+            ),
+            (
+                ResourceScope::service("pkg").expect("valid pkg scope"),
+                ActionMask::READ | ActionMask::WRITE | ActionMask::ADMIN,
             ),
         ],
         jobs,

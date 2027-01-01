@@ -177,9 +177,98 @@ mod guest {
 
     use rustic_sdk::{
         abi::runtime as abi,
-        rbus::{CallRequest, DEFAULT_BOOT_GEN, SubjectId, Value},
+        rbus::{
+            ActionMask, CallRequest, ConfirmationPolicy, DEFAULT_BOOT_GEN, ResourceScope,
+            SubjectId, Value,
+        },
         runtime,
     };
+
+    /// Builds scoped RBus capability grants for `/bin/settings.elf` including v6 System Updates
+    /// (`service:pkg`) and Microphone Capture test (`service:audio_capture`).
+    pub(crate) fn settings_grants(
+        is_admin: bool,
+    ) -> [(ResourceScope, ActionMask, ConfirmationPolicy); 10] {
+        let session_mask = if is_admin {
+            ActionMask::READ | ActionMask::WRITE | ActionMask::ADMIN
+        } else {
+            ActionMask::READ | ActionMask::WRITE
+        };
+        let rw_admin = if is_admin {
+            ActionMask::READ | ActionMask::WRITE | ActionMask::ADMIN
+        } else {
+            ActionMask::READ
+        };
+        let ssh_mask = if is_admin {
+            ActionMask::READ | ActionMask::WRITE
+        } else {
+            ActionMask::READ
+        };
+        let sys_mask = if is_admin {
+            ActionMask::READ | ActionMask::ADMIN
+        } else {
+            ActionMask::READ
+        };
+        let ui_base =
+            ActionMask::READ | ActionMask::WRITE | ActionMask::CREATE | ActionMask::DELETE;
+        let ui_mask = if is_admin {
+            ui_base | ActionMask::ADMIN
+        } else {
+            ui_base
+        };
+        [
+            (
+                ResourceScope::Service(String::from("ui")),
+                ui_mask,
+                ConfirmationPolicy::None,
+            ),
+            (
+                ResourceScope::Service(String::from("audio")),
+                ActionMask::READ | ActionMask::WRITE,
+                ConfirmationPolicy::None,
+            ),
+            (
+                ResourceScope::Service(String::from("audio_capture")),
+                ActionMask::READ | ActionMask::WRITE,
+                ConfirmationPolicy::None,
+            ),
+            (
+                ResourceScope::Workspace(String::from("/vault")),
+                ActionMask::READ | ActionMask::WRITE,
+                ConfirmationPolicy::None,
+            ),
+            (
+                ResourceScope::Service(String::from("session")),
+                session_mask,
+                ConfirmationPolicy::None,
+            ),
+            (
+                ResourceScope::Service(String::from("sys")),
+                sys_mask,
+                ConfirmationPolicy::None,
+            ),
+            (
+                ResourceScope::Service(String::from("net")),
+                rw_admin,
+                ConfirmationPolicy::None,
+            ),
+            (
+                ResourceScope::Service(String::from("ssh")),
+                ssh_mask,
+                ConfirmationPolicy::None,
+            ),
+            (
+                ResourceScope::Service(String::from("apps")),
+                rw_admin,
+                ConfirmationPolicy::None,
+            ),
+            (
+                ResourceScope::Service(String::from("pkg")),
+                rw_admin,
+                ConfirmationPolicy::None,
+            ),
+        ]
+    }
 
     use super::{
         DesktopAction, ForceKillDecision, compute_next_brightness, decide_force_kill,
@@ -331,7 +420,7 @@ mod guest {
 }
 
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
-pub(crate) use guest::try_handle_desktop_action;
+pub(crate) use guest::{settings_grants, try_handle_desktop_action};
 
 #[cfg(test)]
 mod tests {
