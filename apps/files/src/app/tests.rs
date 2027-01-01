@@ -190,9 +190,12 @@ impl FilesBus for MockFilesBus {
                     Some(Value::List(items)) => items.clone(),
                     _ => Vec::new(),
                 };
-                let cmds = match req.arg("cmds") {
-                    Some(Value::List(items)) => items.clone(),
-                    _ => Vec::new(),
+                let cmds = match req.arg("scene_bin") {
+                    Some(Value::Bytes(bin)) => super::tests_v6::decode_scene_bin(bin),
+                    _ => match req.arg("cmds") {
+                        Some(Value::List(items)) => items.clone(),
+                        _ => Vec::new(),
+                    },
                 };
                 self.scenes.push((nodes, cmds));
                 Ok(CallResponse {

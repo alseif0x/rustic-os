@@ -553,8 +553,10 @@ impl<F: BrokerFs> BrokerEngine<F> {
     pub(crate) fn exec_session_lock(&mut self) -> Result<ExecSuccess, ExecFailure> {
         self.session_locked = true;
         self.on_session_lock_trust_center();
+        let _ = self.sys.identity.vault.password_manager.on_session_lock();
         let _ = self.fs.vault_lock();
         if let Some(ui) = self.ui.as_deref_mut() {
+            let _ = ui.shell_control(crate::ui_client::SHELL_CTRL_WIPE_SESSION, 0, 0);
             let _ = ui.notify("", "");
             let _ = ui.notify("Session Locked", "Encrypted /vault locked");
         }
@@ -704,7 +706,12 @@ impl<F: BrokerFs> BrokerEngine<F> {
 
     pub(crate) fn exec_session_logout(&mut self) -> Result<ExecSuccess, ExecFailure> {
         self.session_locked = true;
+        self.on_session_lock_trust_center();
+        let _ = self.sys.identity.vault.password_manager.on_session_lock();
         let _ = self.fs.vault_lock();
+        if let Some(ui) = self.ui.as_deref_mut() {
+            let _ = ui.shell_control(crate::ui_client::SHELL_CTRL_WIPE_SESSION, 0, 0);
+        }
         self.sys.pending_session_event = Some(String::from("logout"));
         let payload = Value::Map(vec![
             (String::from("locked"), Value::Bool(true)),

@@ -152,9 +152,12 @@ impl SettingsBus for AsyncUxBus {
                     Some(Value::List(v)) => v.clone(),
                     _ => Vec::new(),
                 };
-                let cmds = match req.arg("cmds") {
-                    Some(Value::List(v)) => v.clone(),
-                    _ => Vec::new(),
+                let cmds = match req.arg("scene_bin") {
+                    Some(Value::Bytes(bin)) => super::tests_v6::decode_scene_bin(bin),
+                    _ => match req.arg("cmds") {
+                        Some(Value::List(v)) => v.clone(),
+                        _ => Vec::new(),
+                    },
                 };
                 self.scenes_pushed.push((nodes, cmds));
                 Value::Null

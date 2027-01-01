@@ -32,7 +32,7 @@ use rustic_sdk::{
         query_shell_config_request,
     },
 };
-use rustic_ui::{Rect, WindowChrome};
+use rustic_ui::{Rect, v5_client_rect};
 
 use crate::vt100::Vt100Screen;
 
@@ -1071,7 +1071,7 @@ pub fn execute(config: &TermConfig, bus: &mut impl TermBus) -> Result<TermReport
         u32::try_from(config.win_w).unwrap_or(DEFAULT_WIN_W as u32),
         u32::try_from(config.win_h).unwrap_or(DEFAULT_WIN_H as u32),
     );
-    let client_rect = WindowChrome::client_rect(win_rect);
+    let client_rect = v5_client_rect(win_rect, 0, 100);
     let client_w = client_rect.w.max(64);
     let client_h = client_rect.h.max(64);
 
@@ -1183,6 +1183,10 @@ pub fn execute(config: &TermConfig, bus: &mut impl TermBus) -> Result<TermReport
                 "close" => {
                     should_close = true;
                     break;
+                }
+                "shell_config_changed" => {
+                    let _ = scene::sync_live_theme(&mut state, bus);
+                    needs_redraw = true;
                 }
                 "focus_changed" => {
                     if scene::sync_live_theme(&mut state, bus) {

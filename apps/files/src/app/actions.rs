@@ -617,6 +617,26 @@ impl FilesState {
         true
     }
 
+    /// Handles an external `"open_path"` handoff (e.g. Supervisor focusing an already-open Files
+    /// window for `"files:/home/joe/Downloads"`) by navigating directly to that directory.
+    pub fn open_directory_path(&mut self, raw_path: &str, bus: &mut impl FilesBus) -> bool {
+        let trimmed = raw_path.trim();
+        if trimmed.is_empty() || !trimmed.starts_with('/') {
+            return false;
+        }
+        let target = super::normalize_dir_path(trimmed);
+        self.context_menu = None;
+        self.active_modal = None;
+        self.cwd = target;
+        self.selected_idx = None;
+        self.reset_list_scroll();
+        self.preview_path = None;
+        self.preview_lines.clear();
+        self.refresh_dir(bus);
+        self.status = format!("Opened {}", self.cwd);
+        true
+    }
+
     /// Handles compositor `"window_blur"` by dismissing any active transient context menu.
     pub fn handle_window_blur(&mut self) -> bool {
         self.context_menu.take().is_some()

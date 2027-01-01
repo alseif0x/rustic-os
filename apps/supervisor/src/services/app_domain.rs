@@ -872,6 +872,46 @@ mod guest {
         }
     }
 
+    /// Explicitly launches Mozilla Firefox inside the isolated Linux App-Domain VM.
+    /// Unlike `launch_default_browser_app`, when Linux App-Domain is unavailable this
+    /// notifies the user clearly via toast instead of silently focusing `browser-tab`.
+    pub(in super::super) fn launch_firefox_explicit(
+        me: u64,
+        vfs: &mut VfsStack,
+        rbus: &mut RBusStack,
+        jobs: &mut Vec<TrackedJob>,
+        pending_rbus: &[PendingRBusChild],
+        explicit_url: Option<&str>,
+    ) {
+        let home_text = if explicit_url.is_none() {
+            vfs.client
+                .read_to_vec(BROWSER_HOME_PATH)
+                .ok()
+                .and_then(|raw| String::from_utf8(raw).ok())
+        } else {
+            None
+        };
+        let url = resolve_browser_home_url(explicit_url, home_text.as_deref());
+        let status = query_apps_status(rbus);
+        let vm_ready = status.linux_running
+            || ensure_linux_app_domain_running(me, vfs, rbus, jobs, pending_rbus);
+        if vm_ready {
+            let launch_req = build_firefox_launch_request(&url);
+            if rbus
+                .client
+                .call(&launch_req)
+                .is_ok_and(|resp| resp.status.is_ok())
+            {
+                return;
+            }
+        }
+        notify_desktop_toast(
+            rbus,
+            "Firefox Unavailable",
+            "Linux App-Domain not installed — install via Store or OTA",
+        );
+    }
+
     /// Routes default browser launch requests to Linux App-Domain Firefox when available
     /// and permitted by policy, with automatic offline fallback to `/bin/browser-tab.elf`.
     pub(in super::super) fn launch_default_browser_app(
@@ -963,8 +1003,8 @@ mod guest {
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
 pub(super) use guest::{
     autostart_linux, ensure_linux_app_domain_running, has_linux_app_bundle, is_named_job_live,
-    launch_default_browser_app, launch_linux_desktop_file, launch_windows_executable, poll_pending,
-    query_apps_status, spawn_app_domain_vm,
+    launch_default_browser_app, launch_firefox_explicit, launch_linux_desktop_file,
+    launch_windows_executable, poll_pending, query_apps_status, spawn_app_domain_vm,
 };
 
 #[cfg(test)]

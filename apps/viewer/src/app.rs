@@ -899,7 +899,13 @@ pub fn execute(bus: &mut impl ViewerBus, cfg: &ViewerConfig) -> Result<(), &'sta
         }
 
         let mut dirty = false;
-        if action == "drop_file" && arg.starts_with('/') && !arg.contains("..") {
+        if action == "shell_config_changed" {
+            let _ = sync_theme(bus, &mut state);
+            dirty = true;
+        } else if matches!(action, "drop_file" | "open_path")
+            && arg.starts_with('/')
+            && !arg.contains("..")
+        {
             state.path = String::from(arg);
             state.open_path_input = state.path.clone();
             state.open_bar_visible = false;

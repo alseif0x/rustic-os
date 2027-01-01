@@ -737,6 +737,10 @@ pub fn execute(bus: &mut impl LauncherBus, cfg: &LauncherConfig) -> Result<(), &
             }
 
             match action {
+                "shell_config_changed" => {
+                    sync_shell_theme(bus, &mut state);
+                    dirty = true;
+                }
                 "resize" => {
                     if let Some((rw, rh)) = arg.split_once('x')
                         && let (Ok(nw), Ok(nh)) = (rw.parse::<u64>(), rh.parse::<u64>())

@@ -1317,6 +1317,14 @@ mod tests {
         assert_eq!(done_disc[0].response.status, Err(RBusError::Unavailable));
 
         // 3) Timeout sweep fails stalled forwards after DEFAULT_FORWARD_TIMEOUT_TICKS.
+        // Provider's prior grants were revoked on disconnect; re-grant a fresh connection.
+        issue_service_grant(
+            &mut engine,
+            PROVIDER.subject,
+            "svc_b",
+            ActionMask::ADMIN,
+            99,
+        );
         engine
             .handle_register_service(PROVIDER, sample_service("svc_b"), 100)
             .unwrap();

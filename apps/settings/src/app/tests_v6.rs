@@ -757,3 +757,344 @@ fn settings_v6_partial_clipping_rollback_icon_hidpi_resolution_and_hw_compat_scr
         bus.accents_set
     );
 }
+
+pub(super) fn decode_scene_bin(bin: &[u8]) -> Vec<Value> {
+    if bin.len() < 4 {
+        return Vec::new();
+    }
+    let count = u32::from_le_bytes([bin[0], bin[1], bin[2], bin[3]]) as usize;
+    let mut pos = 4usize;
+    let mut out = Vec::with_capacity(count);
+    let r_u8 = |p: &mut usize| -> Option<u8> {
+        let v = *bin.get(*p)?;
+        *p += 1;
+        Some(v)
+    };
+    let r_u16 = |p: &mut usize| -> Option<u16> {
+        let s = bin.get(*p..*p + 2)?;
+        *p += 2;
+        Some(u16::from_le_bytes([s[0], s[1]]))
+    };
+    let r_u32 = |p: &mut usize| -> Option<u32> {
+        let s = bin.get(*p..*p + 4)?;
+        *p += 4;
+        Some(u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
+    };
+    let r_str = |p: &mut usize| -> Option<String> {
+        let len = r_u16(p)? as usize;
+        let s = core::str::from_utf8(bin.get(*p..*p + len)?).ok()?;
+        *p += len;
+        Some(String::from(s))
+    };
+    let kvs = |k: &str, v: &str| (String::from(k), Value::Str(String::from(v)));
+    let kvu = |k: &str, v: u64| (String::from(k), Value::U64(v));
+    for _ in 0..count {
+        let Some(tag) = r_u8(&mut pos) else { break };
+        let cmd = match tag {
+            1 | 2 => {
+                let (Some(x), Some(y), Some(w), Some(h), Some(c)) = (
+                    r_u32(&mut pos),
+                    r_u32(&mut pos),
+                    r_u32(&mut pos),
+                    r_u32(&mut pos),
+                    r_u32(&mut pos),
+                ) else {
+                    break;
+                };
+                Value::Map(vec![
+                    kvs("kind", if tag == 1 { "fill_rect" } else { "border" }),
+                    kvu("x", u64::from(x)),
+                    kvu("y", u64::from(y)),
+                    kvu("w", u64::from(w)),
+                    kvu("h", u64::from(h)),
+                    kvu("color", u64::from(c)),
+                ])
+            }
+            3 | 6 => {
+                let (Some(x), Some(y), Some(c), Some(t)) = (
+                    r_u32(&mut pos),
+                    r_u32(&mut pos),
+                    r_u32(&mut pos),
+                    r_str(&mut pos),
+                ) else {
+                    break;
+                };
+                Value::Map(vec![
+                    kvs("kind", if tag == 3 { "text" } else { "text_mono" }),
+                    kvu("x", u64::from(x)),
+                    kvu("y", u64::from(y)),
+                    kvu("color", u64::from(c)),
+                    (String::from("text"), Value::Str(t)),
+                ])
+            }
+            4 => {
+                let (Some(_), Some(_), Some(_), Some(_), Some(len)) = (
+                    r_u32(&mut pos),
+                    r_u32(&mut pos),
+                    r_u32(&mut pos),
+                    r_u32(&mut pos),
+                    r_u32(&mut pos),
+                ) else {
+                    break;
+                };
+                if bin.get(pos..pos + len as usize).is_none() {
+                    break;
+                }
+                pos += len as usize;
+                Value::Map(vec![kvs("kind", "image")])
+            }
+            5 => {
+                let (Some(x), Some(y), Some(c), Some(_sc), Some(t)) = (
+                    r_u32(&mut pos),
+                    r_u32(&mut pos),
+                    r_u32(&mut pos),
+                    r_u8(&mut pos),
+                    r_str(&mut pos),
+                ) else {
+                    break;
+                };
+                Value::Map(vec![
+                    kvs("kind", "text_scaled"),
+                    kvu("x", u64::from(x)),
+                    kvu("y", u64::from(y)),
+                    kvu("color", u64::from(c)),
+                    (String::from("text"), Value::Str(t)),
+                ])
+            }
+            7 | 8 | 13 => {
+                let (Some(x), Some(y), Some(w), Some(h), Some(rad)) = (
+                    r_u32(&mut pos),
+                    r_u32(&mut pos),
+                    r_u32(&mut pos),
+                    r_u32(&mut pos),
+                    r_u16(&mut pos),
+                ) else {
+                    break;
+                };
+                let mut m = vec![
+                    kvs(
+                        "kind",
+                        match tag {
+                            7 => "rounded_rect",
+                            8 => "rounded_border",
+                            _ => "push_clip",
+                        },
+                    ),
+                    kvu("x", u64::from(x)),
+                    kvu("y", u64::from(y)),
+                    kvu("w", u64::from(w)),
+                    kvu("h", u64::from(h)),
+                    kvu("radius", u64::from(rad)),
+                ];
+                if tag == 8 {
+                    let (Some(th), Some(c)) = (r_u8(&mut pos), r_u32(&mut pos)) else {
+                        break;
+                    };
+                    m.push(kvu("thickness", u64::from(th)));
+                    m.push(kvu("color", u64::from(c)));
+                } else if tag == 7 {
+                    let Some(c) = r_u32(&mut pos) else { break };
+                    m.push(kvu("color", u64::from(c)));
+                }
+                Value::Map(m)
+            }
+            9 => {
+                if bin.get(pos..pos + 27).is_none() {
+                    break;
+                }
+                pos += 27;
+                Value::Map(vec![kvs("kind", "gradient")])
+            }
+            10 => {
+                if bin.get(pos..pos + 19).is_none() {
+                    break;
+                }
+                pos += 19;
+                Value::Map(vec![kvs("kind", "shadow")])
+            }
+            11 => {
+                let (Some(x), Some(y), Some(sz), Some(id), Some(c)) = (
+                    r_u32(&mut pos),
+                    r_u32(&mut pos),
+                    r_u16(&mut pos),
+                    r_u16(&mut pos),
+                    r_u32(&mut pos),
+                ) else {
+                    break;
+                };
+                Value::Map(vec![
+                    kvs("kind", "icon"),
+                    kvu("x", u64::from(x)),
+                    kvu("y", u64::from(y)),
+                    kvu("size", u64::from(sz)),
+                    kvu("icon_id", u64::from(id)),
+                    kvu("color", u64::from(c)),
+                ])
+            }
+            12 => {
+                let (Some(x), Some(y), Some(px), Some(_w), Some(_f), Some(c), Some(t)) = (
+                    r_u32(&mut pos),
+                    r_u32(&mut pos),
+                    r_u16(&mut pos),
+                    r_u8(&mut pos),
+                    r_u8(&mut pos),
+                    r_u32(&mut pos),
+                    r_str(&mut pos),
+                ) else {
+                    break;
+                };
+                Value::Map(vec![
+                    kvs("kind", "text_px"),
+                    kvu("x", u64::from(x)),
+                    kvu("y", u64::from(y)),
+                    kvu("px_size", u64::from(px)),
+                    kvu("color", u64::from(c)),
+                    (String::from("text"), Value::Str(t)),
+                ])
+            }
+            14 => Value::Map(vec![kvs("kind", "pop_clip")]),
+            15 | 16 => {
+                let skip = if tag == 15 { 14 } else { 15 };
+                if bin.get(pos..pos + skip).is_none() {
+                    break;
+                }
+                pos += skip;
+                Value::Map(vec![kvs(
+                    "kind",
+                    if tag == 15 { "circle" } else { "circle_stroke" },
+                )])
+            }
+            18 => {
+                if bin.get(pos..pos + 21).is_none() {
+                    break;
+                }
+                pos += 21;
+                Value::Map(vec![kvs("kind", "line")])
+            }
+            19 => {
+                let (
+                    Some(x),
+                    Some(y),
+                    Some(max_w),
+                    Some(px),
+                    Some(_w),
+                    Some(_f),
+                    Some(_al),
+                    Some(_fl),
+                    Some(c),
+                    Some(t),
+                ) = (
+                    r_u32(&mut pos),
+                    r_u32(&mut pos),
+                    r_u16(&mut pos),
+                    r_u16(&mut pos),
+                    r_u8(&mut pos),
+                    r_u8(&mut pos),
+                    r_u8(&mut pos),
+                    r_u8(&mut pos),
+                    r_u32(&mut pos),
+                    r_str(&mut pos),
+                )
+                else {
+                    break;
+                };
+                Value::Map(vec![
+                    kvs("kind", "text_v6"),
+                    kvu("x", u64::from(x)),
+                    kvu("y", u64::from(y)),
+                    kvu("max_w", u64::from(max_w)),
+                    kvu("px_size", u64::from(px)),
+                    kvu("color", u64::from(c)),
+                    (String::from("text"), Value::Str(t)),
+                ])
+            }
+            _ => break,
+        };
+        out.push(cmd);
+    }
+    out
+}
+
+#[test]
+fn settings_sends_scene_bin_and_syncs_on_shell_config_changed() {
+    struct SyncBus {
+        events: Vec<(u64, &'static str, &'static str)>,
+        shell_config_reads: u32,
+        saw_scene_bin: bool,
+    }
+    impl SettingsBus for SyncBus {
+        fn call(&mut self, req: &CallRequest) -> Result<CallResponse, RBusError> {
+            let ok = |payload: Value| {
+                Ok(CallResponse {
+                    status: Ok(()),
+                    new_version: None,
+                    payload,
+                    audit_seq: 1,
+                })
+            };
+            match (req.service.as_str(), req.action.as_str()) {
+                ("ui", "open") => ok(Value::Map(vec![(String::from("window_id"), Value::U64(3))])),
+                ("ui", "shell_config") => {
+                    self.shell_config_reads += 1;
+                    let pack = if self.shell_config_reads >= 2 {
+                        "alabaster"
+                    } else {
+                        "obsidian"
+                    };
+                    ok(Value::Map(vec![
+                        (String::from("theme_pack"), Value::Str(String::from(pack))),
+                        (
+                            String::from("theme"),
+                            Value::Str(String::from(if pack == "alabaster" {
+                                "light"
+                            } else {
+                                "dark"
+                            })),
+                        ),
+                    ]))
+                }
+                ("ui", "set_scene") => {
+                    if let Some(Value::Bytes(bin)) = req.arg("scene_bin")
+                        && !decode_scene_bin(bin).is_empty()
+                    {
+                        self.saw_scene_bin = true;
+                    }
+                    ok(Value::Null)
+                }
+                ("ui", "poll_event") => {
+                    if let Some((nid, act, arg)) = self.events.first().copied() {
+                        self.events.remove(0);
+                        ok(Value::Map(vec![
+                            (String::from("has_event"), Value::Bool(true)),
+                            (String::from("node_id"), Value::U64(nid)),
+                            (String::from("action"), Value::Str(String::from(act))),
+                            (String::from("arg"), Value::Str(String::from(arg))),
+                        ]))
+                    } else {
+                        ok(Value::Map(vec![(
+                            String::from("has_event"),
+                            Value::Bool(false),
+                        )]))
+                    }
+                }
+                _ => ok(Value::Null),
+            }
+        }
+        fn sleep_briefly(&mut self) {}
+    }
+
+    let mut bus = SyncBus {
+        events: vec![
+            (0, "shell_config_changed", ""),
+            (NODE_BTN_CLOSE, "click", ""),
+        ],
+        shell_config_reads: 0,
+        saw_scene_bin: false,
+    };
+    execute(&mut bus, &SettingsConfig::default()).unwrap();
+    assert!(bus.saw_scene_bin, "settings must send binary scene_bin");
+    assert!(
+        bus.shell_config_reads >= 2,
+        "shell_config_changed must trigger immediate refresh_shell_config"
+    );
+}

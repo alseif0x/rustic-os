@@ -295,6 +295,22 @@ pub trait UiBackend {
         caller_pid: u64,
         is_admin: bool,
     ) -> Result<(), UiCallError>;
+    /// Closes every compositor window owned by `owner_pid` (used on client disconnect teardown).
+    fn close_windows_for_pid(&mut self, owner_pid: u64) -> usize {
+        if owner_pid == 0 {
+            return 0;
+        }
+        let Ok(windows) = self.list_windows() else {
+            return 0;
+        };
+        let mut closed = 0usize;
+        for win in windows {
+            if win.owner_pid == owner_pid && self.close_window(win.id, owner_pid, true).is_ok() {
+                closed += 1;
+            }
+        }
+        closed
+    }
     fn set_scene(
         &mut self,
         window_id: u32,
@@ -315,6 +331,19 @@ pub trait UiBackend {
     ) -> Result<UiSceneResult, UiCallError> {
         let _ = encode_scene_payload_raw_cmds(nodes, cmds_bin)?;
         self.set_scene(window_id, caller_pid, is_admin, nodes, &[])
+    }
+    /// Fast-path `UI_OP_SET_SCENE` submitting already-validated `[nodes_encoded || cmds_bin]`
+    /// bytes without re-encoding `nodes` + `cmds_bin` a second time.
+    fn set_scene_encoded(
+        &mut self,
+        window_id: u32,
+        caller_pid: u64,
+        is_admin: bool,
+        nodes: &[UiNode],
+        cmds_bin: &[u8],
+        _encoded: &[u8],
+    ) -> Result<UiSceneResult, UiCallError> {
+        self.set_scene_raw_cmds(window_id, caller_pid, is_admin, nodes, cmds_bin)
     }
     fn get_tree(&mut self, window_id: u32) -> Result<Vec<UiNode>, UiCallError>;
     fn dispatch_action(
@@ -497,6 +526,17 @@ pub trait UiBackend {
         arg2: u64,
     ) -> Result<UiShellState, UiCallError> {
         UiShellState::default().apply_control(sub_op, arg1, arg2)
+    }
+    /// Raw `UI_OP_SHELL_CONTROL` variant returning `(reply[1], reply[2])` directly for
+    /// telemetry sub-ops such as `SHELL_CTRL_QUERY_PERF` (`sub_op = 8`).
+    fn shell_control_raw(
+        &mut self,
+        sub_op: u64,
+        arg1: u64,
+        arg2: u64,
+    ) -> Result<(u64, u64), UiCallError> {
+        let st = self.shell_control(sub_op, arg1, arg2)?;
+        Ok((st.pack(), 0))
     }
     fn trusted_prompt_show(
         &mut self,

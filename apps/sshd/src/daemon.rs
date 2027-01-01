@@ -28,8 +28,11 @@ pub const MAX_CONCURRENT_SESSIONS: usize = 4;
 pub const MAX_TCP_TX_CHUNK: usize = 16_384;
 /// Maximum inbound TCP bytes pulled per `net.tcp_io` call.
 pub const MAX_TCP_RX_CHUNK: u64 = 4096;
-/// Poll `ssh.status` every `N` daemon loop iterations to observe graceful `enabled=false` shutdown.
-pub const STATUS_POLL_INTERVAL: u64 = 40;
+/// Poll `ssh.status` at most once every 10 seconds (`1_000` ticks at 100 Hz) to observe
+/// graceful `enabled=false` shutdown without spamming the RBus audit log or burning idle CPU.
+pub const STATUS_POLL_INTERVAL: u64 = 1_000;
+/// Alias expressing the 10-second monotonic tick throttle (`1000` ticks at 100 Hz).
+pub const STATUS_POLL_INTERVAL_TICKS: u64 = 1_000;
 
 const EXEC_CLOSE_LINGER_TICKS: u64 = 50;
 const MAX_SHELL_LINE_BYTES: usize = 1024;
@@ -148,6 +151,7 @@ pub struct SshDaemon {
     conns: Vec<ActiveConn>,
     conn_counter: u64,
     loop_iters: u64,
+    last_status_poll_tick: u64,
     total_logins: u64,
     failed_auths: u64,
     last_published: (u64, u64, u64),
@@ -189,6 +193,7 @@ impl SshDaemon {
             conns: Vec::new(),
             conn_counter: 0,
             loop_iters: 0,
+            last_status_poll_tick: bus.clock_ticks(),
             total_logins: 0,
             failed_auths: 0,
             last_published: (0, 0, 0),
@@ -230,8 +235,17 @@ impl SshDaemon {
         }
 
         self.loop_iters = self.loop_iters.wrapping_add(1);
-        if self.loop_iters.is_multiple_of(STATUS_POLL_INTERVAL) && !poll_ssh_enabled(bus) {
-            return DaemonStep::StopRequested;
+        let now_tick = bus.clock_ticks();
+        let should_poll_status = if now_tick > self.last_status_poll_tick {
+            now_tick.saturating_sub(self.last_status_poll_tick) >= STATUS_POLL_INTERVAL_TICKS
+        } else {
+            self.loop_iters.is_multiple_of(STATUS_POLL_INTERVAL)
+        };
+        if should_poll_status {
+            self.last_status_poll_tick = now_tick;
+            if !poll_ssh_enabled(bus) {
+                return DaemonStep::StopRequested;
+            }
         }
 
         let mut had_activity = false;

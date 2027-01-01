@@ -252,6 +252,12 @@ fn probe_one_input_driver(
 ) -> Result<InputDriverProbe, Option<u64>> {
     let input_pid =
         runtime::control([abi::SPAWN, driver_id, 0, 0, 0, 0, 0, 0]).map_err(|_| None)?[0];
+    if matches!(
+        driver_id,
+        abi::PS2_DRV | abi::I2C_HID_DRV | abi::XHCI_DRV | abi::VIRTIO_INPUT_DRV
+    ) {
+        super::drivers::set_interactive_sched_class(input_pid);
+    }
     let Ok(pair) = runtime::control([abi::CONNECT, me, input_pid, 0, 0, 0, 0, 0]) else {
         kill_and_reap(input_pid);
         return Err(None);
@@ -343,6 +349,7 @@ pub(super) fn start_usb_storage_driver(me: u64) -> Option<UsbStorageHandle> {
         return None;
     };
     let xhci_pid = spawned[0];
+    super::drivers::set_interactive_sched_class(xhci_pid);
     let Ok(ctrl_pair) = runtime::control([abi::CONNECT, me, xhci_pid, 0, 0, 0, 0, 0]) else {
         kill_and_reap(xhci_pid);
         return None;

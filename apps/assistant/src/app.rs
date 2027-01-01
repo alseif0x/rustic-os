@@ -436,6 +436,10 @@ pub fn execute(
                     close_window(window_id, bus);
                     break;
                 }
+                "shell_config_changed" => {
+                    let _ = sync_copilot_theme(bus, &mut state.theme);
+                    scene_dirty = true;
+                }
                 "resize" => {
                     if let Some((w_s, h_s)) = arg.trim().split_once('x')
                         && let (Ok(nw), Ok(nh)) = (w_s.parse::<u32>(), h_s.parse::<u32>())

@@ -14,8 +14,8 @@ use rustic_sdk::{
     rbus::{CallRequest, Value},
     ui_kit::{
         AccentKind, ShellThemeSnapshot, TextFieldOutcome, ThemePack, WIN_FLAG_CENTERED,
-        WIN_FLAG_UNIFIED_HEADER, open_window_request, parse_shell_config,
-        query_shell_config_request,
+        WIN_FLAG_UNIFIED_HEADER, encode_cmds_to_binary, open_window_request, parse_shell_config,
+        query_shell_config_request, set_scene_binary_request,
     },
 };
 
@@ -438,6 +438,9 @@ pub fn execute(bus: &mut impl SettingsBus, cfg: &SettingsConfig) -> Result<(), &
             }
 
             match (node_id, action) {
+                (_, "shell_config_changed") => {
+                    refresh_shell_config(bus, &mut state);
+                }
                 (_, "resize") => {
                     if let Some((rw, rh)) = arg.split_once('x')
                         && let (Ok(nw), Ok(nh)) = (rw.parse::<u64>(), rh.parse::<u64>())
@@ -1017,17 +1020,9 @@ fn push_scene(
         state.power.last_volume_track = vol;
     }
     let (nodes, cmds) = build_scene_client(state, client_w, client_h);
+    let bin = encode_cmds_to_binary(&cmds);
     let resp = bus
-        .call(&rbus_req(
-            "ui",
-            "set_scene",
-            "service:ui",
-            vec![
-                (String::from("window_id"), Value::U64(window_id)),
-                (String::from("nodes"), Value::List(nodes)),
-                (String::from("cmds"), Value::List(cmds)),
-            ],
-        ))
+        .call(&set_scene_binary_request(window_id, nodes, bin))
         .map_err(|_| "scene_failed")?;
     if resp.status.is_err() {
         return Err("scene_denied");

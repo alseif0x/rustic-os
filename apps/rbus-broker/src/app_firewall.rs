@@ -372,6 +372,12 @@ impl AppFirewall {
         }
     }
 
+    /// Removes all per-PID role bindings and egress policy overrides owned by a departed PID.
+    pub fn clear_pid(&mut self, pid: u64) {
+        self.pid_roles.remove(&pid);
+        self.pid_profiles.remove(&pid);
+    }
+
     /// Removes a per-PID override and role binding, or removes a non-builtin role.
     pub fn clear_target(&mut self, target: &str) -> Result<(), &'static str> {
         if let Ok(pid) = target.parse::<u64>() {

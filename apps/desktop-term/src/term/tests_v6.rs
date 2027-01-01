@@ -858,4 +858,17 @@ fn terminal_v6_scene_bin_live_theme_sync_tab_capture_shortcuts_and_uname6() {
     assert_eq!(encode_shortcut_for_pty("ctrl+u"), Some(0x15));
     assert_eq!(encode_shortcut_for_pty("ctrl+e"), Some(0x05));
     assert_eq!(encode_shortcut_for_pty("ctrl+g"), Some(0x07));
+
+    // 6. shell_config_changed immediately refreshes terminal theme pack.
+    let mut sync_bus = MockV6TermBus::new();
+    sync_bus.shell_theme_pack = String::from("alabaster");
+    sync_bus
+        .events
+        .push_back((0, "shell_config_changed", String::new()));
+    sync_bus.push_close();
+    execute(&TermConfig::default(), &mut sync_bus).unwrap();
+    assert!(
+        sync_bus.scenes.len() >= 2,
+        "shell_config_changed must immediately push an updated terminal scene"
+    );
 }

@@ -41,20 +41,22 @@ pub(super) fn try_exec_scene_bin<F: BrokerFs>(
             ));
         }
     };
-    // Validate header (`len >= 4`, `cmd_count <= 2048`) and combined `nodes + scene_bin <= IN_CAP`.
-    let _ = encode_scene_payload_raw_cmds(nodes, raw_bin).map_err(ExecFailure::from_ui)?;
+    // Encode & validate once (`len >= 4`, `cmd_count <= 2048`, `nodes + scene_bin <= IN_CAP`)
+    // and submit the pre-encoded bytes directly without double-encoding in `CompositorClient`.
+    let encoded = encode_scene_payload_raw_cmds(nodes, raw_bin).map_err(ExecFailure::from_ui)?;
 
     let ui = engine
         .ui
         .as_deref_mut()
         .ok_or_else(|| ExecFailure::with_detail(RBusError::Unsupported, "ui_unavailable"))?;
     let res = ui
-        .set_scene_raw_cmds(
+        .set_scene_encoded(
             window_id,
             caller.subject.pid,
             caller.is_admin,
             nodes,
             raw_bin,
+            &encoded,
         )
         .map_err(ExecFailure::from_ui)?;
     let payload = Value::Map(vec![

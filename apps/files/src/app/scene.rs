@@ -6,7 +6,6 @@
 
 use alloc::format;
 use alloc::string::String;
-use alloc::vec;
 use alloc::vec::Vec;
 
 use rustic_sdk::rbus::{RBusError, Value};
@@ -14,7 +13,8 @@ use rustic_sdk::ui_kit::{
     BUTTON_H, BadgeTone, ButtonStyle, ContextMenu, ContextMenuItem, FAMILY_MONO, FAMILY_SANS,
     INPUT_FIELD_H, ModalDialog, RADIUS_XL, SHADOW_FLOATING, SPACE_MD, SPACE_SM, SceneBuilder,
     TEXT_ALIGN_LEFT, TEXT_ALIGN_RIGHT, TYPE_CAPTION, TYPE_SMALL, TYPE_TITLE2, ThemePalette, UiRect,
-    WEIGHT_MEDIUM, WEIGHT_REGULAR, WEIGHT_SEMIBOLD, center_text_y, icon, text_width,
+    WEIGHT_MEDIUM, WEIGHT_REGULAR, WEIGHT_SEMIBOLD, center_text_y, encode_cmds_to_binary, icon,
+    set_scene_binary_request, text_width,
 };
 
 use super::crud::{
@@ -768,14 +768,8 @@ pub(super) fn push_files_scene(
     bus: &mut impl FilesBus,
 ) -> Result<ScenePushOutcome, FilesFailure> {
     let (nodes, cmds) = state.encode_scene();
-    let req = ui_request(
-        "set_scene",
-        vec![
-            (String::from("window_id"), Value::U64(window_id)),
-            (String::from("nodes"), Value::List(nodes)),
-            (String::from("cmds"), Value::List(cmds)),
-        ],
-    );
+    let bin = encode_cmds_to_binary(&cmds);
+    let req = set_scene_binary_request(window_id, nodes, bin);
     let resp = bus.call(&req).map_err(|err| FilesFailure {
         stage: "ui_scene",
         reason: String::from(err.as_str()),

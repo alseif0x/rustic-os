@@ -1035,7 +1035,15 @@ pub fn default_schema_registry() -> SchemaRegistry {
                 "Pop the oldest queued action event for a window (owner PID or admin only)",
             ),
             required_action: ActionMask::READ,
-            params: vec![param("window_id", ParamType::U64, true, "Target window ID")],
+            params: vec![
+                param("window_id", ParamType::U64, true, "Target window ID"),
+                param(
+                    "wait_ticks",
+                    ParamType::U64,
+                    false,
+                    "Optional broker-side wait budget (0..=20 ticks) before returning empty",
+                ),
+            ],
         },
         ActionDesc {
             name: String::from("capture"),

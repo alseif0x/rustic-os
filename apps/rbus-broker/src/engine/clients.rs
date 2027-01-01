@@ -80,6 +80,13 @@ impl<F: BrokerFs> BrokerEngine<F> {
         }
         self.net_stream_owners.retain(|_, owner| *owner != subject);
         let _ = self.unregister_dynamic_owner(subject, tick);
+        self.app_firewall.clear_pid(subject.pid);
+        let _ = self.authority.revoke_subject(subject, tick);
+        if subject.pid != 0
+            && let Some(ui) = self.ui.as_deref_mut()
+        {
+            let _ = ui.close_windows_for_pid(subject.pid);
+        }
     }
 
     /// Revokes one grant and closes the tickets it had asked for: whatever is granted next

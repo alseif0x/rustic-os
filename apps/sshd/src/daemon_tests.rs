@@ -37,6 +37,7 @@ struct MockDaemonBus {
     runtime_fp: String,
     runtime_logins: u64,
     runtime_failed: u64,
+    ssh_status_polls: u64,
     sleeps: u64,
     async_ota_enabled: bool,
     ota_poll_queue: VecDeque<Value>,
@@ -62,6 +63,7 @@ impl MockDaemonBus {
             runtime_fp: String::new(),
             runtime_logins: 0,
             runtime_failed: 0,
+            ssh_status_polls: 0,
             sleeps: 0,
             async_ota_enabled: false,
             ota_poll_queue: VecDeque::new(),
@@ -150,10 +152,13 @@ impl SshBus for MockDaemonBus {
                 }
                 ok(Value::Map(vec![kv("closed", Value::Bool(true))]))
             }
-            ("ssh", "status") => ok(Value::Map(vec![kv(
-                "enabled",
-                Value::Bool(self.ssh_enabled),
-            )])),
+            ("ssh", "status") => {
+                self.ssh_status_polls += 1;
+                ok(Value::Map(vec![kv(
+                    "enabled",
+                    Value::Bool(self.ssh_enabled),
+                )]))
+            }
             ("ssh", "list_keys") => ok(Value::Map(vec![kv(
                 "keys",
                 Value::List(
@@ -236,6 +241,13 @@ impl SshBus for MockDaemonBus {
                 kv("theme", Value::Str(String::from("dark"))),
                 kv("fps", Value::U64(60)),
                 kv("windows", Value::U64(1)),
+            ])),
+            ("ui", "perf") => ok(Value::Map(vec![
+                kv("avg_frame_us", Value::U64(1350)),
+                kv("last_frame_us", Value::U64(920)),
+                kv("frames_rendered", Value::U64(4096)),
+                kv("last_dirty_pct", Value::U64(12)),
+                kv("simd", Value::Str(String::from("avx2"))),
             ])),
             ("ui", "windows") => ok(Value::Map(vec![kv(
                 "windows",
@@ -1079,5 +1091,42 @@ fn daemon_exec_runs_async_ota_bg_progress_cancel_and_polled_upgrade_over_ssh() {
         }
     }
     assert!(found_ok, "expected async-polled ota upgrade ok output");
+    daemon.shutdown(&mut bus);
+}
+
+#[test]
+fn daemon_throttles_ssh_status_to_1000_ticks_and_executes_ui_perf() {
+    let mut bus = MockDaemonBus::new();
+    let mut daemon = SshDaemon::start(&mut bus, 22).unwrap();
+    assert_eq!(STATUS_POLL_INTERVAL, 1_000);
+    assert_eq!(STATUS_POLL_INTERVAL_TICKS, 1_000);
+
+    // 999 ticks of idle polling MUST trigger zero `ssh.status` RPCs!
+    for _ in 0..999 {
+        bus.clock += 1;
+        assert_eq!(daemon.step(&mut bus), DaemonStep::Idle);
+    }
+    assert_eq!(bus.ssh_status_polls, 0);
+
+    // At 1000 ticks (10s), exactly one `ssh.status` poll occurs.
+    bus.clock += 1;
+    assert_eq!(daemon.step(&mut bus), DaemonStep::Idle);
+    assert_eq!(bus.ssh_status_polls, 1);
+
+    // Another 500 ticks still incurs zero additional polls.
+    for _ in 0..500 {
+        bus.clock += 1;
+        assert_eq!(daemon.step(&mut bus), DaemonStep::Idle);
+    }
+    assert_eq!(bus.ssh_status_polls, 1);
+
+    // `ui perf` prints the exact structured frame timing line.
+    let mut ctx = ExecContext::new("joe");
+    let perf = execute_command_line("ui perf", &mut ctx, &mut bus);
+    assert_eq!(perf.exit_code, 0);
+    assert_eq!(
+        perf.stdout,
+        "ui perf avg_us=1350 last_us=920 frames=4096 dirty_pct=12 simd=avx2\n"
+    );
     daemon.shutdown(&mut bus);
 }

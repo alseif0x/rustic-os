@@ -696,6 +696,9 @@ pub fn execute(bus: &mut impl HwDiagBus, cfg: &HwDiagConfig) -> Result<(), &'sta
                 vec![(String::from("window_id"), Value::U64(window_id))],
             ));
             break;
+        } else if action == "shell_config_changed" {
+            let _ = sync_live_theme(bus, &mut rep);
+            push_scene(bus, window_id, &rep, w, h)?;
         } else if action == "resize" {
             if let Some((rw, rh)) = arg.split_once('x')
                 && let (Ok(nw), Ok(nh)) = (rw.parse::<u64>(), rh.parse::<u64>())

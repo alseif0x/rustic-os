@@ -6,7 +6,8 @@ use rustic_sdk::{
     rbus::{CallRequest, CallResponse, RBusError, Value},
     ui_kit::{
         ShellThemeSnapshot, TextFieldOutcome, WIN_FLAG_FRAMELESS, WIN_FLAG_FULLSCREEN,
-        open_window_request, parse_shell_config, query_shell_config_request,
+        encode_cmds_to_binary, open_window_request, parse_shell_config, query_shell_config_request,
+        set_scene_binary_request,
     },
 };
 
@@ -200,17 +201,9 @@ fn push_scene(
     h: u64,
 ) -> Result<(), &'static str> {
     let (nodes, cmds) = build_scene_with_ui(state, ui, w, h);
+    let bin = encode_cmds_to_binary(&cmds);
     let resp = bus
-        .call(&rbus_req(
-            "ui",
-            "set_scene",
-            "service:ui",
-            vec![
-                (String::from("window_id"), Value::U64(window_id)),
-                (String::from("nodes"), Value::List(nodes)),
-                (String::from("cmds"), Value::List(cmds)),
-            ],
-        ))
+        .call(&set_scene_binary_request(window_id, nodes, bin))
         .map_err(|_| "set_scene_failed")?;
     if resp.status.is_err() {
         return Err("set_scene_rejected");
@@ -511,14 +504,13 @@ pub fn execute(bus: &mut impl LoginBus, cfg: &LoginConfig) -> Result<(), &'stati
     loop {
         let mut handled_any = false;
         let mut dismissed_unauth = false;
-        for _ in 0..16 {
+        for poll_idx in 0..16 {
+            let mut poll_args = vec![(String::from("window_id"), Value::U64(window_id))];
+            if poll_idx == 0 && cfg.max_idle_polls == 0 {
+                poll_args.push((String::from("wait_ticks"), Value::U64(10)));
+            }
             let poll = bus
-                .call(&rbus_req(
-                    "ui",
-                    "poll_event",
-                    "service:ui",
-                    vec![(String::from("window_id"), Value::U64(window_id))],
-                ))
+                .call(&rbus_req("ui", "poll_event", "service:ui", poll_args))
                 .map_err(|_| "poll_failed")?;
             if poll.status.is_err() {
                 // Window closed externally (e.g. logout/reboot teardown by supervisor):
@@ -571,6 +563,9 @@ pub fn execute(bus: &mut impl LoginBus, cfg: &LoginConfig) -> Result<(), &'stati
             let user_editable = state.mode == LoginMode::Login || state.initial_setup;
 
             match (node_id, action) {
+                (_, "shell_config_changed") => {
+                    sync_shell_appearance(bus, &mut state);
+                }
                 (_, "window_blur") => {
                     state.focused_input = 0;
                     ui.user_field.focused = false;
@@ -979,17 +974,18 @@ mod tests {
                     )])))
                 }
                 ("ui", "set_scene") => {
-                    let cmds = match req.arg("cmds") {
-                        Some(Value::List(v)) => v,
-                        _ => panic!("missing cmds list"),
+                    let cmd_count = match req.arg("scene_bin") {
+                        Some(Value::Bytes(bin)) if bin.len() >= 4 => {
+                            u32::from_le_bytes([bin[0], bin[1], bin[2], bin[3]]) as usize
+                        }
+                        _ => panic!("expected binary scene_bin payload"),
                     };
-                    assert!(!cmds.is_empty());
+                    assert!(cmd_count > 0);
                     assert!(
-                        cmds.len() < 160,
-                        "login-gui cmds should stay concise, got {}",
-                        cmds.len()
+                        cmd_count < 160,
+                        "login-gui cmds should stay concise, got {cmd_count}"
                     );
-                    self.last_cmd_count = cmds.len();
+                    self.last_cmd_count = cmd_count;
                     Ok(ok_resp(Value::Null))
                 }
                 ("ui", "close") => {

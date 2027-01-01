@@ -327,7 +327,9 @@ impl TabBus for V6MockBus {
                 if let Some(Value::List(nodes)) = req.arg("nodes") {
                     self.last_scene_nodes = nodes.clone();
                 }
-                if let Some(Value::List(cmds)) = req.arg("cmds") {
+                if let Some(Value::Bytes(bin)) = req.arg("scene_bin") {
+                    self.last_scene_cmds = decode_scene_bin(bin);
+                } else if let Some(Value::List(cmds)) = req.arg("cmds") {
                     self.last_scene_cmds = cmds.clone();
                 }
                 Ok(CallResponse {
@@ -824,22 +826,45 @@ fn v6_open_in_firefox_handoff_success_and_graceful_unavailable_fallback() {
             .is_some_and(|t| t.contains("Opening in Firefox"))
     }));
 
-    // 2. Unavailable App-Domain: graceful warning toast, zero crash, clean dismiss via NODE_TOAST_DISMISS.
+    // 2. Unavailable App-Domain (`NotFound`): honest status toast without lying via `sys.launch_app`,
+    //    zero crash, clean dismiss via NODE_TOAST_DISMISS.
     let mut unavail = V6MockBus::new();
     unavail.apps_launch_ok = false;
-    unavail.sys_launch_ok = false;
+    unavail.sys_launch_ok = true;
     unavail.pages.insert(
         String::from("/video"),
         Value::Str(String::from("<html><body><h1>Watch</h1></body></html>")),
     );
     unavail.push(NODE_OPEN_FIREFOX, "click", "");
-    unavail.push(NODE_TOAST_DISMISS, "click", "");
     unavail.push(0, "close", "");
     execute(&cfg, &mut unavail).unwrap();
     assert_eq!(unavail.apps_launches.len(), 1);
-    assert_eq!(unavail.sys_launches.len(), 1);
+    assert_eq!(
+        unavail.sys_launches.len(),
+        0,
+        "NotFound from apps.launch must not fall back to sys.launch_app and lie"
+    );
     assert!(
-        unavail.find_node_by_id(NODE_TOAST_DISMISS).is_none(),
+        unavail.last_scene_cmds.iter().any(|c| {
+            c.get("text")
+                .and_then(Value::as_str)
+                .is_some_and(|t| t.contains("Linux App-Domain not installed"))
+        }),
+        "must show honest App-Domain missing toast"
+    );
+
+    let mut dismiss = V6MockBus::new();
+    dismiss.apps_launch_ok = false;
+    dismiss.pages.insert(
+        String::from("/video"),
+        Value::Str(String::from("<html><body><h1>Watch</h1></body></html>")),
+    );
+    dismiss.push(NODE_OPEN_FIREFOX, "click", "");
+    dismiss.push(NODE_TOAST_DISMISS, "click", "");
+    dismiss.push(0, "close", "");
+    execute(&cfg, &mut dismiss).unwrap();
+    assert!(
+        dismiss.find_node_by_id(NODE_TOAST_DISMISS).is_none(),
         "dismissing toast must remove NODE_TOAST_DISMISS"
     );
 }
@@ -960,5 +985,421 @@ fn v6_self_caret_inline_tab_close_alabaster_pre_and_welcome_bounds() {
     assert!(
         find_acts.contains(&"self_caret"),
         "NODE_FIND_INPUT must advertise self_caret: {find_acts:?}"
+    );
+}
+
+pub(super) fn decode_scene_bin(bin: &[u8]) -> Vec<Value> {
+    if bin.len() < 4 {
+        return Vec::new();
+    }
+    let count = u32::from_le_bytes([bin[0], bin[1], bin[2], bin[3]]) as usize;
+    let mut pos = 4usize;
+    let mut out = Vec::with_capacity(count);
+    let r_u8 = |p: &mut usize| -> Option<u8> {
+        let v = *bin.get(*p)?;
+        *p += 1;
+        Some(v)
+    };
+    let r_u16 = |p: &mut usize| -> Option<u16> {
+        let s = bin.get(*p..*p + 2)?;
+        *p += 2;
+        Some(u16::from_le_bytes([s[0], s[1]]))
+    };
+    let r_u32 = |p: &mut usize| -> Option<u32> {
+        let s = bin.get(*p..*p + 4)?;
+        *p += 4;
+        Some(u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
+    };
+    let r_str = |p: &mut usize| -> Option<String> {
+        let len = r_u16(p)? as usize;
+        let s = core::str::from_utf8(bin.get(*p..*p + len)?).ok()?;
+        *p += len;
+        Some(String::from(s))
+    };
+    let kvs = |k: &str, v: &str| (String::from(k), Value::Str(String::from(v)));
+    let kvu = |k: &str, v: u64| (String::from(k), Value::U64(v));
+    for _ in 0..count {
+        let Some(tag) = r_u8(&mut pos) else { break };
+        let cmd = match tag {
+            1 | 2 => {
+                let (Some(x), Some(y), Some(w), Some(h), Some(c)) = (
+                    r_u32(&mut pos),
+                    r_u32(&mut pos),
+                    r_u32(&mut pos),
+                    r_u32(&mut pos),
+                    r_u32(&mut pos),
+                ) else {
+                    break;
+                };
+                Value::Map(vec![
+                    kvs("kind", if tag == 1 { "fill_rect" } else { "border" }),
+                    kvu("x", u64::from(x)),
+                    kvu("y", u64::from(y)),
+                    kvu("w", u64::from(w)),
+                    kvu("h", u64::from(h)),
+                    kvu("color", u64::from(c)),
+                ])
+            }
+            3 | 6 => {
+                let (Some(x), Some(y), Some(c), Some(t)) = (
+                    r_u32(&mut pos),
+                    r_u32(&mut pos),
+                    r_u32(&mut pos),
+                    r_str(&mut pos),
+                ) else {
+                    break;
+                };
+                Value::Map(vec![
+                    kvs("kind", if tag == 3 { "text" } else { "text_mono" }),
+                    kvu("x", u64::from(x)),
+                    kvu("y", u64::from(y)),
+                    kvu("color", u64::from(c)),
+                    (String::from("text"), Value::Str(t)),
+                ])
+            }
+            4 => {
+                let (Some(x), Some(y), Some(w), Some(h), Some(len)) = (
+                    r_u32(&mut pos),
+                    r_u32(&mut pos),
+                    r_u32(&mut pos),
+                    r_u32(&mut pos),
+                    r_u32(&mut pos),
+                ) else {
+                    break;
+                };
+                let Some(bytes) = bin.get(pos..pos + len as usize) else {
+                    break;
+                };
+                pos += len as usize;
+                Value::Map(vec![
+                    kvs("kind", "image"),
+                    kvu("x", u64::from(x)),
+                    kvu("y", u64::from(y)),
+                    kvu("w", u64::from(w)),
+                    kvu("h", u64::from(h)),
+                    (String::from("argb"), Value::Bytes(bytes.to_vec())),
+                ])
+            }
+            5 => {
+                let (Some(x), Some(y), Some(c), Some(sc), Some(t)) = (
+                    r_u32(&mut pos),
+                    r_u32(&mut pos),
+                    r_u32(&mut pos),
+                    r_u8(&mut pos),
+                    r_str(&mut pos),
+                ) else {
+                    break;
+                };
+                Value::Map(vec![
+                    kvs("kind", "text_scaled"),
+                    kvu("x", u64::from(x)),
+                    kvu("y", u64::from(y)),
+                    kvu("color", u64::from(c)),
+                    kvu("scale", u64::from(sc)),
+                    (String::from("text"), Value::Str(t)),
+                ])
+            }
+            7 | 8 | 13 => {
+                let (Some(x), Some(y), Some(w), Some(h), Some(rad)) = (
+                    r_u32(&mut pos),
+                    r_u32(&mut pos),
+                    r_u32(&mut pos),
+                    r_u32(&mut pos),
+                    r_u16(&mut pos),
+                ) else {
+                    break;
+                };
+                let mut m = vec![
+                    kvs(
+                        "kind",
+                        match tag {
+                            7 => "rounded_rect",
+                            8 => "rounded_border",
+                            _ => "push_clip",
+                        },
+                    ),
+                    kvu("x", u64::from(x)),
+                    kvu("y", u64::from(y)),
+                    kvu("w", u64::from(w)),
+                    kvu("h", u64::from(h)),
+                    kvu("radius", u64::from(rad)),
+                ];
+                if tag == 8 {
+                    let (Some(th), Some(c)) = (r_u8(&mut pos), r_u32(&mut pos)) else {
+                        break;
+                    };
+                    m.push(kvu("thickness", u64::from(th)));
+                    m.push(kvu("color", u64::from(c)));
+                } else if tag == 7 {
+                    let Some(c) = r_u32(&mut pos) else { break };
+                    m.push(kvu("color", u64::from(c)));
+                }
+                Value::Map(m)
+            }
+            9 => {
+                if bin.get(pos..pos + 27).is_none() {
+                    break;
+                }
+                pos += 27;
+                Value::Map(vec![kvs("kind", "gradient")])
+            }
+            10 => {
+                if bin.get(pos..pos + 19).is_none() {
+                    break;
+                }
+                pos += 19;
+                Value::Map(vec![kvs("kind", "shadow")])
+            }
+            11 => {
+                let (Some(x), Some(y), Some(sz), Some(id), Some(c)) = (
+                    r_u32(&mut pos),
+                    r_u32(&mut pos),
+                    r_u16(&mut pos),
+                    r_u16(&mut pos),
+                    r_u32(&mut pos),
+                ) else {
+                    break;
+                };
+                Value::Map(vec![
+                    kvs("kind", "icon"),
+                    kvu("x", u64::from(x)),
+                    kvu("y", u64::from(y)),
+                    kvu("size", u64::from(sz)),
+                    kvu("icon_id", u64::from(id)),
+                    kvu("color", u64::from(c)),
+                ])
+            }
+            12 => {
+                let (Some(x), Some(y), Some(px), Some(_w), Some(_f), Some(c), Some(t)) = (
+                    r_u32(&mut pos),
+                    r_u32(&mut pos),
+                    r_u16(&mut pos),
+                    r_u8(&mut pos),
+                    r_u8(&mut pos),
+                    r_u32(&mut pos),
+                    r_str(&mut pos),
+                ) else {
+                    break;
+                };
+                Value::Map(vec![
+                    kvs("kind", "text_px"),
+                    kvu("x", u64::from(x)),
+                    kvu("y", u64::from(y)),
+                    kvu("px_size", u64::from(px)),
+                    kvu("color", u64::from(c)),
+                    (String::from("text"), Value::Str(t)),
+                ])
+            }
+            14 => Value::Map(vec![kvs("kind", "pop_clip")]),
+            15 | 16 => {
+                let skip = if tag == 15 { 14 } else { 15 };
+                if bin.get(pos..pos + skip).is_none() {
+                    break;
+                }
+                pos += skip;
+                Value::Map(vec![kvs(
+                    "kind",
+                    if tag == 15 { "circle" } else { "circle_stroke" },
+                )])
+            }
+            18 => {
+                if bin.get(pos..pos + 21).is_none() {
+                    break;
+                }
+                pos += 21;
+                Value::Map(vec![kvs("kind", "line")])
+            }
+            19 => {
+                let (
+                    Some(x),
+                    Some(y),
+                    Some(max_w),
+                    Some(px),
+                    Some(_w),
+                    Some(_f),
+                    Some(_al),
+                    Some(_fl),
+                    Some(c),
+                    Some(t),
+                ) = (
+                    r_u32(&mut pos),
+                    r_u32(&mut pos),
+                    r_u16(&mut pos),
+                    r_u16(&mut pos),
+                    r_u8(&mut pos),
+                    r_u8(&mut pos),
+                    r_u8(&mut pos),
+                    r_u8(&mut pos),
+                    r_u32(&mut pos),
+                    r_str(&mut pos),
+                )
+                else {
+                    break;
+                };
+                Value::Map(vec![
+                    kvs("kind", "text_v6"),
+                    kvu("x", u64::from(x)),
+                    kvu("y", u64::from(y)),
+                    kvu("max_w", u64::from(max_w)),
+                    kvu("px_size", u64::from(px)),
+                    kvu("color", u64::from(c)),
+                    (String::from("text"), Value::Str(t)),
+                ])
+            }
+            _ => break,
+        };
+        out.push(cmd);
+    }
+    out
+}
+
+#[test]
+fn browser_title_suffix_non_fatal_replaced_instant_open_and_shell_sync() {
+    let page_plain = WebPage::load(
+        "https://example.org",
+        "<html><head><title>Example Docs</title></head><body><p>Hi</p></body></html>",
+        640,
+        400,
+    );
+    assert_eq!(
+        page_window_title(&page_plain),
+        "Example Docs — RusticBrowser"
+    );
+    let page_already = WebPage::load(
+        "about:home",
+        "<html><head><title>Welcome — RusticBrowser</title></head><body></body></html>",
+        640,
+        400,
+    );
+    assert_eq!(page_window_title(&page_already), "Welcome — RusticBrowser");
+    let page_lib = WebPage::load(
+        "about:library",
+        "<html><head><title>RusticBrowser Library</title></head><body></body></html>",
+        640,
+        400,
+    );
+    assert_eq!(page_window_title(&page_lib), "RusticBrowser Library");
+
+    struct LifecycleBus {
+        call_order: Vec<(String, String)>,
+        events: alloc::collections::VecDeque<(u64, &'static str, &'static str)>,
+        shell_reads: u32,
+        replaced_on_scene: u64,
+    }
+    impl TabBus for LifecycleBus {
+        fn call(&mut self, req: &CallRequest) -> Result<CallResponse, RBusError> {
+            self.call_order
+                .push((req.service.clone(), req.action.clone()));
+            let ok = |payload: Value| {
+                Ok(CallResponse {
+                    status: Ok(()),
+                    new_version: None,
+                    payload,
+                    audit_seq: 1,
+                })
+            };
+            match (req.service.as_str(), req.action.as_str()) {
+                ("ui", "open") => ok(Value::Map(vec![(String::from("window_id"), Value::U64(5))])),
+                ("ui", "set_scene") => {
+                    assert!(
+                        matches!(req.arg("scene_bin"), Some(Value::Bytes(b)) if !b.is_empty()),
+                        "browser-tab must send binary scene_bin"
+                    );
+                    ok(Value::Map(vec![
+                        (String::from("ok"), Value::Bool(true)),
+                        (
+                            String::from("replaced_chars"),
+                            Value::U64(self.replaced_on_scene),
+                        ),
+                    ]))
+                }
+                ("ui", "shell_config") => {
+                    self.shell_reads += 1;
+                    let pack = if self.shell_reads >= 2 {
+                        "alabaster"
+                    } else {
+                        "obsidian"
+                    };
+                    ok(Value::Map(vec![
+                        (String::from("theme_pack"), Value::Str(String::from(pack))),
+                        (
+                            String::from("theme"),
+                            Value::Str(String::from(if pack == "alabaster" {
+                                "light"
+                            } else {
+                                "dark"
+                            })),
+                        ),
+                    ]))
+                }
+                ("net", "https_get") => ok(Value::Map(vec![
+                    (String::from("status"), Value::U64(200)),
+                    (
+                        String::from("body"),
+                        Value::Str(String::from(
+                            "<html><head><title>Live Site</title></head><body><h1>Hello</h1></body></html>",
+                        )),
+                    ),
+                ])),
+                ("ui", "poll_event") => {
+                    if let Some((nid, act, arg)) = self.events.pop_front() {
+                        ok(Value::Map(vec![
+                            (String::from("has_event"), Value::Bool(true)),
+                            (String::from("node_id"), Value::U64(nid)),
+                            (String::from("action"), Value::Str(String::from(act))),
+                            (String::from("arg"), Value::Str(String::from(arg))),
+                        ]))
+                    } else {
+                        ok(Value::Map(vec![(
+                            String::from("has_event"),
+                            Value::Bool(false),
+                        )]))
+                    }
+                }
+                _ => ok(Value::Null),
+            }
+        }
+        fn clock_ticks(&self) -> u64 {
+            10
+        }
+        fn sleep_briefly(&mut self) {}
+    }
+
+    let mut bus = LifecycleBus {
+        call_order: Vec::new(),
+        events: alloc::collections::VecDeque::from([
+            (0, "shell_config_changed", ""),
+            (0, "close", ""),
+        ]),
+        shell_reads: 0,
+        replaced_on_scene: 7,
+    };
+    let cfg =
+        TabConfig::parse("url=https://fixture.rustic.test:8443/live mode=interactive").unwrap();
+    let report = execute(&cfg, &mut bus).expect("replaced > 0 must be non-fatal in interactive");
+    assert_eq!(report.replaced_chars, 7);
+    let open_idx = bus
+        .call_order
+        .iter()
+        .position(|(s, a)| s == "ui" && a == "open")
+        .expect("ui.open called");
+    let first_scene_idx = bus
+        .call_order
+        .iter()
+        .position(|(s, a)| s == "ui" && a == "set_scene")
+        .expect("initial ui.set_scene called");
+    let fetch_idx = bus
+        .call_order
+        .iter()
+        .position(|(s, a)| s == "net" && a == "https_get")
+        .expect("net.https_get called");
+    assert!(
+        open_idx < first_scene_idx && first_scene_idx < fetch_idx,
+        "interactive browser-tab must open window and paint initial frame BEFORE HTTPS fetch: {:?}",
+        bus.call_order
+    );
+    assert!(
+        bus.shell_reads >= 2,
+        "shell_config_changed must immediately refresh ShellThemeSnapshot"
     );
 }

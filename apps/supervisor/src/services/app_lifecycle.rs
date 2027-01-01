@@ -86,7 +86,14 @@ const APP_SPECS: &[AppSpec] = &[
     AppSpec {
         canonical_id: "browser",
         job_names: &["browser", "browser-tab"],
-        title_keywords: &["firefox", "browser"],
+        title_keywords: &["rusticbrowser", "browser"],
+        single_instance: true,
+        async_vm_backed: false,
+    },
+    AppSpec {
+        canonical_id: "firefox",
+        job_names: &["firefox"],
+        title_keywords: &["firefox"],
         single_instance: true,
         async_vm_backed: true,
     },
@@ -177,8 +184,12 @@ pub fn lookup_app_spec(app: &str) -> Option<&'static AppSpec> {
         s if s.starts_with("settings:") => "settings",
         "terminal" => "terminal",
         "new_terminal" => "new_terminal",
-        "browser" | "firefox" | "browser-fallback" => "browser",
+        "browser" | "browser-fallback" => "browser",
+        s if s.starts_with("browser:") => "browser",
+        "firefox" => "firefox",
+        s if s.starts_with("firefox:") => "firefox",
         "files" => "files",
+        s if s.starts_with("files:") => "files",
         "notes" | "editor" => "notes",
         "store" => "store",
         "guard" | "approvals" | "agents" | "shield" => "guard",
@@ -209,6 +220,32 @@ pub fn settings_tab_node_id(app: &str) -> Option<u64> {
         "compat" => Some(150),
         _ => None,
     }
+}
+
+/// Extracts an explicit `/...` target path from `"files:<path>"` launch strings.
+pub fn launch_open_path(app: &str) -> Option<&str> {
+    let raw = app.trim().strip_prefix("files:")?.trim();
+    if raw.starts_with('/') && !raw.contains("..") {
+        Some(raw)
+    } else {
+        None
+    }
+}
+
+/// Computes an optional follow-up `ui.action(wid, node_id, action, arg)` to deliver
+/// immediately after activating an already-open window for `app` / `open_path`.
+pub fn existing_window_handoff<'a>(
+    app: &'a str,
+    open_path: Option<&'a str>,
+) -> Option<(u64, &'static str, &'a str)> {
+    if let Some(node_id) = settings_tab_node_id(app) {
+        return Some((node_id, "click", ""));
+    }
+    let path = open_path
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .or_else(|| launch_open_path(app))?;
+    Some((0, "open_path", path))
 }
 
 /// Maps an exited `TrackedJob.name` back to its canonical app ID for debounce cleanup.
@@ -452,6 +489,18 @@ mod guest {
         desktop_session: &mut DesktopSessionState,
         app: &str,
     ) -> bool {
+        try_focus_or_debounce_existing_with_path(rbus, jobs, desktop_session, app, None)
+    }
+
+    /// Variant of [`try_focus_or_debounce_existing`] that also delivers an `"open_path"` action
+    /// on node `0` when activating an already-open window (`files`, `editor-gui`, `store`).
+    pub(in crate::services) fn try_focus_or_debounce_existing_with_path(
+        rbus: &mut RBusStack,
+        jobs: &mut Vec<TrackedJob>,
+        desktop_session: &mut DesktopSessionState,
+        app: &str,
+        open_path: Option<&str>,
+    ) -> bool {
         let now_tick = runtime::clock();
         let windows = query_open_windows(rbus);
         let running: Vec<(u64, &str, u64)> = jobs
@@ -467,7 +516,8 @@ mod guest {
         ) {
             LaunchDecision::ActivateWindow(wid) => {
                 activate_window(rbus, wid);
-                if let Some(node_id) = super::settings_tab_node_id(app) {
+                if let Some((node_id, action, arg)) = super::existing_window_handoff(app, open_path)
+                {
                     let _ = rbus.client.call(&CallRequest {
                         service: String::from("ui"),
                         action: String::from("action"),
@@ -475,8 +525,8 @@ mod guest {
                         args: vec![
                             (String::from("window_id"), Value::U64(wid)),
                             (String::from("node_id"), Value::U64(node_id)),
-                            (String::from("action"), Value::Str(String::from("click"))),
-                            (String::from("arg"), Value::Str(String::new())),
+                            (String::from("action"), Value::Str(String::from(action))),
+                            (String::from("arg"), Value::Str(String::from(arg))),
                         ],
                         expected_version: None,
                         idempotency_key: None,
@@ -648,6 +698,7 @@ mod guest {
 pub(super) use guest::{
     cleanup_terminated_pid, on_jobs_reaped, shutdown_user_jobs, sweep_expired_pending_rbus,
     terminate_user_desktop_jobs, try_focus_or_debounce_existing,
+    try_focus_or_debounce_existing_with_path,
 };
 
 #[cfg(test)]
@@ -731,30 +782,46 @@ mod tests {
     }
 
     #[test]
-    fn vm_backed_browser_matches_firefox_title_browser_tab_and_debounces_cold_start() {
+    fn firefox_and_browser_tab_are_distinct_specs_and_handoff_open_path_works() {
         let mut recent = Vec::new();
         assert_eq!(
-            decide_launch("browser", &[], &[], &recent, 1000),
+            decide_launch("firefox", &[], &[], &recent, 1000),
             LaunchDecision::AllowSpawn {
-                canonical_id: Some("browser")
+                canonical_id: Some("firefox")
             }
         );
-        record_recent_launch(&mut recent, "browser", 1000);
+        record_recent_launch(&mut recent, "firefox", 1000);
         // Second click 500ms later while Linux VM brings up Firefox -> debounced.
         assert_eq!(
-            decide_launch("firefox", &[], &[], &recent, 1050),
+            decide_launch("firefox:https://rusticos.dev", &[], &[], &recent, 1050),
             LaunchDecision::DebounceExisting
         );
-        // After Firefox opens its Wayland window (owned by app-vm-srv PID 99), focus it.
-        let windows = vec![win(7, 99, "Mozilla Firefox")];
+        // Clicking "Open in Firefox" while browser-tab is already open MUST NOT just focus browser-tab!
+        let tab_jobs = [(77, "browser-tab", 2000)];
+        let tab_wins = vec![win(9, 77, "Example — RusticBrowser")];
         assert_eq!(
-            decide_launch("browser", &windows, &[], &recent, 1500),
+            decide_launch(
+                "firefox:https://rusticos.dev",
+                &tab_wins,
+                &tab_jobs,
+                &[],
+                2050
+            ),
+            LaunchDecision::AllowSpawn {
+                canonical_id: Some("firefox")
+            }
+        );
+        // After Firefox opens its Wayland window (owned by app-vm-srv PID 99), focus Firefox.
+        let ff_windows = vec![
+            win(7, 99, "Mozilla Firefox"),
+            win(9, 77, "Example — RusticBrowser"),
+        ];
+        assert_eq!(
+            decide_launch("firefox", &ff_windows, &tab_jobs, &[], 2100),
             LaunchDecision::ActivateWindow(7)
         );
         // Native browser fallback (`browser-tab` job) is recognized by browser spec!
         assert_eq!(canonical_id_for_job_name("browser-tab"), Some("browser"));
-        let tab_jobs = [(77, "browser-tab", 2000)];
-        let tab_wins = vec![win(9, 77, "RusticOS Web")];
         assert_eq!(
             decide_launch("browser", &tab_wins, &tab_jobs, &[], 2050),
             LaunchDecision::ActivateWindow(9)
@@ -765,6 +832,33 @@ mod tests {
                 canonical_id: Some("browser"),
                 stale_pids: vec![77],
             }
+        );
+        // `files:<path>`, `editor`, and `store` activate existing windows and deliver `"open_path"`.
+        let app_wins = vec![
+            win(11, 31, "RusticOS Files"),
+            win(12, 32, "RusticOS Editor"),
+            win(13, 33, "RusticOS Store"),
+        ];
+        let app_jobs = [
+            (31, "files", 100),
+            (32, "editor-gui", 100),
+            (33, "store", 100),
+        ];
+        assert_eq!(
+            decide_launch("files:/home/joe/Downloads", &app_wins, &app_jobs, &[], 500),
+            LaunchDecision::ActivateWindow(11)
+        );
+        assert_eq!(
+            existing_window_handoff("files:/home/joe/Downloads", None),
+            Some((0, "open_path", "/home/joe/Downloads"))
+        );
+        assert_eq!(
+            existing_window_handoff("editor", Some("/work/main.rs")),
+            Some((0, "open_path", "/work/main.rs"))
+        );
+        assert_eq!(
+            existing_window_handoff("store", Some("/tmp/demo.rpkg")),
+            Some((0, "open_path", "/tmp/demo.rpkg"))
         );
     }
 

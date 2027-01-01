@@ -253,6 +253,10 @@ pub fn execute(
                 close_window(window_id, bus);
                 break;
             }
+            "shell_config_changed" => {
+                let _ = state.sync_theme(bus);
+                let _ = push_scene(window_id, &state, bus);
+            }
             "resize" => {
                 if let Some((w_s, h_s)) = arg.trim().split_once('x')
                     && let (Ok(nw), Ok(nh)) = (w_s.parse::<u32>(), h_s.parse::<u32>())

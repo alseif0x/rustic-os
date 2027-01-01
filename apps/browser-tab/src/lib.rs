@@ -39,7 +39,7 @@ mod guest {
         vmo::Vmo,
     };
 
-    const IDLE_POLL_SLEEP_TICKS: u64 = 5;
+    const IDLE_POLL_SLEEP_TICKS: u64 = 1;
 
     struct GuestTabBus {
         client: RBusClient,

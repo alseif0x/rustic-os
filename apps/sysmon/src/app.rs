@@ -583,6 +583,8 @@ pub fn execute(bus: &mut impl SysMonBus, cfg: &SysMonConfig) -> Result<(), &'sta
                     let vis = crate::scene::visible_proc_capacity(w, h);
                     snap.proc_scroll = snap.proc_scroll.min(snap.procs.len().saturating_sub(vis));
                 }
+            } else if action == "shell_config_changed" {
+                let _ = sync_live_theme(bus, &mut snap);
             } else if action == "focus_changed" {
                 let fid = arg.trim().parse::<u64>().unwrap_or(0);
                 if fid != 0 {

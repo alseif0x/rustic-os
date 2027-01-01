@@ -737,9 +737,12 @@ const fn coord_to_u64(v: i32) -> u64 {
 
 pub(super) fn page_window_title(page: &WebPage) -> String {
     let title = page.title();
-    if title.is_empty() {
+    let trimmed = title.trim();
+    if trimmed.is_empty() {
         String::from("RusticBrowser")
+    } else if trimmed.ends_with("RusticBrowser") || trimmed.ends_with("RusticBrowser Library") {
+        String::from(trimmed)
     } else {
-        title
+        format!("{trimmed} — RusticBrowser")
     }
 }

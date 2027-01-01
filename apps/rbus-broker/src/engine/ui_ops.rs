@@ -395,6 +395,16 @@ impl<F: BrokerFs> BrokerEngine<F> {
         req: &CallRequest,
     ) -> Result<ExecSuccess, ExecFailure> {
         let window_id = require_window_id_arg(req)?;
+        match req.arg("wait_ticks") {
+            None | Some(Value::Null) => {}
+            Some(Value::U64(n)) if *n <= 20 => {}
+            _ => {
+                return Err(ExecFailure::with_detail(
+                    RBusError::Invalid,
+                    "invalid_wait_ticks",
+                ));
+            }
+        }
         let ui = self
             .ui
             .as_deref_mut()

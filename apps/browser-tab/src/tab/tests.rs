@@ -335,7 +335,9 @@ impl TabBus for MockTabBus {
                 if let Some(Value::List(nodes)) = req.arg("nodes") {
                     self.last_scene_nodes = nodes.clone();
                 }
-                if let Some(Value::List(cmds)) = req.arg("cmds") {
+                if let Some(Value::Bytes(bin)) = req.arg("scene_bin") {
+                    self.last_scene_cmds = super::tests_v6::decode_scene_bin(bin);
+                } else if let Some(Value::List(cmds)) = req.arg("cmds") {
                     self.last_scene_cmds = cmds.clone();
                 }
                 Ok(CallResponse {
@@ -468,7 +470,7 @@ fn w1_renders_html_css_and_ppm_p3_image_with_vfs_isolation() {
     assert!(report.vfs_denied_ok);
     assert_eq!(report.images_loaded, 1);
     assert_eq!(report.replaced_chars, 0);
-    assert_eq!(bus.opened_windows, vec!["W1 Page"]);
+    assert_eq!(bus.opened_windows, vec!["W1 Page — RusticBrowser"]);
 
     let roles: Vec<&str> = bus
         .last_scene_nodes
@@ -573,8 +575,8 @@ fn w3_local_user_click_and_api_click_both_increment_counter() {
     assert!(report.user_click_ok);
     assert_eq!(report.events_handled, 2);
     assert_eq!(bus.closed_windows, vec![1]);
-    // Initial push (0) + local user click push (1) + API click push (2).
-    assert_eq!(bus.scene_pushes, 3);
+    // Immediate loading frame (0) + loaded initial push (1) + local user click (2) + API click (3).
+    assert_eq!(bus.scene_pushes, 4);
 
     let count_node = bus.find_node("paragraph", "count").expect("count node");
     assert_eq!(count_node.get("text").and_then(Value::as_str), Some("2"));
@@ -1465,7 +1467,10 @@ fn https_get_too_large_streams_multi_chunk_html_over_256_kib_and_renders() {
         .unwrap();
     let report = execute(&cfg, &mut bus).unwrap();
     assert_eq!(report.window_id, 1);
-    assert_eq!(bus.opened_windows, vec!["Large Streamed Page"]);
+    assert_eq!(
+        bus.opened_windows,
+        vec!["Large Streamed Page — RusticBrowser"]
+    );
     assert_eq!(
         bus.stream_starts,
         vec![(

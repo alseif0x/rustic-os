@@ -174,8 +174,79 @@ pub(super) fn start_vfs_stack(me: u64) -> Option<VfsStack> {
     Some(stack)
 }
 
+pub(super) fn reap_with_grace(pid: u64, grace_ticks: u64) {
+    let deadline = runtime::clock().saturating_add(grace_ticks);
+    while !try_reap(pid) {
+        if runtime::clock() >= deadline {
+            kill_and_reap(pid);
+            break;
+        }
+        let _ = runtime::clock();
+    }
+}
+
+/// Reaps `pid` like [`reap_with_grace`], returning its exit code if it ended by itself.
+pub(super) fn reap_exit_code(pid: u64, grace_ticks: u64) -> Option<u64> {
+    let deadline = runtime::clock().saturating_add(grace_ticks);
+    loop {
+        match runtime::control([abi::REAP, pid, 0, 0, 0, 0, 0, 0]) {
+            Ok(words) => return Some(words[1]),
+            Err(abi::Error::NotFound) => return None,
+            Err(_) if runtime::clock() >= deadline => {
+                kill_and_reap(pid);
+                return None;
+            }
+            Err(_) => {}
+        }
+    }
+}
+
+pub(super) fn try_reap(pid: u64) -> bool {
+    match runtime::control([abi::REAP, pid, 0, 0, 0, 0, 0, 0]) {
+        Ok(_) | Err(abi::Error::NotFound) => true,
+        Err(_) => false,
+    }
+}
+
+pub(super) fn kill_and_reap(pid: u64) {
+    let _ = runtime::control([abi::KILL, pid, 0, 0, 0, 0, 0, 0]);
+    let _ = runtime::control([abi::REAP, pid, 0, 0, 0, 0, 0, 0]);
+}
+
+pub(super) fn reap_remaining(me: u64) {
+    let Ok(info) = runtime::control([abi::INFO, 0, 0, 0, 0, 0, 0, 0]) else {
+        return;
+    };
+    let capacity = info[3].min(256);
+    for slot in 0..capacity {
+        let Ok(proc_info) = runtime::control([abi::PROCESS, slot, 0, 0, 0, 0, 0, 0]) else {
+            continue;
+        };
+        let pid = proc_info[0];
+        if pid != 0 && pid != me {
+            kill_and_reap(pid);
+        }
+    }
+}
+
+pub(super) fn set_interactive_sched_class(pid: u64) {
+    if pid != 0 {
+        let _ = runtime::control([
+            abi::SCHED_SET_CLASS,
+            pid,
+            abi::SCHED_CLASS_INTERACTIVE,
+            0,
+            0,
+            0,
+            0,
+            0,
+        ]);
+    }
+}
+
 pub(super) fn start_rbus_broker(me: u64, vfs: &mut VfsStack) -> Option<RBusStack> {
     let rbus_pid = runtime::control([abi::SPAWN, abi::RBUS_BROKER, 0, 0, 0, 0, 0, 0]).ok()?[0];
+    set_interactive_sched_class(rbus_pid);
 
     let Ok(vfs_pair) = runtime::control([abi::CONNECT, vfs.vfs_pid, rbus_pid, 0, 0, 0, 0, 0])
     else {
@@ -652,6 +723,7 @@ pub(super) fn start_compositor(
         return None;
     };
     let comp_pid = spawned[0];
+    set_interactive_sched_class(comp_pid);
     let Ok(pair) = runtime::control([abi::CONNECT, rbus.rbus_pid, comp_pid, 0, 0, 0, 0, 0]) else {
         for probe in input_drvs {
             teardown_input_probe(probe);

@@ -47,6 +47,40 @@ pub const SHELL_CTRL_SET_PERF_HUD: u64 = 3;
 pub const SHELL_CTRL_SET_DND: u64 = 4;
 pub const SHELL_CTRL_SET_REDUCED_MOTION: u64 = 5;
 pub const SHELL_CTRL_SET_BRIGHTNESS: u64 = 6;
+pub const SHELL_CTRL_WIPE_SESSION: u64 = 7;
+pub const SHELL_CTRL_QUERY_PERF: u64 = 8;
+
+/// Live compositor frame performance telemetry decoded from `SHELL_CTRL_QUERY_PERF` (`sub_op = 8`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct UiPerfStats {
+    pub avg_frame_us: u32,
+    pub last_frame_us: u32,
+    pub frames_rendered: u32,
+    pub last_dirty_pct: u8,
+    pub simd_level: u8,
+}
+
+impl UiPerfStats {
+    /// Unpacks compositor `(word[1], word[2])` from `UI_OP_SHELL_CONTROL(SHELL_CTRL_QUERY_PERF, 0, 0)`.
+    pub const fn unpack(word1: u64, word2: u64) -> Self {
+        Self {
+            avg_frame_us: (word1 & 0xFFFF_FFFF) as u32,
+            last_frame_us: ((word1 >> 32) & 0xFFFF_FFFF) as u32,
+            frames_rendered: (word2 & 0xFFFF_FFFF) as u32,
+            last_dirty_pct: ((word2 >> 32) & 0xFF) as u8,
+            simd_level: ((word2 >> 40) & 0xFF) as u8,
+        }
+    }
+
+    /// Maps `simd_level` wire code (`0=scalar, 1=sse2, 2=avx2`) to a stable string label.
+    pub const fn simd_str(self) -> &'static str {
+        match self.simd_level {
+            1 => "sse2",
+            2 => "avx2",
+            _ => "scalar",
+        }
+    }
+}
 
 /// Flag bits packed into word 1 of `UI_OP_SHELL_CONTROL` replies.
 pub const SHELL_STATE_FLAG_TILING: u64 = 1 << 16;
@@ -689,6 +723,10 @@ impl UiShellState {
                 Ok(self)
             }
             SHELL_CTRL_SET_BRIGHTNESS if (15..=100).contains(&arg1) && arg2 == 0 => Ok(self),
+            SHELL_CTRL_WIPE_SESSION if arg1 == 0 && arg2 == 0 => {
+                self.overlay = 0;
+                Ok(self)
+            }
             _ => Err(UiCallError::new(
                 RBusError::Invalid,
                 "invalid_shell_control",

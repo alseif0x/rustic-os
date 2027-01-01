@@ -1007,9 +1007,21 @@ fn a_departed_or_revoked_subject_loses_its_tickets() {
             assert_ne!(approve(&mut engine, id, 13).status, Ok(()));
         }
     }
-    // The approved ticket does not come back with a later connection under the same PID.
+    // Disconnecting revokes grants and closes tickets so the departed PID cannot reuse either.
     assert_eq!(
         write_nth(&mut engine, 40, 0, 14).status,
+        Err(RBusError::Revoked)
+    );
+    grant_with(
+        &mut engine,
+        subject(40),
+        "/work",
+        ActionMask::WRITE,
+        ConfirmationPolicy::Required,
+        None,
+    );
+    assert_eq!(
+        write_nth(&mut engine, 40, 0, 15).status,
         Err(RBusError::ConfirmationRequired)
     );
 }
@@ -1070,7 +1082,7 @@ fn administrator_status_ends_with_the_connection() {
         engine
             .handle_call(AGENT, &ui_action(window, "click", ""), 11)
             .status,
-        Ok(())
+        Err(RBusError::NotFound)
     );
 }
 

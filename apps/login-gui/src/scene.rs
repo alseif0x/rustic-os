@@ -13,10 +13,10 @@ use rustic_sdk::{
     rbus::Value,
     time::unix_secs_to_utc,
     ui_kit::{
-        FAMILY_SANS, GRADIENT_DIAGONAL, RADIUS_MD, RADIUS_XL, SHADOW_FLOATING, SceneBuilder,
-        TEXT_ALIGN_CENTER, TEXT_ALIGN_LEFT, TYPE_BODY, TYPE_CAPTION, TYPE_SMALL, ThemePack,
-        ThemePalette, UiRect, WEIGHT_BOLD, WEIGHT_MEDIUM, WEIGHT_REGULAR, WEIGHT_SEMIBOLD,
-        center_text_y, icon, text_width,
+        FAMILY_SANS, RADIUS_MD, RADIUS_XL, SHADOW_FLOATING, SceneBuilder, TEXT_ALIGN_CENTER,
+        TEXT_ALIGN_LEFT, TYPE_BODY, TYPE_CAPTION, TYPE_SMALL, ThemePack, ThemePalette, UiRect,
+        WEIGHT_BOLD, WEIGHT_MEDIUM, WEIGHT_REGULAR, WEIGHT_SEMIBOLD, center_text_y, icon,
+        text_width,
     },
 };
 
@@ -418,6 +418,14 @@ fn emit_power_confirm_bar(
     );
 }
 
+fn blend_argb_50(c0: u32, c1: u32) -> u32 {
+    let a = (((c0 >> 24) & 0xFF) + ((c1 >> 24) & 0xFF)) / 2;
+    let r = (((c0 >> 16) & 0xFF) + ((c1 >> 16) & 0xFF)) / 2;
+    let g = (((c0 >> 8) & 0xFF) + ((c1 >> 8) & 0xFF)) / 2;
+    let b = ((c0 & 0xFF) + (c1 & 0xFF)) / 2;
+    (a << 24) | (r << 16) | (g << 8) | b
+}
+
 /// Renders the full Desktop v6 Login / Lock Screen using interactive [`LoginViewState`].
 pub fn build_scene_with_ui(
     state: &LoginState,
@@ -434,9 +442,21 @@ pub fn build_scene_with_ui(
 
     let mut sb = SceneBuilder::new();
 
-    // 1. Full-screen calm atmospheric gradient matching active ThemePack (zero neon / zero flat cyan).
+    // 1. Full-screen calm atmospheric solid/banded backdrop matching active ThemePack.
+    //    Avoids full-screen per-pixel diagonal gradients so keystroke repaints stay <5 ms
+    //    even at 2560x1600.
     let (bg_c0, bg_c1) = backdrop_gradient_for_pack(state.shell_theme.theme_pack, pal.dark);
-    sb.gradient(0, 0, cw, ch, 0, GRADIENT_DIAGONAL, bg_c0, bg_c1);
+    sb.fill_rect(0, 0, cw, ch, bg_c0);
+    let lower_h = (ch / 3).max(1);
+    let mid_h = (ch / 4).max(1);
+    sb.fill_rect(
+        0,
+        ch.saturating_sub(lower_h + mid_h),
+        cw,
+        mid_h,
+        blend_argb_50(bg_c0, bg_c1),
+    );
+    sb.fill_rect(0, ch.saturating_sub(lower_h), cw, lower_h, bg_c1);
 
     let card_bg = pal.bg_surface;
     let pill_bg = frosted_color(pal.bg_surface, if pal.dark { 0xE6 } else { 0xF5 });

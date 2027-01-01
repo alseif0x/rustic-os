@@ -19,7 +19,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use rustic_sdk::rbus::{CallRequest, CallResponse, RBusError, Value};
-use rustic_ui::{Rect, WindowChrome};
+use rustic_ui::{Rect, v5_client_rect};
 use rustic_web::{ClickOutcome, HttpMethod, WebPage, parse_url};
 
 use network::*;
@@ -348,87 +348,173 @@ pub fn execute(config: &TabConfig, bus: &mut impl TabBus) -> Result<TabReport, T
         u32::try_from(config.win_w).unwrap_or(DEFAULT_WIN_W as u32),
         u32::try_from(config.win_h).unwrap_or(DEFAULT_WIN_H as u32),
     );
-    let client_rect = WindowChrome::client_rect(win_rect);
+    let client_rect = v5_client_rect(win_rect, 0, 100);
     let client_w = client_rect.w.max(64);
     let client_h = client_rect.h.max(64);
     let page_h = client_h.saturating_sub(CHROME_HEIGHT).max(32);
+    let strict_font_check = config.mode == TabMode::Once;
 
-    let home_dir = if config.mode == TabMode::Interactive && !config.probe_vfs_denied {
-        resolve_user_home(bus)
-    } else {
-        None
-    };
-    let persisted_bookmarks = home_dir
-        .as_deref()
-        .map(|h| load_profile_list(h, "bookmarks.txt", bus))
-        .unwrap_or_default();
-    let persisted_history = home_dir
-        .as_deref()
-        .map(|h| load_profile_list(h, "history.txt", bus))
-        .unwrap_or_default();
-    let persisted_downloads = home_dir
-        .as_deref()
-        .map(|h| load_downloads_log(h, bus))
-        .unwrap_or_default();
-
-    let mut origin_storage = OriginStorageStore::default();
-    let initial_doc = if is_about_url(&config.url) {
-        let html = render_about_page(
-            &config.url,
-            &persisted_bookmarks,
-            &persisted_history,
-            &persisted_downloads,
-            home_dir.as_deref(),
+    let (window_id, mut browser, mut replaced_chars) = if config.mode == TabMode::Interactive {
+        // Open the window and paint an immediate loading frame BEFORE any profile `fs.read`
+        // or remote HTTPS fetch so the user sees the browser immediately and avoids any
+        // Supervisor `ReclaimAndLaunch` race.
+        let wid = open_tab_window("RusticBrowser", config, bus)?;
+        let loading_html = format!(
+            "<html><head><title>RusticBrowser</title></head><body><p>Loading {}...</p></body></html>",
+            config.url
         );
-        let page = WebPage::load(&config.url, &html, client_w, page_h);
-        LoadedDocument {
-            page,
-            html,
+        let loading_page = WebPage::load(&config.url, &loading_html, client_w, page_h);
+        let loading_doc = LoadedDocument {
+            page: loading_page,
+            html: loading_html,
             cached_stylesheets: Vec::new(),
             cached_scripts: Vec::new(),
             cached_images: Vec::new(),
-        }
-    } else {
-        let initial_html = fetch_html_document(
-            &config.url,
-            config.ip.as_deref(),
-            HttpMethod::Get,
+        };
+        let mut browser = BrowserWindow::new(
+            TabSession::new(loading_doc, client_w, client_h),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
             None,
-            bus,
-        )?;
-        load_page_with_assets(
-            &config.url,
-            initial_html,
-            client_w,
-            page_h,
-            config.ip.as_deref(),
-            &mut origin_storage,
-            bus,
-        )?
-    };
-    let mut browser = BrowserWindow::new(
-        TabSession::new(initial_doc, client_w, client_h),
-        persisted_bookmarks,
-        persisted_history,
-        persisted_downloads,
-        home_dir,
-        origin_storage,
-    );
-    if browser.sync_theme(bus) {
-        browser.refresh_about_tabs_for_theme();
-    }
-    if !is_about_url(&config.url) {
-        browser.record_visit(&config.url, bus);
-    }
-
-    let title = page_window_title(&browser.current().page);
-    let window_id = open_tab_window(&title, config, bus)?;
-    let mut replaced_chars = match push_scene(window_id, &browser, bus) {
-        Ok(r) => r,
-        Err(err) => {
-            close_tab_window(window_id, bus);
+            OriginStorageStore::default(),
+        );
+        if let Err(err) = push_scene(wid, &browser, false, bus) {
+            close_tab_window(wid, bus);
             return Err(err);
         }
+
+        let home_dir = if !config.probe_vfs_denied {
+            resolve_user_home(bus)
+        } else {
+            None
+        };
+        let persisted_bookmarks = home_dir
+            .as_deref()
+            .map(|h| load_profile_list(h, "bookmarks.txt", bus))
+            .unwrap_or_default();
+        let persisted_history = home_dir
+            .as_deref()
+            .map(|h| load_profile_list(h, "history.txt", bus))
+            .unwrap_or_default();
+        let persisted_downloads = home_dir
+            .as_deref()
+            .map(|h| load_downloads_log(h, bus))
+            .unwrap_or_default();
+        browser.bookmarks = persisted_bookmarks;
+        browser.recent_history = persisted_history;
+        browser.downloads = persisted_downloads;
+        browser.home_dir = home_dir;
+        let _ = browser.sync_theme(bus);
+
+        let initial_doc = if is_about_url(&config.url) {
+            let pal = browser.theme.palette();
+            let html = render_about_page_themed(
+                &config.url,
+                &browser.bookmarks,
+                &browser.recent_history,
+                &browser.downloads,
+                browser.home_dir.as_deref(),
+                &pal,
+            );
+            let page = WebPage::load(&config.url, &html, client_w, page_h);
+            LoadedDocument {
+                page,
+                html,
+                cached_stylesheets: Vec::new(),
+                cached_scripts: Vec::new(),
+                cached_images: Vec::new(),
+            }
+        } else {
+            let fetch_res = fetch_html_document(
+                &config.url,
+                config.ip.as_deref(),
+                HttpMethod::Get,
+                None,
+                bus,
+            )
+            .and_then(|initial_html| {
+                load_page_with_assets(
+                    &config.url,
+                    initial_html,
+                    client_w,
+                    page_h,
+                    config.ip.as_deref(),
+                    &mut browser.origin_storage,
+                    bus,
+                )
+            });
+            match fetch_res {
+                Ok(doc) => doc,
+                Err(err) => {
+                    close_tab_window(wid, bus);
+                    return Err(err);
+                }
+            }
+        };
+        browser.current_mut().install_document(initial_doc, false);
+        if !is_about_url(&config.url) {
+            browser.record_visit(&config.url, bus);
+        }
+        let replaced = match push_scene(wid, &browser, false, bus) {
+            Ok(r) => r,
+            Err(err) => {
+                close_tab_window(wid, bus);
+                return Err(err);
+            }
+        };
+        (wid, browser, replaced)
+    } else {
+        let mut origin_storage = OriginStorageStore::default();
+        let initial_doc = if is_about_url(&config.url) {
+            let html = render_about_page(&config.url, &[], &[], &[], None);
+            let page = WebPage::load(&config.url, &html, client_w, page_h);
+            LoadedDocument {
+                page,
+                html,
+                cached_stylesheets: Vec::new(),
+                cached_scripts: Vec::new(),
+                cached_images: Vec::new(),
+            }
+        } else {
+            let initial_html = fetch_html_document(
+                &config.url,
+                config.ip.as_deref(),
+                HttpMethod::Get,
+                None,
+                bus,
+            )?;
+            load_page_with_assets(
+                &config.url,
+                initial_html,
+                client_w,
+                page_h,
+                config.ip.as_deref(),
+                &mut origin_storage,
+                bus,
+            )?
+        };
+        let mut browser = BrowserWindow::new(
+            TabSession::new(initial_doc, client_w, client_h),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            None,
+            origin_storage,
+        );
+        if browser.sync_theme(bus) {
+            browser.refresh_about_tabs_for_theme();
+        }
+        let title = page_window_title(&browser.current().page);
+        let wid = open_tab_window(&title, config, bus)?;
+        let replaced = match push_scene(wid, &browser, strict_font_check, bus) {
+            Ok(r) => r,
+            Err(err) => {
+                close_tab_window(wid, bus);
+                return Err(err);
+            }
+        };
+        (wid, browser, replaced)
     };
 
     let mut downloads_saved = 0usize;
@@ -513,7 +599,7 @@ pub fn execute(config: &TabConfig, bus: &mut impl TabBus) -> Result<TabReport, T
             close_tab_window(window_id, bus);
             return Err(err);
         }
-        replaced_chars = match push_scene(window_id, &browser, bus) {
+        replaced_chars = match push_scene(window_id, &browser, strict_font_check, bus) {
             Ok(r) => r,
             Err(err) => {
                 close_tab_window(window_id, bus);
@@ -533,11 +619,18 @@ pub fn execute(config: &TabConfig, bus: &mut impl TabBus) -> Result<TabReport, T
         let mut idle_polls = 0u32;
 
         while config.max_events == 0 || events_handled < config.max_events {
+            let mut poll_args = vec![(String::from("window_id"), Value::U64(window_id))];
+            if !pending_redraw
+                && browser.current().page.pending_timer_count() == 0
+                && (config.timeout_ticks == 0 || config.timeout_ticks >= 50)
+            {
+                poll_args.push((String::from("wait_ticks"), Value::U64(5)));
+            }
             let poll_req = CallRequest {
                 service: String::from("ui"),
                 action: String::from("poll_event"),
                 resource: String::from("service:ui"),
-                args: vec![(String::from("window_id"), Value::U64(window_id))],
+                args: poll_args,
                 expected_version: None,
                 idempotency_key: None,
                 confirmed: false,
@@ -583,7 +676,7 @@ pub fn execute(config: &TabConfig, bus: &mut impl TabBus) -> Result<TabReport, T
                     pending_redraw = true;
                 }
                 if pending_redraw {
-                    replaced_chars = match push_scene(window_id, &browser, bus) {
+                    replaced_chars = match push_scene(window_id, &browser, false, bus) {
                         Ok(r) => r,
                         Err(err) => {
                             close_tab_window(window_id, bus);
@@ -621,6 +714,10 @@ pub fn execute(config: &TabConfig, bus: &mut impl TabBus) -> Result<TabReport, T
                 close_tab_window(window_id, bus);
                 closed_cleanly = true;
                 break;
+            } else if action == "shell_config_changed" {
+                let _ = browser.sync_theme(bus);
+                browser.refresh_about_tabs_for_theme();
+                true
             } else if action == "resize" {
                 if let Some((new_w, new_h)) = parse_size_arg(arg) {
                     browser.resize_all(new_w, new_h);
@@ -1036,7 +1133,7 @@ pub fn execute(config: &TabConfig, bus: &mut impl TabBus) -> Result<TabReport, T
                 if matches!(action, "set_value" | "scroll") {
                     pending_redraw = true;
                 } else {
-                    replaced_chars = match push_scene(window_id, &browser, bus) {
+                    replaced_chars = match push_scene(window_id, &browser, false, bus) {
                         Ok(r) => r,
                         Err(err) => {
                             close_tab_window(window_id, bus);

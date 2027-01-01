@@ -544,11 +544,12 @@ pub(super) fn poll_sys_control(
         && !query_session_locked(rbus)
     {
         if open_path.ends_with(".rpkg") {
-            if !super::app_lifecycle::try_focus_or_debounce_existing(
+            if !super::app_lifecycle::try_focus_or_debounce_existing_with_path(
                 rbus,
                 jobs,
                 desktop_session,
                 "store",
+                Some(open_path),
             ) {
                 let arg = format!("pkg={open_path}");
                 launch_store_app(me, vfs, rbus, jobs, pending_rbus, &arg);
@@ -584,11 +585,12 @@ pub(super) fn poll_sys_control(
         } else if is_viewer_media_path(open_path) {
             launch_viewer_app(me, vfs, rbus, jobs, pending_rbus, open_path);
             publish_live_telemetry(rbus, jobs, desktop_session, true);
-        } else if !super::app_lifecycle::try_focus_or_debounce_existing(
+        } else if !super::app_lifecycle::try_focus_or_debounce_existing_with_path(
             rbus,
             jobs,
             desktop_session,
             "editor",
+            Some(open_path),
         ) {
             launch_editor_gui_app(me, vfs, rbus, jobs, pending_rbus, Some(open_path));
         }

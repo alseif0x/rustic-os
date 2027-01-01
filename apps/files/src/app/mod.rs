@@ -759,6 +759,15 @@ pub fn execute(config: &FilesConfig, bus: &mut impl FilesBus) -> Result<FilesRep
                     should_close = true;
                     break;
                 }
+                "shell_config_changed" => {
+                    let _ = state.sync_theme(bus);
+                    redraw = true;
+                }
+                "open_path" => {
+                    if state.open_directory_path(arg, bus) {
+                        redraw = true;
+                    }
+                }
                 "resize" => {
                     if let Some((new_w, new_h)) = parse_size_arg(arg) {
                         state.resize(new_w, new_h);

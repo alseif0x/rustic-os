@@ -473,6 +473,24 @@ impl<F: BrokerFs> BrokerEngine<F> {
             } else {
                 String::from(app)
             }
+        } else if matches!(app, "firefox" | "browser")
+            && let Some(raw_url) = req
+                .args
+                .iter()
+                .find(|(k, _)| k == "url")
+                .and_then(|(_, v)| v.as_str())
+        {
+            let trimmed = raw_url.trim();
+            if (trimmed.starts_with("http://") || trimmed.starts_with("https://"))
+                && trimmed.len() <= 512
+                && !trimmed
+                    .chars()
+                    .any(|c| c.is_control() || c.is_ascii_whitespace())
+            {
+                format!("{app}:{trimmed}")
+            } else {
+                String::from(app)
+            }
         } else {
             String::from(app)
         };

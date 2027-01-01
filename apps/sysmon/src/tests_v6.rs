@@ -203,3 +203,68 @@ fn sysmon_v6_compact_under_330h_omits_unrendered_phantom_summary_nodes() {
         );
     }
 }
+
+#[test]
+fn sysmon_syncs_theme_immediately_on_shell_config_changed() {
+    struct SyncBus {
+        events: Vec<(u64, &'static str, &'static str)>,
+        shell_reads: u32,
+    }
+    impl SysMonBus for SyncBus {
+        fn call(&mut self, req: &CallRequest) -> Result<CallResponse, RBusError> {
+            let ok = |payload: Value| {
+                Ok(CallResponse {
+                    status: Ok(()),
+                    new_version: None,
+                    payload,
+                    audit_seq: 1,
+                })
+            };
+            match (req.service.as_str(), req.action.as_str()) {
+                ("ui", "open") => ok(Value::Map(vec![(String::from("window_id"), Value::U64(4))])),
+                ("ui", "shell_config") => {
+                    self.shell_reads += 1;
+                    ok(Value::Map(vec![(
+                        String::from("theme_pack"),
+                        Value::Str(String::from(if self.shell_reads >= 2 {
+                            "alabaster"
+                        } else {
+                            "obsidian"
+                        })),
+                    )]))
+                }
+                ("ui", "poll_event") => {
+                    if !self.events.is_empty() {
+                        let (nid, act, arg) = self.events.remove(0);
+                        ok(Value::Map(vec![
+                            (String::from("has_event"), Value::Bool(true)),
+                            (String::from("node_id"), Value::U64(nid)),
+                            (String::from("action"), Value::Str(String::from(act))),
+                            (String::from("arg"), Value::Str(String::from(arg))),
+                        ]))
+                    } else {
+                        ok(Value::Map(vec![(
+                            String::from("has_event"),
+                            Value::Bool(false),
+                        )]))
+                    }
+                }
+                _ => ok(Value::Null),
+            }
+        }
+        fn clock_ticks(&self) -> u64 {
+            100
+        }
+        fn sleep_briefly(&mut self) {}
+    }
+
+    let mut bus = SyncBus {
+        events: vec![(0, "shell_config_changed", ""), (0, "close", "")],
+        shell_reads: 0,
+    };
+    execute(&mut bus, &SysMonConfig::default()).unwrap();
+    assert!(
+        bus.shell_reads >= 2,
+        "shell_config_changed must refresh SysMon theme immediately"
+    );
+}

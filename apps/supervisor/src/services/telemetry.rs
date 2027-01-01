@@ -765,7 +765,7 @@ pub(super) fn publish_live_telemetry(
         .checked_div(total_frames.max(1))
         .unwrap_or(0)
         .min(100);
-    publish_ui_shell_telemetry(rbus, jobs, desktop_session, ram_pct);
+    publish_ui_shell_telemetry(rbus, jobs, desktop_session, ram_pct, force);
     publish_kernel_diag(rbus, force);
 }
 
@@ -926,6 +926,7 @@ fn publish_ui_shell_telemetry(
     jobs: &[TrackedJob],
     desktop_session: &mut DesktopSessionState,
     ram_pct: u64,
+    force: bool,
 ) {
     let ssh_active = jobs.iter().any(|j| j.name == "sshd");
     let power_profile = if desktop_session.power_profile.is_empty() {
@@ -935,7 +936,7 @@ fn publish_ui_shell_telemetry(
     };
     let pending_approvals = count_pending_approvals(rbus);
     let now = runtime::clock();
-    let net_snap = if desktop_session.net_poll.should_query(now, false) {
+    let net_snap = if desktop_session.net_poll.should_query(now, force) {
         let (snap, ok) = query_shell_net_telemetry(rbus, desktop_session);
         if ok {
             desktop_session.net_poll.record_success(now, snap.clone());

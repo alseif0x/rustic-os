@@ -11,12 +11,13 @@ use crate::ui_client::{
     MAX_TRUSTED_PROMPT_DETAILS, MAX_WIFI_SSID_BYTES, SHELL_CFG_MASK_ACCENT,
     SHELL_CFG_MASK_CONTROLS, SHELL_CFG_MASK_LAYOUT, SHELL_CFG_MASK_THEME,
     SHELL_CFG_MASK_THEME_PACK, SHELL_CFG_MASK_TOPBAR, SHELL_CFG_MASK_WALLPAPER, SHELL_CTRL_QUERY,
-    SHELL_CTRL_SET_BRIGHTNESS, SHELL_CTRL_SET_DND, SHELL_CTRL_SET_OVERLAY, SHELL_CTRL_SET_PERF_HUD,
-    SHELL_CTRL_SET_REDUCED_MOTION, SHELL_CTRL_SET_TILING, TRUSTED_PROMPT_ARMING_DELAY_MS,
-    UiShellConfig, UiShellState, UiShellTelemetry, UiTrustedPromptRequest, pack_shell_config_patch,
-    parse_drawer_tab, parse_power_profile, parse_shell_accent, parse_shell_controls,
-    parse_shell_layout, parse_shell_overlay, parse_shell_theme_opt, parse_shell_theme_pack,
-    parse_shell_topbar, parse_shell_wallpaper, parse_tiling_mode, parse_trusted_prompt_kind,
+    SHELL_CTRL_QUERY_PERF, SHELL_CTRL_SET_BRIGHTNESS, SHELL_CTRL_SET_DND, SHELL_CTRL_SET_OVERLAY,
+    SHELL_CTRL_SET_PERF_HUD, SHELL_CTRL_SET_REDUCED_MOTION, SHELL_CTRL_SET_TILING,
+    TRUSTED_PROMPT_ARMING_DELAY_MS, UiPerfStats, UiShellConfig, UiShellState, UiShellTelemetry,
+    UiTrustedPromptRequest, pack_shell_config_patch, parse_drawer_tab, parse_power_profile,
+    parse_shell_accent, parse_shell_controls, parse_shell_layout, parse_shell_overlay,
+    parse_shell_theme_opt, parse_shell_theme_pack, parse_shell_topbar, parse_shell_wallpaper,
+    parse_tiling_mode, parse_trusted_prompt_kind,
 };
 
 use super::*;
@@ -164,6 +165,14 @@ pub(super) fn ui_m92_action_descs() -> Vec<ActionDesc> {
                 "Optional prompt ID to dismiss (0 or omit to dismiss any active prompt)",
             )],
         ),
+        ActionDesc {
+            name: String::from("perf"),
+            description: String::from(
+                "Query live compositor frame timing, dirty-rect ratio, and active SIMD level",
+            ),
+            required_action: ActionMask::READ,
+            params: Vec::new(),
+        },
     ]
 }
 
@@ -456,6 +465,40 @@ impl<F: BrokerFs> BrokerEngine<F> {
                 .map_err(ExecFailure::from_ui)?;
         }
         Ok((None, shell_state_payload(st), String::from("service:ui")))
+    }
+
+    pub(super) fn exec_ui_perf(&mut self) -> Result<ExecSuccess, ExecFailure> {
+        let ui = self
+            .ui
+            .as_deref_mut()
+            .ok_or_else(|| ExecFailure::with_detail(RBusError::Unsupported, "ui_unavailable"))?;
+        let stats = match ui.shell_control_raw(SHELL_CTRL_QUERY_PERF, 0, 0) {
+            Ok((w1, w2)) => UiPerfStats::unpack(w1, w2),
+            Err(_) => UiPerfStats::default(),
+        };
+        let payload = Value::Map(vec![
+            (
+                String::from("avg_frame_us"),
+                Value::U64(u64::from(stats.avg_frame_us)),
+            ),
+            (
+                String::from("last_frame_us"),
+                Value::U64(u64::from(stats.last_frame_us)),
+            ),
+            (
+                String::from("frames_rendered"),
+                Value::U64(u64::from(stats.frames_rendered)),
+            ),
+            (
+                String::from("last_dirty_pct"),
+                Value::U64(u64::from(stats.last_dirty_pct)),
+            ),
+            (
+                String::from("simd"),
+                Value::Str(String::from(stats.simd_str())),
+            ),
+        ]);
+        Ok((None, payload, String::from("service:ui")))
     }
 
     pub(super) fn exec_ui_tiling(&mut self, req: &CallRequest) -> Result<ExecSuccess, ExecFailure> {

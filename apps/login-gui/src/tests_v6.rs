@@ -81,14 +81,19 @@ impl LoginBus for V6LoginBus {
                 if let Some(Value::List(nodes)) = req.arg("nodes") {
                     self.last_nodes = nodes.clone();
                 }
-                if let Some(Value::List(cmds)) = req.arg("cmds") {
-                    assert!(
-                        cmds.len() < 160,
-                        "login-gui v6 cmds bloated: {}",
-                        cmds.len()
-                    );
-                    self.last_cmds = cmds.clone();
-                }
+                let cmds = match req.arg("scene_bin") {
+                    Some(Value::Bytes(bin)) => decode_scene_bin(bin),
+                    _ => match req.arg("cmds") {
+                        Some(Value::List(v)) => v.clone(),
+                        _ => Vec::new(),
+                    },
+                };
+                assert!(
+                    !cmds.is_empty() && cmds.len() < 160,
+                    "login-gui v6 cmds unexpected count: {}",
+                    cmds.len()
+                );
+                self.last_cmds = cmds;
                 Ok(v6_ok(Value::Null))
             }
             ("ui", "clipboard_get") => Ok(v6_ok(Value::Map(vec![(
@@ -515,4 +520,288 @@ fn multi_char_hidden_password_self_caret_eye_refocus_and_spanish_diacritics() {
             .and_then(Value::as_str)
             .is_some_and(|t| t.contains("Sesión bloqueada"))
     }));
+}
+
+fn decode_scene_bin(bin: &[u8]) -> Vec<Value> {
+    if bin.len() < 4 {
+        return Vec::new();
+    }
+    let count = u32::from_le_bytes([bin[0], bin[1], bin[2], bin[3]]) as usize;
+    let mut pos = 4usize;
+    let mut out = Vec::with_capacity(count);
+    let r_u8 = |p: &mut usize| -> Option<u8> {
+        let v = *bin.get(*p)?;
+        *p += 1;
+        Some(v)
+    };
+    let r_u16 = |p: &mut usize| -> Option<u16> {
+        let s = bin.get(*p..*p + 2)?;
+        *p += 2;
+        Some(u16::from_le_bytes([s[0], s[1]]))
+    };
+    let r_u32 = |p: &mut usize| -> Option<u32> {
+        let s = bin.get(*p..*p + 4)?;
+        *p += 4;
+        Some(u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
+    };
+    let r_str = |p: &mut usize| -> Option<String> {
+        let len = r_u16(p)? as usize;
+        let s = core::str::from_utf8(bin.get(*p..*p + len)?).ok()?;
+        *p += len;
+        Some(String::from(s))
+    };
+    let kvs = |k: &str, v: &str| (String::from(k), Value::Str(String::from(v)));
+    let kvu = |k: &str, v: u64| (String::from(k), Value::U64(v));
+    for _ in 0..count {
+        let Some(tag) = r_u8(&mut pos) else { break };
+        let cmd = match tag {
+            1 | 2 => {
+                let (Some(x), Some(y), Some(w), Some(h), Some(c)) = (
+                    r_u32(&mut pos),
+                    r_u32(&mut pos),
+                    r_u32(&mut pos),
+                    r_u32(&mut pos),
+                    r_u32(&mut pos),
+                ) else {
+                    break;
+                };
+                Value::Map(vec![
+                    kvs("kind", if tag == 1 { "fill_rect" } else { "border" }),
+                    kvu("x", u64::from(x)),
+                    kvu("y", u64::from(y)),
+                    kvu("w", u64::from(w)),
+                    kvu("h", u64::from(h)),
+                    kvu("color", u64::from(c)),
+                ])
+            }
+            3 | 6 => {
+                let (Some(x), Some(y), Some(c), Some(t)) = (
+                    r_u32(&mut pos),
+                    r_u32(&mut pos),
+                    r_u32(&mut pos),
+                    r_str(&mut pos),
+                ) else {
+                    break;
+                };
+                Value::Map(vec![
+                    kvs("kind", if tag == 3 { "text" } else { "text_mono" }),
+                    kvu("x", u64::from(x)),
+                    kvu("y", u64::from(y)),
+                    kvu("color", u64::from(c)),
+                    (String::from("text"), Value::Str(t)),
+                ])
+            }
+            4 => {
+                let (Some(x), Some(y), Some(w), Some(h), Some(len)) = (
+                    r_u32(&mut pos),
+                    r_u32(&mut pos),
+                    r_u32(&mut pos),
+                    r_u32(&mut pos),
+                    r_u32(&mut pos),
+                ) else {
+                    break;
+                };
+                let Some(bytes) = bin.get(pos..pos + len as usize) else {
+                    break;
+                };
+                pos += len as usize;
+                Value::Map(vec![
+                    kvs("kind", "image"),
+                    kvu("x", u64::from(x)),
+                    kvu("y", u64::from(y)),
+                    kvu("w", u64::from(w)),
+                    kvu("h", u64::from(h)),
+                    (String::from("argb"), Value::Bytes(bytes.to_vec())),
+                ])
+            }
+            5 => {
+                let (Some(x), Some(y), Some(c), Some(_sc), Some(t)) = (
+                    r_u32(&mut pos),
+                    r_u32(&mut pos),
+                    r_u32(&mut pos),
+                    r_u8(&mut pos),
+                    r_str(&mut pos),
+                ) else {
+                    break;
+                };
+                Value::Map(vec![
+                    kvs("kind", "text_scaled"),
+                    kvu("x", u64::from(x)),
+                    kvu("y", u64::from(y)),
+                    kvu("color", u64::from(c)),
+                    (String::from("text"), Value::Str(t)),
+                ])
+            }
+            7 | 8 | 13 => {
+                let (Some(x), Some(y), Some(w), Some(h), Some(rad)) = (
+                    r_u32(&mut pos),
+                    r_u32(&mut pos),
+                    r_u32(&mut pos),
+                    r_u32(&mut pos),
+                    r_u16(&mut pos),
+                ) else {
+                    break;
+                };
+                let mut m = vec![
+                    kvs(
+                        "kind",
+                        match tag {
+                            7 => "rounded_rect",
+                            8 => "rounded_border",
+                            _ => "push_clip",
+                        },
+                    ),
+                    kvu("x", u64::from(x)),
+                    kvu("y", u64::from(y)),
+                    kvu("w", u64::from(w)),
+                    kvu("h", u64::from(h)),
+                    kvu("radius", u64::from(rad)),
+                ];
+                if tag == 8 {
+                    let (Some(th), Some(c)) = (r_u8(&mut pos), r_u32(&mut pos)) else {
+                        break;
+                    };
+                    m.push(kvu("thickness", u64::from(th)));
+                    m.push(kvu("color", u64::from(c)));
+                } else if tag == 7 {
+                    let Some(c) = r_u32(&mut pos) else { break };
+                    m.push(kvu("color", u64::from(c)));
+                }
+                Value::Map(m)
+            }
+            9 => {
+                let Some(_) = bin.get(pos..pos + 27) else {
+                    break;
+                };
+                pos += 27;
+                Value::Map(vec![kvs("kind", "gradient")])
+            }
+            10 => {
+                let Some(_) = bin.get(pos..pos + 19) else {
+                    break;
+                };
+                pos += 19;
+                Value::Map(vec![kvs("kind", "shadow")])
+            }
+            11 => {
+                let (Some(x), Some(y), Some(sz), Some(id), Some(c)) = (
+                    r_u32(&mut pos),
+                    r_u32(&mut pos),
+                    r_u16(&mut pos),
+                    r_u16(&mut pos),
+                    r_u32(&mut pos),
+                ) else {
+                    break;
+                };
+                Value::Map(vec![
+                    kvs("kind", "icon"),
+                    kvu("x", u64::from(x)),
+                    kvu("y", u64::from(y)),
+                    kvu("size", u64::from(sz)),
+                    kvu("icon_id", u64::from(id)),
+                    kvu("color", u64::from(c)),
+                ])
+            }
+            12 => {
+                let (Some(x), Some(y), Some(px), Some(_w), Some(_f), Some(c), Some(t)) = (
+                    r_u32(&mut pos),
+                    r_u32(&mut pos),
+                    r_u16(&mut pos),
+                    r_u8(&mut pos),
+                    r_u8(&mut pos),
+                    r_u32(&mut pos),
+                    r_str(&mut pos),
+                ) else {
+                    break;
+                };
+                Value::Map(vec![
+                    kvs("kind", "text_px"),
+                    kvu("x", u64::from(x)),
+                    kvu("y", u64::from(y)),
+                    kvu("px_size", u64::from(px)),
+                    kvu("color", u64::from(c)),
+                    (String::from("text"), Value::Str(t)),
+                ])
+            }
+            14 => Value::Map(vec![kvs("kind", "pop_clip")]),
+            15 | 16 => {
+                let skip = if tag == 15 { 14 } else { 15 };
+                if bin.get(pos..pos + skip).is_none() {
+                    break;
+                }
+                pos += skip;
+                Value::Map(vec![kvs(
+                    "kind",
+                    if tag == 15 { "circle" } else { "circle_stroke" },
+                )])
+            }
+            18 => {
+                if bin.get(pos..pos + 21).is_none() {
+                    break;
+                }
+                pos += 21;
+                Value::Map(vec![kvs("kind", "line")])
+            }
+            19 => {
+                let (
+                    Some(x),
+                    Some(y),
+                    Some(max_w),
+                    Some(px),
+                    Some(_w),
+                    Some(_f),
+                    Some(_al),
+                    Some(_fl),
+                    Some(c),
+                    Some(t),
+                ) = (
+                    r_u32(&mut pos),
+                    r_u32(&mut pos),
+                    r_u16(&mut pos),
+                    r_u16(&mut pos),
+                    r_u8(&mut pos),
+                    r_u8(&mut pos),
+                    r_u8(&mut pos),
+                    r_u8(&mut pos),
+                    r_u32(&mut pos),
+                    r_str(&mut pos),
+                )
+                else {
+                    break;
+                };
+                Value::Map(vec![
+                    kvs("kind", "text_v6"),
+                    kvu("x", u64::from(x)),
+                    kvu("y", u64::from(y)),
+                    kvu("max_w", u64::from(max_w)),
+                    kvu("px_size", u64::from(px)),
+                    kvu("color", u64::from(c)),
+                    (String::from("text"), Value::Str(t)),
+                ])
+            }
+            _ => break,
+        };
+        out.push(cmd);
+    }
+    out
+}
+
+#[test]
+fn login_gui_uses_fast_banded_backdrop_without_diagonal_gradient() {
+    let state = LoginState::new(LoginMode::Login);
+    let (_, cmds) = crate::scene::build_scene(&state, 2560, 1600);
+    assert!(
+        !cmds
+            .iter()
+            .any(|c| c.get("kind").and_then(Value::as_str) == Some("gradient")),
+        "login-gui must avoid full-screen per-pixel diagonal gradients on every keystroke"
+    );
+    assert!(
+        cmds.iter().any(|c| {
+            c.get("kind").and_then(Value::as_str) == Some("fill_rect")
+                && c.get("w").and_then(Value::as_u64) == Some(2560)
+                && c.get("h").and_then(Value::as_u64) == Some(1600)
+        }),
+        "login-gui should fill backdrop with fast solid/banded fill_rect commands"
+    );
 }

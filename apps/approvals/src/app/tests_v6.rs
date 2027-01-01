@@ -617,3 +617,61 @@ pub(super) fn decode_scene_bin(bin: &[u8]) -> Vec<Value> {
     }
     out
 }
+
+#[test]
+fn approvals_syncs_theme_immediately_on_shell_config_changed() {
+    struct SyncCountingBus {
+        inner: MockAgentsBus,
+        shell_reads: usize,
+        scene_pushes: usize,
+    }
+    impl GuardBus for SyncCountingBus {
+        fn call(&mut self, req: &CallRequest) -> Result<CallResponse, RBusError> {
+            match (req.service.as_str(), req.action.as_str()) {
+                ("ui", "shell_config") => {
+                    self.shell_reads += 1;
+                    let pack = if self.shell_reads >= 2 {
+                        "alabaster"
+                    } else {
+                        "obsidian"
+                    };
+                    Ok(CallResponse {
+                        status: Ok(()),
+                        new_version: None,
+                        payload: Value::Map(vec![(
+                            String::from("theme_pack"),
+                            Value::Str(String::from(pack)),
+                        )]),
+                        audit_seq: 1,
+                    })
+                }
+                ("ui", "set_scene") => {
+                    self.scene_pushes += 1;
+                    self.inner.call(req)
+                }
+                _ => self.inner.call(req),
+            }
+        }
+        fn clock_ticks(&self) -> u64 {
+            self.inner.clock_ticks()
+        }
+        fn sleep_briefly(&mut self) {
+            self.inner.sleep_briefly();
+        }
+    }
+
+    let mut bus = SyncCountingBus {
+        inner: MockAgentsBus::new([
+            MockEvent::hw(0, "shell_config_changed", ""),
+            MockEvent::hw(0, "close", ""),
+        ]),
+        shell_reads: 0,
+        scene_pushes: 0,
+    };
+    let cfg = GuardConfig::parse("").unwrap();
+    execute(&cfg, &mut bus).unwrap();
+    assert!(
+        bus.shell_reads >= 2 && bus.scene_pushes >= 2,
+        "shell_config_changed must immediately re-read shell_config and redraw Trust Center"
+    );
+}

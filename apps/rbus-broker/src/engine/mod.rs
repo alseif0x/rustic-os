@@ -72,6 +72,8 @@ mod tests_security_round3;
 #[cfg(test)]
 mod tests_ui;
 #[cfg(test)]
+mod tests_v6_lifecycle;
+#[cfg(test)]
 mod tests_wifi_async;
 
 pub(crate) use call_requirements::sandbox_scope_arg;

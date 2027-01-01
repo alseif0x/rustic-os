@@ -1032,7 +1032,7 @@ mod tests {
             engine
                 .handle_call(SLAVE, &role_call("read", 1, "slave"), 5)
                 .status,
-            Err(RBusError::Denied)
+            Err(RBusError::Revoked)
         );
         assert_eq!(
             engine.handle_call(ADMIN, &bind(1, 21), 6).status,
@@ -1047,6 +1047,12 @@ mod tests {
         assert_eq!(
             engine
                 .handle_call(TERM, &role_call("info", 1, ""), 8)
+                .status,
+            Err(RBusError::Revoked)
+        );
+        assert_eq!(
+            engine
+                .handle_call(ADMIN, &role_call("info", 1, ""), 9)
                 .status,
             Err(RBusError::NotFound)
         );

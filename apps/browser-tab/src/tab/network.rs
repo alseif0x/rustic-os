@@ -8,8 +8,8 @@ use alloc::vec::Vec;
 
 use rustic_sdk::rbus::{CallRequest, CallResponse, RBusError, Value};
 use rustic_sdk::ui_kit::{
-    ShellThemeSnapshot, TextFieldState, ThemePalette, parse_shell_config,
-    query_shell_config_request,
+    ShellThemeSnapshot, TextFieldState, ThemePalette, encode_cmds_to_binary, parse_shell_config,
+    query_shell_config_request, set_scene_binary_request,
 };
 use rustic_web::{
     ClickOutcome, FormSubmission, HttpMethod, JsFetchHandler, WebPage, parse_url, resolve_url,
@@ -913,6 +913,7 @@ pub(super) fn parse_size_arg(arg: &str) -> Option<(u32, u32)> {
 pub(super) fn push_scene(
     window_id: u64,
     browser: &BrowserWindow,
+    strict_font_check: bool,
     bus: &mut impl TabBus,
 ) -> Result<u64, TabFailure> {
     let session = browser.current();
@@ -938,19 +939,8 @@ pub(super) fn push_scene(
         session.scroll_y,
         &pal,
     );
-    let req = CallRequest {
-        service: String::from("ui"),
-        action: String::from("set_scene"),
-        resource: String::from("service:ui"),
-        args: vec![
-            (String::from("window_id"), Value::U64(window_id)),
-            (String::from("nodes"), Value::List(nodes)),
-            (String::from("cmds"), Value::List(cmds)),
-        ],
-        expected_version: None,
-        idempotency_key: None,
-        confirmed: false,
-    };
+    let bin = encode_cmds_to_binary(&cmds);
+    let req = set_scene_binary_request(window_id, nodes, bin);
     let resp = bus.call(&req).map_err(|err| TabFailure {
         stage: "ui_scene",
         reason: String::from(err.as_str()),
@@ -968,7 +958,7 @@ pub(super) fn push_scene(
         .get("replaced_chars")
         .and_then(Value::as_u64)
         .unwrap_or(0);
-    if replaced > 0 {
+    if strict_font_check && replaced > 0 {
         return Err(TabFailure {
             stage: "font",
             reason: format!("compositor_replaced_chars_{replaced}"),

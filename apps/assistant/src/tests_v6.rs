@@ -203,3 +203,68 @@ fn copilot_v6_initial_prompt_is_empty_and_persistent_text_field_preserves_caret_
     assert_eq!(bus.clipboard, "hello Rustic world");
     assert_eq!(bus.last_prompt_value, "hello Rustic world");
 }
+
+#[test]
+fn assistant_syncs_theme_immediately_on_shell_config_changed() {
+    struct SyncBus {
+        events: VecDeque<(u64, &'static str, &'static str)>,
+        shell_reads: u32,
+    }
+    impl AssistantBus for SyncBus {
+        fn call(&mut self, req: &CallRequest) -> Result<CallResponse, RBusError> {
+            let ok = |payload: Value| {
+                Ok(CallResponse {
+                    status: Ok(()),
+                    new_version: None,
+                    payload,
+                    audit_seq: 1,
+                })
+            };
+            match (req.service.as_str(), req.action.as_str()) {
+                ("ui", "open") => ok(Value::Map(vec![(String::from("window_id"), Value::U64(4))])),
+                ("ui", "shell_config") => {
+                    self.shell_reads += 1;
+                    ok(Value::Map(vec![(
+                        String::from("theme_pack"),
+                        Value::Str(String::from(if self.shell_reads >= 2 {
+                            "alabaster"
+                        } else {
+                            "obsidian"
+                        })),
+                    )]))
+                }
+                ("ui", "poll_event") => {
+                    if let Some((nid, act, arg)) = self.events.pop_front() {
+                        ok(Value::Map(vec![
+                            (String::from("has_event"), Value::Bool(true)),
+                            (String::from("node_id"), Value::U64(nid)),
+                            (String::from("action"), Value::Str(String::from(act))),
+                            (String::from("arg"), Value::Str(String::from(arg))),
+                        ]))
+                    } else {
+                        ok(Value::Map(vec![(
+                            String::from("has_event"),
+                            Value::Bool(false),
+                        )]))
+                    }
+                }
+                _ => ok(Value::Null),
+            }
+        }
+        fn clock_ticks(&self) -> u64 {
+            100
+        }
+        fn sleep_briefly(&mut self) {}
+    }
+
+    let mut bus = SyncBus {
+        events: VecDeque::from([(0, "shell_config_changed", ""), (0, "close", "")]),
+        shell_reads: 0,
+    };
+    let cfg = AssistantConfig::parse("").unwrap();
+    execute(&cfg, &mut bus).unwrap();
+    assert!(
+        bus.shell_reads >= 2,
+        "shell_config_changed must refresh Assistant theme immediately"
+    );
+}

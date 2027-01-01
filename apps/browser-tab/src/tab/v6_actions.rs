@@ -7,7 +7,7 @@ use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 
-use rustic_sdk::rbus::{CallRequest, Value};
+use rustic_sdk::rbus::{CallRequest, RBusError, Value};
 use rustic_sdk::ui_kit::{TextFieldOutcome, TextFieldState};
 
 use super::network::{BrowserWindow, LoadedDocument, TabSession, close_tab_window};
@@ -252,14 +252,29 @@ pub(super) fn handoff_current_tab_to_firefox(
             String::from(cur.page.base_url())
         }
     };
+    const APP_DOMAIN_MISSING_MSG: &str =
+        "Linux App-Domain not installed — install via Store or OTA";
     let req = build_firefox_handoff_request(&target_url);
-    if matches!(bus.call(&req), Ok(resp) if resp.status.is_ok()) {
-        browser.toast = Some(BrowserToast::info("Opening in Firefox..."));
-        notify_toast("RusticBrowser", "Opening in Firefox...", bus);
-        return true;
+    match bus.call(&req) {
+        Ok(resp) if resp.status.is_ok() => {
+            browser.toast = Some(BrowserToast::info("Opening in Firefox..."));
+            notify_toast("RusticBrowser", "Opening in Firefox...", bus);
+            return true;
+        }
+        Ok(resp) if resp.status == Err(RBusError::NotFound) => {
+            browser.toast = Some(BrowserToast::warning(APP_DOMAIN_MISSING_MSG));
+            notify_toast("RusticBrowser", APP_DOMAIN_MISSING_MSG, bus);
+            return true;
+        }
+        Err(RBusError::NotFound) => {
+            browser.toast = Some(BrowserToast::warning(APP_DOMAIN_MISSING_MSG));
+            notify_toast("RusticBrowser", APP_DOMAIN_MISSING_MSG, bus);
+            return true;
+        }
+        _ => {}
     }
 
-    // Secondary path via `sys.launch_app` when `service:apps` is unavailable.
+    // Secondary path via `sys.launch_app` only when `service:apps` is unavailable/denied.
     let mut fallback_args = vec![(String::from("app"), Value::Str(String::from("firefox")))];
     let safe_url = sanitize_firefox_handoff_url(&target_url);
     if !safe_url.is_empty() {
@@ -280,9 +295,7 @@ pub(super) fn handoff_current_tab_to_firefox(
         return true;
     }
 
-    browser.toast = Some(BrowserToast::warning(
-        "Firefox unavailable (Linux App-Domain not ready)",
-    ));
+    browser.toast = Some(BrowserToast::warning(APP_DOMAIN_MISSING_MSG));
     true
 }
 

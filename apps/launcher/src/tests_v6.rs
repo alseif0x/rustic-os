@@ -22,6 +22,8 @@ struct V6MockBus {
     resized_sizes: Vec<(u64, u64)>,
     last_nodes: Vec<Value>,
     last_cmds: Vec<Value>,
+    shell_config_reads: usize,
+    scenes_pushed: usize,
 }
 
 impl V6MockBus {
@@ -42,6 +44,8 @@ impl V6MockBus {
             resized_sizes: Vec::new(),
             last_nodes: Vec::new(),
             last_cmds: Vec::new(),
+            shell_config_reads: 0,
+            scenes_pushed: 0,
         }
     }
 }
@@ -65,13 +69,16 @@ impl LauncherBus for V6MockBus {
             })
         };
         match (req.service.as_str(), req.action.as_str()) {
-            ("ui", "shell_config") => ok(Value::Map(vec![
-                (
-                    String::from("theme_pack"),
-                    Value::Str(String::from("obsidian")),
-                ),
-                (String::from("accent"), Value::Str(String::from("azure"))),
-            ])),
+            ("ui", "shell_config") => {
+                self.shell_config_reads += 1;
+                ok(Value::Map(vec![
+                    (
+                        String::from("theme_pack"),
+                        Value::Str(String::from("obsidian")),
+                    ),
+                    (String::from("accent"), Value::Str(String::from("azure"))),
+                ]))
+            }
             ("ui", "set_shell_config") => {
                 if let Some(tp) = req.arg("theme_pack").and_then(Value::as_str) {
                     self.theme_packs_set.push(String::from(tp));
@@ -92,6 +99,7 @@ impl LauncherBus for V6MockBus {
                 ]))
             }
             ("ui", "set_scene") => {
+                self.scenes_pushed += 1;
                 if let Some(Value::List(nodes)) = req.arg("nodes") {
                     self.last_nodes = nodes.clone();
                 }
@@ -542,4 +550,18 @@ fn spotlight_shrinks_modal_height_dedups_browser_fallback_and_captures_grid_tab_
     ]);
     execute(&mut nav_bus, &LauncherConfig::default()).unwrap();
     assert_eq!(nav_bus.launched_apps, vec![String::from("browser")]);
+}
+
+#[test]
+fn launcher_syncs_theme_immediately_on_shell_config_changed() {
+    let mut bus = V6MockBus::new([("shell_config_changed", 0, "")]);
+    let cfg = LauncherConfig {
+        max_idle_polls: 1,
+        ..LauncherConfig::default()
+    };
+    execute(&mut bus, &cfg).unwrap();
+    assert!(
+        bus.shell_config_reads >= 2 && bus.scenes_pushed >= 2,
+        "shell_config_changed must immediately re-read shell_config and redraw launcher"
+    );
 }

@@ -1236,6 +1236,45 @@ pub fn execute(bus: &mut impl StoreBus, cfg: &StoreConfig) -> Result<(), &'stati
                 closed = true;
                 break;
             }
+            if action == "shell_config_changed" {
+                refresh_theme(bus, &mut state);
+                continue;
+            }
+            if action == "open_path" {
+                let path = arg.trim();
+                if path.starts_with('/') && !path.contains("..") {
+                    state.upgrade_path = String::from(path);
+                    state.upgrade_path_field.set_text(path);
+                    let pkg_name = path
+                        .rsplit('/')
+                        .next()
+                        .unwrap_or(path)
+                        .trim_end_matches(".rpkg");
+                    if !pkg_name.is_empty()
+                        && !state
+                            .items
+                            .iter()
+                            .any(|it| it.kind == PkgKind::LocalArchive && it.source == path)
+                    {
+                        state.items.insert(
+                            0,
+                            StoreItem {
+                                name: String::from(pkg_name),
+                                version: String::from("local"),
+                                kind: PkgKind::LocalArchive,
+                                source: String::from(path),
+                                size_bytes: 0,
+                                launch_exec: None,
+                            },
+                        );
+                    }
+                    state.tab = StoreTab::Apps;
+                    state.list_scroll = 0;
+                    state.status_is_error = false;
+                    state.status_line = format!("Staged local package: {path}");
+                }
+                continue;
+            }
             if action == "resize" {
                 if let Some((rw, rh)) = arg.split_once('x')
                     && let (Ok(nw), Ok(nh)) = (rw.parse::<u64>(), rh.parse::<u64>())

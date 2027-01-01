@@ -363,7 +363,19 @@ impl UiBackend for CompositorClient {
         cmds_bin: &[u8],
     ) -> Result<UiSceneResult, UiCallError> {
         let encoded = encode_scene_payload_raw_cmds(nodes, cmds_bin)?;
-        let (off, len) = self.write_in(&encoded)?;
+        self.set_scene_encoded(window_id, caller_pid, is_admin, nodes, cmds_bin, &encoded)
+    }
+
+    fn set_scene_encoded(
+        &mut self,
+        window_id: u32,
+        caller_pid: u64,
+        is_admin: bool,
+        _nodes: &[UiNode],
+        _cmds_bin: &[u8],
+        encoded: &[u8],
+    ) -> Result<UiSceneResult, UiCallError> {
+        let (off, len) = self.write_in(encoded)?;
         let reply = self.rpc(
             [
                 UI_OP_SET_SCENE,
@@ -1106,6 +1118,16 @@ impl UiBackend for CompositorClient {
         arg1: u64,
         arg2: u64,
     ) -> Result<UiShellState, UiCallError> {
+        let (w1, _) = self.shell_control_raw(sub_op, arg1, arg2)?;
+        UiShellState::unpack(w1)
+    }
+
+    fn shell_control_raw(
+        &mut self,
+        sub_op: u64,
+        arg1: u64,
+        arg2: u64,
+    ) -> Result<(u64, u64), UiCallError> {
         let reply = self.rpc(
             [UI_OP_SHELL_CONTROL, sub_op, arg1, arg2, 0, 0, 0, 0],
             RPC_TIMEOUT_TICKS,
@@ -1113,7 +1135,7 @@ impl UiBackend for CompositorClient {
         if reply[0] != UI_STATUS_OK {
             return Err(map_ui_status(reply[0]));
         }
-        UiShellState::unpack(reply[1])
+        Ok((reply[1], reply[2]))
     }
 
     fn trusted_prompt_show(

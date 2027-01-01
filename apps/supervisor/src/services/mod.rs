@@ -32,10 +32,11 @@ use desktop::{
     restore_persisted_system_settings, run_autostart, set_usb_mounted_status,
 };
 use drivers::{
-    close_unused_usb_audio, poll_usb_hotplug, publish_live_hardware_inventory, send_driver_exit,
-    start_compositor, start_fallback_audio_driver, start_gpu_driver, start_input_drivers,
-    start_llm_bridge, start_mcp_stack, start_native_audio_driver, start_net_stack,
-    start_rbus_broker, start_usb_storage_driver, start_vfs_stack,
+    close_unused_usb_audio, kill_and_reap, poll_usb_hotplug, publish_live_hardware_inventory,
+    reap_exit_code, reap_remaining, reap_with_grace, send_driver_exit, start_compositor,
+    start_fallback_audio_driver, start_gpu_driver, start_input_drivers, start_llm_bridge,
+    start_mcp_stack, start_native_audio_driver, start_net_stack, start_rbus_broker,
+    start_usb_storage_driver, start_vfs_stack, try_reap,
 };
 use launchers::reap_launcher_jobs;
 use runs::{RunSupervisorState, poll_agent_runs};
@@ -1274,21 +1275,6 @@ fn serve(
                     app_lifecycle::on_jobs_reaped(desktop_session, &reaped);
                 }
                 app_lifecycle::sweep_expired_pending_rbus(pending_rbus, rbus);
-                reap_dead_input_drivers(input_drv_pids, usb_storage, driver_vm);
-                poll_driver_watchdog(
-                    me,
-                    vfs.as_mut(),
-                    rbus.as_mut(),
-                    net,
-                    usb_storage,
-                    driver_vm,
-                    audio_drv_pid,
-                    audio_drv_id,
-                    services,
-                    jobs,
-                    desktop_session,
-                    services.compositor_pid != 0,
-                );
                 let gui_input_live = services.compositor_pid != 0 && !input_drv_pids.is_empty();
                 if gui_input_live
                     && let Some(vfs_stack) = vfs.as_mut()
@@ -1307,6 +1293,21 @@ fn serve(
                         LaunchOutcome::None => {}
                     }
                 }
+                reap_dead_input_drivers(input_drv_pids, usb_storage, driver_vm);
+                poll_driver_watchdog(
+                    me,
+                    vfs.as_mut(),
+                    rbus.as_mut(),
+                    net,
+                    usb_storage,
+                    driver_vm,
+                    audio_drv_pid,
+                    audio_drv_id,
+                    services,
+                    jobs,
+                    desktop_session,
+                    services.compositor_pid != 0,
+                );
                 if let Some(vfs_stack) = vfs.as_mut()
                     && let Some(rbus_stack) = rbus.as_mut()
                 {
@@ -1331,12 +1332,24 @@ fn serve(
                     }
                     publish_power_telemetry(rbus_stack, desktop_session, false);
                     poll_agent_runs(me, vfs_stack, rbus_stack, pending_rbus, run_state);
-                    if net.is_some() {
-                        wifi_autoconnect::poll_wifi_autoconnect(rbus_stack, &mut wifi_autoconnect);
+                    let mut force_net_telemetry = false;
+                    if net.is_some()
+                        && wifi_autoconnect::poll_wifi_autoconnect(
+                            rbus_stack,
+                            &mut wifi_autoconnect,
+                        )
+                    {
+                        desktop_session.net_poll.invalidate();
+                        force_net_telemetry = true;
                     }
                     if services.compositor_pid != 0 {
-                        update_taskbar_status(rbus_stack, desktop_session, false);
-                        publish_live_telemetry(rbus_stack, jobs, desktop_session, false);
+                        update_taskbar_status(rbus_stack, desktop_session, force_net_telemetry);
+                        publish_live_telemetry(
+                            rbus_stack,
+                            jobs,
+                            desktop_session,
+                            force_net_telemetry,
+                        );
                     }
                 }
                 if let Some(vfs_stack) = vfs.as_mut() {
@@ -1349,13 +1362,13 @@ fn serve(
                         false,
                     );
                 }
-                let wait_ticks = if run_state.has_active() {
-                    5
-                } else if gui_input_live || wifi_autoconnect.is_connecting() {
-                    10
-                } else {
-                    20
-                };
+                let wait_ticks =
+                    if gui_input_live || run_state.has_active() || wifi_autoconnect.is_connecting()
+                    {
+                        2
+                    } else {
+                        20
+                    };
                 if matches!(
                     runtime::wait_set(&[channel.token()], wait_ticks),
                     Err(abi::Error::Closed)
@@ -1438,59 +1451,4 @@ pub(super) fn shutdown(
         ShutdownAction::Reboot => abi::REBOOT,
     };
     let _ = runtime::control([control_op, 0, 0, 0, 0, 0, 0, 0]);
-}
-
-pub(super) fn reap_with_grace(pid: u64, grace_ticks: u64) {
-    let deadline = runtime::clock().saturating_add(grace_ticks);
-    while !try_reap(pid) {
-        if runtime::clock() >= deadline {
-            kill_and_reap(pid);
-            break;
-        }
-        let _ = runtime::clock();
-    }
-}
-
-/// Reaps `pid` like [`reap_with_grace`], returning its exit code if it ended by itself.
-pub(super) fn reap_exit_code(pid: u64, grace_ticks: u64) -> Option<u64> {
-    let deadline = runtime::clock().saturating_add(grace_ticks);
-    loop {
-        match runtime::control([abi::REAP, pid, 0, 0, 0, 0, 0, 0]) {
-            Ok(words) => return Some(words[1]),
-            Err(abi::Error::NotFound) => return None,
-            Err(_) if runtime::clock() >= deadline => {
-                kill_and_reap(pid);
-                return None;
-            }
-            Err(_) => {}
-        }
-    }
-}
-
-pub(super) fn try_reap(pid: u64) -> bool {
-    match runtime::control([abi::REAP, pid, 0, 0, 0, 0, 0, 0]) {
-        Ok(_) | Err(abi::Error::NotFound) => true,
-        Err(_) => false,
-    }
-}
-
-pub(super) fn kill_and_reap(pid: u64) {
-    let _ = runtime::control([abi::KILL, pid, 0, 0, 0, 0, 0, 0]);
-    let _ = runtime::control([abi::REAP, pid, 0, 0, 0, 0, 0, 0]);
-}
-
-pub(super) fn reap_remaining(me: u64) {
-    let Ok(info) = runtime::control([abi::INFO, 0, 0, 0, 0, 0, 0, 0]) else {
-        return;
-    };
-    let capacity = info[3].min(256);
-    for slot in 0..capacity {
-        let Ok(proc_info) = runtime::control([abi::PROCESS, slot, 0, 0, 0, 0, 0, 0]) else {
-            continue;
-        };
-        let pid = proc_info[0];
-        if pid != 0 && pid != me {
-            kill_and_reap(pid);
-        }
-    }
 }

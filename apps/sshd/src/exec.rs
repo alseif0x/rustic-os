@@ -554,7 +554,7 @@ fn cmd_help() -> ExecOutput {
          \x20 wifi [status|scan|log [N]] Wi-Fi Driver Domain status, APs, and guest log\n\
          \x20 bt [status|scan|pair|disconnect] Bluetooth HCI status, scan, and pairing\n\
          \x20 audio [info|vol|mute|beep|capture] Audio playback, volume, tone, and mic capture\n\
-         \x20 ui [info|windows]    Compositor display info and open windows\n\
+         \x20 ui [info|windows|perf] Compositor display info, windows, and frame perf\n\
          \x20 ping <host|ip> [N]   ICMP Echo probe (default 4, max 8)\n\
          \x20 https <url>          TLS 1.3 HTTPS GET status and preview\n\
          \x20 pkg [list|slots]     Installed packages and A/B update slots\n\
@@ -737,7 +737,18 @@ fn cmd_ui(args: &[String], bus: &mut impl SshBus) -> ExecOutput {
                 Err(err) => err_out(format!("ui windows: {err}\n"), 1),
             }
         }
-        _ => err_out(String::from("usage: ui [info|windows]\n"), 2),
+        "perf" if args.len() == 1 => match rbus_call(bus, "ui", "perf", "service:ui", Vec::new()) {
+            Ok(p) => ok_out(format!(
+                "ui perf avg_us={} last_us={} frames={} dirty_pct={} simd={}\n",
+                u_or(&p, "avg_frame_us"),
+                u_or(&p, "last_frame_us"),
+                u_or(&p, "frames_rendered"),
+                u_or(&p, "last_dirty_pct"),
+                s_or(&p, "simd", "scalar"),
+            )),
+            Err(err) => err_out(format!("ui perf: {err}\n"), 1),
+        },
+        _ => err_out(String::from("usage: ui [info|windows|perf]\n"), 2),
     }
 }
 

@@ -513,20 +513,22 @@ mod guest {
     };
 
     /// Advances the background Wi-Fi auto-connect service by at most one non-blocking
-    /// step per `serve()` loop iteration.
-    pub fn poll_wifi_autoconnect(rbus: &mut RBusStack, state: &mut WifiAutoconnectState) {
+    /// step per `serve()` loop iteration. Returns `true` when Wi-Fi connectivity state
+    /// changed so `supervisor` can immediately invalidate `NetTelemetryCache`.
+    pub fn poll_wifi_autoconnect(rbus: &mut RBusStack, state: &mut WifiAutoconnectState) -> bool {
         let now = runtime::clock();
+        let prev_phase = state.phase;
         match state.poll_action(now) {
-            WifiAutoconnectAction::None => {}
+            WifiAutoconnectAction::None => false,
             WifiAutoconnectAction::QueryStatus => {
                 let req = build_wifi_status_request();
                 let Ok(resp) = rbus.client.call(&req) else {
                     state.on_status_error(runtime::clock());
-                    return;
+                    return false;
                 };
                 if resp.status.is_err() {
                     state.on_status_error(runtime::clock());
-                    return;
+                    return false;
                 }
                 let snapshot = parse_wifi_status(&resp.payload);
                 if let WifiAutoconnectAction::StartConnect(ssid) =
@@ -534,9 +536,11 @@ mod guest {
                 {
                     start_connect(rbus, state, &ssid);
                 }
+                state.phase != prev_phase
             }
             WifiAutoconnectAction::StartConnect(ssid) => {
                 start_connect(rbus, state, &ssid);
+                state.phase != prev_phase
             }
             WifiAutoconnectAction::PollConnect => {
                 let req = build_wifi_connect_poll_request();
@@ -549,6 +553,7 @@ mod guest {
                         state.on_connect_poll_result(runtime::clock(), false, None);
                     }
                 }
+                state.phase != prev_phase
             }
             WifiAutoconnectAction::SyncNtp => {
                 let req = build_net_ntp_request();
@@ -563,6 +568,7 @@ mod guest {
                                 .unwrap_or(true)
                 );
                 state.on_ntp_result(runtime::clock(), ok);
+                false
             }
         }
     }

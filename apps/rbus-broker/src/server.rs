@@ -11,8 +11,26 @@ use rustic_rbus::{
 use crate::dynamic_services::{CallDispatch, DeferredReplyTarget};
 use crate::engine::{BrokerEngine, BrokerFs, CallerContext, MAX_AUDIT_TAIL_LIMIT};
 
-/// Maximum simultaneous IPC clients served by `rbus-broker` (aligned with kernel `WAIT_SET`).
-pub const MAX_CLIENTS: usize = rustic_sdk::abi::runtime::MAX_WAIT_HANDLES;
+/// Maximum simultaneous IPC clients served by `rbus-broker`.
+pub const MAX_CLIENTS: usize = 64;
+/// Maximum broker-side wait budget (in 100 Hz ticks) accepted by `ui.poll_event`.
+pub const MAX_UI_POLL_WAIT_TICKS: u64 = 20;
+
+/// Selects a bounded slice of `handles` fitting inside kernel `MAX_WAIT_HANDLES`,
+/// advancing `cursor` round-robin whenever `total > max_handles`.
+pub fn wait_slice_range(total: usize, max_handles: usize, cursor: &mut usize) -> Range<usize> {
+    if total == 0 || max_handles == 0 {
+        return 0..0;
+    }
+    if total <= max_handles {
+        *cursor = 0;
+        return 0..total;
+    }
+    let start = *cursor % total;
+    let end = (start + max_handles).min(total);
+    *cursor = if end >= total { 0 } else { end };
+    start..end
+}
 
 /// Outcome of dispatching a single client `RBusRequest` frame.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -344,9 +362,17 @@ mod guest {
         vmo::{Vmo, VmoMapping},
     };
 
-    use super::MAX_CLIENTS;
+    use super::{MAX_CLIENTS, MAX_UI_POLL_WAIT_TICKS, wait_slice_range};
     const POLL_TIMEOUT_TICKS: u64 = 50;
-    const SEND_TIMEOUT_TICKS: u64 = 200;
+    const SEND_TIMEOUT_TICKS: u64 = 20;
+    const PRIMARY_SEND_TIMEOUT_TICKS: u64 = 200;
+
+    struct PendingUiWait {
+        target: DeferredReplyTarget,
+        caller: CallerContext,
+        req: CallRequest,
+        deadline_tick: u64,
+    }
 
     struct VfsClientFs(VfsClient);
 
@@ -496,6 +522,7 @@ mod guest {
         expected_pid: u64,
         endpoint: Endpoint,
         vmo: Option<AttachedVmo>,
+        pending_reply: Option<(u64, RBusReply, u64)>,
     }
 
     impl ClientSlot {
@@ -513,6 +540,7 @@ mod guest {
                 expected_pid,
                 endpoint: Endpoint::from_bootstrap(channel_token),
                 vmo: None,
+                pending_reply: None,
             }
         }
 
@@ -547,22 +575,52 @@ mod guest {
             RBusReply::ok(request_id, 0, vmo_bytes, 0, 0)
         }
 
-        fn send_reply(&self, correlation: u64, reply: RBusReply) -> Result<(), rustic_sdk::Error> {
+        fn flush_pending_reply(&mut self, now_tick: u64) -> Result<bool, rustic_sdk::Error> {
+            let Some((correlation, reply, deadline)) = self.pending_reply else {
+                return Ok(true);
+            };
             let wire = reply.encode();
             let message = Message::new(correlation, &wire)?;
-            let deadline = sdk_runtime::clock().saturating_add(SEND_TIMEOUT_TICKS);
-            loop {
-                match self.endpoint.send(&message) {
-                    Ok(()) => return Ok(()),
-                    Err(rustic_sdk::Error::Ipc(ipc_abi::Error::WouldBlock)) => {
-                        if sdk_runtime::clock() >= deadline {
-                            return Err(rustic_sdk::Error::Protocol);
-                        }
-                        sdk_runtime::wait_set(&[self.endpoint.token()], 5)
-                            .map_err(|_| rustic_sdk::Error::Protocol)?;
-                    }
-                    Err(err) => return Err(err),
+            match self.endpoint.send(&message) {
+                Ok(()) => {
+                    self.pending_reply = None;
+                    Ok(true)
                 }
+                Err(rustic_sdk::Error::Ipc(ipc_abi::Error::WouldBlock)) => {
+                    if now_tick >= deadline {
+                        Err(rustic_sdk::Error::Protocol)
+                    } else {
+                        Ok(false)
+                    }
+                }
+                Err(err) => Err(err),
+            }
+        }
+
+        fn send_reply(
+            &mut self,
+            correlation: u64,
+            reply: RBusReply,
+            now_tick: u64,
+        ) -> Result<(), rustic_sdk::Error> {
+            let wire = reply.encode();
+            let message = Message::new(correlation, &wire)?;
+            match self.endpoint.send(&message) {
+                Ok(()) => Ok(()),
+                Err(rustic_sdk::Error::Ipc(ipc_abi::Error::WouldBlock)) => {
+                    if self.pending_reply.is_some() {
+                        return Err(rustic_sdk::Error::Protocol);
+                    }
+                    let budget = if self.is_primary {
+                        PRIMARY_SEND_TIMEOUT_TICKS
+                    } else {
+                        SEND_TIMEOUT_TICKS
+                    };
+                    self.pending_reply =
+                        Some((correlation, reply, now_tick.saturating_add(budget)));
+                    Ok(())
+                }
+                Err(err) => Err(err),
             }
         }
 
@@ -605,6 +663,8 @@ mod guest {
         let mut clients: Vec<ClientSlot> = Vec::with_capacity(MAX_CLIENTS);
         clients.push(primary);
         let mut tokens: Vec<u64> = Vec::with_capacity(MAX_CLIENTS);
+        let mut pending_ui_waits: Vec<PendingUiWait> = Vec::new();
+        let mut wait_cursor = 0usize;
 
         loop {
             let mut idx = 0usize;
@@ -612,6 +672,23 @@ mod guest {
             let mut made_progress = false;
 
             while idx < clients.len() {
+                let tick_now = sdk_runtime::clock();
+                match clients[idx].flush_pending_reply(tick_now) {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        idx += 1;
+                        continue;
+                    }
+                    Err(_) => {
+                        made_progress = true;
+                        if clients[idx].is_primary {
+                            primary_closed = true;
+                            break;
+                        }
+                        drop_client(&mut engine, &mut clients, &mut pending_ui_waits, idx);
+                        continue;
+                    }
+                }
                 let msg = match clients[idx].endpoint.receive() {
                     Ok(message) => message,
                     Err(rustic_sdk::Error::Ipc(ipc_abi::Error::WouldBlock)) => {
@@ -624,7 +701,7 @@ mod guest {
                             primary_closed = true;
                             break;
                         }
-                        drop_client(&mut engine, &mut clients, idx);
+                        drop_client(&mut engine, &mut clients, &mut pending_ui_waits, idx);
                         continue;
                     }
                 };
@@ -724,6 +801,7 @@ mod guest {
                                     now_tick,
                                     vmo_slice,
                                     target,
+                                    &mut pending_ui_waits,
                                 )
                             }
                             _ => {
@@ -744,20 +822,36 @@ mod guest {
                 };
 
                 if let DispatchReply::Ready(reply) = outcome
-                    && clients[idx].send_reply(correlation, reply).is_err()
+                    && clients[idx]
+                        .send_reply(correlation, reply, now_tick)
+                        .is_err()
                 {
                     if clients[idx].is_primary {
                         primary_closed = true;
                         break;
                     }
-                    drop_client(&mut engine, &mut clients, idx);
+                    drop_client(&mut engine, &mut clients, &mut pending_ui_waits, idx);
                     continue;
                 }
                 idx += 1;
             }
 
-            if engine.sweep_expired_forwards(sdk_runtime::clock()) > 0
-                || deliver_completed_forwards(&mut engine, &mut clients, &mut primary_closed)
+            let loop_tick = sdk_runtime::clock();
+            if engine.sweep_expired_forwards(loop_tick) > 0
+                || deliver_completed_forwards(
+                    &mut engine,
+                    &mut clients,
+                    &mut pending_ui_waits,
+                    loop_tick,
+                    &mut primary_closed,
+                )
+                || pump_pending_ui_waits(
+                    &mut engine,
+                    &mut clients,
+                    &mut pending_ui_waits,
+                    loop_tick,
+                    &mut primary_closed,
+                )
             {
                 made_progress = true;
             }
@@ -772,15 +866,25 @@ mod guest {
 
             if !made_progress {
                 tokens.clear();
+                let mut has_pending_reply = false;
                 for slot in &clients {
+                    if slot.pending_reply.is_some() {
+                        has_pending_reply = true;
+                    }
                     tokens.push(slot.endpoint.token());
                 }
-                let wait_ticks = if engine.has_active_ota_job() {
+                let range =
+                    wait_slice_range(tokens.len(), rt_abi::MAX_WAIT_HANDLES, &mut wait_cursor);
+                let wait_ticks = if has_pending_reply
+                    || !pending_ui_waits.is_empty()
+                    || engine.has_active_ota_job()
+                    || tokens.len() > rt_abi::MAX_WAIT_HANDLES
+                {
                     1
                 } else {
                     POLL_TIMEOUT_TICKS
                 };
-                match sdk_runtime::wait_set(&tokens, wait_ticks) {
+                match sdk_runtime::wait_set(&tokens[range], wait_ticks) {
                     Ok(()) | Err(rt_abi::Error::Closed) => {}
                     Err(_) => break,
                 }
@@ -809,12 +913,14 @@ mod guest {
     fn drop_client<F: BrokerFs>(
         engine: &mut BrokerEngine<F>,
         clients: &mut Vec<ClientSlot>,
+        pending_ui_waits: &mut Vec<PendingUiWait>,
         idx: usize,
     ) {
         let removed = clients.swap_remove(idx);
         let endpoint_token = removed.endpoint.token();
         let subject = SubjectId::new(removed.boot_gen, removed.expected_pid);
         removed.close();
+        pending_ui_waits.retain(|w| w.target.client_endpoint_token != endpoint_token);
         engine
             .dynamic_services_mut()
             .clear_caller_endpoint(endpoint_token);
@@ -824,10 +930,68 @@ mod guest {
         engine.connection_closed(subject, remaining);
     }
 
+    /// Re-polls server-side `ui.poll_event` waiters and wakes them on event arrival or deadline.
+    fn pump_pending_ui_waits<F: BrokerFs>(
+        engine: &mut BrokerEngine<F>,
+        clients: &mut Vec<ClientSlot>,
+        pending_ui_waits: &mut Vec<PendingUiWait>,
+        now_tick: u64,
+        primary_closed: &mut bool,
+    ) -> bool {
+        if pending_ui_waits.is_empty() {
+            return false;
+        }
+        let mut woke_any = false;
+        let mut i = 0usize;
+        while i < pending_ui_waits.len() {
+            let expired = now_tick >= pending_ui_waits[i].deadline_tick;
+            let resp = engine.handle_call(
+                pending_ui_waits[i].caller,
+                &pending_ui_waits[i].req,
+                now_tick,
+            );
+            let has_event = resp.status.is_err()
+                || resp.payload.get("has_event").and_then(Value::as_bool) == Some(true);
+            if !has_event && !expired {
+                i += 1;
+                continue;
+            }
+            let wait = pending_ui_waits.swap_remove(i);
+            let Some(pos) = clients
+                .iter()
+                .position(|slot| slot.endpoint.token() == wait.target.client_endpoint_token)
+            else {
+                continue;
+            };
+            let vmo_slice = clients[pos].vmo.as_mut().and_then(AttachedVmo::slice_mut);
+            let reply = encode_call_response_to_vmo(
+                wait.target.request_id,
+                &resp,
+                vmo_slice,
+                wait.target.out_offset,
+                wait.target.out_capacity,
+            );
+            woke_any = true;
+            if clients[pos]
+                .send_reply(wait.target.ipc_correlation, reply, now_tick)
+                .is_err()
+            {
+                if clients[pos].is_primary {
+                    *primary_closed = true;
+                    break;
+                }
+                drop_client(engine, clients, pending_ui_waits, pos);
+            }
+        }
+        woke_any
+    }
+
     /// Delivers all completed/cancelled/timed-out dynamic service responses to waiting callers.
     fn deliver_completed_forwards<F: BrokerFs>(
         engine: &mut BrokerEngine<F>,
         clients: &mut Vec<ClientSlot>,
+        pending_ui_waits: &mut Vec<PendingUiWait>,
+        now_tick: u64,
         primary_closed: &mut bool,
     ) -> bool {
         let completed = engine.take_completed_forwards();
@@ -853,14 +1017,14 @@ mod guest {
                 target.out_capacity,
             );
             if clients[pos]
-                .send_reply(target.ipc_correlation, reply)
+                .send_reply(target.ipc_correlation, reply, now_tick)
                 .is_err()
             {
                 if clients[pos].is_primary {
                     *primary_closed = true;
                     break;
                 }
-                drop_client(engine, clients, pos);
+                drop_client(engine, clients, pending_ui_waits, pos);
             }
         }
         true
@@ -878,6 +1042,7 @@ mod guest {
         tick: u64,
         vmo_buf: Option<&mut [u8]>,
         target: DeferredReplyTarget,
+        pending_ui_waits: &mut Vec<PendingUiWait>,
     ) -> DispatchReply {
         let call_req = match read_vmo_bytes(vmo_buf.as_deref(), req_offset, req_len)
             .and_then(CallRequest::decode)
@@ -955,9 +1120,39 @@ mod guest {
         };
 
         match dispatch {
-            CallDispatch::Immediate(call_resp) => DispatchReply::Ready(
-                encode_call_response_to_vmo(req_id, &call_resp, vmo_buf, out_offset, out_capacity),
-            ),
+            CallDispatch::Immediate(call_resp) => {
+                if call_req.service == "ui"
+                    && call_req.action == "poll_event"
+                    && call_resp.status.is_ok()
+                    && call_resp.payload.get("has_event").and_then(Value::as_bool) == Some(false)
+                    && let Some(wait_ticks) = call_req
+                        .arg("wait_ticks")
+                        .and_then(Value::as_u64)
+                        .filter(|&w| w > 0 && w <= MAX_UI_POLL_WAIT_TICKS)
+                {
+                    pending_ui_waits
+                        .retain(|w| w.target.client_endpoint_token != target.client_endpoint_token);
+                    if pending_ui_waits.len() < MAX_CLIENTS {
+                        pending_ui_waits.push(PendingUiWait {
+                            target,
+                            caller,
+                            req: call_req,
+                            deadline_tick: tick.saturating_add(wait_ticks),
+                        });
+                        return DispatchReply::Deferred {
+                            forward_id: 0,
+                            correlation_id: 0,
+                        };
+                    }
+                }
+                DispatchReply::Ready(encode_call_response_to_vmo(
+                    req_id,
+                    &call_resp,
+                    vmo_buf,
+                    out_offset,
+                    out_capacity,
+                ))
+            }
             CallDispatch::Deferred {
                 forward_id,
                 correlation_id,
@@ -1030,340 +1225,5 @@ mod guest {
 pub use guest::run;
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::engine::{BOOT_GEN, mock_fs::MockFs};
-    use alloc::{string::String, vec};
-    use rustic_rbus::{
-        ActionMask, AutonomyMode, CallResponse, ConfirmationPolicy, ResourceScope, ServiceDesc,
-        Value, decode_entries, decode_grant_records, decode_service_list,
-    };
-
-    const ADMIN: CallerContext = CallerContext {
-        subject: SubjectId::new(BOOT_GEN, 2),
-        is_admin: true,
-    };
-    const AGENT: CallerContext = CallerContext {
-        subject: SubjectId::new(BOOT_GEN, 9),
-        is_admin: false,
-    };
-
-    fn test_engine() -> BrokerEngine<MockFs> {
-        let mut fs = MockFs::new();
-        fs.seed_file("/work/alpha/doc.txt", b"initial alpha content\n");
-        fs.seed_file("/work/beta/secret.txt", b"top secret beta\n");
-        BrokerEngine::new(fs)
-    }
-
-    #[test]
-    fn dispatches_wire_requests_over_shared_vmo() {
-        let mut engine = test_engine();
-        let mut vmo = vec![0u8; 65_536];
-
-        // List services (non-admin discovery allowed).
-        let list_reply = dispatch_request(
-            &mut engine,
-            AGENT,
-            RBusRequest {
-                request_id: 1,
-                payload: RBusRequestPayload::List {
-                    out_offset: 0,
-                    out_capacity: vmo.len() as u64,
-                },
-            },
-            100,
-            Some(&mut vmo),
-        );
-        let expected_services = vec![
-            "vfs",
-            "snap",
-            "audit",
-            "pkg",
-            "net",
-            "ui",
-            "approval",
-            "audio",
-            "index",
-            #[cfg(feature = "llm-bridge")]
-            "llm",
-            "workflow",
-            "keyring",
-            "session",
-            "sys",
-            "pty",
-            "js",
-            "mission",
-            #[cfg(feature = "ai-local")]
-            "ai",
-            "ssh",
-            "agent",
-            "run",
-            "apps",
-            "context",
-        ];
-        assert_eq!(list_reply.status, Ok(()));
-        assert_eq!(list_reply.value0, expected_services.len() as u64);
-        let services =
-            decode_service_list(&vmo[..list_reply.bytes_written as usize]).expect("decode list");
-        assert_eq!(services, expected_services);
-
-        // Describe "vfs".
-        vmo[..3].copy_from_slice(b"vfs");
-        let desc_reply = dispatch_request(
-            &mut engine,
-            AGENT,
-            RBusRequest {
-                request_id: 2,
-                payload: RBusRequestPayload::Describe {
-                    name_offset: 0,
-                    name_len: 3,
-                    out_offset: 256,
-                    out_capacity: (vmo.len() - 256) as u64,
-                },
-            },
-            100,
-            Some(&mut vmo),
-        );
-        assert_eq!(desc_reply.status, Ok(()));
-        let desc = ServiceDesc::decode(&vmo[256..256 + desc_reply.bytes_written as usize]).unwrap();
-        assert_eq!(desc.name, "vfs");
-        assert_eq!(desc.actions.len(), 14);
-
-        // GrantIssue by admin.
-        let grant_bytes = GrantIssuePayload {
-            subject: AGENT.subject,
-            scope: ResourceScope::workspace("/work/alpha").unwrap(),
-            actions: ActionMask::READ | ActionMask::WRITE,
-            autonomy: AutonomyMode::Delegated,
-            confirmation: ConfirmationPolicy::None,
-            expires_tick: Some(5000),
-            snapshot_name: Some(String::from("wire-snap")),
-        }
-        .encode()
-        .unwrap();
-        vmo[..grant_bytes.len()].copy_from_slice(&grant_bytes);
-        let grant_reply = dispatch_request(
-            &mut engine,
-            ADMIN,
-            RBusRequest {
-                request_id: 3,
-                payload: RBusRequestPayload::GrantIssue {
-                    req_offset: 0,
-                    req_len: grant_bytes.len() as u64,
-                    tick: 100,
-                },
-            },
-            100,
-            Some(&mut vmo),
-        );
-        assert_eq!(grant_reply.status, Ok(()));
-        assert_eq!(grant_reply.value0, 1);
-
-        // GrantList by admin vs denied for non-admin.
-        let denied_list = dispatch_request(
-            &mut engine,
-            AGENT,
-            RBusRequest {
-                request_id: 4,
-                payload: RBusRequestPayload::GrantList {
-                    out_offset: 0,
-                    out_capacity: vmo.len() as u64,
-                },
-            },
-            100,
-            Some(&mut vmo),
-        );
-        assert_eq!(denied_list.status, Err(RBusError::Denied));
-
-        let admin_list = dispatch_request(
-            &mut engine,
-            ADMIN,
-            RBusRequest {
-                request_id: 5,
-                payload: RBusRequestPayload::GrantList {
-                    out_offset: 0,
-                    out_capacity: vmo.len() as u64,
-                },
-            },
-            100,
-            Some(&mut vmo),
-        );
-        assert_eq!(admin_list.status, Ok(()));
-        let grants = decode_grant_records(&vmo[..admin_list.bytes_written as usize]).unwrap();
-        assert_eq!(grants.len(), 1);
-        assert_eq!(grants[0].snapshot_name.as_deref(), Some("wire-snap"));
-
-        // Call vfs.read by agent over VMO.
-        let call_bytes = CallRequest {
-            service: String::from("vfs"),
-            action: String::from("read"),
-            resource: String::from("/work/alpha/doc.txt"),
-            args: vec![(
-                String::from("path"),
-                Value::Str(String::from("/work/alpha/doc.txt")),
-            )],
-            expected_version: None,
-            idempotency_key: None,
-            confirmed: false,
-        }
-        .encode()
-        .unwrap();
-        vmo[..call_bytes.len()].copy_from_slice(&call_bytes);
-        let call_reply = dispatch_request(
-            &mut engine,
-            AGENT,
-            RBusRequest {
-                request_id: 6,
-                payload: RBusRequestPayload::Call {
-                    req_offset: 0,
-                    req_len: call_bytes.len() as u64,
-                    out_offset: 32_768,
-                    out_capacity: 32_768,
-                    tick: 101,
-                },
-            },
-            100,
-            Some(&mut vmo),
-        );
-        assert_eq!(call_reply.status, Ok(()));
-        let resp =
-            CallResponse::decode(&vmo[32_768..32_768 + call_reply.bytes_written as usize]).unwrap();
-        assert_eq!(resp.status, Ok(()));
-        assert_eq!(resp.new_version, Some(1));
-
-        // RevokeSubject + AuditTail by admin.
-        let revoke_reply = dispatch_request(
-            &mut engine,
-            ADMIN,
-            RBusRequest {
-                request_id: 7,
-                payload: RBusRequestPayload::RevokeSubject {
-                    boot_gen: BOOT_GEN,
-                    pid: AGENT.subject.pid,
-                    tick: 102,
-                },
-            },
-            100,
-            Some(&mut vmo),
-        );
-        assert_eq!(revoke_reply.status, Ok(()));
-        assert_eq!(revoke_reply.value0, 1);
-
-        let audit_reply = dispatch_request(
-            &mut engine,
-            ADMIN,
-            RBusRequest {
-                request_id: 8,
-                payload: RBusRequestPayload::AuditTail {
-                    max_entries: 10,
-                    out_offset: 0,
-                    out_capacity: vmo.len() as u64,
-                },
-            },
-            100,
-            Some(&mut vmo),
-        );
-        assert_eq!(audit_reply.status, Ok(()));
-        let entries = decode_entries(&vmo[..audit_reply.bytes_written as usize]).unwrap();
-        assert!(entries.len() >= 3);
-
-        // Unsupported ops and missing VMO return explicit errors.
-        let state_reply = dispatch_request(
-            &mut engine,
-            ADMIN,
-            RBusRequest {
-                request_id: 9,
-                payload: RBusRequestPayload::State {
-                    req_offset: 0,
-                    req_len: 0,
-                    out_offset: 0,
-                    out_capacity: 0,
-                    tick: 103,
-                },
-            },
-            100,
-            None,
-        );
-        assert_eq!(state_reply.status, Err(RBusError::Unsupported));
-
-        let no_vmo_list = dispatch_request(
-            &mut engine,
-            ADMIN,
-            RBusRequest {
-                request_id: 10,
-                payload: RBusRequestPayload::List {
-                    out_offset: 0,
-                    out_capacity: 64,
-                },
-            },
-            100,
-            None,
-        );
-        assert_eq!(no_vmo_list.status, Err(RBusError::Invalid));
-    }
-
-    #[test]
-    fn client_supplied_ticks_do_not_move_broker_time() {
-        let mut engine = test_engine();
-        let mut vmo = vec![0u8; 65_536];
-        let grant = GrantIssuePayload {
-            subject: AGENT.subject,
-            scope: ResourceScope::workspace("/work/alpha").unwrap(),
-            actions: ActionMask::READ,
-            autonomy: AutonomyMode::Delegated,
-            confirmation: ConfirmationPolicy::None,
-            expires_tick: Some(5000),
-            snapshot_name: None,
-        };
-        engine.handle_grant_issue(ADMIN, grant, 100).unwrap();
-        let read = CallRequest {
-            service: String::from("vfs"),
-            action: String::from("read"),
-            resource: String::from("/work/alpha/doc.txt"),
-            args: vec![(
-                String::from("path"),
-                Value::Str(String::from("/work/alpha/doc.txt")),
-            )],
-            expected_version: None,
-            idempotency_key: None,
-            confirmed: false,
-        }
-        .encode()
-        .unwrap();
-        // (broker clock, tick claimed by the client, expected outcome)
-        for (now, claimed, expected) in [
-            (6000, 0, Err(RBusError::Expired)),
-            (6000, 4000, Err(RBusError::Expired)),
-            (4000, u64::MAX, Ok(())),
-        ] {
-            vmo[..read.len()].copy_from_slice(&read);
-            let reply = dispatch_request(
-                &mut engine,
-                AGENT,
-                RBusRequest {
-                    request_id: 1,
-                    payload: RBusRequestPayload::Call {
-                        req_offset: 0,
-                        req_len: read.len() as u64,
-                        out_offset: 32_768,
-                        out_capacity: 32_768,
-                        tick: claimed,
-                    },
-                },
-                now,
-                Some(&mut vmo),
-            );
-            assert_eq!(reply.status, Ok(()));
-            let resp =
-                CallResponse::decode(&vmo[32_768..32_768 + reply.bytes_written as usize]).unwrap();
-            assert_eq!(resp.status, expected, "now={now} claimed={claimed}");
-            assert_eq!(engine.audit_log().entries().last().unwrap().tick, now);
-        }
-    }
-
-    #[test]
-    fn broker_client_capacity_supports_32_wait_handles() {
-        assert_eq!(MAX_CLIENTS, 32);
-        assert_eq!(rustic_sdk::abi::runtime::MAX_WAIT_HANDLES, 32);
-    }
-}
+#[path = "server_tests.rs"]
+mod tests;

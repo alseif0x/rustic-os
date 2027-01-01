@@ -1178,9 +1178,27 @@ pub(super) fn dispatch_desktop_app_launch(
                 "Disabled in this Clean Edition build",
             );
         }
-        "browser" | "firefox" => {
+        "browser" => {
             app_domain::launch_default_browser_app(me, vfs, rbus, jobs, pending_rbus, false, None)
         }
+        s if s.starts_with("browser:") => app_domain::launch_default_browser_app(
+            me,
+            vfs,
+            rbus,
+            jobs,
+            pending_rbus,
+            false,
+            s.strip_prefix("browser:"),
+        ),
+        "firefox" => app_domain::launch_firefox_explicit(me, vfs, rbus, jobs, pending_rbus, None),
+        s if s.starts_with("firefox:") => app_domain::launch_firefox_explicit(
+            me,
+            vfs,
+            rbus,
+            jobs,
+            pending_rbus,
+            s.strip_prefix("firefox:"),
+        ),
         "browser-fallback" => {
             app_domain::launch_default_browser_app(me, vfs, rbus, jobs, pending_rbus, true, None)
         }

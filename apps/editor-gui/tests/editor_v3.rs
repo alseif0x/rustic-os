@@ -682,3 +682,101 @@ fn editor_v6_tall_2560x1600_scene_bin_no_142_cmd_truncation() {
     let encoded_count = u32::from_le_bytes([bin[0], bin[1], bin[2], bin[3]]) as usize;
     assert_eq!(encoded_count, cmds.len());
 }
+
+#[test]
+fn editor_handles_open_path_handoff_and_shell_config_changed() {
+    struct HandoffBus {
+        events: VecDeque<(u64, &'static str, &'static str)>,
+        read_paths: Vec<String>,
+        shell_reads: u32,
+        last_nodes: Vec<Value>,
+    }
+    impl EditorBus for HandoffBus {
+        fn call(&mut self, req: &CallRequest) -> Result<CallResponse, RBusError> {
+            let ok = |payload: Value| {
+                Ok(CallResponse {
+                    status: Ok(()),
+                    new_version: None,
+                    payload,
+                    audit_seq: 1,
+                })
+            };
+            match (req.service.as_str(), req.action.as_str()) {
+                ("ui", "open") => ok(Value::Map(vec![(String::from("window_id"), Value::U64(4))])),
+                ("ui", "shell_config") => {
+                    self.shell_reads += 1;
+                    ok(Value::Map(vec![(
+                        String::from("theme_pack"),
+                        Value::Str(String::from(if self.shell_reads >= 2 {
+                            "alabaster"
+                        } else {
+                            "obsidian"
+                        })),
+                    )]))
+                }
+                ("ui", "set_scene") => {
+                    if let Some(Value::List(nodes)) = req.arg("nodes") {
+                        self.last_nodes = nodes.clone();
+                    }
+                    ok(Value::Null)
+                }
+                ("vfs", "read") => {
+                    let path = req.arg("path").and_then(Value::as_str).unwrap_or("");
+                    self.read_paths.push(String::from(path));
+                    ok(Value::Map(vec![
+                        (String::from("content"), Value::Str(format!("// {path}\n"))),
+                        (String::from("version"), Value::U64(1)),
+                    ]))
+                }
+                ("ui", "poll_event") => {
+                    if let Some((nid, act, arg)) = self.events.pop_front() {
+                        ok(Value::Map(vec![
+                            (String::from("has_event"), Value::Bool(true)),
+                            (String::from("node_id"), Value::U64(nid)),
+                            (String::from("action"), Value::Str(String::from(act))),
+                            (String::from("arg"), Value::Str(String::from(arg))),
+                        ]))
+                    } else {
+                        ok(Value::Map(vec![(
+                            String::from("has_event"),
+                            Value::Bool(false),
+                        )]))
+                    }
+                }
+                _ => ok(Value::Null),
+            }
+        }
+        fn sleep_briefly(&mut self) {}
+    }
+
+    let mut bus = HandoffBus {
+        events: VecDeque::from([
+            (0, "open_path", "/work/second.rs"),
+            (0, "shell_config_changed", ""),
+        ]),
+        read_paths: Vec::new(),
+        shell_reads: 0,
+        last_nodes: Vec::new(),
+    };
+    let cfg = EditorConfig {
+        path: String::from("/work/first.rs"),
+        max_idle_polls: 1,
+        ..EditorConfig::default()
+    };
+    execute(&mut bus, &cfg).unwrap();
+    assert!(
+        bus.read_paths.iter().any(|p| p == "/work/second.rs"),
+        "open_path must load the target file in editor-gui: {:?}",
+        bus.read_paths
+    );
+    assert!(
+        bus.last_nodes
+            .iter()
+            .any(|n| n.get("id").and_then(Value::as_u64) == Some(NODE_TAB_BASE + 1)),
+        "open_path must open a second tab for /work/second.rs"
+    );
+    assert!(
+        bus.shell_reads >= 2,
+        "shell_config_changed must refresh Editor theme immediately"
+    );
+}

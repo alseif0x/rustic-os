@@ -1104,7 +1104,7 @@ fn snap_rollback_detects_audit_rewind_appends_chained_event_and_surfaces_in_veri
 #[test]
 fn runtime_max_wait_handles_capacity_is_32() {
     assert_eq!(rustic_sdk::abi::runtime::MAX_WAIT_HANDLES, 32);
-    assert_eq!(crate::server::MAX_CLIENTS, 32);
+    assert_eq!(crate::server::MAX_CLIENTS, 64);
 }
 
 #[test]

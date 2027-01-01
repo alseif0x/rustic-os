@@ -263,6 +263,7 @@ impl<F: BrokerFs> BrokerEngine<F> {
             ("ui", "set_telemetry") => self.exec_ui_set_telemetry(req),
             ("ui", "shell_overlay") => self.exec_ui_shell_overlay(req),
             ("ui", "tiling") => self.exec_ui_tiling(req),
+            ("ui", "perf") => self.exec_ui_perf(),
             ("ui", "trusted_prompt_show") => self.exec_ui_trusted_prompt_show(caller, req),
             ("ui", "trusted_prompt_poll") => self.exec_ui_trusted_prompt_poll(caller),
             ("ui", "trusted_prompt_dismiss") => self.exec_ui_trusted_prompt_dismiss(caller, req),
@@ -711,6 +712,7 @@ pub(super) fn should_skip_idle_audit(
             | ("ui", "shell_config")
             | ("ui", "cursor")
             | ("ui", "info")
+            | ("ui", "perf")
             | ("ui", "a11y_status")
             | ("ui", "status_bar")
             | ("session", "status") => true,

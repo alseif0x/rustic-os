@@ -187,3 +187,93 @@ fn store_v6_persistent_text_field_preserves_caret_selection_and_clipboard() {
         Some("https://ota.dev.test")
     );
 }
+
+#[test]
+fn store_handles_open_path_rpkg_and_shell_config_changed() {
+    struct HandoffBus {
+        events: VecDeque<(u64, &'static str, &'static str)>,
+        shell_reads: u32,
+        last_nodes: Vec<Value>,
+    }
+    impl StoreBus for HandoffBus {
+        fn call(&mut self, req: &CallRequest) -> Result<CallResponse, RBusError> {
+            let ok = |payload: Value| {
+                Ok(CallResponse {
+                    status: Ok(()),
+                    new_version: None,
+                    payload,
+                    audit_seq: 1,
+                })
+            };
+            match (req.service.as_str(), req.action.as_str()) {
+                ("ui", "open") => ok(Value::Map(vec![(String::from("window_id"), Value::U64(4))])),
+                ("ui", "shell_config") => {
+                    self.shell_reads += 1;
+                    let pack = if self.shell_reads >= 2 {
+                        "alabaster"
+                    } else {
+                        "obsidian"
+                    };
+                    ok(Value::Map(vec![
+                        (String::from("theme_pack"), Value::Str(String::from(pack))),
+                        (
+                            String::from("theme"),
+                            Value::Str(String::from(if pack == "alabaster" {
+                                "light"
+                            } else {
+                                "dark"
+                            })),
+                        ),
+                    ]))
+                }
+                ("ui", "set_scene") => {
+                    if let Some(Value::List(nodes)) = req.arg("nodes") {
+                        self.last_nodes = nodes.clone();
+                    }
+                    ok(Value::Null)
+                }
+                ("ui", "poll_event") => {
+                    if let Some((nid, act, arg)) = self.events.pop_front() {
+                        ok(Value::Map(vec![
+                            (String::from("has_event"), Value::Bool(true)),
+                            (String::from("node_id"), Value::U64(nid)),
+                            (String::from("action"), Value::Str(String::from(act))),
+                            (String::from("arg"), Value::Str(String::from(arg))),
+                        ]))
+                    } else {
+                        ok(Value::Map(vec![(
+                            String::from("has_event"),
+                            Value::Bool(false),
+                        )]))
+                    }
+                }
+                _ => ok(Value::Map(Vec::new())),
+            }
+        }
+        fn sleep_briefly(&mut self) {}
+    }
+
+    let mut bus = HandoffBus {
+        events: VecDeque::from([
+            (0, "open_path", "/packages/demo-tool.rpkg"),
+            (0, "shell_config_changed", ""),
+        ]),
+        shell_reads: 0,
+        last_nodes: Vec::new(),
+    };
+    let cfg = StoreConfig {
+        max_idle_polls: 1,
+        ..StoreConfig::default()
+    };
+    execute(&mut bus, &cfg).unwrap();
+    assert!(
+        bus.last_nodes
+            .iter()
+            .any(|n| n.get("name").and_then(Value::as_str) == Some("PkgAction_demo-tool")),
+        "open_path must stage the local .rpkg into visible Store items"
+    );
+    assert!(
+        bus.shell_reads >= 2,
+        "shell_config_changed must refresh Store theme immediately"
+    );
+}

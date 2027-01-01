@@ -1058,7 +1058,7 @@ mod tests {
             "wifi [status|scan|log",
             "net [info|rules|ntp]",
             "bt [status|scan|pair|disconnect]",
-            "ui [info|windows]",
+            "ui [info|windows|perf]",
             "ping ",
             "https ",
             "ps ",

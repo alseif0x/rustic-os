@@ -947,7 +947,11 @@ pub fn execute(bus: &mut impl EditorBus, cfg: &EditorConfig) -> Result<(), &'sta
                 }
                 continue;
             }
-            if action == "drop_file" && !arg.is_empty() {
+            if action == "shell_config_changed" {
+                refresh_theme(bus, &mut state);
+                continue;
+            }
+            if matches!(action, "drop_file" | "open_path") && !arg.is_empty() {
                 open_or_switch_tab(bus, &mut state, arg, metrics);
                 continue;
             }

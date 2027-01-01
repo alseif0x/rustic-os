@@ -144,6 +144,15 @@ impl<F: BrokerFs> BrokerEngine<F> {
             return Err(invalid("invalid_args"));
         }
         let prefix = super::app_domain_ios::parse_opt_launch_prefix(domain, req)?;
+        if domain == "linux"
+            && !self.app_domain.linux_running
+            && self.fs.stat("/var/pkg/app-domain/bzImage").is_err()
+        {
+            return Err(ExecFailure::with_detail(
+                RBusError::NotFound,
+                "linux_app_domain_not_installed",
+            ));
+        }
         if self.app_domain.pending.len() >= MAX_PENDING_COMMANDS {
             return Err(full("launch_queue_full"));
         }
@@ -515,8 +524,32 @@ mod tests {
     }
 
     #[test]
-    fn apps_launch_validation_injection_rejection_and_queue_cap() {
+    fn apps_launch_returns_not_found_when_linux_app_domain_absent() {
         let mut engine = BrokerEngine::new(MockFs::new());
+        let resp = call(
+            &mut engine,
+            ADMIN,
+            "launch",
+            vec![
+                ks("app_id", "firefox"),
+                ks("url", "https://rusticos.dev"),
+                ks("domain", "linux"),
+            ],
+            1,
+        );
+        assert_eq!(resp.status, Err(RBusError::NotFound));
+        assert_eq!(
+            resp.payload.get("error").and_then(Value::as_str),
+            Some("linux_app_domain_not_installed")
+        );
+        assert!(engine.app_domain.pending.is_empty());
+    }
+
+    #[test]
+    fn apps_launch_validation_injection_rejection_and_queue_cap() {
+        let mut fs = MockFs::new();
+        fs.seed_file("/var/pkg/app-domain/bzImage", b"kernel");
+        let mut engine = BrokerEngine::new(fs);
         let long_id = "a".repeat(65);
         for bad_id in ["../etc/passwd", "firefox;id", "app space", "a/b", &long_id] {
             let r = call(&mut engine, ADMIN, "launch", vec![ks("app_id", bad_id)], 1);
@@ -803,7 +836,9 @@ mod tests {
 
     #[test]
     fn apps_rbac_enforces_read_write_and_admin_boundaries() {
-        let mut engine = BrokerEngine::new(MockFs::new());
+        let mut fs = MockFs::new();
+        fs.seed_file("/var/pkg/app-domain/bzImage", b"kernel");
+        let mut engine = BrokerEngine::new(fs);
         grant_apps(&mut engine, READER.subject, ActionMask::READ, 1);
         grant_apps(
             &mut engine,
