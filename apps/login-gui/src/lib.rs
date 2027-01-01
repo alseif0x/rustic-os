@@ -11,6 +11,7 @@ extern crate alloc;
 
 pub mod app;
 pub mod scene;
+pub mod view;
 
 use alloc::string::String;
 

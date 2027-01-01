@@ -9,6 +9,8 @@
 extern crate alloc;
 
 pub mod app;
+pub mod calc;
+pub mod commands;
 mod query;
 pub mod scene;
 

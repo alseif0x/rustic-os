@@ -5,12 +5,13 @@ use alloc::{format, string::String, vec, vec::Vec};
 use rustic_sdk::{
     rbus::{CallRequest, CallResponse, RBusError, Value},
     ui_kit::{
-        ShellThemeSnapshot, WIN_FLAG_FRAMELESS, WIN_FLAG_FULLSCREEN, open_window_request,
-        parse_shell_config, query_shell_config_request,
+        ShellThemeSnapshot, TextFieldOutcome, WIN_FLAG_FRAMELESS, WIN_FLAG_FULLSCREEN,
+        open_window_request, parse_shell_config, query_shell_config_request,
     },
 };
 
-use crate::scene::build_scene;
+use crate::scene::build_scene_with_ui;
+use crate::view::{LoginViewState, PowerConfirmAction, dispatch_text_field};
 
 pub const NODE_WINDOW: u64 = 0;
 pub const NODE_HEADING: u64 = 1;
@@ -21,6 +22,10 @@ pub const NODE_STATUS: u64 = 5;
 pub const NODE_BTN_REBOOT: u64 = 6;
 pub const NODE_BTN_POWEROFF: u64 = 7;
 pub const NODE_BTN_KEYMAP: u64 = 8;
+pub const NODE_BTN_PASS_REVEAL: u64 = 9;
+pub const NODE_STATUS_PILL: u64 = 10;
+pub const NODE_BTN_POWER_CONFIRM: u64 = 11;
+pub const NODE_BTN_POWER_CANCEL: u64 = 12;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LoginMode {
@@ -136,7 +141,7 @@ impl LoginState {
     }
 }
 
-fn rbus_req(
+pub(crate) fn rbus_req(
     service: &str,
     action: &str,
     resource: &str,
@@ -190,10 +195,11 @@ fn push_scene(
     bus: &mut impl LoginBus,
     window_id: u64,
     state: &LoginState,
+    ui: &mut LoginViewState,
     w: u64,
     h: u64,
 ) -> Result<(), &'static str> {
-    let (nodes, cmds) = build_scene(state, w, h);
+    let (nodes, cmds) = build_scene_with_ui(state, ui, w, h);
     let resp = bus
         .call(&rbus_req(
             "ui",
@@ -220,7 +226,13 @@ fn sync_shell_appearance(bus: &mut impl LoginBus, state: &mut LoginState) {
         && resp.payload.as_map().is_some()
     {
         snap = parse_shell_config(&resp.payload);
-        if resp.payload.get("theme").and_then(Value::as_str).is_some() {
+        if resp.payload.get("theme").and_then(Value::as_str).is_some()
+            || resp
+                .payload
+                .get("theme_pack")
+                .and_then(Value::as_str)
+                .is_some()
+        {
             theme_from_shell = true;
         }
         if let Some(layout) = resp.payload.get("layout").and_then(Value::as_str) {
@@ -443,10 +455,47 @@ fn attempt_login(bus: &mut impl LoginBus, state: &mut LoginState) {
     }
 }
 
+fn execute_power_action(
+    bus: &mut impl LoginBus,
+    state: &mut LoginState,
+    ui: &mut LoginViewState,
+    action: PowerConfirmAction,
+) {
+    ui.pending_power_confirm = None;
+    let _ = bus.call(&rbus_req(
+        "sys",
+        "power",
+        "service:sys",
+        vec![(
+            String::from("action"),
+            Value::Str(String::from(action.as_rbus_action())),
+        )],
+    ));
+    state.error_flash = false;
+    state.status_line = match action {
+        PowerConfirmAction::Reboot => {
+            if state.lang == "es" {
+                String::from("Reiniciando...")
+            } else {
+                String::from("Rebooting...")
+            }
+        }
+        PowerConfirmAction::PowerOff => {
+            if state.lang == "es" {
+                String::from("Apagando...")
+            } else {
+                String::from("Powering off...")
+            }
+        }
+    };
+}
+
 /// Executes the interactive Display Manager / Lock Screen loop.
 pub fn execute(bus: &mut impl LoginBus, cfg: &LoginConfig) -> Result<(), &'static str> {
     let mut state = LoginState::new(cfg.mode);
     refresh_session_meta(bus, &mut state);
+    let mut ui = LoginViewState::from_login_state(&state);
+    ui.refresh_telemetry(bus);
 
     let title = match cfg.mode {
         LoginMode::Login => "RusticOS Login",
@@ -454,7 +503,7 @@ pub fn execute(bus: &mut impl LoginBus, cfg: &LoginConfig) -> Result<(), &'stati
     };
     let (mut w, mut h) = query_display_bounds(bus, cfg);
     let mut window_id = open_window(bus, w, h, title)?;
-    push_scene(bus, window_id, &state, w, h)?;
+    push_scene(bus, window_id, &state, &mut ui, w, h)?;
 
     let mut idle_polls = 0u64;
     loop {
@@ -517,70 +566,230 @@ pub fn execute(bus: &mut impl LoginBus, cfg: &LoginConfig) -> Result<(), &'stati
                 continue;
             }
 
+            let user_editable = state.mode == LoginMode::Login || state.initial_setup;
+
             match (node_id, action) {
                 (_, "window_blur") => {
                     state.focused_input = 0;
+                    ui.user_field.focused = false;
+                    ui.pass_field.focused = false;
+                    ui.pending_power_confirm = None;
                 }
                 (_, "focus_changed") => {
                     let fid = arg.trim().parse::<u64>().unwrap_or(0);
                     state.focused_input = if fid == NODE_INPUT_PASS {
                         NODE_INPUT_PASS
-                    } else if fid == NODE_INPUT_USER
-                        && (state.mode == LoginMode::Login || state.initial_setup)
-                    {
+                    } else if fid == NODE_INPUT_USER && user_editable {
                         NODE_INPUT_USER
                     } else {
                         0
                     };
+                    ui.sync_from_state(&state);
                 }
-                (NODE_INPUT_USER, "focus" | "click")
-                    if state.mode == LoginMode::Login || state.initial_setup =>
-                {
-                    state.focused_input = NODE_INPUT_USER;
+                (_, "key" | "key_down") if arg == "Escape" => {
+                    if ui.pending_power_confirm.take().is_some() {
+                        state.error_flash = false;
+                        state.status_line = if state.lang == "es" {
+                            String::from("Accion de energia cancelada.")
+                        } else {
+                            String::from("Power action cancelled.")
+                        };
+                    }
                 }
-                (NODE_INPUT_USER, "set_value")
-                    if state.mode == LoginMode::Login || state.initial_setup =>
+                (_, "key" | "key_down") if arg == "Tab" || arg == "Shift+Tab" => {
+                    ui.pending_power_confirm = None;
+                    if user_editable {
+                        state.focused_input = if state.focused_input == NODE_INPUT_USER {
+                            NODE_INPUT_PASS
+                        } else {
+                            NODE_INPUT_USER
+                        };
+                        ui.sync_from_state(&state);
+                    }
+                }
+                (NODE_BTN_PASS_REVEAL, "click") => {
+                    ui.pending_power_confirm = None;
+                    ui.toggle_password_reveal();
+                    state.focused_input = NODE_INPUT_PASS;
+                    ui.sync_from_state(&state);
+                }
+                (NODE_INPUT_USER, act)
+                    if user_editable
+                        && matches!(
+                            act,
+                            "focus"
+                                | "click"
+                                | "double_click"
+                                | "triple_click"
+                                | "drag"
+                                | "set_value"
+                                | "text"
+                                | "key"
+                                | "key_down"
+                                | "paste"
+                                | "clipboard_paste"
+                                | "copy"
+                                | "clipboard_copy"
+                                | "cut"
+                                | "clipboard_cut"
+                                | "select_all"
+                                | "shortcut"
+                        ) =>
                 {
-                    state.focused_input = NODE_INPUT_USER;
-                    state.username = String::from(arg);
+                    ui.pending_power_confirm = None;
+                    ui.user_field.focused = true;
+                    ui.pass_field.focused = false;
+                    let out = dispatch_text_field(&mut ui.user_field, act, arg, bus);
+                    ui.sync_to_state(&mut state);
+                    if out == TextFieldOutcome::Submitted {
+                        state.focused_input = NODE_INPUT_PASS;
+                        ui.sync_from_state(&state);
+                    }
                 }
                 (NODE_INPUT_USER, "submit") => {
+                    ui.pending_power_confirm = None;
                     state.focused_input = NODE_INPUT_PASS;
+                    ui.sync_from_state(&state);
                 }
-                (NODE_INPUT_PASS, "focus" | "click") => {
-                    state.focused_input = NODE_INPUT_PASS;
+                (NODE_INPUT_PASS, act)
+                    if matches!(
+                        act,
+                        "focus"
+                            | "click"
+                            | "double_click"
+                            | "triple_click"
+                            | "drag"
+                            | "set_value"
+                            | "text"
+                            | "key"
+                            | "key_down"
+                            | "paste"
+                            | "clipboard_paste"
+                            | "copy"
+                            | "clipboard_copy"
+                            | "cut"
+                            | "clipboard_cut"
+                            | "select_all"
+                            | "shortcut"
+                    ) =>
+                {
+                    ui.pending_power_confirm = None;
+                    ui.pass_field.focused = true;
+                    ui.user_field.focused = false;
+                    let prev_pass = ui.pass_field.text.clone();
+                    let out = dispatch_text_field(&mut ui.pass_field, act, arg, bus);
+                    ui.sync_to_state(&mut state);
+                    if state.password != prev_pass {
+                        state.error_flash = false;
+                    }
+                    if out == TextFieldOutcome::Submitted {
+                        attempt_login(bus, &mut state);
+                        ui.sync_from_state(&state);
+                        if state.authenticated {
+                            break;
+                        }
+                    }
                 }
-                (NODE_INPUT_PASS, "set_value") => {
-                    state.focused_input = NODE_INPUT_PASS;
-                    state.password = String::from(arg);
-                    state.error_flash = false;
+                (0, act)
+                    if matches!(
+                        act,
+                        "text"
+                            | "key"
+                            | "key_down"
+                            | "paste"
+                            | "clipboard_paste"
+                            | "copy"
+                            | "clipboard_copy"
+                            | "cut"
+                            | "clipboard_cut"
+                            | "select_all"
+                            | "shortcut"
+                    ) =>
+                {
+                    ui.pending_power_confirm = None;
+                    if state.focused_input == NODE_INPUT_USER && user_editable {
+                        let out = dispatch_text_field(&mut ui.user_field, act, arg, bus);
+                        ui.sync_to_state(&mut state);
+                        if out == TextFieldOutcome::Submitted {
+                            state.focused_input = NODE_INPUT_PASS;
+                            ui.sync_from_state(&state);
+                        }
+                    } else if state.focused_input == NODE_INPUT_PASS {
+                        let prev_pass = ui.pass_field.text.clone();
+                        let out = dispatch_text_field(&mut ui.pass_field, act, arg, bus);
+                        ui.sync_to_state(&mut state);
+                        if state.password != prev_pass {
+                            state.error_flash = false;
+                        }
+                        if out == TextFieldOutcome::Submitted {
+                            attempt_login(bus, &mut state);
+                            ui.sync_from_state(&state);
+                            if state.authenticated {
+                                break;
+                            }
+                        }
+                    }
                 }
                 (NODE_INPUT_PASS, "submit") | (NODE_BTN_SIGN_IN, "click") => {
+                    ui.pending_power_confirm = None;
                     attempt_login(bus, &mut state);
+                    ui.sync_from_state(&state);
                     if state.authenticated {
                         break;
                     }
                 }
                 (NODE_BTN_KEYMAP, "click") => {
+                    ui.pending_power_confirm = None;
                     toggle_keymap(bus, &mut state);
                 }
                 (NODE_BTN_REBOOT, "click") => {
-                    let _ = bus.call(&rbus_req(
-                        "sys",
-                        "power",
-                        "service:sys",
-                        vec![(String::from("action"), Value::Str(String::from("reboot")))],
-                    ));
-                    state.status_line = String::from("Rebooting...");
+                    if arg.eq_ignore_ascii_case("confirm")
+                        || ui.pending_power_confirm == Some(PowerConfirmAction::Reboot)
+                    {
+                        execute_power_action(bus, &mut state, &mut ui, PowerConfirmAction::Reboot);
+                    } else {
+                        ui.pending_power_confirm = Some(PowerConfirmAction::Reboot);
+                        state.error_flash = false;
+                        state.status_line = if state.lang == "es" {
+                            String::from("Pulsa Reiniciar de nuevo o Confirmar para reiniciar.")
+                        } else {
+                            String::from("Click Reboot again or Confirm to restart.")
+                        };
+                    }
                 }
                 (NODE_BTN_POWEROFF, "click") => {
-                    let _ = bus.call(&rbus_req(
-                        "sys",
-                        "power",
-                        "service:sys",
-                        vec![(String::from("action"), Value::Str(String::from("poweroff")))],
-                    ));
-                    state.status_line = String::from("Powering off...");
+                    if arg.eq_ignore_ascii_case("confirm")
+                        || ui.pending_power_confirm == Some(PowerConfirmAction::PowerOff)
+                    {
+                        execute_power_action(
+                            bus,
+                            &mut state,
+                            &mut ui,
+                            PowerConfirmAction::PowerOff,
+                        );
+                    } else {
+                        ui.pending_power_confirm = Some(PowerConfirmAction::PowerOff);
+                        state.error_flash = false;
+                        state.status_line = if state.lang == "es" {
+                            String::from("Pulsa Apagar de nuevo o Confirmar para apagar.")
+                        } else {
+                            String::from("Click Power Off again or Confirm to shut down.")
+                        };
+                    }
+                }
+                (NODE_BTN_POWER_CONFIRM, "click") => {
+                    if let Some(pending) = ui.pending_power_confirm {
+                        execute_power_action(bus, &mut state, &mut ui, pending);
+                    }
+                }
+                (NODE_BTN_POWER_CANCEL, "click") => {
+                    ui.pending_power_confirm = None;
+                    state.error_flash = false;
+                    state.status_line = if state.lang == "es" {
+                        String::from("Accion de energia cancelada.")
+                    } else {
+                        String::from("Power action cancelled.")
+                    };
                 }
                 _ => {}
             }
@@ -607,7 +816,7 @@ pub fn execute(bus: &mut impl LoginBus, cfg: &LoginConfig) -> Result<(), &'stati
                     } else {
                         String::from("Authentication required to unlock desktop.")
                     };
-                    push_scene(bus, window_id, &state, w, h)?;
+                    push_scene(bus, window_id, &state, &mut ui, w, h)?;
                     continue;
                 }
                 Err(_) => return Ok(()),
@@ -664,11 +873,11 @@ pub fn execute(bus: &mut impl LoginBus, cfg: &LoginConfig) -> Result<(), &'stati
             // The compositor leaves focus where the user put it while the declared focus is
             // unchanged; releasing it first makes the next declaration a real request.
             let target = core::mem::take(&mut state.focused_input);
-            push_scene(bus, window_id, &state, w, h)?;
+            push_scene(bus, window_id, &state, &mut ui, w, h)?;
             state.focused_input = target;
         }
         if handled_any || clock_changed {
-            push_scene(bus, window_id, &state, w, h)?;
+            push_scene(bus, window_id, &state, &mut ui, w, h)?;
             continue;
         }
 
@@ -1147,3 +1356,7 @@ mod tests {
         assert_eq!(clock_unsynced, "16:30");
     }
 }
+
+#[cfg(test)]
+#[path = "tests_v6.rs"]
+mod tests_v6;
