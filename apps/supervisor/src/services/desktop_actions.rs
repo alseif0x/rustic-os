@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Desktop v6 supervisor launch actions: hardware brightness controls (`brightness_up`,
-//! `brightness_down`, `brightness_set:<0..100>`) and enhanced VFS PNG screenshot saving
-//! (`/home/<user>/Pictures/Screenshots/screenshot-<ticks>.png`).
+//! `brightness_down`, `brightness_set:<0..100>`), enhanced VFS PNG screenshot saving
+//! (`/home/<user>/Pictures/Screenshots/screenshot-<ticks>.png`), and hung-app
+//! `force_kill:<pid>` termination with strict system-service protection.
 #![forbid(unsafe_code)]
 
 use alloc::{format, string::String};
@@ -13,13 +14,60 @@ pub(crate) const MAX_BRIGHTNESS_PCT: u64 = 100;
 /// Step increment/decrement for hardware `Fn` brightness keys (`10%`).
 pub(crate) const BRIGHTNESS_STEP_PCT: u64 = 10;
 
-/// Parsed desktop hardware/screenshot action handled by [`try_handle_desktop_action`].
+/// Critical infrastructure / `Role::System` service names that `force_kill:<pid>` MUST NEVER kill.
+pub(crate) const PROTECTED_SYSTEM_JOBS: &[&str] = &[
+    "supervisor",
+    "init",
+    "kernel",
+    "shell",
+    "nvme-drv",
+    "ahci-drv",
+    "virtio-blk-drv",
+    "ramdisk-drv",
+    "vfs-srv",
+    "rbus-broker",
+    "compositor",
+    "virtio-gpu-drv",
+    "virtio-input-drv",
+    "ps2-input-drv",
+    "i2c-hid-drv",
+    "xhci-drv",
+    "net-srv",
+    "virtio-net-drv",
+    "e1000-drv",
+    "rtl8139-drv",
+    "iwlwifi-drv",
+    "virtio-rng-drv",
+    "driver-vm-srv",
+    "app-vm-srv",
+    "virtio-vsock-drv",
+    "mcp-adapter",
+    "llm-bridge",
+    "hda-drv",
+    "virtio-snd-drv",
+    "sshd",
+    "login-gui",
+];
+
+/// Parsed desktop hardware/screenshot/hung-app action handled by [`try_handle_desktop_action`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum DesktopAction {
     BrightnessUp,
     BrightnessDown,
     BrightnessSet(u64),
     Screenshot,
+    ForceKill(u64),
+}
+
+/// Pure policy decision for a hung-app `force_kill:<pid>` request against tracked jobs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ForceKillDecision {
+    /// Safe to terminate tracked user GUI job at index `idx` with display name `name`.
+    Allow { idx: usize, name: String },
+    /// Refused because `name` is a protected system/infrastructure job or non-auto-reap daemon.
+    RefusedProtected { name: String },
+    /// No tracked user job matched `pid` (already exited or belongs to a core service outside `jobs`).
+    NotFound,
 }
 
 /// Parses a supervisor launch token into a bounded [`DesktopAction`], returning `None` for
@@ -30,11 +78,63 @@ pub(crate) fn parse_desktop_action(app: &str) -> Option<DesktopAction> {
         "brightness_down" => Some(DesktopAction::BrightnessDown),
         "screenshot" => Some(DesktopAction::Screenshot),
         other => {
-            let raw = other.strip_prefix("brightness_set:")?.trim();
-            let parsed = raw.parse::<u64>().ok()?;
-            Some(DesktopAction::BrightnessSet(
-                parsed.clamp(MIN_BRIGHTNESS_PCT, MAX_BRIGHTNESS_PCT),
-            ))
+            if let Some(raw) = other.strip_prefix("brightness_set:") {
+                let parsed = raw.trim().parse::<u64>().ok()?;
+                return Some(DesktopAction::BrightnessSet(
+                    parsed.clamp(MIN_BRIGHTNESS_PCT, MAX_BRIGHTNESS_PCT),
+                ));
+            }
+            if let Some(raw) = other.strip_prefix("force_kill:") {
+                let parsed = raw.trim().parse::<u64>().ok()?;
+                return (parsed > 0).then_some(DesktopAction::ForceKill(parsed));
+            }
+            None
+        }
+    }
+}
+
+/// Returns `true` when `name` refers to a protected core system service or driver daemon.
+pub(crate) fn is_protected_system_job(name: &str) -> bool {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    let clean = trimmed
+        .strip_suffix(".elf")
+        .or_else(|| trimmed.strip_suffix(".ELF"))
+        .unwrap_or(trimmed);
+    if PROTECTED_SYSTEM_JOBS
+        .iter()
+        .any(|p| clean.eq_ignore_ascii_case(p))
+    {
+        return true;
+    }
+    let bytes = clean.as_bytes();
+    let ends_ci = |suffix: &[u8]| {
+        bytes.len() >= suffix.len()
+            && bytes[bytes.len() - suffix.len()..].eq_ignore_ascii_case(suffix)
+    };
+    ends_ci(b"-drv") || ends_ci(b"-srv") || ends_ci(b"-broker")
+}
+
+/// Evaluates whether `force_kill:<pid>` may terminate a tracked job from `jobs` (`(pid, auto_reap, name)`).
+pub(crate) fn decide_force_kill(pid: u64, jobs: &[(u64, bool, &str)]) -> ForceKillDecision {
+    if pid == 0 {
+        return ForceKillDecision::NotFound;
+    }
+    let Some((idx, &(_, auto_reap, name))) =
+        jobs.iter().enumerate().find(|&(_, &(p, _, _))| p == pid)
+    else {
+        return ForceKillDecision::NotFound;
+    };
+    if !auto_reap || is_protected_system_job(name) {
+        ForceKillDecision::RefusedProtected {
+            name: String::from(name),
+        }
+    } else {
+        ForceKillDecision::Allow {
+            idx,
+            name: String::from(name),
         }
     }
 }
@@ -45,7 +145,7 @@ pub(crate) const fn compute_next_brightness(current: u64, action: DesktopAction)
         DesktopAction::BrightnessUp => current.saturating_add(BRIGHTNESS_STEP_PCT),
         DesktopAction::BrightnessDown => current.saturating_sub(BRIGHTNESS_STEP_PCT),
         DesktopAction::BrightnessSet(lvl) => lvl,
-        DesktopAction::Screenshot => return None,
+        DesktopAction::Screenshot | DesktopAction::ForceKill(_) => return None,
     };
     let clamped = if raw < MIN_BRIGHTNESS_PCT {
         MIN_BRIGHTNESS_PCT
@@ -73,20 +173,24 @@ pub(crate) fn format_screenshot_paths(home: &str, ticks: u64) -> (String, String
 
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
 mod guest {
-    use alloc::{string::String, vec, vec::Vec};
+    use alloc::{format, string::String, vec, vec::Vec};
 
     use rustic_sdk::{
         abi::runtime as abi,
-        rbus::{CallRequest, Value},
+        rbus::{CallRequest, DEFAULT_BOOT_GEN, SubjectId, Value},
         runtime,
     };
 
     use super::{
-        DesktopAction, compute_next_brightness, format_screenshot_paths, parse_desktop_action,
+        DesktopAction, ForceKillDecision, compute_next_brightness, decide_force_kill,
+        format_screenshot_paths, parse_desktop_action,
     };
     use crate::services::{
-        DesktopSessionState, RBusStack, VfsStack,
+        DesktopSessionState, RBusStack, TrackedJob, VfsStack,
+        app_lifecycle::clear_recent_for_job_name,
         desktop::{notify_desktop_toast, query_active_session},
+        kill_and_reap,
+        launchers::close_windows_for_pid,
         telemetry::publish_power_telemetry,
     };
 
@@ -155,11 +259,54 @@ mod guest {
         }
     }
 
-    /// Handles `"brightness_up"`, `"brightness_down"`, `"brightness_set:<0..100>"`, and enhanced
-    /// `"screenshot"` launch actions, returning `true` if `app` was handled.
+    fn force_kill_user_job(
+        rbus: &mut RBusStack,
+        jobs: &mut Vec<TrackedJob>,
+        desktop_session: &mut DesktopSessionState,
+        pid: u64,
+    ) {
+        let decision = {
+            let snapshot: Vec<(u64, bool, &str)> = jobs
+                .iter()
+                .map(|j| (j.pid, j.auto_reap, j.name.as_str()))
+                .collect();
+            decide_force_kill(pid, &snapshot)
+        };
+        match decision {
+            ForceKillDecision::Allow { idx, name } => {
+                close_windows_for_pid(rbus, pid);
+                kill_and_reap(pid);
+                close_windows_for_pid(rbus, pid);
+                let _ = rbus
+                    .client
+                    .revoke_subject(SubjectId::new(DEFAULT_BOOT_GEN, pid));
+                let removed = jobs.swap_remove(idx);
+                if desktop_session.launcher_pid == Some(pid) {
+                    desktop_session.launcher_pid = None;
+                }
+                if desktop_session.login_gui_pid == Some(pid) {
+                    desktop_session.login_gui_pid = None;
+                }
+                clear_recent_for_job_name(&mut desktop_session.recent_launches, &removed.name);
+                notify_desktop_toast(rbus, "Force Closed", &format!("Force closed {name}"));
+            }
+            ForceKillDecision::RefusedProtected { name } => {
+                notify_desktop_toast(
+                    rbus,
+                    "Protected Service",
+                    &format!("Cannot force close system service {name}"),
+                );
+            }
+            ForceKillDecision::NotFound => {}
+        }
+    }
+
+    /// Handles `"brightness_up"`, `"brightness_down"`, `"brightness_set:<0..100>"`, enhanced
+    /// `"screenshot"`, and `"force_kill:<pid>"` launch actions, returning `true` if `app` was handled.
     pub(crate) fn try_handle_desktop_action(
         vfs: &mut VfsStack,
         rbus: &mut RBusStack,
+        jobs: &mut Vec<TrackedJob>,
         desktop_session: &mut DesktopSessionState,
         app: &str,
     ) -> bool {
@@ -174,6 +321,9 @@ mod guest {
             }
             DesktopAction::Screenshot => {
                 capture_screenshot_to_vfs(vfs, rbus);
+            }
+            DesktopAction::ForceKill(pid) => {
+                force_kill_user_job(rbus, jobs, desktop_session, pid);
             }
         }
         true
@@ -242,5 +392,102 @@ mod tests {
         assert_eq!(pic2, "/home/user/Pictures");
         assert_eq!(dir2, "/home/user/Pictures/Screenshots");
         assert_eq!(png2, "/home/user/Pictures/Screenshots/screenshot-7.png");
+    }
+
+    #[test]
+    fn parses_force_kill_and_refuses_all_protected_system_jobs() {
+        assert_eq!(
+            parse_desktop_action("force_kill:42"),
+            Some(DesktopAction::ForceKill(42))
+        );
+        assert_eq!(parse_desktop_action("force_kill:0"), None);
+        assert_eq!(parse_desktop_action("force_kill:-5"), None);
+        assert_eq!(parse_desktop_action("force_kill:abc"), None);
+        assert_eq!(
+            compute_next_brightness(50, DesktopAction::ForceKill(42)),
+            None
+        );
+
+        let protected_names = [
+            "supervisor",
+            "nvme-drv",
+            "vfs-srv",
+            "rbus-broker",
+            "compositor",
+            "net-srv",
+            "driver-vm-srv",
+            "sshd",
+            "login-gui",
+            "custom-drv.elf",
+            "storage-srv",
+            "",
+        ];
+        for name in protected_names {
+            assert!(
+                is_protected_system_job(name),
+                "expected '{name}' to be protected from force_kill"
+            );
+        }
+        for app in [
+            "files",
+            "editor-gui",
+            "desktop-term",
+            "store",
+            "browser-tab",
+        ] {
+            assert!(
+                !is_protected_system_job(app),
+                "user GUI app '{app}' must be force-closable"
+            );
+        }
+
+        let jobs = [
+            (10u64, true, "files"),
+            (11, true, "sshd"),
+            (12, false, "editor-gui"),
+            (13, true, "compositor"),
+            (14, true, "nvme-drv"),
+            (15, true, "vfs-srv"),
+            (16, true, "rbus-broker"),
+            (17, true, "net-srv"),
+            (18, true, "driver-vm-srv"),
+            (19, true, "supervisor"),
+            (20, true, "desktop-term"),
+        ];
+        assert_eq!(
+            decide_force_kill(10, &jobs),
+            ForceKillDecision::Allow {
+                idx: 0,
+                name: String::from("files")
+            }
+        );
+        assert_eq!(
+            decide_force_kill(20, &jobs),
+            ForceKillDecision::Allow {
+                idx: 10,
+                name: String::from("desktop-term")
+            }
+        );
+        for (pid, expected_name) in [
+            (11, "sshd"),
+            (12, "editor-gui"),
+            (13, "compositor"),
+            (14, "nvme-drv"),
+            (15, "vfs-srv"),
+            (16, "rbus-broker"),
+            (17, "net-srv"),
+            (18, "driver-vm-srv"),
+            (19, "supervisor"),
+        ] {
+            assert_eq!(
+                decide_force_kill(pid, &jobs),
+                ForceKillDecision::RefusedProtected {
+                    name: String::from(expected_name)
+                },
+                "pid {pid} ({expected_name}) must be refused"
+            );
+        }
+        assert_eq!(decide_force_kill(0, &jobs), ForceKillDecision::NotFound);
+        assert_eq!(decide_force_kill(999, &jobs), ForceKillDecision::NotFound);
     }
 }

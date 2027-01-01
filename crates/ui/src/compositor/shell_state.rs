@@ -574,6 +574,12 @@ impl Desktop {
         if self.m92.active_overlay == kind {
             return;
         }
+        let had_transient = self.tray_popup.is_some()
+            || self.context_menu.is_some()
+            || self.window_menu.is_some()
+            || self.dock_menu.is_some()
+            || self.alt_tab.is_some()
+            || self.m92.snap_assist.is_some();
         self.tray_popup = None;
         self.hovered_tray_popup_btn = None;
         self.context_menu = None;
@@ -588,6 +594,9 @@ impl Desktop {
         self.m92.overview_drag = None;
         self.m92.overview_hover_win = None;
         let prev = self.m92.active_overlay;
+        let prev_cc_visual = (prev == ShellOverlayKind::ControlCenter)
+            .then(|| self.control_center_visual_rect())
+            .flatten();
         self.m92.active_overlay = kind;
         self.m92.overlay_focus_idx = None;
         if kind == ShellOverlayKind::QuickAccessDrawer {
@@ -613,17 +622,46 @@ impl Desktop {
             self.m92.snap_picker_win = None;
             self.m92.snap_picker_anchor = None;
         }
+        if kind == ShellOverlayKind::ControlCenter {
+            let span = self.start_popover_spring(super::PopoverSpringKind::QuickSettings);
+            if prev == ShellOverlayKind::None
+                && !had_transient
+                && self.full_renders > 0
+                && let Some((from_r, to_r)) = span
+            {
+                self.mark_shadowed_dirty(
+                    from_r.union(to_r),
+                    crate::shadow::ShadowElevation::Floating,
+                );
+                self.mark_shell_bars_dirty();
+                return;
+            }
+        } else if prev == ShellOverlayKind::ControlCenter {
+            let _ = self.cancel_popover_spring(super::PopoverSpringKind::QuickSettings);
+            if kind == ShellOverlayKind::None
+                && !had_transient
+                && self.full_renders > 0
+                && let Some(r) = prev_cc_visual
+            {
+                self.mark_shadowed_dirty(r, crate::shadow::ShadowElevation::Floating);
+                self.mark_shell_bars_dirty();
+                return;
+            }
+        }
         self.mark_full_dirty();
     }
 
     /// Enables or disables reduced motion (instant transitions for overlays/drawers).
     pub fn set_reduced_motion(&mut self, reduced: bool) {
         self.m92.reduced_motion = reduced;
-        if reduced && self.m92.drawer_progress.active {
-            let target = self.m92.drawer_progress.end_val;
-            self.m92.drawer_progress.current_val = target;
-            self.m92.drawer_progress.active = false;
-            self.mark_full_dirty();
+        if reduced {
+            self.settle_all_spring_animations();
+            if self.m92.drawer_progress.active {
+                let target = self.m92.drawer_progress.end_val;
+                self.m92.drawer_progress.current_val = target;
+                self.m92.drawer_progress.active = false;
+                self.mark_full_dirty();
+            }
         }
     }
 
@@ -770,7 +808,7 @@ impl Desktop {
         match self.m92.active_overlay {
             ShellOverlayKind::MissionControl => self.handle_mission_control_move(px, py),
             ShellOverlayKind::ControlCenter => {
-                if let Some(r) = self.control_center_rect() {
+                if let Some(r) = self.control_center_visual_rect() {
                     self.mark_shadowed_dirty(r, crate::shadow::ShadowElevation::Floating);
                 }
                 false
@@ -843,10 +881,12 @@ impl Desktop {
             || self.trusted_prompt_needs_arming_tick()
             || self.m92.max_hover_dwell.is_some()
             || self.osd.is_some()
+            || self.springs.has_active()
     }
 
     /// Advances M92 shell overlay animations (e.g. Quick Access Drawer slide, 350 ms Snap hover
-    /// dwell, and OSD auto-dismiss) without advancing the trusted prompt clock.
+    /// dwell, OSD auto-dismiss, dirty-rect-union spring transitions, and hung-app grace timers)
+    /// without advancing the trusted prompt clock.
     pub fn tick_m92_animations(&mut self, dt_ms: u32) -> bool {
         let step = u64::from(dt_ms.max(1));
         self.m92.anim_clock_ms = self.m92.anim_clock_ms.saturating_add(step);
@@ -860,6 +900,12 @@ impl Desktop {
             }
         }
         if self.tick_osd_dt(dt_ms) {
+            dirty = true;
+        }
+        if self.tick_spring_animations(dt_ms) {
+            dirty = true;
+        }
+        if self.tick_hung_app_dt(dt_ms) {
             dirty = true;
         }
         if self.m92.drawer_progress.active {

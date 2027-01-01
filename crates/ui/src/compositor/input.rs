@@ -34,6 +34,11 @@ impl Desktop {
             self.handle_trusted_prompt_input(event, InputOrigin::Hardware);
             return Vec::new();
         }
+        if self.has_hung_app_prompt() {
+            let mut outcomes = Vec::new();
+            self.handle_hung_app_input(event, &mut outcomes);
+            return outcomes;
+        }
         let mut outcomes = Vec::new();
         match event {
             InputEvent::PointerMoveAbs { x_norm, y_norm } => {
@@ -610,7 +615,16 @@ impl Desktop {
         self.dismiss_tray_popup();
         self.tray_popup = Some(popup);
         self.hovered_tray_popup_btn = self.hit_tray_popup_btn(self.pointer.x, self.pointer.y);
-        if let Some(pr) = self.active_tray_popup_rect() {
+        if popup == TrayPopup::Calendar {
+            if let Some((from_r, to_r)) =
+                self.start_popover_spring(super::PopoverSpringKind::NotificationCenter)
+            {
+                self.mark_shadowed_dirty(
+                    from_r.union(to_r),
+                    crate::shadow::ShadowElevation::Floating,
+                );
+            }
+        } else if let Some(pr) = self.active_tray_popup_rect() {
             self.mark_shadowed_dirty(pr, crate::shadow::ShadowElevation::Floating);
         }
         self.mark_shell_bars_dirty();

@@ -11,6 +11,16 @@ use super::{
 use crate::shadow::ShadowElevation;
 use crate::surface::{DamageTracker, Rect, Surface};
 
+struct VisibleWindowPass {
+    win_idx: usize,
+    visual_bounds: Rect,
+    corner_mode: WindowCornerMode,
+    shadow_b: Rect,
+    client_opaque: bool,
+    inner: Option<Rect>,
+    interaction: WindowInteractionState,
+}
+
 impl Desktop {
     pub(super) fn is_client_opaque(&self, id: WindowId) -> bool {
         self.opaque_clients.contains(&id)
@@ -91,7 +101,10 @@ impl Desktop {
             || self.a11y.screen_reader
             || self.a11y.magnifier_pct > 100
             || self.wallpaper_cache.is_none()
-            || self.m92.active_overlay != ShellOverlayKind::None
+            || !matches!(
+                self.m92.active_overlay,
+                ShellOverlayKind::None | ShellOverlayKind::ControlCenter
+            )
             || self.m92.drawer_slide_q16() > 0
             || self.m92.perf_hud_enabled
             || self.alt_tab.is_some()
@@ -101,6 +114,15 @@ impl Desktop {
             || self.snap_assist_rect().is_some()
             || self.top_snap_bar_rect().is_some()
             || self.last_damage.is_empty()
+        {
+            return false;
+        }
+        if self.m92.active_overlay == ShellOverlayKind::ControlCenter
+            && let Some(cc_b) = self.control_center_visual_shadow_bounds()
+            && self
+                .last_damage
+                .iter()
+                .any(|&clip| cc_b.intersect(clip).is_some() && !clip.contains_rect(cc_b))
         {
             return false;
         }
@@ -151,39 +173,58 @@ impl Desktop {
             let scale_pct = self.chrome_scale_pct().min(u32::from(u16::MAX)) as u16;
             let controls_side = self.shell_config.controls_side;
             let pad = shell_theme::dp(48, u32::from(scale_pct)) as i32;
-            let vis_windows: Vec<(
-                usize,
-                WindowCornerMode,
-                Rect,
-                bool,
-                Option<Rect>,
-                WindowInteractionState,
-            )> = self
+            let vis_windows: Vec<VisibleWindowPass> = self
                 .windows
                 .iter()
                 .enumerate()
                 .filter_map(|(idx, win)| {
-                    if !win.visible || win.workspace != self.active_workspace {
+                    let minimizing = !win.visible && self.is_window_minimizing_anim(win.id);
+                    if (!win.visible && !minimizing) || win.workspace != self.active_workspace {
                         return None;
                     }
-                    let corner_mode = self.window_corner_mode(win);
+                    let visual_bounds = self.window_render_bounds(win);
+                    let animating = visual_bounds != win.bounds || minimizing;
+                    let corner_mode = if animating && (win.flags & WIN_FLAG_FULLSCREEN) == 0 {
+                        WindowCornerMode::Floating
+                    } else {
+                        self.window_corner_mode(win)
+                    };
                     let shadow_b = Rect::new(
-                        win.bounds.x.saturating_sub(pad),
-                        win.bounds.y.saturating_sub(pad),
-                        win.bounds.w.saturating_add((pad as u32).saturating_mul(2)),
-                        win.bounds.h.saturating_add((pad as u32).saturating_mul(2)),
+                        visual_bounds.x.saturating_sub(pad),
+                        visual_bounds.y.saturating_sub(pad),
+                        visual_bounds
+                            .w
+                            .saturating_add((pad as u32).saturating_mul(2)),
+                        visual_bounds
+                            .h
+                            .saturating_add((pad as u32).saturating_mul(2)),
                     )
                     .intersect(screen)?;
-                    let opaque = self.is_client_opaque(win.id);
-                    let inner = self.window_opaque_inner_rect(win, corner_mode);
+                    let client_opaque = self.is_client_opaque(win.id);
+                    let inner = if animating {
+                        None
+                    } else {
+                        self.window_opaque_inner_rect(win, corner_mode)
+                    };
                     let interaction = self.window_interaction_state(win);
-                    Some((idx, corner_mode, shadow_b, opaque, inner, interaction))
+                    Some(VisibleWindowPass {
+                        win_idx: idx,
+                        visual_bounds,
+                        corner_mode,
+                        shadow_b,
+                        client_opaque,
+                        inner,
+                        interaction,
+                    })
                 })
                 .collect();
             let top_bounds = shell_bar::top_bar_shadow_bounds(self);
             let dock_bounds = shell_bar::dock_shadow_bounds(self);
             let notif_bounds = self.notifications_shadow_bounds();
             let resize_pill_bounds = self.resize_dimension_pill_shadow_bounds();
+            let cc_bounds = (self.m92.active_overlay == ShellOverlayKind::ControlCenter)
+                .then(|| self.control_center_visual_shadow_bounds())
+                .flatten();
             let ctx_bounds = self.context_menu.and_then(|m| {
                 ShadowElevation::Floating
                     .expand_bounds(m.rect)
@@ -200,7 +241,8 @@ impl Desktop {
                     .intersect(screen)
             });
             let osd_bounds = self.osd_shadow_bounds();
-            let tray_bounds = self.active_tray_popup_rect().and_then(|r| {
+            let hung_bounds = self.hung_app_shadow_bounds();
+            let tray_bounds = self.active_tray_popup_visual_rect().and_then(|r| {
                 ShadowElevation::Floating
                     .expand_bounds_scaled(r, self.display_scale)
                     .intersect(screen)
@@ -208,11 +250,15 @@ impl Desktop {
             let dirty_rects = self.last_damage.clone();
 
             for clip in dirty_rects {
-                let start_idx = vis_windows.iter().enumerate().rev().find_map(
-                    |(pos, &(_, _, _, _, inner, _))| {
-                        inner.is_some_and(|r| r.contains_rect(clip)).then_some(pos)
-                    },
-                );
+                let start_idx = vis_windows
+                    .iter()
+                    .enumerate()
+                    .rev()
+                    .find_map(|(pos, pass)| {
+                        pass.inner
+                            .is_some_and(|r| r.contains_rect(clip))
+                            .then_some(pos)
+                    });
                 if start_idx.is_none()
                     && let Some(ref wp) = self.wallpaper_cache
                 {
@@ -229,37 +275,38 @@ impl Desktop {
                     }
                 }
                 let begin = start_idx.unwrap_or(0);
-                for (pos, &(win_idx, corner_mode, shadow_b, client_opaque, _, interaction)) in
-                    vis_windows.iter().enumerate().skip(begin)
-                {
-                    let Some(win_vis) = shadow_b.intersect(clip) else {
+                for (pos, pass) in vis_windows.iter().enumerate().skip(begin) {
+                    let Some(win_vis) = pass.shadow_b.intersect(clip) else {
                         continue;
                     };
-                    let occluded =
-                        vis_windows[pos + 1..]
-                            .iter()
-                            .any(|&(_, _, _, _, higher_inner, _)| {
-                                higher_inner.is_some_and(|r| r.contains_rect(win_vis))
-                            });
+                    let occluded = vis_windows[pos + 1..]
+                        .iter()
+                        .any(|higher| higher.inner.is_some_and(|r| r.contains_rect(win_vis)));
                     if occluded {
                         continue;
                     }
-                    let win = &self.windows[win_idx];
+                    let orig_bounds = self.windows[pass.win_idx].bounds;
+                    if pass.visual_bounds != orig_bounds {
+                        self.windows[pass.win_idx].bounds = pass.visual_bounds;
+                    }
                     render_v5_window_complete(
                         &mut self.surface,
                         &mut self.typography,
                         &mut self.icon_atlas,
                         &mut self.shadow_cache,
                         &palette,
-                        win,
-                        corner_mode,
+                        &self.windows[pass.win_idx],
+                        pass.corner_mode,
                         controls_side,
-                        interaction,
+                        pass.interaction,
                         a11y,
                         scale_pct,
-                        client_opaque,
+                        pass.client_opaque,
                         clip,
                     );
+                    if pass.visual_bounds != orig_bounds {
+                        self.windows[pass.win_idx].bounds = orig_bounds;
+                    }
                 }
                 if resize_pill_bounds.is_some_and(|b| b.intersect(clip).is_some()) {
                     self.render_resize_dimension_pill_clipped(clip);
@@ -282,6 +329,9 @@ impl Desktop {
                 if notif_bounds.is_some_and(|b| b.intersect(clip).is_some()) {
                     self.render_notifications_clipped(clip);
                 }
+                if cc_bounds.is_some_and(|b| b.intersect(clip).is_some()) {
+                    self.render_control_center();
+                }
                 if ctx_bounds.is_some_and(|b| b.intersect(clip).is_some()) {
                     self.render_context_menu_clipped(clip);
                 }
@@ -296,6 +346,9 @@ impl Desktop {
                 }
                 if osd_bounds.is_some_and(|b| b.intersect(clip).is_some()) {
                     self.render_osd_clipped(clip);
+                }
+                if hung_bounds.is_some_and(|b| b.intersect(clip).is_some()) {
+                    self.render_hung_app_dialog_clipped(clip);
                 }
             }
             self.finish_full_render_cursor();
@@ -318,35 +371,54 @@ impl Desktop {
             let a11y = self.a11y;
             let scale_pct = self.chrome_scale_pct().min(u32::from(u16::MAX)) as u16;
             let controls_side = self.shell_config.controls_side;
-            let modes: Vec<(WindowCornerMode, bool, WindowInteractionState)> = self
+            let modes: Vec<(usize, Rect, WindowCornerMode, bool, WindowInteractionState)> = self
                 .windows
                 .iter()
-                .map(|w| {
-                    (
-                        self.window_corner_mode(w),
+                .enumerate()
+                .filter_map(|(idx, w)| {
+                    let minimizing = !w.visible && self.is_window_minimizing_anim(w.id);
+                    if (!w.visible && !minimizing) || w.workspace != self.active_workspace {
+                        return None;
+                    }
+                    let visual_bounds = self.window_render_bounds(w);
+                    let animating = visual_bounds != w.bounds || minimizing;
+                    let corner_mode = if animating && (w.flags & WIN_FLAG_FULLSCREEN) == 0 {
+                        WindowCornerMode::Floating
+                    } else {
+                        self.window_corner_mode(w)
+                    };
+                    Some((
+                        idx,
+                        visual_bounds,
+                        corner_mode,
                         self.is_client_opaque(w.id),
                         self.window_interaction_state(w),
-                    )
+                    ))
                 })
                 .collect();
-            for (win, (corner_mode, client_opaque, interaction)) in self.windows.iter().zip(modes) {
-                if win.visible && win.workspace == self.active_workspace {
-                    let full_clip = self.surface.bounds();
-                    render_v5_window_complete(
-                        &mut self.surface,
-                        &mut self.typography,
-                        &mut self.icon_atlas,
-                        &mut self.shadow_cache,
-                        &palette,
-                        win,
-                        corner_mode,
-                        controls_side,
-                        interaction,
-                        a11y,
-                        scale_pct,
-                        client_opaque,
-                        full_clip,
-                    );
+            let full_clip = self.surface.bounds();
+            for (win_idx, visual_bounds, corner_mode, client_opaque, interaction) in modes {
+                let orig_bounds = self.windows[win_idx].bounds;
+                if visual_bounds != orig_bounds {
+                    self.windows[win_idx].bounds = visual_bounds;
+                }
+                render_v5_window_complete(
+                    &mut self.surface,
+                    &mut self.typography,
+                    &mut self.icon_atlas,
+                    &mut self.shadow_cache,
+                    &palette,
+                    &self.windows[win_idx],
+                    corner_mode,
+                    controls_side,
+                    interaction,
+                    a11y,
+                    scale_pct,
+                    client_opaque,
+                    full_clip,
+                );
+                if visual_bounds != orig_bounds {
+                    self.windows[win_idx].bounds = orig_bounds;
                 }
             }
             self.render_resize_dimension_pill();
@@ -366,6 +438,7 @@ impl Desktop {
         self.render_a11y_pill();
         self.render_magnifier_lens();
         self.render_file_drag_ghost();
+        self.render_hung_app_dialog();
         self.render_trusted_prompt();
         self.finish_full_render_cursor();
 

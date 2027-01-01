@@ -43,6 +43,7 @@ impl Desktop {
         self.last_client_click = None;
         self.text_select_all = false;
         self.show_desktop_restore.clear();
+        self.settle_all_spring_animations();
         for w in &mut self.windows {
             w.active = false;
         }
@@ -212,7 +213,7 @@ impl Desktop {
         self.text_select_all = false;
 
         self.maybe_apply_workspace_tiling();
-        self.mark_window_dirty(bounds, flags);
+        self.on_window_opened_anim(id, bounds, flags);
         self.mark_shell_bars_dirty();
         Ok(id)
     }
@@ -225,15 +226,15 @@ impl Desktop {
             .position(|w| w.id == id)
             .ok_or(UiError::WindowNotFound)?;
 
-        let mut deactivated: Vec<(Rect, u8)> = Vec::new();
+        let mut deactivated: Vec<(WindowId, Rect, u8)> = Vec::new();
         for existing in &mut self.windows {
             if existing.active {
                 existing.active = false;
-                deactivated.push((existing.bounds, existing.flags));
+                deactivated.push((existing.id, existing.bounds, existing.flags));
             }
         }
-        for (old_b, old_f) in deactivated {
-            self.mark_window_dirty(old_b, old_f);
+        for (old_id, old_b, old_f) in deactivated {
+            self.on_window_deactivated_anim(old_id, old_b, old_f);
         }
 
         let mut win = self.windows.remove(pos);
@@ -273,7 +274,7 @@ impl Desktop {
         if switched_ws {
             self.mark_full_dirty();
         } else {
-            self.mark_window_dirty(bounds, flags);
+            self.on_window_activated_anim(id, was_hidden, bounds, flags);
             self.mark_shell_bars_dirty();
         }
         Ok(())
@@ -301,7 +302,7 @@ impl Desktop {
             self.last_titlebar_click = None;
         }
         self.clear_interaction_for_window(id);
-        self.mark_window_dirty(old_bounds, old_flags);
+        self.on_window_minimized_anim(id, old_bounds, old_flags);
         let mut promoted = None;
         if let Some(next) = self
             .windows
@@ -341,8 +342,7 @@ impl Desktop {
         if let Some(root_node) = self.windows[pos].tree.get_mut(root_id) {
             root_node.bounds = Rect::new(0, 0, new_client.w, new_client.h);
         }
-        self.mark_window_dirty(old_bounds, flags);
-        self.mark_window_dirty(new_bounds, flags);
+        self.on_window_geom_anim(id, old_bounds, new_bounds, flags);
         self.mark_shell_bars_dirty();
         Ok(new_bounds)
     }
@@ -577,8 +577,7 @@ impl Desktop {
         if let Some(root_node) = self.windows[pos].tree.get_mut(root_id) {
             root_node.bounds = Rect::new(0, 0, new_client.w, new_client.h);
         }
-        self.mark_window_dirty(old_bounds, flags);
-        self.mark_window_dirty(new_bounds, flags);
+        self.on_window_geom_anim(id, old_bounds, new_bounds, flags);
         self.mark_shell_bars_dirty();
         Ok(new_bounds)
     }
@@ -655,7 +654,7 @@ impl Desktop {
                 self.m92.snap_assist = None;
             }
         }
-        self.mark_window_dirty(removed.bounds, removed.flags);
+        self.on_window_closed_cleanup(id, removed.bounds, removed.flags);
 
         let mut promoted = None;
         let next_active_rect = if removed.active {
@@ -711,8 +710,7 @@ impl Desktop {
         self.windows[pos].bounds.x = clamped_x;
         self.windows[pos].bounds.y = clamped_y;
         let new_bounds = self.windows[pos].bounds;
-        self.mark_window_dirty(old_bounds, flags);
-        self.mark_window_dirty(new_bounds, flags);
+        self.on_window_direct_geom(id, old_bounds, new_bounds, flags);
         if self.top_bar_is_docked() != was_docked || self.dock_is_hidden() != was_dock_hidden {
             self.mark_shell_bars_dirty();
         }
@@ -769,8 +767,7 @@ impl Desktop {
             root_node.bounds = Rect::new(0, 0, new_client.w, new_client.h);
         }
 
-        self.mark_window_dirty(old_bounds, flags);
-        self.mark_window_dirty(new_bounds, flags);
+        self.on_window_direct_geom(id, old_bounds, new_bounds, flags);
         if self.top_bar_is_docked() != was_docked || self.dock_is_hidden() != was_dock_hidden {
             self.mark_shell_bars_dirty();
         }

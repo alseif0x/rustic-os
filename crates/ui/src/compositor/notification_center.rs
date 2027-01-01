@@ -37,6 +37,13 @@ struct NotificationCenterLayout {
 
 impl Desktop {
     fn compute_notification_center_layout(&self) -> Option<NotificationCenterLayout> {
+        self.compute_notification_center_layout_offset(0)
+    }
+
+    fn compute_notification_center_layout_offset(
+        &self,
+        dy: i32,
+    ) -> Option<NotificationCenterLayout> {
         let clk = self.clock_rect()?;
         let s = self.chrome_scale_pct();
         let gap = dp(6, s) as i32;
@@ -70,7 +77,7 @@ impl Desktop {
                 anchor_y.saturating_sub(h as i32 + gap).max(6),
             )
         };
-        let card = Rect::new(x, y, w, h);
+        let card = Rect::new(x, y.saturating_add(dy).max(0), w, h);
 
         if wide {
             let inbox_w = dp(NOTIF_INBOX_W_DP, s);
@@ -128,6 +135,12 @@ impl Desktop {
         self.compute_notification_center_layout().map(|l| l.card)
     }
 
+    pub(super) fn calendar_popup_visual_rect(&self) -> Option<Rect> {
+        let dy = self.popover_spring_dy(super::PopoverSpringKind::NotificationCenter);
+        self.compute_notification_center_layout_offset(dy)
+            .map(|l| l.card)
+    }
+
     /// Returns the clickable rectangle of `"dnd"` or `"clear_all"` inside the open Calendar &
     /// Notification Center popover.
     pub fn notification_center_item_rect(&self, id: &str) -> Option<Rect> {
@@ -178,7 +191,8 @@ impl Desktop {
     }
 
     pub(super) fn render_calendar_popup_clipped(&mut self, clip: Rect) {
-        let Some(l) = self.compute_notification_center_layout() else {
+        let dy = self.popover_spring_dy(super::PopoverSpringKind::NotificationCenter);
+        let Some(l) = self.compute_notification_center_layout_offset(dy) else {
             return;
         };
         let Some(clip) = clip.intersect(self.surface.bounds()) else {

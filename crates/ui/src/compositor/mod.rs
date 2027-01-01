@@ -3,6 +3,7 @@
 //! and strictly bounded authorized visual capture (`ADR-0006`, `R09`).
 
 mod a11y;
+pub mod animations;
 pub mod chrome;
 pub mod chrome_csd;
 pub mod control_center;
@@ -10,6 +11,7 @@ mod control_center_v6;
 pub mod damage_render;
 mod frame_render;
 pub mod hidpi;
+pub mod hung_app;
 mod input;
 mod keyboard_focus;
 pub mod mission_control;
@@ -30,10 +32,12 @@ mod window_menu;
 mod window_ops;
 
 pub use a11y::*;
+pub use animations::*;
 pub use chrome::*;
 pub use chrome_csd::*;
 pub use control_center::*;
 pub use hidpi::*;
+pub use hung_app::*;
 pub use osd::*;
 pub use quick_drawer::*;
 pub use shell_bar::*;
@@ -142,6 +146,8 @@ pub struct Desktop {
     next_sr_seq: u64,
     pub(super) m92: ShellOverlayState,
     pub(super) trusted_prompt: TrustedPromptState,
+    pub(super) springs: SpringAnimState,
+    pub(super) hung_app: HungAppState,
     super_tap_clean: bool,
     paired_resize_partners: Vec<WindowId>,
 }
@@ -234,6 +240,8 @@ impl Desktop {
             next_sr_seq: 1,
             m92: ShellOverlayState::default(),
             trusted_prompt: TrustedPromptState::new(),
+            springs: SpringAnimState::new(),
+            hung_app: HungAppState::new(),
             super_tap_clean: false,
             paired_resize_partners: Vec::new(),
         }
@@ -341,6 +349,7 @@ impl Desktop {
         self.m92.top_snap_bar_hover = None;
         self.m92.overview_drag = None;
         self.m92.brightness_dragging = false;
+        self.settle_all_spring_animations();
         if let Some(t) = theme_opt {
             self.set_theme(t);
         }
@@ -686,6 +695,9 @@ impl Desktop {
         if self.tick_osd_clock(now_ms) {
             changed = true;
         }
+        if self.sync_hung_app_clock_ms(now_ms) {
+            changed = true;
+        }
         if let Some((wid, start_ms, _)) = self.m92.max_hover_dwell
             && now_ms.saturating_sub(start_ms) >= SNAP_HOVER_DWELL_MS
             && self.trigger_snap_dwell_if_ready(wid)
@@ -832,6 +844,7 @@ impl Desktop {
         self.m92.top_snap_bar_hover = None;
         self.m92.overview_drag = None;
         self.m92.brightness_dragging = false;
+        self.settle_all_spring_animations();
 
         let work = self.work_area();
         let work_h = work.h.max(80);

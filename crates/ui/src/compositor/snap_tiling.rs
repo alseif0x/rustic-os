@@ -283,8 +283,7 @@ impl Desktop {
         }
 
         let flags = self.window(id).map_or(0, |w| w.flags);
-        self.mark_window_dirty(old_bounds, flags);
-        self.mark_window_dirty(new_bounds, flags);
+        self.on_window_geom_anim(id, old_bounds, new_bounds, flags);
         self.mark_shell_bars_dirty();
         Ok(new_bounds)
     }
@@ -378,7 +377,13 @@ impl Desktop {
         }
 
         for (wid, rect) in targets {
-            let _ = self.resize_window_bounds(wid, rect);
+            let prev = self.window(wid).map(|w| (w.bounds, w.flags));
+            if self.resize_window_bounds(wid, rect).is_ok()
+                && let Some((old_b, flags)) = prev
+                && old_b != rect
+            {
+                self.on_window_geom_anim(wid, old_b, rect, flags);
+            }
         }
         self.hovered_dock_idx = None;
         self.dock_edge_reveal = false;
