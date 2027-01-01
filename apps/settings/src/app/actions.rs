@@ -4,7 +4,7 @@
 use alloc::{format, string::String, vec, vec::Vec};
 use rustic_sdk::{
     rbus::Value,
-    ui_kit::{AccentKind, parse_shell_config, set_shell_config_request},
+    ui_kit::{AccentKind, ThemePack, parse_shell_config, set_shell_config_request},
 };
 
 use super::{
@@ -87,6 +87,42 @@ pub(super) fn set_theme(bus: &mut impl SettingsBus, state: &mut SettingsState, m
         state.status_line = format!("Theme switched to {} & saved", mode.to_ascii_uppercase());
     } else {
         state.status_line = String::from("Failed to switch theme");
+    }
+}
+
+pub(super) fn set_shell_theme_pack(
+    bus: &mut impl SettingsBus,
+    state: &mut SettingsState,
+    pack: ThemePack,
+) {
+    let mode = if pack.is_dark() { "dark" } else { "light" };
+    let resp = bus.call(&set_shell_config_request(vec![(
+        String::from("theme_pack"),
+        Value::Str(String::from(pack.as_str())),
+    )]));
+    let _ = bus.call(&rbus_req(
+        "ui",
+        "theme",
+        "service:ui",
+        vec![(String::from("mode"), Value::Str(String::from(mode)))],
+    ));
+    match resp {
+        Ok(r) if r.status.is_ok() => {
+            state.shell_theme.theme_pack = pack;
+            state.shell_theme.dark = pack.is_dark();
+            state.theme = String::from(mode);
+            apply_shell_config_payload(state, &r.payload);
+            state.shell_theme.theme_pack = pack;
+            state.shell_theme.dark = pack.is_dark();
+            state.theme = String::from(mode);
+            state.status_line = format!("Theme pack set to {}", pack.label());
+        }
+        _ => {
+            state.shell_theme.theme_pack = pack;
+            state.shell_theme.dark = pack.is_dark();
+            state.theme = String::from(mode);
+            state.status_line = format!("Theme pack switched to {}", pack.label());
+        }
     }
 }
 
@@ -816,13 +852,30 @@ pub(super) fn apply_focus_event(state: &mut SettingsState, action: &str, arg: &s
         | super::NODE_NET_DNS_INPUT
         | super::NODE_WIFI_SSID_INPUT
         | super::NODE_WIFI_PASS_INPUT
-        | super::NODE_BTN_WIFI_CONNECT => fid,
+        | super::NODE_BTN_WIFI_CONNECT
+        | super::NODE_OTA_HOST_INPUT => fid,
         _ => 0,
     };
 }
 
-/// Handles mouse-wheel `"scroll"` pagination for Wi-Fi, Hardware, Compat, and Network lists.
-/// Compositor convention: `delta > 0` scrolls up (previous page), `delta < 0` scrolls down (next page).
+/// Synchronizes the active tab's [`ScrollState`] content/viewport metrics for `(client_w, client_h)`.
+pub(super) fn sync_tab_scroll_metrics(state: &mut SettingsState, client_w: u64, client_h: u64) {
+    let lay = super::scene_v6::SettingsV6Layout::from_client(client_w, client_h);
+    let content_h = match state.active_tab {
+        SettingsTab::General => super::scene_general_v6::GENERAL_CONTENT_H,
+        SettingsTab::Appearance => super::scene_appearance::APPEARANCE_CONTENT_H,
+        SettingsTab::Users => super::scene_tabs::USERS_CONTENT_H,
+        SettingsTab::Network => super::scene_tabs::NETWORK_CONTENT_H,
+        SettingsTab::Updates => super::scene_updates::UPDATES_CONTENT_H,
+        _ => lay.viewport.h,
+    };
+    let tab_idx = super::wifi_flow::tab_index(state.active_tab);
+    state.scroll[tab_idx].set_metrics(lay.viewport.w, content_h, lay.viewport.w, lay.viewport.h);
+}
+
+/// Handles mouse-wheel `"scroll"` events: updates the active tab's [`ScrollState`] smoothly AND
+/// maintains list pagination for Wi-Fi, Hardware, Compat, and Network rules.
+/// Compositor convention: `delta > 0` scrolls up, `delta < 0` scrolls down.
 pub(super) fn handle_scroll_event(
     state: &mut SettingsState,
     arg: &str,
@@ -833,7 +886,10 @@ pub(super) fn handle_scroll_event(
     if delta == 0 {
         return;
     }
+    sync_tab_scroll_metrics(state, client_w, client_h);
     let forward = delta < 0;
+    let tab_idx = super::wifi_flow::tab_index(state.active_tab);
+    let _ = state.scroll[tab_idx].handle_scroll_action("scroll", arg, 44);
     match state.active_tab {
         SettingsTab::Wifi => {
             let per_page = super::scene_wifi::wifi_rows_per_page(state, client_w, client_h);

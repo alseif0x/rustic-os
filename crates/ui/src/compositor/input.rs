@@ -141,6 +141,8 @@ impl Desktop {
                                     return outcomes;
                                 }
                             }
+                        } else if popup == TrayPopup::Calendar {
+                            let _ = self.handle_calendar_popup_click(px, py);
                         }
                         return outcomes;
                     }

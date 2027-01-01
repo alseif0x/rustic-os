@@ -13,13 +13,14 @@ use rustic_sdk::rbus::{CallResponse, RBusError};
 use rustic_sdk::{
     rbus::{CallRequest, Value},
     ui_kit::{
-        AccentKind, ShellThemeSnapshot, WIN_FLAG_CENTERED, open_window_request, parse_shell_config,
-        query_shell_config_request,
+        AccentKind, ShellThemeSnapshot, TextFieldOutcome, ThemePack, WIN_FLAG_CENTERED,
+        open_window_request, parse_shell_config, query_shell_config_request,
     },
 };
 
 mod actions;
 mod compat_model;
+mod general_actions;
 mod net_actions;
 mod scene;
 mod scene_appearance;
@@ -28,14 +29,20 @@ mod scene_compat;
 mod scene_compat_ios;
 mod scene_compat_mac;
 mod scene_compat_mobile;
+mod scene_general_v6;
 mod scene_hardware;
 mod scene_tabs;
+mod scene_updates;
+mod scene_v6;
 mod scene_wifi;
 mod state;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
+mod tests_v6;
+#[cfg(test)]
 mod tests_wifi_ux;
+mod updates_actions;
 mod wifi_actions;
 mod wifi_flow;
 
@@ -43,8 +50,13 @@ use actions::{
     apply_focus_event, create_user, delete_selected_user, eject_usb, handle_browser_click,
     handle_hardware_click, handle_scroll_event, lock_vault, logout_session, play_test_tone,
     refresh_apps_status, set_display_mode, set_keymap, set_shell_accent, set_shell_controls,
-    set_shell_layout, set_shell_topbar, set_shell_wallpaper, set_theme, set_timezone, set_volume,
-    unlock_vault, update_password,
+    set_shell_layout, set_shell_theme_pack, set_shell_topbar, set_shell_wallpaper, set_theme,
+    set_timezone, set_volume, sync_tab_scroll_metrics, unlock_vault, update_password,
+};
+pub use general_actions::{
+    dispatch_text_field_action, parse_slider_target, poll_mic_capture,
+    refresh_power_and_audio_capture, set_brightness, set_power_mode, set_ui_zoom,
+    toggle_audio_mute, toggle_mic_test, trigger_suspend,
 };
 use net_actions::{
     add_net_rule, apply_static_net, begin_dhcp_ui, clear_net_rules, remove_net_rule,
@@ -59,12 +71,17 @@ pub use scene_compat::*;
 pub use scene_compat_ios::*;
 pub use scene_compat_mac::*;
 pub use scene_compat_mobile::*;
+use scene_general_v6::general_slider_tracks;
 pub use scene_hardware::*;
 use scene_wifi::wifi_rows_per_page;
 pub use state::*;
+pub use updates_actions::{
+    cancel_ota_update, check_for_updates, confirm_slot_health, poll_ota_update, reboot_to_apply,
+    refresh_updates, rollback_slot, start_ota_update,
+};
 pub use wifi_actions::{
     apply_bt_scan_payload, apply_bt_status_payload, refresh_bt, refresh_wifi,
-    refresh_wifi_status_only,
+    refresh_wifi_status_only, wifi_forget,
 };
 use wifi_actions::{
     begin_wifi_connect_ui, begin_wifi_scan_ui, bt_disconnect, bt_pair, bt_scan_start,
@@ -184,6 +201,8 @@ pub fn refresh_state(bus: &mut impl SettingsBus, state: &mut SettingsState) {
     refresh_wifi(bus, state);
     refresh_hardware(bus, state);
     refresh_compat(bus, state);
+    refresh_power_and_audio_capture(bus, state);
+    refresh_updates(bus, state);
 }
 
 pub fn refresh_shell_config(bus: &mut impl SettingsBus, state: &mut SettingsState) {
@@ -297,12 +316,23 @@ pub fn execute(bus: &mut impl SettingsBus, cfg: &SettingsConfig) -> Result<(), &
             SettingsTab::Wifi => NODE_WIFI_SSID_INPUT,
             SettingsTab::Network => NODE_NET_HOST_INPUT,
             SettingsTab::Users => NODE_NEW_USER_INPUT,
+            SettingsTab::Updates => NODE_OTA_HOST_INPUT,
             _ => NODE_VAULT_INPUT,
         };
     }
     refresh_state(bus, &mut state);
     if state.active_tab == SettingsTab::Bluetooth {
         refresh_bt(bus, &mut state);
+    }
+    if state.active_tab == SettingsTab::Wifi
+        && state.wifi_aps.is_empty()
+        && state.wifi_flow.active_scan_job == 0
+        && state.wifi_flow.stage != WifiOpStage::Scanning
+    {
+        state.wifi_flow.auto_scan_triggered = true;
+        begin_wifi_scan_ui(&mut state);
+        push_scene(bus, window_id, &mut state, client_w, client_h)?;
+        start_wifi_scan_rpc(bus, &mut state);
     }
     push_scene(bus, window_id, &mut state, client_w, client_h)?;
 
@@ -361,6 +391,51 @@ pub fn execute(bus: &mut impl SettingsBus, cfg: &SettingsConfig) -> Result<(), &
                 break;
             }
 
+            // Rich TextFieldState editing (caret, selection, Ctrl+A/C/V/X, click/drag, set_value).
+            if let Some(outcome) = dispatch_text_field_action(bus, &mut state, node_id, action, arg)
+            {
+                if outcome == TextFieldOutcome::Submitted {
+                    match node_id {
+                        NODE_VAULT_INPUT => unlock_vault(bus, &mut state),
+                        NODE_OLD_PASS_INPUT => state.focused_input = NODE_NEW_PASS_INPUT,
+                        NODE_NEW_PASS_INPUT => update_password(bus, &mut state),
+                        NODE_NEW_USER_INPUT => state.focused_input = NODE_NEW_USER_PASS_INPUT,
+                        NODE_NEW_USER_PASS_INPUT => create_user(bus, &mut state),
+                        NODE_NET_HOST_INPUT => state.focused_input = NODE_NET_PORT_INPUT,
+                        NODE_NET_PORT_INPUT => add_net_rule(bus, &mut state),
+                        NODE_NET_IP_INPUT => state.focused_input = NODE_NET_MASK_INPUT,
+                        NODE_NET_MASK_INPUT => state.focused_input = NODE_NET_GW_INPUT,
+                        NODE_NET_GW_INPUT => state.focused_input = NODE_NET_DNS_INPUT,
+                        NODE_NET_DNS_INPUT => apply_static_net(bus, &mut state),
+                        NODE_OTA_HOST_INPUT => check_for_updates(bus, &mut state),
+                        NODE_WIFI_SSID_INPUT => {
+                            let is_open = state.wifi_aps.iter().any(|ap| {
+                                ap.ssid == state.wifi_ssid_input.trim()
+                                    && is_open_security(&ap.security)
+                            });
+                            if is_open {
+                                if begin_wifi_connect_ui(&mut state) {
+                                    push_scene(bus, window_id, &mut state, client_w, client_h)?;
+                                    start_wifi_connect_rpc(bus, &mut state);
+                                    break;
+                                }
+                            } else {
+                                state.focused_input = NODE_WIFI_PASS_INPUT;
+                                state.wifi_flow.request_focus(NODE_WIFI_PASS_INPUT);
+                                break;
+                            }
+                        }
+                        NODE_WIFI_PASS_INPUT if begin_wifi_connect_ui(&mut state) => {
+                            push_scene(bus, window_id, &mut state, client_w, client_h)?;
+                            start_wifi_connect_rpc(bus, &mut state);
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+                continue;
+            }
+
             match (node_id, action) {
                 (_, "resize") => {
                     if let Some((rw, rh)) = arg.split_once('x')
@@ -368,6 +443,7 @@ pub fn execute(bus: &mut impl SettingsBus, cfg: &SettingsConfig) -> Result<(), &
                     {
                         client_w = nw.clamp(460, 1920);
                         client_h = nh.clamp(460, 1200);
+                        sync_tab_scroll_metrics(&mut state, client_w, client_h);
                     }
                 }
                 (_, "focus_changed" | "window_blur") => {
@@ -379,6 +455,21 @@ pub fn execute(bus: &mut impl SettingsBus, cfg: &SettingsConfig) -> Result<(), &
                 (NODE_TAB_APPEARANCE, "click") => {
                     switch_tab_scoped(&mut state, SettingsTab::Appearance);
                     refresh_shell_config(bus, &mut state);
+                }
+                (NODE_BTN_PACK_OBSIDIAN, "click") => {
+                    set_shell_theme_pack(bus, &mut state, ThemePack::Obsidian);
+                }
+                (NODE_BTN_PACK_ALABASTER, "click") => {
+                    set_shell_theme_pack(bus, &mut state, ThemePack::Alabaster);
+                }
+                (NODE_BTN_PACK_TOKYO, "click") => {
+                    set_shell_theme_pack(bus, &mut state, ThemePack::TokyoNight);
+                }
+                (NODE_BTN_PACK_CATPPUCCIN, "click") => {
+                    set_shell_theme_pack(bus, &mut state, ThemePack::CatppuccinMocha);
+                }
+                (NODE_BTN_PACK_NORD, "click") => {
+                    set_shell_theme_pack(bus, &mut state, ThemePack::Nord);
                 }
                 (NODE_BTN_ACCENT_COPPER, "click") => {
                     set_shell_accent(bus, &mut state, AccentKind::Copper);
@@ -429,12 +520,46 @@ pub fn execute(bus: &mut impl SettingsBus, cfg: &SettingsConfig) -> Result<(), &
                 (NODE_BTN_TZ_TOKYO, "click") => set_timezone(bus, &mut state, "Asia/Tokyo", "540"),
                 (NODE_BTN_VOL_DOWN, "click") => {
                     let next = state.volume.saturating_sub(10);
+                    state.power.audio_muted = next == 0;
                     set_volume(bus, &mut state, next);
                 }
                 (NODE_BTN_VOL_UP, "click") => {
                     let next = (state.volume + 10).min(100);
+                    state.power.audio_muted = false;
                     set_volume(bus, &mut state, next);
                 }
+                (NODE_SLIDER_BRIGHTNESS, "click" | "drag" | "set_value") => {
+                    let (br_track, _) = general_slider_tracks(&state, client_w, client_h);
+                    let target = parse_slider_target(
+                        action,
+                        arg,
+                        br_track,
+                        state.power.brightness_pct,
+                        15,
+                        100,
+                        10,
+                    );
+                    set_brightness(bus, &mut state, target);
+                }
+                (NODE_SLIDER_VOLUME, "click" | "drag" | "set_value") => {
+                    let (_, vol_track) = general_slider_tracks(&state, client_w, client_h);
+                    let target =
+                        parse_slider_target(action, arg, vol_track, state.volume, 0, 100, 10);
+                    state.power.audio_muted = target == 0;
+                    if target > 0 {
+                        state.power.last_unmuted_volume = target;
+                    }
+                    set_volume(bus, &mut state, target);
+                }
+                (NODE_BTN_VOL_MUTE, "click") => toggle_audio_mute(bus, &mut state),
+                (NODE_BTN_MIC_TEST, "click") => toggle_mic_test(bus, &mut state),
+                (NODE_BTN_ZOOM_100, "click") => set_ui_zoom(bus, &mut state, 100),
+                (NODE_BTN_ZOOM_125, "click") => set_ui_zoom(bus, &mut state, 125),
+                (NODE_BTN_ZOOM_150, "click") => set_ui_zoom(bus, &mut state, 150),
+                (NODE_BTN_POWER_SAVER, "click") => set_power_mode(bus, &mut state, "powersave"),
+                (NODE_BTN_POWER_BALANCED, "click") => set_power_mode(bus, &mut state, "balanced"),
+                (NODE_BTN_POWER_PERF, "click") => set_power_mode(bus, &mut state, "performance"),
+                (NODE_BTN_SUSPEND, "click") => trigger_suspend(bus, &mut state),
                 (NODE_BTN_TONE, "click") => play_test_tone(bus, &mut state),
                 (NODE_VAULT_INPUT, "focus" | "click") => state.focused_input = NODE_VAULT_INPUT,
                 (NODE_VAULT_INPUT, "set_value") => {
@@ -466,6 +591,7 @@ pub fn execute(bus: &mut impl SettingsBus, cfg: &SettingsConfig) -> Result<(), &
                 (NODE_TAB_GENERAL, "click") => {
                     switch_tab_scoped(&mut state, SettingsTab::General);
                     refresh_apps_status(bus, &mut state);
+                    refresh_power_and_audio_capture(bus, &mut state);
                 }
                 (NODE_TAB_USERS, "click") => {
                     switch_tab_scoped(&mut state, SettingsTab::Users);
@@ -481,6 +607,16 @@ pub fn execute(bus: &mut impl SettingsBus, cfg: &SettingsConfig) -> Result<(), &
                     switch_tab_scoped(&mut state, SettingsTab::Wifi);
                     state.focused_input = NODE_WIFI_SSID_INPUT;
                     refresh_wifi(bus, &mut state);
+                    if state.wifi_aps.is_empty()
+                        && state.wifi_flow.active_scan_job == 0
+                        && state.wifi_flow.stage != WifiOpStage::Scanning
+                    {
+                        state.wifi_flow.auto_scan_triggered = true;
+                        begin_wifi_scan_ui(&mut state);
+                        push_scene(bus, window_id, &mut state, client_w, client_h)?;
+                        start_wifi_scan_rpc(bus, &mut state);
+                        break;
+                    }
                 }
                 (NODE_TAB_BLUETOOTH, "click") => {
                     switch_tab_scoped(&mut state, SettingsTab::Bluetooth);
@@ -494,6 +630,23 @@ pub fn execute(bus: &mut impl SettingsBus, cfg: &SettingsConfig) -> Result<(), &
                     switch_tab_scoped(&mut state, SettingsTab::Compat);
                     refresh_compat(bus, &mut state);
                 }
+                (NODE_TAB_UPDATES, "click") => {
+                    switch_tab_scoped(&mut state, SettingsTab::Updates);
+                    state.focused_input = NODE_OTA_HOST_INPUT;
+                    refresh_updates(bus, &mut state);
+                }
+                (NODE_OTA_HOST_INPUT, "focus" | "click") => {
+                    state.focused_input = NODE_OTA_HOST_INPUT;
+                }
+                (NODE_OTA_HOST_INPUT, "submit") | (NODE_BTN_OTA_CHECK, "click") => {
+                    check_for_updates(bus, &mut state);
+                }
+                (NODE_BTN_OTA_START, "click") => start_ota_update(bus, &mut state),
+                (NODE_BTN_OTA_CANCEL, "click") => cancel_ota_update(bus, &mut state),
+                (NODE_BTN_OTA_HEALTH_CONFIRM, "click") => confirm_slot_health(bus, &mut state),
+                (NODE_BTN_OTA_ROLLBACK, "click") => rollback_slot(bus, &mut state),
+                (NODE_BTN_OTA_REBOOT, "click") => reboot_to_apply(bus, &mut state),
+                (NODE_BTN_WIFI_FORGET, "click") => wifi_forget(bus, &mut state),
                 (id, "click") if handle_browser_click(id, bus, &mut state) => {}
                 (id, "click") if handle_hardware_click(id, bus, &mut state) => {}
                 (id, "click") if handle_compat_click(id, bus, &mut state) => {}
@@ -797,12 +950,13 @@ pub fn execute(bus: &mut impl SettingsBus, cfg: &SettingsConfig) -> Result<(), &
         }
 
         idle_polls += 1;
+        let mut async_dirty = false;
         if state.wifi_flow.has_active_job() {
             state.wifi_flow.poll_tick_accum = state.wifi_flow.poll_tick_accum.saturating_add(1);
             if state.wifi_flow.poll_tick_accum >= wifi_flow::ASYNC_POLL_INTERVAL_TICKS {
                 state.wifi_flow.poll_tick_accum = 0;
                 if wifi_flow::poll_active_async_jobs(bus, &mut state) {
-                    push_scene(bus, window_id, &mut state, client_w, client_h)?;
+                    async_dirty = true;
                 }
             }
         } else if cfg.max_idle_polls == 0
@@ -815,6 +969,21 @@ pub fn execute(bus: &mut impl SettingsBus, cfg: &SettingsConfig) -> Result<(), &
             begin_wifi_scan_ui(&mut state);
             push_scene(bus, window_id, &mut state, client_w, client_h)?;
             start_wifi_scan_rpc(bus, &mut state);
+            async_dirty = true;
+        }
+        if state.power.mic_capturing
+            && idle_polls.is_multiple_of(4)
+            && poll_mic_capture(bus, &mut state)
+        {
+            async_dirty = true;
+        }
+        if state.updates.ota_running
+            && idle_polls.is_multiple_of(wifi_flow::ASYNC_POLL_INTERVAL_TICKS)
+            && poll_ota_update(bus, &mut state)
+        {
+            async_dirty = true;
+        }
+        if async_dirty {
             push_scene(bus, window_id, &mut state, client_w, client_h)?;
         }
         if cfg.max_idle_polls > 0 && idle_polls >= cfg.max_idle_polls {
@@ -839,6 +1008,12 @@ fn push_scene(
     client_w: u64,
     client_h: u64,
 ) -> Result<(), &'static str> {
+    sync_tab_scroll_metrics(state, client_w, client_h);
+    if state.active_tab == SettingsTab::General {
+        let (br, vol) = general_slider_tracks(state, client_w, client_h);
+        state.power.last_brightness_track = br;
+        state.power.last_volume_track = vol;
+    }
     let (nodes, cmds) = build_scene_client(state, client_w, client_h);
     let resp = bus
         .call(&rbus_req(

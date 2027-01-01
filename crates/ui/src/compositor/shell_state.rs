@@ -347,6 +347,8 @@ pub struct ShellOverlayState {
     pub notification_inbox: Vec<DesktopNotification>,
     pub window_snaps: Vec<(WindowId, ExtendedSnapZone)>,
     pub workspace_space_owners: [Option<(u32, String)>; WORKSPACE_COUNT as usize],
+    pub brightness_dragging: bool,
+    pub wifi_ssid: String,
 }
 
 impl Default for ShellOverlayState {
@@ -374,6 +376,8 @@ impl Default for ShellOverlayState {
             notification_inbox: Vec::new(),
             window_snaps: Vec::new(),
             workspace_space_owners: [const { None }; WORKSPACE_COUNT as usize],
+            brightness_dragging: false,
+            wifi_ssid: String::new(),
         }
     }
 }
@@ -467,6 +471,26 @@ impl Desktop {
     /// Returns the latest live system telemetry snapshot.
     pub const fn shell_telemetry(&self) -> ShellTelemetry {
         self.m92.telemetry
+    }
+
+    /// Updates the connected Wi-Fi SSID label displayed in Quick Settings.
+    pub fn set_wifi_ssid(&mut self, ssid: &str) {
+        let trimmed: String = ssid
+            .chars()
+            .filter(|&c| !matches!(c, '\r' | '\n' | '\0'))
+            .take(32)
+            .collect();
+        if self.m92.wifi_ssid != trimmed {
+            self.m92.wifi_ssid = trimmed;
+            if self.m92.active_overlay == ShellOverlayKind::ControlCenter {
+                self.mark_full_dirty();
+            }
+        }
+    }
+
+    /// Returns the connected Wi-Fi SSID label tracked for Quick Settings.
+    pub fn wifi_ssid(&self) -> &str {
+        &self.m92.wifi_ssid
     }
 
     /// Returns whether the corner Mini Performance HUD pill is enabled.

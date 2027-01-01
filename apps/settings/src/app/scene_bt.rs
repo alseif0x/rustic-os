@@ -1,196 +1,323 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Dedicated Aurora Forge v5 Bluetooth LE / Audio tab renderer for RusticOS Settings.
+//! RusticOS Desktop v6 Bluetooth LE & Audio tab renderer.
+//!
+//! Uses calm zero-neon `PreferencesGroup` cards: controller status with scan spinner indicator,
+//! Pair/Connect & Disconnect controls, and clean `44dp` device rows with class & RSSI pill badge.
 
-use alloc::{format, vec::Vec};
+#![forbid(unsafe_code)]
+
+use alloc::{format, string::String, vec::Vec};
 use rustic_sdk::{
     rbus::Value,
-    ui_kit::{ButtonStyle, FAMILY_SANS, WEIGHT_BOLD, WEIGHT_REGULAR, center_text_y},
+    ui_kit::{
+        ButtonStyle, FAMILY_SANS, RADIUS_LG, RADIUS_MD, RADIUS_PILL, TEXT_ALIGN_CENTER,
+        TEXT_ALIGN_LEFT, UiRect, WEIGHT_MEDIUM, WEIGHT_REGULAR, WEIGHT_SEMIBOLD, center_text_y,
+        icon,
+    },
 };
 
-use super::scene::{begin_settings_shell, finish_settings_shell, fit_line};
+use super::scene_v6::{begin_v6_shell, draw_pill_btn, finish_v6_shell};
 use super::*;
 
+/// Renders the Desktop v6 Bluetooth Settings tab.
 pub(super) fn build_bluetooth_scene(
     state: &SettingsState,
     w: u64,
     h: u64,
 ) -> (Vec<Value>, Vec<Value>) {
-    let (mut sb, pal, lay) = begin_settings_shell(state, w, h, "Bluetooth");
-    let x = lay.main_x;
-    let cw = lay.main_w;
-    let inner_x = x + 12;
-    let text_w = cw.saturating_sub(24);
+    let (mut sb, pal, lay) = begin_v6_shell(state, w, h, "Bluetooth", false);
+    let vp = lay.viewport;
+    let x = lay.content.x;
+    let cw = lay.content.w;
+    let inner_x = x + 14;
+    let inner_w = cw.saturating_sub(28);
 
-    // Card 1 (y = 32..118): Bluetooth HCI Controller & Actions.
-    sb.card(&pal, x, 32, cw, 86, 10);
-    let bt_paired_label = if !state.bt_paired_name.is_empty() {
+    // ── Card 1: Bluetooth Controller & Actions ───────────────────────────────────────────────
+    let c1_y = vp.y + 4;
+    let c1_h = 86u64;
+    sb.rounded_rect(x, c1_y, cw, c1_h, RADIUS_LG, pal.bg_surface);
+    sb.rounded_border(x, c1_y, cw, c1_h, RADIUS_LG, 1, pal.border_subtle);
+
+    sb.icon(
+        inner_x,
+        c1_y + 11,
+        18,
+        icon::BLUETOOTH,
+        if state.bt_enabled {
+            pal.accent
+        } else {
+            pal.text_muted
+        },
+    );
+    let paired_lbl = if !state.bt_paired_name.is_empty() {
         state.bt_paired_name.as_str()
     } else if !state.bt_paired_addr.is_empty() {
         state.bt_paired_addr.as_str()
     } else {
-        "none"
+        "None"
     };
     let bt_hdr = format!(
-        "Bluetooth LE/Audio: {} ({}) | Paired: {}",
+        "Bluetooth LE & Audio: {} ({})  ·  Paired: {}",
         if state.bt_enabled {
-            "ACTIVE"
+            "Active"
         } else {
-            "STANDBY"
+            "Standby"
         },
         state.bt_backend,
-        bt_paired_label,
+        paired_lbl,
     );
     let bt_ctrl = format!(
-        "Controller: {} | Audio: {} | Devices: {}",
+        "Controller: {}  ·  Audio: {}  ·  {} discovered",
         state.bt_controller_addr,
         state.bt_audio_profile,
         state.bt_devices.len(),
     );
-    sb.text_px(
-        inner_x,
-        38,
+    let hdr_x = inner_x + 26;
+    let hdr_w = inner_w.saturating_sub(26);
+    sb.text_v6(
+        hdr_x,
+        c1_y + 9,
+        hdr_w as u16,
         12,
-        WEIGHT_BOLD,
+        WEIGHT_SEMIBOLD,
         FAMILY_SANS,
+        TEXT_ALIGN_LEFT,
+        true,
         if state.bt_enabled {
-            pal.success
-        } else {
             pal.text_primary
+        } else {
+            pal.text_secondary
         },
-        &fit_line(&bt_hdr, text_w),
+        &bt_hdr,
     );
-    sb.text_px(
-        inner_x,
-        56,
+    sb.text_v6(
+        hdr_x,
+        c1_y + 27,
+        hdr_w as u16,
         11,
         WEIGHT_REGULAR,
         FAMILY_SANS,
+        TEXT_ALIGN_LEFT,
+        true,
         pal.text_muted,
-        &fit_line(&bt_ctrl, text_w),
+        &bt_ctrl,
     );
 
     let scanning = state.wifi_flow.active_bt_scan_job != 0;
-    sb.button(
+    let btn_y = c1_y + 52;
+    let scan_w = 104u64;
+    let pair_w = 112u64;
+    let disc_w = 104u64;
+    draw_pill_btn(
+        &mut sb,
+        &pal,
         NODE_BTN_BT_SCAN,
         "BtScan",
-        if scanning { "Scanning..." } else { "BT Scan" },
+        if scanning { "Scanning..." } else { "Scan" },
+        Some(if scanning {
+            icon::SPINNER
+        } else {
+            icon::REFRESH
+        }),
         ButtonStyle::Primary,
-        inner_x,
-        82,
-        104,
-        24,
-        &pal,
+        UiRect::new(inner_x, btn_y, scan_w, 26),
     );
-    sb.button(
+    draw_pill_btn(
+        &mut sb,
+        &pal,
         NODE_BTN_BT_PAIR,
         "BtPair",
-        "BT Pair",
+        "Pair / Connect",
+        Some(icon::BLUETOOTH),
         if state.bt_enabled {
             ButtonStyle::Success
         } else {
             ButtonStyle::Secondary
         },
-        inner_x + 112,
-        82,
-        92,
-        24,
-        &pal,
+        UiRect::new(inner_x + scan_w + 8, btn_y, pair_w, 26),
     );
-    sb.button(
+    draw_pill_btn(
+        &mut sb,
+        &pal,
         NODE_BTN_BT_DISCONNECT,
         "BtDisconnect",
-        "BT Disconnect",
+        "Disconnect",
+        None,
         if !state.bt_paired_addr.is_empty() {
             ButtonStyle::Danger
         } else {
             ButtonStyle::Ghost
         },
-        inner_x + 212,
-        82,
-        134,
-        24,
-        &pal,
+        UiRect::new(inner_x + scan_w + pair_w + 16, btn_y, disc_w, 26),
     );
 
-    // Card 2 (y = 124..footer-10): Discovered Bluetooth Devices.
-    let list_y = 124u64;
-    let list_h = lay.footer_y.saturating_sub(list_y + 10).max(160);
-    sb.card(&pal, x, list_y, cw, list_h, 10);
-    let dev_hdr = format!("Discovered Bluetooth Devices ({}):", state.bt_devices.len());
-    sb.text_px(
+    // ── Card 2: Discovered Bluetooth Devices ─────────────────────────────────────────────────
+    let list_y = c1_y + c1_h + 10;
+    let list_h = vp.bottom().saturating_sub(list_y + 6).max(120);
+    sb.rounded_rect(x, list_y, cw, list_h, RADIUS_LG, pal.bg_surface);
+    sb.rounded_border(x, list_y, cw, list_h, RADIUS_LG, 1, pal.border_subtle);
+
+    let dev_hdr = format!("Devices ({})", state.bt_devices.len());
+    sb.text_v6(
         inner_x,
-        list_y + 8,
+        list_y + 9,
+        inner_w as u16,
         12,
-        WEIGHT_BOLD,
+        WEIGHT_SEMIBOLD,
         FAMILY_SANS,
+        TEXT_ALIGN_LEFT,
+        true,
         pal.text_primary,
-        &fit_line(&dev_hdr, text_w),
+        &dev_hdr,
     );
 
+    let row_h = 44u64;
     let max_rows =
-        ((list_h.saturating_sub(36)) / 24).clamp(3, MAX_VISIBLE_BT_DEVICES as u64) as usize;
+        ((list_h.saturating_sub(34)) / row_h).clamp(2, MAX_VISIBLE_BT_DEVICES as u64) as usize;
     let visible_bt = state.bt_devices.len().min(max_rows);
+
     if visible_bt == 0 {
-        sb.text_px(
+        let empty = if scanning {
+            "Scanning for nearby Bluetooth LE and Audio devices..."
+        } else {
+            "No Bluetooth devices discovered yet — click Scan to search."
+        };
+        sb.text_v6(
             inner_x,
-            list_y + 34,
+            list_y + 38,
+            inner_w as u16,
             11,
             WEIGHT_REGULAR,
             FAMILY_SANS,
+            TEXT_ALIGN_LEFT,
+            true,
             pal.text_muted,
-            &fit_line(
-                "No Bluetooth HCI controller or LE devices discovered.",
-                text_w,
-            ),
+            empty,
         );
     } else {
         for (idx, dev) in state.bt_devices.iter().take(visible_bt).enumerate() {
-            let row_y = list_y + 30 + (idx as u64) * 24;
+            let ry = list_y + 30 + (idx as u64) * row_h;
+            if ry + row_h > list_y + list_h {
+                break;
+            }
+            if idx > 0 {
+                sb.fill_rect(inner_x, ry, inner_w, 1, pal.border_subtle);
+            }
+            let row_rect =
+                UiRect::new(x + 4, ry + 1, cw.saturating_sub(8), row_h.saturating_sub(2));
             let row_id = NODE_BT_ROW_BASE + idx as u64;
             let is_paired = dev.paired
                 || (!state.bt_paired_addr.is_empty() && state.bt_paired_addr == dev.addr);
             let is_sel = state.bt_selected_addr == dev.addr;
-            let badge = if is_paired { "*" } else { " " };
-            let label = format!(
-                "[{badge}] {} | {} | {} dBm | {}",
-                dev.name, dev.addr, dev.rssi_dbm, dev.class
-            );
-            let row_bg = if is_paired {
-                pal.success_soft
+
+            if is_paired {
+                sb.rounded_rect(
+                    row_rect.x,
+                    row_rect.y,
+                    row_rect.w,
+                    row_rect.h,
+                    RADIUS_MD,
+                    pal.success_soft,
+                );
             } else if is_sel {
-                pal.accent_soft
-            } else {
-                pal.bg_elevated
-            };
-            sb.rounded_rect(inner_x, row_y, text_w, 21, 6, row_bg);
-            if is_paired || is_sel {
-                sb.rounded_border(
-                    inner_x,
-                    row_y,
-                    text_w,
-                    21,
-                    6,
-                    1,
-                    if is_paired { pal.success } else { pal.accent },
+                sb.rounded_rect(
+                    row_rect.x,
+                    row_rect.y,
+                    row_rect.w,
+                    row_rect.h,
+                    RADIUS_MD,
+                    pal.accent_soft,
                 );
             }
-            sb.text_px(
-                inner_x + 8,
-                center_text_y(row_y, 21, 11),
-                11,
-                if is_paired || is_sel {
-                    WEIGHT_BOLD
+
+            sb.icon(
+                row_rect.x + 12,
+                row_rect.y + row_rect.h.saturating_sub(16) / 2,
+                16,
+                icon::BLUETOOTH,
+                if is_paired {
+                    pal.success
+                } else if is_sel {
+                    pal.accent
                 } else {
-                    WEIGHT_REGULAR
+                    pal.text_secondary
+                },
+            );
+
+            let badge_txt = if is_paired {
+                String::from("Connected")
+            } else {
+                format!("{} dBm", dev.rssi_dbm)
+            };
+            let badge_w = if is_paired { 74u64 } else { 58u64 };
+            let badge_x = row_rect.right().saturating_sub(badge_w + 10);
+            let badge_y = row_rect.y + row_rect.h.saturating_sub(20) / 2;
+            sb.rounded_rect(
+                badge_x,
+                badge_y,
+                badge_w,
+                20,
+                RADIUS_PILL,
+                if is_paired {
+                    pal.bg_surface
+                } else {
+                    pal.bg_elevated
+                },
+            );
+            sb.text_v6(
+                badge_x + 4,
+                center_text_y(badge_y, 20, 10),
+                badge_w.saturating_sub(8) as u16,
+                10,
+                WEIGHT_MEDIUM,
+                FAMILY_SANS,
+                TEXT_ALIGN_CENTER,
+                true,
+                if is_paired {
+                    pal.success
+                } else {
+                    pal.text_secondary
+                },
+                &badge_txt,
+            );
+
+            let tx = row_rect.x + 36;
+            let tw = badge_x.saturating_sub(tx + 8);
+            let title_y = row_rect.y + row_rect.h.saturating_sub(28) / 2;
+            sb.text_v6(
+                tx,
+                title_y,
+                tw as u16,
+                12,
+                if is_paired || is_sel {
+                    WEIGHT_SEMIBOLD
+                } else {
+                    WEIGHT_MEDIUM
                 },
                 FAMILY_SANS,
+                TEXT_ALIGN_LEFT,
+                true,
                 if is_paired {
                     pal.success
                 } else {
                     pal.text_primary
                 },
-                &fit_line(&label, text_w.saturating_sub(16)),
+                &dev.name,
             );
+            let sub = format!("{}  ·  {}", dev.class, dev.addr);
+            sb.text_v6(
+                tx,
+                title_y + 15,
+                tw as u16,
+                10,
+                WEIGHT_REGULAR,
+                FAMILY_SANS,
+                TEXT_ALIGN_LEFT,
+                true,
+                pal.text_muted,
+                &sub,
+            );
+
             sb.push_node(
                 row_id,
                 "button",
@@ -198,11 +325,11 @@ pub(super) fn build_bluetooth_scene(
                 &dev.name,
                 &dev.addr,
                 false,
-                (inner_x, row_y, text_w, 21),
+                row_rect.as_tuple(),
                 &["focus", "click"],
             );
         }
     }
 
-    finish_settings_shell(sb, &pal, &lay, state)
+    finish_v6_shell(sb, &pal, &lay, state)
 }

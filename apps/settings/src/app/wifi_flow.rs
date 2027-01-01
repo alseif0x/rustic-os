@@ -83,7 +83,7 @@ pub struct WifiFlowState {
     pub auto_scan_triggered: bool,
     pub saved_ssids: Vec<String>,
     pub focus_request_node: Option<u64>,
-    pub tab_status: [String; 8],
+    pub tab_status: [String; 9],
 }
 
 impl Default for WifiFlowState {
@@ -173,6 +173,7 @@ pub const fn tab_index(tab: SettingsTab) -> usize {
         SettingsTab::Bluetooth => 5,
         SettingsTab::Hardware => 6,
         SettingsTab::Compat => 7,
+        SettingsTab::Updates => 8,
     }
 }
 
