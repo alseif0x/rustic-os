@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Converts `rustic_sdk::rbus::Value` scene `(nodes, cmds)` lists into typed
-//! `rustic_compositor::wire` structs so host previews exercise the exact Ring-3
-//! compositor binary decoder and rasterizer.
+//! Converts `rustic_sdk::rbus::Value` scene `(nodes, cmds)` and Desktop v6 binary
+//! `scene_bin` payloads into typed `rustic_compositor::wire` structs so host previews
+//! exercise the exact Ring-3 compositor wire decoder and rasterizer.
 
 use rustic_compositor::wire::{
     FONT_FAMILY_MONO, FONT_FAMILY_SANS, FONT_WEIGHT_BOLD, FONT_WEIGHT_MEDIUM, FONT_WEIGHT_REGULAR,
@@ -10,8 +10,17 @@ use rustic_compositor::wire::{
     SceneCmd, TEXT_ALIGN_CENTER, TEXT_ALIGN_LEFT, TEXT_ALIGN_RIGHT, TEXT_FLAG_ELLIPSIS,
     decode_scene,
 };
-use rustic_sdk::rbus::Value;
+use rustic_sdk::rbus::{CallRequest, Value};
+use rustic_sdk::ui_kit::encode_cmds_to_binary;
 use rustic_ui::{Rect, Role, SemanticNode};
+
+/// Decoded scene payload ready for compositor `SetScene` wire encoding.
+#[derive(Clone, Debug)]
+pub struct DecodedScene {
+    pub nodes: Vec<SemanticNode>,
+    pub cmds: Vec<SceneCmd>,
+    pub used_scene_bin: bool,
+}
 
 fn u_field(v: &Value, k: &str) -> u64 {
     v.get(k).and_then(Value::as_u64).unwrap_or(0)
@@ -257,7 +266,6 @@ fn parse_align(c: &Value) -> u8 {
 
 /// Decodes a Desktop v6 binary `scene_bin` buffer (`[cmd_count: u32 LE || cmds...]`) into typed
 /// `SceneCmd`s via the exact compositor wire decoder.
-#[allow(dead_code)]
 pub fn decode_scene_bin(scene_bin: &[u8]) -> Result<Vec<SceneCmd>, u64> {
     let mut payload = Vec::with_capacity(4 + scene_bin.len());
     payload.extend_from_slice(&0u32.to_le_bytes());
@@ -265,28 +273,89 @@ pub fn decode_scene_bin(scene_bin: &[u8]) -> Result<Vec<SceneCmd>, u64> {
     decode_scene(&payload).map(|(_, cmds)| cmds)
 }
 
-/// Converts a scene payload that may provide either `scene_bin` or legacy map `cmds`.
-#[allow(dead_code)]
+/// Converts a scene payload that may provide either `scene_bin` or legacy map `cmds`,
+/// asserting that `scene_bin` (when provided) decodes cleanly with `> 0` draw commands.
 pub fn convert_scene_payload(
+    label: &str,
     raw_nodes: &[Value],
     raw_cmds: Option<&[Value]>,
     scene_bin: Option<&[u8]>,
-) -> (Vec<SemanticNode>, Vec<SceneCmd>) {
+) -> DecodedScene {
     let nodes = convert_nodes(raw_nodes);
-    let cmds = if let Some(bin) = scene_bin {
-        decode_scene_bin(bin).unwrap_or_default()
+    let (cmds, used_scene_bin) = if let Some(bin) = scene_bin {
+        let decoded = decode_scene_bin(bin).unwrap_or_else(|err| {
+            panic!(
+                "scene_bin decode failed for {label}: status={err} (len={})",
+                bin.len()
+            )
+        });
+        assert!(
+            !decoded.is_empty(),
+            "scene_bin for {label} decoded cleanly but produced 0 draw commands"
+        );
+        (decoded, true)
     } else if let Some(list) = raw_cmds {
-        convert_cmds(list)
+        let decoded = convert_cmds(list);
+        assert!(
+            !decoded.is_empty(),
+            "legacy cmds for {label} produced 0 draw commands"
+        );
+        (decoded, false)
     } else {
-        Vec::new()
+        panic!("scene payload for {label} provided neither scene_bin nor cmds");
     };
-    (nodes, cmds)
+    assert!(
+        !nodes.is_empty(),
+        "scene payload for {label} produced 0 semantic nodes"
+    );
+    DecodedScene {
+        nodes,
+        cmds,
+        used_scene_bin,
+    }
+}
+
+/// Round-trips `(raw_nodes, raw_cmds)` through `rustic_sdk::ui_kit::encode_cmds_to_binary`
+/// and the compositor's binary `decode_scene_bin` decoder (matching the runtime `scene_bin` path
+/// used by `desktop-term` and `sysmon`).
+pub fn convert_via_scene_bin(label: &str, raw_nodes: &[Value], raw_cmds: &[Value]) -> DecodedScene {
+    let bin = encode_cmds_to_binary(raw_cmds);
+    let decoded = convert_scene_payload(label, raw_nodes, None, Some(&bin));
+    assert!(decoded.used_scene_bin);
+    decoded
+}
+
+/// Extracts and decodes a `ui.set_scene` [`CallRequest`] supporting both binary `scene_bin`
+/// and legacy `cmds` payloads. When `require_binary` is `true`, panics if `scene_bin` is absent.
+pub fn decode_set_scene_request(
+    label: &str,
+    req: &CallRequest,
+    require_binary: bool,
+) -> DecodedScene {
+    let raw_nodes = req
+        .arg("nodes")
+        .and_then(Value::as_list)
+        .unwrap_or_else(|| panic!("ui.set_scene for {label} missing `nodes` list"));
+    let scene_bin = match req.arg("scene_bin") {
+        Some(Value::Bytes(bytes)) => Some(bytes.as_slice()),
+        Some(other) => panic!("ui.set_scene for {label} had non-bytes `scene_bin`: {other:?}"),
+        None => None,
+    };
+    if require_binary {
+        assert!(
+            scene_bin.is_some(),
+            "ui.set_scene for {label} MUST emit binary `scene_bin`"
+        );
+    }
+    let raw_cmds = req.arg("cmds").and_then(Value::as_list);
+    convert_scene_payload(label, raw_nodes, raw_cmds, scene_bin)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use rustic_compositor::wire::encode_scene;
+    use rustic_sdk::ui_kit::set_scene_binary_request;
 
     #[test]
     fn converts_v6_map_cmds_and_decodes_scene_bin() {
@@ -338,11 +407,26 @@ mod tests {
             ]),
             Value::Map(vec![(String::from("kind"), s("pop_clip"))]),
         ];
+        let root_node = vec![Value::Map(vec![
+            (String::from("id"), Value::U64(0)),
+            (String::from("role"), s("window")),
+            (String::from("name"), s("Test")),
+            (String::from("x"), Value::U64(0)),
+            (String::from("y"), Value::U64(0)),
+            (String::from("w"), Value::U64(200)),
+            (String::from("h"), Value::U64(100)),
+        ])];
         let cmds = convert_cmds(&map_cmds);
         assert_eq!(cmds.len(), 6);
         let full = encode_scene(&[], &cmds).unwrap();
-        let (_, roundtrip) = convert_scene_payload(&[], None, Some(&full[4..]));
-        assert_eq!(roundtrip, cmds);
+        let decoded = convert_scene_payload("test", &root_node, None, Some(&full[4..]));
+        assert!(decoded.used_scene_bin);
+        assert_eq!(decoded.cmds, cmds);
+
+        let req = set_scene_binary_request(1, root_node, full[4..].to_vec());
+        let from_req = decode_set_scene_request("req_test", &req, true);
+        assert!(from_req.used_scene_bin);
+        assert_eq!(from_req.cmds, cmds);
     }
 
     #[test]
