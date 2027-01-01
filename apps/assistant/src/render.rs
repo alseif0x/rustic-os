@@ -23,6 +23,13 @@ use crate::app::{
 use crate::providers::LlmProvider;
 
 const NODE_LINE_BASE: u64 = 100;
+/// Generous multi-line cap per chat bubble (replaces legacy 3-line truncation).
+pub(crate) const MAX_BUBBLE_LINES: usize = 32;
+const BUBBLE_LINE_H: u64 = 16;
+const BUBBLE_PAD_Y: u64 = 14;
+const BUBBLE_GAP: u64 = 8;
+/// Helpful empty-state composer placeholder (never pre-populates debug text).
+pub(crate) const PROMPT_PLACEHOLDER: &str = "Ask Copilot anything or pick a quick prompt...";
 
 #[allow(clippy::too_many_arguments)]
 fn draw_text(
@@ -141,7 +148,20 @@ pub(crate) fn sync_copilot_theme(
 }
 
 /// Renders the Desktop v6 calm tonal Copilot semantic tree and compositor draw commands.
+#[allow(dead_code)]
 pub(crate) fn render_copilot_scene(s: &SceneSnapshot<'_>) -> (Vec<Value>, Vec<Value>) {
+    let mut field = TextFieldState::with_text(s.prompt, PROMPT_PLACEHOLDER);
+    field.focused = s.prompt_focused;
+    let (nodes, cmds, _) = render_copilot_scene_with_field(s, &mut field);
+    (nodes, cmds)
+}
+
+/// Renders the Copilot scene using a persistent [`TextFieldState`] and returns
+/// `(nodes, cmds, max_transcript_scroll_px)`.
+pub(crate) fn render_copilot_scene_with_field(
+    s: &SceneSnapshot<'_>,
+    prompt_field: &mut TextFieldState,
+) -> (Vec<Value>, Vec<Value>, u64) {
     let w = u64::from(s.client_w).max(280);
     let h = u64::from(s.client_h).max(220);
     let pal = s.theme.palette();
@@ -159,17 +179,18 @@ pub(crate) fn render_copilot_scene(s: &SceneSnapshot<'_>) -> (Vec<Value>, Vec<Va
     // 3. Compact live budget & turn phase strip (`y = 78..102`).
     render_budget_strip(&mut sb, &pal, s, w);
 
-    // 4. Bottom-anchored prompt composer (`y = h - 72..h`) with v6 TextFieldState + Send button.
+    // 4. Bottom-anchored prompt composer (`y = h - 72..h`) with persistent v6 TextFieldState + Send button.
     let composer_h = 72u64;
     let composer_y = h.saturating_sub(composer_h).max(140);
-    render_bottom_composer(&mut sb, &pal, s, w, h, composer_y);
+    render_bottom_composer(&mut sb, &pal, s, prompt_field, w, h, composer_y);
 
-    // 5. Clipped scrollable chat transcript (`y = 104..composer_y - 6`) with calm tonal bubbles + 4dp scrollbar.
+    // 5. Clipped scrollable multi-line chat transcript (`y = 104..composer_y - 6`) + 4dp scrollbar.
     let chat_y = 104u64;
     let chat_h = composer_y.saturating_sub(chat_y + 6).max(36);
-    render_chat_bubbles(&mut sb, &pal, s, w, chat_y, chat_h);
+    let max_scroll_px = render_chat_bubbles(&mut sb, &pal, s, w, chat_y, chat_h);
 
-    sb.finish("RusticOS Copilot", w, h)
+    let (nodes, cmds) = sb.finish("RusticOS Copilot", w, h);
+    (nodes, cmds, max_scroll_px)
 }
 
 fn render_header(sb: &mut SceneBuilder, pal: &ThemePalette, s: &SceneSnapshot<'_>, w: u64) {
@@ -429,62 +450,78 @@ fn render_chat_bubbles(
     w: u64,
     chat_y: u64,
     chat_h: u64,
-) {
+) -> u64 {
     let vp = UiRect::new(0, chat_y, w, chat_h);
     let pad_x = 12u64;
-    let inner_w = w.saturating_sub(pad_x * 2 + 8).max(150);
-    let max_bubble_w = ((inner_w * 78) / 100).max(150).min(inner_w);
-    let max_text_w = max_bubble_w.saturating_sub(24).max(80);
+    let inner_w = w.saturating_sub(pad_x * 2 + 10).max(150);
+    let max_bubble_w = ((inner_w * 82) / 100).max(160).min(inner_w);
+    let max_text_w = max_bubble_w.saturating_sub(28).max(80);
+
+    if s.transcript.is_empty() {
+        sb.push_clip(vp.x, vp.y, vp.w, vp.h, 0);
+        if chat_h >= 64 {
+            let cy = chat_y + chat_h.saturating_sub(42) / 2;
+            sb.icon(pad_x + 4, cy + 2, 18, icon::COPILOT, pal.accent);
+            draw_text(
+                sb,
+                pad_x + 30,
+                cy + 2,
+                inner_w.saturating_sub(34),
+                TYPE_HEADING,
+                WEIGHT_SEMIBOLD,
+                FAMILY_SANS,
+                pal.text_primary,
+                "RusticOS Copilot",
+            );
+            draw_text(
+                sb,
+                pad_x + 30,
+                cy + 22,
+                inner_w.saturating_sub(34),
+                TYPE_SMALL,
+                WEIGHT_REGULAR,
+                FAMILY_SANS,
+                pal.text_muted,
+                "Scoped CoW tools · Human-in-the-loop approvals · Type a prompt below",
+            );
+        }
+        sb.pop_clip();
+        return 0;
+    }
 
     struct Bubble<'a> {
         idx: usize,
         raw: &'a str,
         lines: Vec<String>,
+        doc_y: u64,
         h: u64,
         family: u64,
     }
 
     let mut bubbles: Vec<Bubble<'_>> = Vec::with_capacity(s.transcript.len());
+    let mut doc_cursor = 6u64;
     for (idx, line) in s.transcript.iter().enumerate() {
-        let family = if line.starts_with("[Tool]") {
-            FAMILY_MONO
-        } else {
-            FAMILY_SANS
-        };
-        let wrapped = wrap_text_px(line, max_text_w, TYPE_SMALL, family, 3);
-        let bh = 14 + (wrapped.len() as u64) * 16;
+        let is_tool = line.starts_with("[Tool]");
+        let family = if is_tool { FAMILY_MONO } else { FAMILY_SANS };
+        let wrapped = wrap_text_px(line, max_text_w, TYPE_SMALL, family, MAX_BUBBLE_LINES);
+        let bh = BUBBLE_PAD_Y + (wrapped.len().max(1) as u64) * BUBBLE_LINE_H;
         bubbles.push(Bubble {
             idx,
             raw: line.as_str(),
             lines: wrapped,
+            doc_y: doc_cursor,
             h: bh,
             family,
         });
+        doc_cursor = doc_cursor.saturating_add(bh + BUBBLE_GAP);
     }
 
-    let end_idx = bubbles
-        .len()
-        .saturating_sub(s.scroll_offset.min(bubbles.len().saturating_sub(1)));
-    let mut selected_start = end_idx;
-    let mut used_h = 0u64;
-    let gap = 8u64;
-    while selected_start > 0 {
-        let cand_h = bubbles[selected_start - 1].h + if used_h > 0 { gap } else { 0 };
-        if used_h + cand_h > chat_h && selected_start < end_idx {
-            break;
-        }
-        used_h += cand_h;
-        selected_start -= 1;
-    }
-
-    let total_content_h: u64 = bubbles
-        .iter()
-        .map(|b| b.h + gap)
-        .sum::<u64>()
-        .saturating_add(8);
-    let hidden_above_h: u64 = bubbles[..selected_start].iter().map(|b| b.h + gap).sum();
+    let total_content_h = doc_cursor.saturating_add(4);
+    let max_scroll_px = total_content_h.saturating_sub(chat_h);
+    let from_bottom = (s.scroll_offset as u64).min(max_scroll_px);
+    let scroll_y = max_scroll_px.saturating_sub(from_bottom);
     let mut scroll_state = ScrollState {
-        offset_y: hidden_above_h,
+        offset_y: scroll_y,
         offset_x: 0,
         content_h: total_content_h,
         content_w: vp.w,
@@ -495,13 +532,13 @@ fn render_chat_bubbles(
 
     sb.push_clip(vp.x, vp.y, vp.w, vp.h, 0);
 
-    let mut cur_y = chat_y + 4;
-    let chat_bottom = chat_y + chat_h;
-    let right_edge = w.saturating_sub(pad_x + if scroll_state.can_scroll_y() { 8 } else { 0 });
+    let view_bottom = scroll_y.saturating_add(chat_h);
+    let right_edge = w.saturating_sub(pad_x + if scroll_state.can_scroll_y() { 10 } else { 0 });
 
-    for b in &bubbles[selected_start..end_idx] {
-        if cur_y + 20 > chat_bottom {
-            break;
+    for b in &bubbles {
+        let b_bottom = b.doc_y.saturating_add(b.h);
+        if b_bottom <= scroll_y || b.doc_y >= view_bottom {
+            continue;
         }
         let is_user = b.raw.starts_with("You:");
         let is_tool = b.raw.starts_with("[Tool]");
@@ -514,46 +551,65 @@ fn render_chat_bubbles(
         let is_ai =
             b.raw.starts_with("AI:") || b.raw.starts_with("AI [") || b.raw.starts_with("Approved");
 
+        let has_strip = is_ai || is_tool;
+        let text_pad_l = if has_strip { 16u64 } else { 12u64 };
         let longest_px = b
             .lines
             .iter()
             .map(|l| text_width_family(l, TYPE_SMALL, WEIGHT_REGULAR, b.family))
             .max()
             .unwrap_or(80);
-        let bw = longest_px.saturating_add(26).clamp(112, max_bubble_w);
+        let bw = longest_px
+            .saturating_add(text_pad_l + 14)
+            .clamp(112, max_bubble_w);
         let bx = if is_user {
             right_edge.saturating_sub(bw).max(pad_x)
         } else {
             pad_x
         };
-        let bh = b.h.min(chat_bottom.saturating_sub(cur_y));
+
+        // Visible clipped screen span inside [chat_y, chat_y + chat_h] without u64 underflow.
+        let vis_top_doc = b.doc_y.max(scroll_y);
+        let vis_bot_doc = b_bottom.min(view_bottom);
+        let vis_y = chat_y.saturating_add(vis_top_doc.saturating_sub(scroll_y));
+        let vis_h = vis_bot_doc.saturating_sub(vis_top_doc);
+        if vis_h == 0 {
+            continue;
+        }
 
         // Calm tonal bubbles with subtle 1px `border_subtle` hairlines (ZERO neon borders!).
-        let (bg, fg) = if is_user {
-            (pal.accent_soft, pal.text_primary)
+        let (bg, fg, strip_col) = if is_user {
+            (pal.accent_soft, pal.text_primary, None)
         } else if is_error {
-            (pal.danger_soft, pal.danger)
+            (pal.danger_soft, pal.danger, None)
         } else if is_tool {
-            (pal.success_soft, pal.success)
+            (pal.bg_elevated, pal.text_primary, Some(pal.success))
         } else if is_warn {
-            (pal.warning_soft, pal.warning)
+            (pal.warning_soft, pal.warning, None)
         } else if is_ai {
-            (pal.bg_surface, pal.text_primary)
+            (pal.bg_surface, pal.text_primary, Some(pal.accent))
         } else {
-            (pal.bg_elevated, pal.text_secondary)
+            (pal.bg_elevated, pal.text_secondary, None)
         };
 
-        sb.rounded_rect(bx, cur_y, bw, bh, RADIUS_LG, bg);
-        sb.rounded_border(bx, cur_y, bw, bh, RADIUS_LG, 1, pal.border_subtle);
-        let line_max_w = bw.saturating_sub(24);
+        sb.rounded_rect(bx, vis_y, bw, vis_h, RADIUS_LG, bg);
+        sb.rounded_border(bx, vis_y, bw, vis_h, RADIUS_LG, 1, pal.border_subtle);
+        if let Some(scol) = strip_col
+            && vis_h >= 12
+        {
+            sb.rounded_rect(bx + 5, vis_y + 5, 3, vis_h.saturating_sub(10), 2, scol);
+        }
+
+        let line_max_w = bw.saturating_sub(text_pad_l + 10);
         for (li, ltxt) in b.lines.iter().enumerate() {
-            let ty = cur_y + 7 + (li as u64) * 16;
-            if ty + 14 > cur_y + bh {
-                break;
+            let line_doc_y = b.doc_y + 7 + (li as u64) * BUBBLE_LINE_H;
+            if line_doc_y < scroll_y || line_doc_y + 12 > view_bottom {
+                continue;
             }
+            let ty = chat_y.saturating_add(line_doc_y.saturating_sub(scroll_y));
             draw_text(
                 sb,
-                bx + 12,
+                bx + text_pad_l,
                 ty,
                 line_max_w,
                 TYPE_SMALL,
@@ -571,22 +627,23 @@ fn render_chat_bubbles(
             b.raw,
             "",
             false,
-            (bx, cur_y, bw, bh),
+            (bx, vis_y, bw, vis_h),
             &[],
         );
-        cur_y += bh + gap;
     }
 
     sb.pop_clip();
-    if selected_start > 0 || s.scroll_offset > 0 || scroll_state.can_scroll_y() {
+    if scroll_state.can_scroll_y() {
         scroll_state.draw_scrollbar(sb, vp, pal);
     }
+    max_scroll_px
 }
 
 fn render_bottom_composer(
     sb: &mut SceneBuilder,
     pal: &ThemePalette,
     s: &SceneSnapshot<'_>,
+    prompt_field: &mut TextFieldState,
     w: u64,
     h: u64,
     composer_y: u64,
@@ -606,10 +663,12 @@ fn render_bottom_composer(
     let input_w = w.saturating_sub(send_w + 30).max(140);
     let send_x = 12 + input_w + 8;
 
-    // Calm v6 TextFieldState prompt input (`2px` accent focus ring ONLY when focused, `self_caret` automatic).
-    let mut tf = TextFieldState::with_text(s.prompt, "Ask RusticOS Copilot...");
-    tf.focused = s.prompt_focused;
-    tf.render(
+    // Persistent v6 TextFieldState prompt input (`2px` accent focus ring ONLY when focused, `self_caret` automatic).
+    if prompt_field.text != s.prompt {
+        prompt_field.set_text(s.prompt);
+    }
+    prompt_field.focused = s.prompt_focused;
+    prompt_field.render(
         sb,
         NODE_PROMPT_INPUT,
         "prompt",
@@ -656,7 +715,13 @@ fn render_bottom_composer(
     );
 }
 
-fn wrap_text_px(text: &str, max_px: u64, px: u16, family: u64, max_lines: usize) -> Vec<String> {
+pub(crate) fn wrap_text_px(
+    text: &str,
+    max_px: u64,
+    px: u16,
+    family: u64,
+    max_lines: usize,
+) -> Vec<String> {
     if max_px == 0 || max_lines == 0 {
         return Vec::new();
     }
@@ -667,33 +732,75 @@ fn wrap_text_px(text: &str, max_px: u64, px: u16, family: u64, max_lines: usize)
             text_width(s, px, WEIGHT_REGULAR)
         }
     };
-    let mut lines = Vec::new();
-    let mut cur = String::new();
+    let mut lines: Vec<String> = Vec::new();
 
-    for word in text.split_whitespace() {
-        if cur.is_empty() {
-            cur.push_str(word);
-        } else {
-            let mut candidate = cur.clone();
-            candidate.push(' ');
-            candidate.push_str(word);
-            if measure(&candidate) <= max_px {
-                cur = candidate;
-            } else {
-                lines.push(core::mem::take(&mut cur));
-                if lines.len() >= max_lines {
-                    if let Some(last) = lines.last_mut() {
-                        last.push(' ');
-                        last.push_str(word);
+    for raw_para in text.split('\n') {
+        let mut cur = String::new();
+        for word in raw_para.split_whitespace() {
+            if cur.is_empty() {
+                if measure(word) <= max_px {
+                    cur.push_str(word);
+                } else {
+                    // Break long unspaced tokens (paths/URLs/JSON) cleanly across lines.
+                    for ch in word.chars() {
+                        let mut cand = cur.clone();
+                        cand.push(ch);
+                        if !cur.is_empty() && measure(&cand) > max_px {
+                            lines.push(core::mem::take(&mut cur));
+                            if lines.len() >= max_lines {
+                                if let Some(last) = lines.last_mut() {
+                                    last.push('\u{2026}');
+                                }
+                                return lines;
+                            }
+                        }
+                        cur.push(ch);
                     }
-                    return lines;
                 }
-                cur.push_str(word);
+            } else {
+                let mut candidate = cur.clone();
+                candidate.push(' ');
+                candidate.push_str(word);
+                if measure(&candidate) <= max_px {
+                    cur = candidate;
+                } else {
+                    lines.push(core::mem::take(&mut cur));
+                    if lines.len() >= max_lines {
+                        if let Some(last) = lines.last_mut() {
+                            last.push('\u{2026}');
+                        }
+                        return lines;
+                    }
+                    if measure(word) <= max_px {
+                        cur.push_str(word);
+                    } else {
+                        for ch in word.chars() {
+                            let mut cand = cur.clone();
+                            cand.push(ch);
+                            if !cur.is_empty() && measure(&cand) > max_px {
+                                lines.push(core::mem::take(&mut cur));
+                                if lines.len() >= max_lines {
+                                    if let Some(last) = lines.last_mut() {
+                                        last.push('\u{2026}');
+                                    }
+                                    return lines;
+                                }
+                            }
+                            cur.push(ch);
+                        }
+                    }
+                }
+            }
+        }
+        if !cur.is_empty() || raw_para.trim().is_empty() {
+            lines.push(cur);
+            if lines.len() >= max_lines {
+                return lines;
             }
         }
     }
-    if !cur.is_empty() || lines.is_empty() {
-        lines.push(cur);
+    if lines.is_empty() {
+        lines.push(String::new());
     }
     lines
 }

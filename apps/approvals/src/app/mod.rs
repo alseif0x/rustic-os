@@ -19,6 +19,7 @@ mod continuum_tests;
 mod continuum_view;
 mod diff;
 pub mod ecosystem_view;
+mod feedback_input;
 mod model;
 mod render;
 mod render_security;
@@ -28,6 +29,8 @@ mod state;
 mod tests;
 #[cfg(test)]
 mod tests_mock;
+#[cfg(test)]
+mod tests_v6;
 mod trust_center;
 mod trusted;
 
@@ -37,9 +40,15 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use rustic_sdk::rbus::{CallRequest, CallResponse, RBusError, Value};
-use rustic_sdk::ui_kit::parse_event_origin;
+use rustic_sdk::ui_kit::{
+    TextFieldOutcome, encode_cmds_to_binary, parse_event_origin, set_scene_binary_request,
+};
 use rustic_ui::{Rect, WindowChrome};
 
+use self::ecosystem_view::{
+    NODE_ECO_MERGE, NODE_ECO_PAUSE, NODE_ECO_REQUEST_CHANGES, NODE_ECO_RESUME, NODE_ECO_REVIEW,
+    NODE_ECO_STOP_ALL, NODE_ECO_UNDO,
+};
 use self::model::{AgentsTab, PermSubview};
 use self::state::{FEEDBACK_PRESETS, GuardState};
 
@@ -55,6 +64,7 @@ pub(super) const NODE_TAB_RUNS: u64 = 3;
 pub(super) const NODE_TAB_PERMISSIONS: u64 = 4;
 pub(super) const NODE_TAB_HISTORY: u64 = 5;
 pub(super) const NODE_TAB_OBJECTIVES: u64 = 6;
+pub(super) const NODE_TAB_ECOSYSTEM: u64 = 7;
 
 // Semantic summary labels
 pub(super) const NODE_DIFF_LABEL: u64 = 50;
@@ -136,15 +146,15 @@ pub(super) const NODE_HISTORY_UNDO_BASE: u64 = 620;
 pub(super) const NODE_DIFF_BASE: u64 = 640;
 pub(super) const NODE_ROLLBACK_BASE: u64 = 660;
 
-pub(super) const MAX_SIDEBAR_SESSIONS: usize = 4;
-pub(super) const MAX_SIDEBAR_MISSIONS: usize = 5;
-pub(super) const MAX_VISIBLE_RUNS: usize = 5;
-pub(super) const MAX_VISIBLE_APPROVALS: usize = 3;
-pub(super) const MAX_VISIBLE_SUBJECTS: usize = 5;
-pub(super) const MAX_VISIBLE_FW: usize = 5;
-pub(super) const MAX_HISTORY_MISSIONS: usize = 4;
-pub(super) const MAX_VISIBLE_SNAPS: usize = 3;
-pub(super) const MAX_VISIBLE_AUDIT: usize = 8;
+pub(super) const MAX_SIDEBAR_SESSIONS: usize = 16;
+pub(super) const MAX_SIDEBAR_MISSIONS: usize = 20;
+pub(super) const MAX_VISIBLE_RUNS: usize = 18;
+pub(super) const MAX_VISIBLE_APPROVALS: usize = 16;
+pub(super) const MAX_VISIBLE_SUBJECTS: usize = 16;
+pub(super) const MAX_VISIBLE_FW: usize = 16;
+pub(super) const MAX_HISTORY_MISSIONS: usize = 16;
+pub(super) const MAX_VISIBLE_SNAPS: usize = 16;
+pub(super) const MAX_VISIBLE_AUDIT: usize = 48;
 
 /// Abstract `RBus` backend consumed by [`execute`].
 pub trait GuardBus {
@@ -269,14 +279,14 @@ pub fn execute(config: &GuardConfig, bus: &mut impl GuardBus) -> Result<GuardRep
     let mut state = GuardState::new(client.w.max(320), client.h.max(240));
     state.sync_theme(bus);
     state.refresh(bus);
-    push_scene(window_id, &state, bus)?;
+    push_scene(window_id, &mut state, bus)?;
 
     let mut events_handled = 0usize;
     let mut idle_polls = 0usize;
     loop {
         if state.has_pending_trusted_prompt()
             && state.poll_trusted_prompt(bus)
-            && push_scene(window_id, &state, bus).is_err()
+            && push_scene(window_id, &mut state, bus).is_err()
         {
             break;
         }
@@ -308,7 +318,7 @@ pub fn execute(config: &GuardConfig, bus: &mut impl GuardBus) -> Result<GuardRep
             if !state.has_pending_trusted_prompt()
                 && idle_polls.is_multiple_of(15)
                 && refresh_on_idle(&mut state, bus)
-                && push_scene(window_id, &state, bus).is_err()
+                && push_scene(window_id, &mut state, bus).is_err()
             {
                 break;
             }
@@ -351,21 +361,42 @@ pub fn execute(config: &GuardConfig, bus: &mut impl GuardBus) -> Result<GuardRep
                     if let Some(ref mut d) = state.active_diff {
                         d.clamp_scroll(vis);
                     }
-                    let _ = push_scene(window_id, &state, bus);
+                    let _ = push_scene(window_id, &mut state, bus);
                 }
             }
+            "window_blur" => {
+                state.window_focused = false;
+                state.feedback_focused = false;
+                state.sync_feedback_focus();
+                let _ = push_scene(window_id, &mut state, bus);
+            }
+            "focus_changed" => {
+                let fid = arg.trim().parse::<u64>().unwrap_or(0);
+                let was_unfocused = !state.window_focused;
+                state.window_focused = fid != 0;
+                state.feedback_focused = state.window_focused && fid == NODE_FEEDBACK_INPUT;
+                state.sync_feedback_focus();
+                if state.window_focused && was_unfocused {
+                    let _ = state.sync_theme(bus);
+                }
+                let _ = push_scene(window_id, &mut state, bus);
+            }
             "click" => {
-                handle_click(&mut state, node_id, allow_decision_click, bus);
-                let _ = push_scene(window_id, &state, bus);
+                state.window_focused = true;
+                if node_id == NODE_FEEDBACK_INPUT {
+                    state.feedback_focused = true;
+                    state.sync_feedback_focus();
+                    let _ = feedback_input::dispatch_feedback_action(&mut state, "click", arg, bus);
+                } else {
+                    handle_click(&mut state, node_id, allow_decision_click, bus);
+                }
+                let _ = push_scene(window_id, &mut state, bus);
             }
             "focus" => {
+                state.window_focused = true;
                 state.feedback_focused = node_id == NODE_FEEDBACK_INPUT;
-                let _ = push_scene(window_id, &state, bus);
-            }
-            "set_value" if node_id == NODE_FEEDBACK_INPUT => {
-                state.feedback_note = String::from(arg);
-                state.feedback_focused = true;
-                let _ = push_scene(window_id, &state, bus);
+                state.sync_feedback_focus();
+                let _ = push_scene(window_id, &mut state, bus);
             }
             "submit" if node_id == NODE_FEEDBACK_INPUT => {
                 if !allow_decision_click {
@@ -379,15 +410,47 @@ pub fn execute(config: &GuardConfig, bus: &mut impl GuardBus) -> Result<GuardRep
                     };
                     state.request_changes_mission(mid, &note, bus);
                 }
-                let _ = push_scene(window_id, &state, bus);
+                let _ = push_scene(window_id, &mut state, bus);
+            }
+            "key" if state.request_changes_open && state.feedback_focused && arg == "Escape" => {
+                state.request_changes_open = false;
+                state.feedback_focused = false;
+                state.sync_feedback_focus();
+                let _ = push_scene(window_id, &mut state, bus);
+            }
+            act if feedback_input::should_route_to_feedback(&state, node_id, act) => {
+                if act != "blur" {
+                    state.window_focused = true;
+                    state.feedback_focused = true;
+                    state.sync_feedback_focus();
+                }
+                let out = feedback_input::dispatch_feedback_action(&mut state, act, arg, bus);
+                if out == TextFieldOutcome::Submitted {
+                    if !allow_decision_click {
+                        state.status_line = String::from(
+                            "Rejected non-hardware synthetic click on decision control",
+                        );
+                    } else if let Some(mid) = state.selected_mission_id {
+                        let note = state.feedback_note.clone();
+                        state.request_changes_mission(mid, &note, bus);
+                    }
+                }
+                let _ = push_scene(window_id, &mut state, bus);
+            }
+            "set_value" if node_id == NODE_FEEDBACK_INPUT => {
+                state.window_focused = true;
+                state.set_feedback_note(arg);
+                state.feedback_focused = true;
+                state.sync_feedback_focus();
+                let _ = push_scene(window_id, &mut state, bus);
             }
             "scroll" => {
                 handle_scroll(&mut state, arg);
-                let _ = push_scene(window_id, &state, bus);
+                let _ = push_scene(window_id, &mut state, bus);
             }
             "key" => {
                 handle_key(&mut state, arg, allow_decision_click, bus);
-                let _ = push_scene(window_id, &state, bus);
+                let _ = push_scene(window_id, &mut state, bus);
             }
             _ => {}
         }
@@ -472,6 +535,7 @@ pub(super) fn is_privileged_decision_node(node_id: u64) -> bool {
             .contains(&node_id)
         || (NODE_ROLLBACK_BASE..NODE_ROLLBACK_BASE + MAX_VISIBLE_SNAPS as u64).contains(&node_id)
         || continuum_view::is_continuum_privileged_node(node_id)
+        || ecosystem_view::is_ecosystem_privileged_node(node_id)
 }
 
 fn handle_scroll(state: &mut GuardState, arg: &str) {
@@ -487,7 +551,7 @@ fn handle_scroll(state: &mut GuardState, arg: &str) {
         AgentsTab::Changes => state.scroll_diff(step),
         AgentsTab::Runs => state.scroll_run_output(step),
         AgentsTab::Permissions => state.scroll_approval_content(step),
-        AgentsTab::History => {}
+        AgentsTab::History | AgentsTab::Ecosystem => {}
         AgentsTab::Objectives => state.scroll_continuum(step),
     }
 }
@@ -499,32 +563,20 @@ fn handle_key(
     bus: &mut impl GuardBus,
 ) {
     if state.request_changes_open && state.feedback_focused {
-        match arg {
-            "Escape" => {
-                state.request_changes_open = false;
-                state.feedback_focused = false;
+        if arg == "Escape" {
+            state.request_changes_open = false;
+            state.feedback_focused = false;
+            state.sync_feedback_focus();
+        } else if arg == "Enter" {
+            if !allow_decision_click {
+                state.status_line =
+                    String::from("Rejected non-hardware synthetic click on decision control");
+            } else if let Some(mid) = state.selected_mission_id {
+                let note = state.feedback_note.clone();
+                state.request_changes_mission(mid, &note, bus);
             }
-            "Backspace" => {
-                state.feedback_note.pop();
-            }
-            "Enter" => {
-                if !allow_decision_click {
-                    state.status_line =
-                        String::from("Rejected non-hardware synthetic click on decision control");
-                } else if let Some(mid) = state.selected_mission_id {
-                    let note = state.feedback_note.clone();
-                    state.request_changes_mission(mid, &note, bus);
-                }
-            }
-            ch if ch.chars().count() == 1 => {
-                if let Some(c) = ch.chars().next()
-                    && !c.is_control()
-                    && state.feedback_note.len() < 160
-                {
-                    state.feedback_note.push(c);
-                }
-            }
-            _ => {}
+        } else {
+            let _ = feedback_input::dispatch_feedback_action(state, "key", arg, bus);
         }
         return;
     }
@@ -532,6 +584,11 @@ fn handle_key(
     if matches!(arg, "5" | "o" | "O") {
         state.tab = AgentsTab::Objectives;
         state.refresh_continuum(bus);
+        return;
+    }
+    if arg == "6" {
+        state.tab = AgentsTab::Ecosystem;
+        state.refresh(bus);
         return;
     }
 
@@ -574,6 +631,12 @@ fn handle_key(
         }
         AgentsTab::History => {}
         AgentsTab::Objectives => state.handle_continuum_key(arg, allow_decision_click, bus),
+        AgentsTab::Ecosystem => {
+            if let Some(ctrl) = ecosystem_view::EcosystemControl::from_key(arg) {
+                let nid = ctrl.meta().0;
+                handle_click(state, nid, allow_decision_click, bus);
+            }
+        }
     }
 }
 
@@ -595,6 +658,7 @@ fn handle_click(
             .contains(&node_id)
     {
         state.feedback_focused = false;
+        state.sync_feedback_focus();
     }
 
     match node_id {
@@ -617,6 +681,10 @@ fn handle_click(
         NODE_TAB_OBJECTIVES => {
             state.tab = AgentsTab::Objectives;
             state.refresh_continuum(bus);
+        }
+        NODE_TAB_ECOSYSTEM => {
+            state.tab = AgentsTab::Ecosystem;
+            state.refresh(bus);
         }
         NODE_REFRESH => {
             state.sync_theme(bus);
@@ -666,8 +734,10 @@ fn handle_click(
                 state.request_changes_open = true;
                 state.feedback_focused = true;
                 if state.feedback_note.is_empty() {
-                    state.feedback_note = String::from(FEEDBACK_PRESETS[0]);
+                    state.set_feedback_note(FEEDBACK_PRESETS[0]);
                 }
+                state.sync_feedback_focus();
+                state.pending_focus_request = Some(NODE_FEEDBACK_INPUT);
             }
         }
         NODE_MISSION_SEND_CHANGES => {
@@ -679,9 +749,11 @@ fn handle_click(
         NODE_FEEDBACK_CANCEL => {
             state.request_changes_open = false;
             state.feedback_focused = false;
+            state.sync_feedback_focus();
         }
         NODE_FEEDBACK_INPUT => {
             state.feedback_focused = true;
+            state.sync_feedback_focus();
         }
         NODE_MISSION_REFRESH_ACTIVE => {
             if let Some(mid) = state.selected_mission_id {
@@ -782,6 +854,46 @@ fn handle_click(
         // History tab controls
         NODE_AUDIT_VERIFY => state.verify_audit_chain(bus),
 
+        // WP8 Ecosystem tab controls (live-wired to GuardState sessions/missions)
+        NODE_ECO_PAUSE => {
+            if let Some(sid) = state
+                .selected_session_id
+                .or_else(|| state.sessions.first().map(|s| s.id))
+            {
+                state.pause_or_resume_session(sid, bus);
+            }
+        }
+        NODE_ECO_STOP_ALL => state.trigger_stop_all_agents(bus),
+        NODE_ECO_REVIEW => {
+            state.tab = AgentsTab::Changes;
+            state.refresh(bus);
+        }
+        NODE_ECO_REQUEST_CHANGES => {
+            state.tab = AgentsTab::Changes;
+            state.request_changes_open = true;
+            state.feedback_focused = true;
+            if state.feedback_note.is_empty() {
+                state.set_feedback_note(FEEDBACK_PRESETS[0]);
+            }
+            state.sync_feedback_focus();
+            state.pending_focus_request = Some(NODE_FEEDBACK_INPUT);
+        }
+        NODE_ECO_RESUME => {
+            if let Some(mid) = state.selected_mission_id {
+                state.resume_mission(mid, bus);
+            }
+        }
+        NODE_ECO_MERGE => {
+            if let Some(mid) = state.selected_mission_id {
+                state.merge_mission(mid, bus);
+            }
+        }
+        NODE_ECO_UNDO => {
+            if let Some(mid) = state.selected_mission_id {
+                state.undo_mission(mid, bus);
+            }
+        }
+
         _ => {
             if !state.handle_continuum_click(node_id, bus) {
                 handle_indexed_click(state, node_id, bus);
@@ -810,8 +922,9 @@ fn handle_indexed_click(state: &mut GuardState, node_id: u64, bus: &mut impl Gua
     {
         let idx = (node_id - NODE_FEEDBACK_PRESET_BASE) as usize;
         if let Some(&preset) = FEEDBACK_PRESETS.get(idx) {
-            state.feedback_note = String::from(preset);
+            state.set_feedback_note(preset);
             state.feedback_focused = true;
+            state.sync_feedback_focus();
         }
     } else if (NODE_RUN_SELECT_BASE..NODE_RUN_SELECT_BASE + MAX_VISIBLE_RUNS as u64)
         .contains(&node_id)
@@ -886,18 +999,14 @@ fn handle_indexed_click(state: &mut GuardState, node_id: u64, bus: &mut impl Gua
 
 fn push_scene(
     window_id: u64,
-    state: &GuardState,
+    state: &mut GuardState,
     bus: &mut impl GuardBus,
 ) -> Result<(), GuardFailure> {
-    let (nodes, cmds) = state.render_scene();
-    let req = ui_req(
-        "set_scene",
-        vec![
-            (String::from("window_id"), Value::U64(window_id)),
-            (String::from("nodes"), Value::List(nodes)),
-            (String::from("cmds"), Value::List(cmds)),
-        ],
-    );
+    state.sync_feedback_focus();
+    let (nodes, cmds) = state.render_scene_mut();
+    state.pending_focus_request = None;
+    let bin = encode_cmds_to_binary(&cmds);
+    let req = set_scene_binary_request(window_id, nodes, bin);
     let resp = bus.call(&req).map_err(|e| GuardFailure {
         stage: "ui_scene",
         reason: String::from(e.as_str()),

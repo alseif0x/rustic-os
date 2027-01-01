@@ -9,18 +9,18 @@ use alloc::vec::Vec;
 
 use rustic_sdk::rbus::{CallRequest, CallResponse, RBusError, Value};
 use rustic_sdk::ui_kit::{
-    ShellThemeSnapshot, ThemePack, parse_shell_config, query_shell_config_request,
-    query_theme_request,
+    ShellThemeSnapshot, TextFieldOutcome, TextFieldState, ThemePack, parse_shell_config,
+    query_shell_config_request, query_theme_request,
 };
 
 use crate::buffer::{Pos, TextBuffer};
 use crate::highlight::Language;
-use crate::scene::build_scene;
+use crate::scene::build_scene_binary_request;
 
 /// Maximum open file tabs inside one Editor IDE window.
 pub const MAX_TABS: usize = 6;
 /// Maximum visible code rows rendered simultaneously inside the canvas viewport.
-pub const MAX_VISIBLE_LINES: usize = 48;
+pub const MAX_VISIBLE_LINES: usize = 96;
 /// Code canvas layout geometry shared between hit-testing (`app.rs`) and rendering (`scene.rs`).
 pub const CANVAS_X: u64 = 8;
 pub const CODE_X: u64 = 54;
@@ -221,17 +221,21 @@ pub struct EditorState {
     pub find_open: bool,
     pub find_focused: bool,
     pub find_query: String,
+    pub find_field: TextFieldState,
     pub find_matches: Vec<usize>,
     pub find_match_idx: usize,
     pub open_bar_open: bool,
     pub open_bar_focused: bool,
     pub open_path_buf: String,
+    pub open_field: TextFieldState,
     pub window_focused: bool,
+    pub pending_focus_request: Option<u64>,
 }
 
 impl EditorState {
     pub fn new(path: String) -> Self {
         let parent = parent_dir(&path);
+        let open_field = TextFieldState::with_text(&parent, "/work/file.rs");
         Self {
             theme: String::from("dark"),
             shell_theme: ShellThemeSnapshot::default(),
@@ -244,13 +248,32 @@ impl EditorState {
             find_open: false,
             find_focused: false,
             find_query: String::new(),
+            find_field: TextFieldState::new("Search in file..."),
             find_matches: Vec::new(),
             find_match_idx: 0,
             open_bar_open: false,
             open_bar_focused: false,
             open_path_buf: parent,
+            open_field,
             window_focused: true,
+            pending_focus_request: None,
         }
+    }
+
+    pub fn set_find_query(&mut self, query: &str) {
+        self.find_field.set_text(query);
+        self.find_query = self.find_field.text.clone();
+    }
+
+    pub fn set_open_path(&mut self, path: &str) {
+        self.open_field.set_text(path);
+        self.open_path_buf = self.open_field.text.clone();
+    }
+
+    fn sync_input_focus(&mut self) {
+        self.find_field.focused = self.window_focused && self.find_open && self.find_focused;
+        self.open_field.focused =
+            self.window_focused && self.open_bar_open && self.open_bar_focused;
     }
 
     /// Updates the active Aurora Forge Dark/Light + Accent snapshot.
@@ -554,6 +577,8 @@ fn open_or_switch_tab(
     if let Some(existing) = state.tabs.iter().position(|t| t.path == path) {
         state.open_bar_open = false;
         state.open_bar_focused = false;
+        state.sync_input_focus();
+        state.pending_focus_request = Some(NODE_CANVAS);
         state.switch_tab(existing, metrics);
         return;
     }
@@ -568,6 +593,8 @@ fn open_or_switch_tab(
     state.active_tab = state.tabs.len() - 1;
     state.open_bar_open = false;
     state.open_bar_focused = false;
+    state.sync_input_focus();
+    state.pending_focus_request = Some(NODE_CANVAS);
     if state.find_open {
         state.recompute_find_matches(false, metrics);
     }
@@ -715,26 +742,106 @@ fn handle_canvas_key(state: &mut EditorState, arg: &str, metrics: CanvasMetrics)
     }
 }
 
+fn clipboard_get_from_bus(bus: &mut impl EditorBus) -> Option<String> {
+    let resp = bus
+        .call(&rbus_req("ui", "clipboard_get", "service:ui", Vec::new()))
+        .ok()?;
+    if resp.status.is_err() {
+        return None;
+    }
+    resp.payload
+        .get("text")
+        .and_then(Value::as_str)
+        .map(String::from)
+}
+
+fn clipboard_set_on_bus(bus: &mut impl EditorBus, text: &str) {
+    let _ = bus.call(&rbus_req(
+        "ui",
+        "clipboard_set",
+        "service:ui",
+        vec![(String::from("text"), Value::Str(String::from(text)))],
+    ));
+}
+
+fn dispatch_text_field(
+    field: &mut TextFieldState,
+    action: &str,
+    arg: &str,
+    bus: &mut impl EditorBus,
+) -> TextFieldOutcome {
+    let needs_clip = matches!(action, "paste" | "clipboard_paste")
+        || (matches!(action, "key" | "key_down" | "shortcut")
+            && arg.to_ascii_lowercase().ends_with("ctrl+v"));
+    let pre_clip = if (needs_clip && arg.is_empty())
+        || (needs_clip && action != "paste" && action != "clipboard_paste")
+    {
+        clipboard_get_from_bus(bus)
+    } else {
+        None
+    };
+    let mut copied: Option<String> = None;
+    let out = field.handle_action(
+        action,
+        arg,
+        || pre_clip.clone(),
+        |s| copied = Some(String::from(s)),
+    );
+    if let Some(c) = copied {
+        clipboard_set_on_bus(bus, &c);
+    }
+    out
+}
+
+fn handle_find_field_event(
+    state: &mut EditorState,
+    action: &str,
+    arg: &str,
+    metrics: CanvasMetrics,
+    bus: &mut impl EditorBus,
+) {
+    if state.find_field.text != state.find_query {
+        state.find_field.set_text(&state.find_query);
+    }
+    let prev = state.find_field.text.clone();
+    let out = dispatch_text_field(&mut state.find_field, action, arg, bus);
+    state.find_query = state.find_field.text.clone();
+    if out == TextFieldOutcome::Submitted {
+        state.advance_find_match(metrics);
+    } else if state.find_field.text != prev {
+        state.recompute_find_matches(true, metrics);
+    }
+}
+
+fn handle_open_field_event(
+    state: &mut EditorState,
+    action: &str,
+    arg: &str,
+    metrics: CanvasMetrics,
+    bus: &mut impl EditorBus,
+) {
+    if state.open_field.text != state.open_path_buf {
+        state.open_field.set_text(&state.open_path_buf);
+    }
+    let out = dispatch_text_field(&mut state.open_field, action, arg, bus);
+    state.open_path_buf = state.open_field.text.clone();
+    if out == TextFieldOutcome::Submitted {
+        let target = state.open_path_buf.clone();
+        open_or_switch_tab(bus, state, &target, metrics);
+    }
+}
+
 fn push_scene(
     bus: &mut impl EditorBus,
     window_id: u64,
-    state: &EditorState,
+    state: &mut EditorState,
     w: u64,
     h: u64,
 ) -> Result<(), &'static str> {
-    let (nodes, cmds) = build_scene(state, w, h);
-    let resp = bus
-        .call(&rbus_req(
-            "ui",
-            "set_scene",
-            "service:ui",
-            vec![
-                (String::from("window_id"), Value::U64(window_id)),
-                (String::from("nodes"), Value::List(nodes)),
-                (String::from("cmds"), Value::List(cmds)),
-            ],
-        ))
-        .map_err(|_| "set_scene_failed")?;
+    state.sync_input_focus();
+    let req = build_scene_binary_request(window_id, state, w, h);
+    state.pending_focus_request = None;
+    let resp = bus.call(&req).map_err(|_| "set_scene_failed")?;
     if resp.status.is_err() {
         return Err("set_scene_rejected");
     }
@@ -780,7 +887,7 @@ pub fn execute(bus: &mut impl EditorBus, cfg: &EditorConfig) -> Result<(), &'sta
 
     let mut w = cfg.w;
     let mut h = cfg.h;
-    push_scene(bus, window_id, &state, w, h)?;
+    push_scene(bus, window_id, &mut state, w, h)?;
 
     let mut idle_polls = 0u64;
     loop {
@@ -850,9 +957,11 @@ pub fn execute(bus: &mut impl EditorBus, cfg: &EditorConfig) -> Result<(), &'sta
                     state.window_focused = false;
                     state.find_focused = false;
                     state.open_bar_focused = false;
+                    state.sync_input_focus();
                 }
                 (_, "focus_changed") => {
                     let fid = arg.trim().parse::<u64>().unwrap_or(0);
+                    let was_unfocused = !state.window_focused;
                     if fid == 0 {
                         state.window_focused = false;
                         state.find_focused = false;
@@ -870,16 +979,26 @@ pub fn execute(bus: &mut impl EditorBus, cfg: &EditorConfig) -> Result<(), &'sta
                         state.find_focused = false;
                         state.open_bar_focused = false;
                     }
+                    state.sync_input_focus();
+                    if state.window_focused && was_unfocused {
+                        refresh_theme(bus, &mut state);
+                    }
                 }
                 (NODE_CANVAS, "focus") => {
+                    let was_unfocused = !state.window_focused;
                     state.window_focused = true;
                     state.find_focused = false;
                     state.open_bar_focused = false;
+                    state.sync_input_focus();
+                    if was_unfocused {
+                        refresh_theme(bus, &mut state);
+                    }
                 }
                 (NODE_CANVAS, "click") => {
                     state.window_focused = true;
                     state.find_focused = false;
                     state.open_bar_focused = false;
+                    state.sync_input_focus();
                     if let Some((cx, cy, shift)) = parse_canvas_xy(arg) {
                         let tab = state.tab_mut();
                         let pos = metrics.client_xy_to_pos(
@@ -894,8 +1013,10 @@ pub fn execute(bus: &mut impl EditorBus, cfg: &EditorConfig) -> Result<(), &'sta
                     }
                 }
                 (NODE_CANVAS, "drag") => {
+                    state.window_focused = true;
                     state.find_focused = false;
                     state.open_bar_focused = false;
+                    state.sync_input_focus();
                     if let Some((cx, cy, _)) = parse_canvas_xy(arg) {
                         let tab = state.tab_mut();
                         let pos = metrics.client_xy_to_pos(
@@ -911,27 +1032,38 @@ pub fn execute(bus: &mut impl EditorBus, cfg: &EditorConfig) -> Result<(), &'sta
                 }
                 (NODE_FIND_INPUT, "focus") | (NODE_FIND_INPUT, "click") => {
                     state.window_focused = true;
+                    state.find_open = true;
                     state.find_focused = true;
                     state.open_bar_focused = false;
+                    state.sync_input_focus();
+                    if action == "click" {
+                        handle_find_field_event(&mut state, "click", arg, metrics, bus);
+                    }
                 }
                 (NODE_OPEN_INPUT, "focus") | (NODE_OPEN_INPUT, "click") => {
+                    state.window_focused = true;
+                    state.open_bar_open = true;
                     state.open_bar_focused = true;
                     state.find_focused = false;
+                    state.sync_input_focus();
+                    if action == "click" {
+                        handle_open_field_event(&mut state, "click", arg, metrics, bus);
+                    }
                 }
                 (NODE_BTN_NEW_TAB, "click") => {
+                    state.window_focused = true;
                     state.open_bar_open = !state.open_bar_open;
                     state.open_bar_focused = state.open_bar_open;
                     if state.open_bar_open {
                         state.find_open = false;
                         state.find_focused = false;
-                        state.open_path_buf = parent_dir(&state.tab().path);
+                        let dir = parent_dir(&state.tab().path);
+                        state.set_open_path(&dir);
+                        state.pending_focus_request = Some(NODE_OPEN_INPUT);
+                    } else {
+                        state.pending_focus_request = Some(NODE_CANVAS);
                     }
-                }
-                (NODE_OPEN_INPUT, "set_value") => {
-                    state.open_bar_open = true;
-                    state.open_bar_focused = true;
-                    state.find_focused = false;
-                    state.open_path_buf = String::from(arg);
+                    state.sync_input_focus();
                 }
                 (NODE_OPEN_INPUT, "submit") | (NODE_BTN_OPEN_GO, "click") => {
                     let target = state.open_path_buf.clone();
@@ -940,6 +1072,8 @@ pub fn execute(bus: &mut impl EditorBus, cfg: &EditorConfig) -> Result<(), &'sta
                 (NODE_BTN_OPEN_CANCEL, "click") => {
                     state.open_bar_open = false;
                     state.open_bar_focused = false;
+                    state.sync_input_focus();
+                    state.pending_focus_request = Some(NODE_CANVAS);
                 }
                 (id, "click") if (NODE_TAB_BASE..NODE_TAB_BASE + MAX_TABS as u64).contains(&id) => {
                     let idx = (id - NODE_TAB_BASE) as usize;
@@ -953,20 +1087,18 @@ pub fn execute(bus: &mut impl EditorBus, cfg: &EditorConfig) -> Result<(), &'sta
                     state.close_tab(idx, metrics);
                 }
                 (NODE_BTN_FIND, "click") => {
+                    state.window_focused = true;
                     state.find_open = !state.find_open;
                     state.find_focused = state.find_open;
                     if state.find_open {
                         state.open_bar_open = false;
                         state.open_bar_focused = false;
+                        state.pending_focus_request = Some(NODE_FIND_INPUT);
                         state.recompute_find_matches(true, metrics);
+                    } else {
+                        state.pending_focus_request = Some(NODE_CANVAS);
                     }
-                }
-                (NODE_FIND_INPUT, "set_value") => {
-                    state.find_open = true;
-                    state.find_focused = true;
-                    state.open_bar_focused = false;
-                    state.find_query = String::from(arg);
-                    state.recompute_find_matches(true, metrics);
+                    state.sync_input_focus();
                 }
                 (NODE_FIND_INPUT, "submit") | (NODE_BTN_FIND_NEXT, "click") => {
                     state.advance_find_match(metrics);
@@ -974,6 +1106,8 @@ pub fn execute(bus: &mut impl EditorBus, cfg: &EditorConfig) -> Result<(), &'sta
                 (NODE_BTN_FIND_CLOSE, "click") => {
                     state.find_open = false;
                     state.find_focused = false;
+                    state.sync_input_focus();
+                    state.pending_focus_request = Some(NODE_CANVAS);
                 }
                 (NODE_BTN_SAVE, "click") => {
                     save_active_file(bus, &mut state);
@@ -1019,51 +1153,31 @@ pub fn execute(bus: &mut impl EditorBus, cfg: &EditorConfig) -> Result<(), &'sta
                     state.find_focused = false;
                     state.open_bar_open = false;
                     state.open_bar_focused = false;
-                }
-                (_, "key") if state.canvas_focused() => {
-                    handle_canvas_key(&mut state, arg, metrics);
-                }
-                (_, "shortcut") if arg == "ctrl+a" && state.canvas_focused() => {
-                    state.tab_mut().buf.select_all();
-                    let n = state.tab().buf.selection_char_count();
-                    state.status_is_error = false;
-                    state.status_line = format!("Selected all ({n} chars)");
-                }
-                (_, "shortcut") if arg == "ctrl+z" && state.canvas_focused() => {
-                    if state.tab_mut().buf.undo() {
-                        state.tab_mut().ensure_visible(metrics);
-                        state.status_is_error = false;
-                        state.status_line = String::from("Undid last edit");
-                    } else {
-                        state.status_is_error = false;
-                        state.status_line = String::from("Nothing to undo");
-                    }
-                }
-                (_, "shortcut") if arg == "ctrl+y" && state.canvas_focused() => {
-                    if state.tab_mut().buf.redo() {
-                        state.tab_mut().ensure_visible(metrics);
-                        state.status_is_error = false;
-                        state.status_line = String::from("Redid edit");
-                    } else {
-                        state.status_is_error = false;
-                        state.status_line = String::from("Nothing to redo");
-                    }
+                    state.sync_input_focus();
+                    state.pending_focus_request = Some(NODE_CANVAS);
                 }
                 (_, "shortcut") if arg == "ctrl+t" => {
+                    state.window_focused = true;
                     state.open_bar_open = true;
                     state.open_bar_focused = true;
                     state.find_open = false;
                     state.find_focused = false;
-                    state.open_path_buf = parent_dir(&state.tab().path);
+                    let dir = parent_dir(&state.tab().path);
+                    state.set_open_path(&dir);
+                    state.sync_input_focus();
+                    state.pending_focus_request = Some(NODE_OPEN_INPUT);
                     state.status_is_error = false;
                     state.status_line =
                         String::from("Open Tab — enter file path and press Enter/Open");
                 }
                 (_, "shortcut") if arg == "ctrl+f" => {
+                    state.window_focused = true;
                     state.find_open = true;
                     state.find_focused = true;
                     state.open_bar_open = false;
                     state.open_bar_focused = false;
+                    state.sync_input_focus();
+                    state.pending_focus_request = Some(NODE_FIND_INPUT);
                     state.recompute_find_matches(true, metrics);
                     state.status_is_error = false;
                     state.status_line =
@@ -1087,51 +1201,152 @@ pub fn execute(bus: &mut impl EditorBus, cfg: &EditorConfig) -> Result<(), &'sta
                         break;
                     }
                 }
-                (_, "clipboard_copy") => {
-                    let text = state.tab().buf.copy_or_line();
-                    let chars = text.chars().count();
-                    let _ = bus.call(&rbus_req(
-                        "ui",
-                        "clipboard_set",
-                        "service:ui",
-                        vec![(String::from("text"), Value::Str(text))],
-                    ));
-                    state.status_is_error = false;
-                    state.status_line = format!("Copied {chars} chars to clipboard");
+                (
+                    NODE_OPEN_INPUT,
+                    "set_value" | "text" | "key" | "key_down" | "double_click" | "triple_click"
+                    | "drag" | "paste" | "clipboard_paste" | "copy" | "clipboard_copy" | "cut"
+                    | "clipboard_cut" | "select_all" | "shortcut",
+                ) => {
+                    state.window_focused = true;
+                    state.open_bar_open = true;
+                    state.open_bar_focused = true;
+                    state.find_focused = false;
+                    state.sync_input_focus();
+                    handle_open_field_event(&mut state, action, arg, metrics, bus);
                 }
-                (_, "clipboard_cut") => {
-                    let text = {
-                        let t = state.tab_mut();
-                        let cut = t.buf.cut_or_line();
-                        t.ensure_visible(metrics);
-                        cut
-                    };
-                    let chars = text.chars().count();
-                    let _ = bus.call(&rbus_req(
-                        "ui",
-                        "clipboard_set",
-                        "service:ui",
-                        vec![(String::from("text"), Value::Str(text))],
-                    ));
-                    state.status_is_error = false;
-                    state.status_line = format!("Cut {chars} chars to clipboard");
+                (
+                    NODE_FIND_INPUT,
+                    "set_value" | "text" | "key" | "key_down" | "double_click" | "triple_click"
+                    | "drag" | "paste" | "clipboard_paste" | "copy" | "clipboard_copy" | "cut"
+                    | "clipboard_cut" | "select_all" | "shortcut",
+                ) => {
+                    state.window_focused = true;
+                    state.find_open = true;
+                    state.find_focused = true;
+                    state.open_bar_focused = false;
+                    state.sync_input_focus();
+                    handle_find_field_event(&mut state, action, arg, metrics, bus);
                 }
-                (_, "clipboard_paste") => {
-                    let pasted_lines = arg.matches('\n').count() + 1;
-                    {
-                        let t = state.tab_mut();
-                        t.buf.insert_str(arg);
-                        t.ensure_visible(metrics);
+                (_, "clipboard_copy") | (_, "copy") => {
+                    if state.find_open && state.find_focused {
+                        handle_find_field_event(&mut state, "clipboard_copy", arg, metrics, bus);
+                    } else if state.open_bar_open && state.open_bar_focused {
+                        handle_open_field_event(&mut state, "clipboard_copy", arg, metrics, bus);
+                    } else if state.canvas_focused() {
+                        let text = state.tab().buf.copy_or_line();
+                        let chars = text.chars().count();
+                        clipboard_set_on_bus(bus, &text);
+                        state.status_is_error = false;
+                        state.status_line = format!("Copied {chars} chars to clipboard");
                     }
-                    if state.find_open {
-                        state.recompute_find_matches(false, metrics);
+                }
+                (_, "clipboard_cut") | (_, "cut") => {
+                    if state.find_open && state.find_focused {
+                        handle_find_field_event(&mut state, "clipboard_cut", arg, metrics, bus);
+                    } else if state.open_bar_open && state.open_bar_focused {
+                        handle_open_field_event(&mut state, "clipboard_cut", arg, metrics, bus);
+                    } else if state.canvas_focused() {
+                        let text = {
+                            let t = state.tab_mut();
+                            let cut = t.buf.cut_or_line();
+                            t.ensure_visible(metrics);
+                            cut
+                        };
+                        let chars = text.chars().count();
+                        clipboard_set_on_bus(bus, &text);
+                        if state.find_open {
+                            state.recompute_find_matches(false, metrics);
+                        }
+                        state.status_is_error = false;
+                        state.status_line = format!("Cut {chars} chars to clipboard");
                     }
-                    state.status_is_error = false;
-                    state.status_line = if pasted_lines > 1 {
-                        format!("Pasted {pasted_lines} lines")
+                }
+                (_, "clipboard_paste") | (_, "paste") => {
+                    if state.find_open && state.find_focused {
+                        handle_find_field_event(&mut state, "clipboard_paste", arg, metrics, bus);
+                    } else if state.open_bar_open && state.open_bar_focused {
+                        handle_open_field_event(&mut state, "clipboard_paste", arg, metrics, bus);
+                    } else if state.canvas_focused() {
+                        let paste_owned = if arg.is_empty() {
+                            clipboard_get_from_bus(bus).unwrap_or_default()
+                        } else {
+                            String::from(arg)
+                        };
+                        if !paste_owned.is_empty() {
+                            let pasted_lines = paste_owned.matches('\n').count() + 1;
+                            {
+                                let t = state.tab_mut();
+                                t.buf.insert_str(&paste_owned);
+                                t.ensure_visible(metrics);
+                            }
+                            if state.find_open {
+                                state.recompute_find_matches(false, metrics);
+                            }
+                            state.status_is_error = false;
+                            state.status_line = if pasted_lines > 1 {
+                                format!("Pasted {pasted_lines} lines")
+                            } else {
+                                String::from("Pasted text")
+                            };
+                        }
+                    }
+                }
+                (_, "select_all") => {
+                    if state.find_open && state.find_focused {
+                        handle_find_field_event(&mut state, "select_all", arg, metrics, bus);
+                    } else if state.open_bar_open && state.open_bar_focused {
+                        handle_open_field_event(&mut state, "select_all", arg, metrics, bus);
+                    } else if state.canvas_focused() {
+                        state.tab_mut().buf.select_all();
+                        let n = state.tab().buf.selection_char_count();
+                        state.status_is_error = false;
+                        state.status_line = format!("Selected all ({n} chars)");
+                    }
+                }
+                (_, "shortcut") if arg == "ctrl+a" => {
+                    if state.find_open && state.find_focused {
+                        handle_find_field_event(&mut state, "select_all", arg, metrics, bus);
+                    } else if state.open_bar_open && state.open_bar_focused {
+                        handle_open_field_event(&mut state, "select_all", arg, metrics, bus);
+                    } else if state.canvas_focused() {
+                        state.tab_mut().buf.select_all();
+                        let n = state.tab().buf.selection_char_count();
+                        state.status_is_error = false;
+                        state.status_line = format!("Selected all ({n} chars)");
+                    }
+                }
+                (_, "shortcut") if arg == "ctrl+z" && state.canvas_focused() => {
+                    if state.tab_mut().buf.undo() {
+                        state.tab_mut().ensure_visible(metrics);
+                        state.status_is_error = false;
+                        state.status_line = String::from("Undid last edit");
                     } else {
-                        String::from("Pasted text")
-                    };
+                        state.status_is_error = false;
+                        state.status_line = String::from("Nothing to undo");
+                    }
+                }
+                (_, "shortcut") if arg == "ctrl+y" && state.canvas_focused() => {
+                    if state.tab_mut().buf.redo() {
+                        state.tab_mut().ensure_visible(metrics);
+                        state.status_is_error = false;
+                        state.status_line = String::from("Redid edit");
+                    } else {
+                        state.status_is_error = false;
+                        state.status_line = String::from("Nothing to redo");
+                    }
+                }
+                (_, "text") | (_, "key") | (_, "key_down")
+                    if state.find_open && state.find_focused =>
+                {
+                    handle_find_field_event(&mut state, action, arg, metrics, bus);
+                }
+                (_, "text") | (_, "key") | (_, "key_down")
+                    if state.open_bar_open && state.open_bar_focused =>
+                {
+                    handle_open_field_event(&mut state, action, arg, metrics, bus);
+                }
+                (_, "key") if state.canvas_focused() => {
+                    handle_canvas_key(&mut state, arg, metrics);
                 }
                 (_, "scroll") => {
                     if let Ok(delta) = arg.trim().parse::<i32>() {
@@ -1152,13 +1367,13 @@ pub fn execute(bus: &mut impl EditorBus, cfg: &EditorConfig) -> Result<(), &'sta
             break;
         }
         if handled_any {
-            push_scene(bus, window_id, &state, w, h)?;
+            push_scene(bus, window_id, &mut state, w, h)?;
             continue;
         }
 
         idle_polls += 1;
         if idle_polls.is_multiple_of(24) && refresh_theme(bus, &mut state) {
-            push_scene(bus, window_id, &state, w, h)?;
+            push_scene(bus, window_id, &mut state, w, h)?;
         }
         if cfg.max_idle_polls > 0 && idle_polls >= cfg.max_idle_polls {
             let _ = bus.call(&rbus_req(

@@ -8,8 +8,8 @@
 use alloc::{format, string::String, vec, vec::Vec};
 use rustic_sdk::rbus::{CallRequest, CallResponse, RBusError, Value};
 use rustic_sdk::ui_kit::{
-    ShellThemeSnapshot, ThemePack, parse_shell_config, query_shell_config_request,
-    query_theme_request,
+    ShellThemeSnapshot, ThemePack, encode_cmds_to_binary, parse_shell_config,
+    query_shell_config_request, query_theme_request, set_scene_binary_request,
 };
 
 pub use crate::scene::build_scene;
@@ -27,7 +27,7 @@ pub const NODE_BTN_KILL: u64 = 9;
 pub const NODE_STATUS: u64 = 10;
 pub const NODE_BTN_RESTART_AUDIO: u64 = 11;
 pub const NODE_PROC_ROW_BASE: u64 = 20;
-pub const MAX_VISIBLE_PROCS: usize = 7;
+pub const MAX_VISIBLE_PROCS: usize = 64;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SysMonConfig {
@@ -580,6 +580,13 @@ pub fn execute(bus: &mut impl SysMonBus, cfg: &SysMonConfig) -> Result<(), &'sta
                 {
                     w = nw.clamp(320, 3840).saturating_add(2);
                     h = nh.clamp(240, 2160).saturating_add(35);
+                    let vis = crate::scene::visible_proc_capacity(w, h);
+                    snap.proc_scroll = snap.proc_scroll.min(snap.procs.len().saturating_sub(vis));
+                }
+            } else if action == "focus_changed" {
+                let fid = arg.trim().parse::<u64>().unwrap_or(0);
+                if fid != 0 {
+                    let _ = sync_live_theme(bus, &mut snap);
                 }
             } else if node_id == NODE_BTN_REFRESH && action == "click" {
                 let prev_scroll = snap.proc_scroll;
@@ -674,23 +681,23 @@ pub fn execute(bus: &mut impl SysMonBus, cfg: &SysMonConfig) -> Result<(), &'sta
                     }
                     _ => {}
                 }
-            } else if action == "click"
-                && (NODE_PROC_ROW_BASE..NODE_PROC_ROW_BASE + MAX_VISIBLE_PROCS as u64)
-                    .contains(&node_id)
-            {
+            } else if action == "click" && node_id >= NODE_PROC_ROW_BASE {
                 let vis = crate::scene::visible_proc_capacity(w, h);
-                let scroll = snap.proc_scroll.min(snap.procs.len().saturating_sub(vis));
-                let idx = scroll + (node_id - NODE_PROC_ROW_BASE) as usize;
-                if let Some(p) = snap.procs.get(idx) {
-                    snap.selected_pid = p.pid;
-                    snap.status_line = if p.killable {
-                        format!("Selected {} (PID {}) — ready to end", p.name, p.pid)
-                    } else {
-                        format!(
-                            "Selected {} (PID {}) — protected system process",
-                            p.name, p.pid
-                        )
-                    };
+                let slot = (node_id - NODE_PROC_ROW_BASE) as usize;
+                if slot < vis {
+                    let scroll = snap.proc_scroll.min(snap.procs.len().saturating_sub(vis));
+                    let idx = scroll + slot;
+                    if let Some(p) = snap.procs.get(idx) {
+                        snap.selected_pid = p.pid;
+                        snap.status_line = if p.killable {
+                            format!("Selected {} (PID {}) — ready to end", p.name, p.pid)
+                        } else {
+                            format!(
+                                "Selected {} (PID {}) — protected system process",
+                                p.name, p.pid
+                            )
+                        };
+                    }
                 }
             }
         }
@@ -729,17 +736,9 @@ fn push_scene(
     h: u64,
 ) -> Result<(), &'static str> {
     let (nodes, cmds) = build_scene(snap, w, h);
+    let bin = encode_cmds_to_binary(&cmds);
     let resp = bus
-        .call(&rbus_req(
-            "ui",
-            "set_scene",
-            "service:ui",
-            vec![
-                (String::from("window_id"), Value::U64(window_id)),
-                (String::from("nodes"), Value::List(nodes)),
-                (String::from("cmds"), Value::List(cmds)),
-            ],
-        ))
+        .call(&set_scene_binary_request(window_id, nodes, bin))
         .map_err(|_| "scene_failed")?;
     if resp.status.is_err() {
         return Err("scene_denied");
@@ -1226,7 +1225,15 @@ mod tests {
                 }),
                 "Selected process rows must use calm tonal fills with zero neon accent borders"
             );
-            assert!(cmds.len() < 160, "SysMon cmds exceeded 160: {}", cmds.len());
+            assert!(
+                cmds.len() <= 2048,
+                "SysMon cmds exceeded binary MAX_CMDS: {}",
+                cmds.len()
+            );
         }
     }
 }
+
+#[cfg(test)]
+#[path = "tests_v6.rs"]
+mod tests_v6;

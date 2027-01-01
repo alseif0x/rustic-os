@@ -9,7 +9,7 @@ use alloc::vec::Vec;
 
 use rustic_sdk::rbus::{CallRequest, Value};
 use rustic_sdk::ui_kit::{
-    ShellThemeSnapshot, ThemePack, parse_shell_config, query_shell_config_request,
+    ShellThemeSnapshot, TextFieldState, ThemePack, parse_shell_config, query_shell_config_request,
 };
 
 use super::continuum_view::ContinuumUiState;
@@ -53,7 +53,10 @@ pub(super) struct GuardState {
     pub(super) active_diff: Option<ActiveDiffView>,
     pub(super) request_changes_open: bool,
     pub(super) feedback_note: String,
+    pub(super) feedback_field: TextFieldState,
     pub(super) feedback_focused: bool,
+    pub(super) window_focused: bool,
+    pub(super) pending_focus_request: Option<u64>,
 
     // Runs tab
     pub(super) runs: Vec<RunItem>,
@@ -110,7 +113,14 @@ impl GuardState {
             active_diff: None,
             request_changes_open: false,
             feedback_note: String::new(),
+            feedback_field: {
+                let mut f = TextFieldState::new("Enter feedback note for agent...");
+                f.max_len = 160;
+                f
+            },
             feedback_focused: false,
+            window_focused: true,
+            pending_focus_request: None,
             runs: Vec::new(),
             run_offset: 0,
             run_filter_mission: true,
@@ -136,6 +146,19 @@ impl GuardState {
             status_line: String::from("Monitoring agent sessions, missions, runs & approvals"),
             decisions: 0,
             theme: ShellThemeSnapshot::default(),
+        }
+    }
+
+    pub(super) fn set_feedback_note(&mut self, text: &str) {
+        self.feedback_field.set_text(text);
+        self.feedback_note = self.feedback_field.text.clone();
+    }
+
+    pub(super) fn sync_feedback_focus(&mut self) {
+        self.feedback_field.focused =
+            self.window_focused && self.request_changes_open && self.feedback_focused;
+        if !self.feedback_field.focused {
+            self.feedback_field.anchor = None;
         }
     }
 
@@ -341,6 +364,11 @@ impl GuardState {
                 self.audit_rows.len()
             ),
             AgentsTab::Objectives => self.continuum.status_summary(),
+            AgentsTab::Ecosystem => format!(
+                "Ecosystem: {} sessions | {} missions | {pending_cnt} pending approvals",
+                self.sessions.len(),
+                self.missions.len()
+            ),
         };
     }
 
@@ -1132,7 +1160,7 @@ impl GuardState {
             service: String::from("audit"),
             action: String::from("tail"),
             resource: String::from("audit"),
-            args: vec![(String::from("limit"), Value::U64(16))],
+            args: vec![(String::from("limit"), Value::U64(MAX_VISIBLE_AUDIT as u64))],
             expected_version: None,
             idempotency_key: None,
             confirmed: false,
@@ -1210,6 +1238,7 @@ impl GuardState {
         self.selected_mission_id = Some(mission_id);
         self.request_changes_open = false;
         self.feedback_focused = false;
+        self.sync_feedback_focus();
         let _ = self.load_mission_diff(mission_id, bus);
         if self.run_filter_mission {
             self.refresh_runs(bus);
@@ -1327,9 +1356,9 @@ impl GuardState {
     pub(super) fn estimated_run_output_visible_lines(&self) -> usize {
         let h = u64::from(self.client_h).max(240);
         let total = h.saturating_sub(84);
-        let list_h = ((total * 44) / 100).clamp(112, 210);
+        let list_h = ((total * 44) / 100).clamp(112, 620);
         let out_h = total.saturating_sub(list_h + 8);
-        (out_h.saturating_sub(42) / 16).clamp(2, 16) as usize
+        (out_h.saturating_sub(42) / 16).clamp(2, 48) as usize
     }
 
     pub(super) fn scroll_diff(&mut self, delta: isize) {
@@ -1379,8 +1408,14 @@ impl GuardState {
         let content_y = if w >= 540 { 50u64 } else { 44u64 };
         let status_y = h.saturating_sub(24);
         let total_h = status_y.saturating_sub(content_y + 6);
-        let appr_h = ((total_h * 58) / 100).clamp(198, 316);
-        let rows_used = self.items.len().min(if appr_h >= 278 { 3 } else { 2 }) as u64;
+        let appr_h = ((total_h * 58) / 100).clamp(198, 860);
+        let det_min = if appr_h >= 500 { appr_h / 2 } else { 150 };
+        let list_budget = appr_h.saturating_sub(36 + det_min);
+        let row_cap = (list_budget / 28).clamp(
+            if appr_h >= 278 { 3 } else { 2 },
+            super::MAX_VISIBLE_APPROVALS as u64,
+        ) as usize;
+        let rows_used = self.items.len().min(row_cap) as u64;
         let det_h = appr_h.saturating_sub(36 + rows_used * 28 + 6);
         let has_reason = self
             .selected_approval()
@@ -1389,7 +1424,7 @@ impl GuardState {
             .selected_approval()
             .is_some_and(|a| a.is_pending() || a.truncated);
         let overhead = 40 + if has_actions { 30 } else { 6 } + if has_reason { 38 } else { 0 } + 14;
-        let vis = (det_h.saturating_sub(overhead) / 13).clamp(1, 10) as usize;
+        let vis = (det_h.saturating_sub(overhead) / 13).clamp(1, 40) as usize;
         (max_ch, vis)
     }
 

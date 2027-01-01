@@ -353,13 +353,113 @@ impl EcosystemOverviewModel {
             );
             lbl(sb, nid, nm, &format!("{tag} {txt}"), (lx, ry, lw, 18));
         }
-        let (by, cw) = (y + h.saturating_sub(30), (w.saturating_sub(44) / 7).max(48));
+        let ctrl_count = 7u64;
+        let gap = 4u64;
+        let avail = lw.saturating_sub(gap * (ctrl_count - 1));
+        let cw = (avail / ctrl_count).max(32);
+        let by = y + h.saturating_sub(30);
         let mut bx = lx;
+        let max_bx = x + w.saturating_sub(10);
         for (_, _, nid, act, lb, st) in ctrl_table() {
-            sb.button(nid, act, lb, st, bx, by, cw, 22, pal);
-            bx += cw + 4;
+            let bw = cw.min(max_bx.saturating_sub(bx));
+            if bw < 28 {
+                break;
+            }
+            sb.button(nid, act, lb, st, bx, by, bw, 22, pal);
+            bx += bw + gap;
         }
     }
+}
+
+/// Returns `true` for WP8 Ecosystem controls that mutate agent/mission state and therefore
+/// require hardware input origin (`InputOrigin::Hardware`).
+pub(super) fn is_ecosystem_privileged_node(node_id: u64) -> bool {
+    matches!(
+        node_id,
+        NODE_ECO_PAUSE
+            | NODE_ECO_STOP_ALL
+            | NODE_ECO_REQUEST_CHANGES
+            | NODE_ECO_RESUME
+            | NODE_ECO_MERGE
+            | NODE_ECO_UNDO
+    )
+}
+
+/// Builds a live WP8 [`EcosystemOverviewModel`] from current [`super::state::GuardState`].
+pub(super) fn build_live_ecosystem_model(
+    state: &super::state::GuardState,
+) -> EcosystemOverviewModel {
+    let mut model = EcosystemOverviewModel::default();
+    let active_sess = state.selected_session().or_else(|| state.sessions.first());
+    let provider = active_sess.map_or("local", |s| s.kind_label());
+    let destination = active_sess.map_or("on_device", |s| s.name.as_str());
+    let rem_ttl_ms = active_sess
+        .map(|s| {
+            s.expires_tick
+                .saturating_sub(state.last_tick)
+                .saturating_mul(10)
+        })
+        .unwrap_or(0);
+
+    for m in &state.missions {
+        model.missions.push(MissionTreeNode {
+            mission_id: m.id,
+            parent_mission_id: None,
+            title: m.title.clone(),
+            status: m.state.clone(),
+            provider: String::from(provider),
+            destination: String::from(destination),
+            effective_scopes: alloc::vec![m.scope.clone()],
+            remaining_grant_ttl_ms: rem_ttl_ms,
+            active_branch: m.display_branch.clone(),
+            dependencies: Vec::new(),
+        });
+        let cost_state = match m.state.as_str() {
+            "merged" => CostAccountingState::Settled,
+            "submitted" => CostAccountingState::Reserved,
+            "open" => CostAccountingState::Estimated,
+            _ => CostAccountingState::Unknown,
+        };
+        model.cost_rows.push(UsageCostRow {
+            mission_id: m.id,
+            provider: String::from(provider),
+            state: cost_state,
+            amount_minor: None,
+            currency: String::from("TOK"),
+            note: m.title.clone(),
+        });
+    }
+
+    let fact_text = format!(
+        "sessions={} missions={} pending_approvals={} policy={}",
+        state.sessions.len(),
+        state.missions.len(),
+        state.pending_approval_count(),
+        state.policy_status.status
+    );
+    model.details.push(TaggedDetailLine {
+        origin: PresentationOrigin::SystemFact,
+        text: fact_text,
+    });
+    let explanation = state
+        .selected_approval()
+        .and_then(|a| a.agent_reason.as_deref())
+        .unwrap_or("No untrusted agent rationale attached to active selection.");
+    model.details.push(TaggedDetailLine {
+        origin: PresentationOrigin::AgentExplanation,
+        text: redact_ui_secret_text(explanation),
+    });
+
+    for row in &state.audit_rows {
+        model.audit_rows.push(AuditExportRow {
+            seq: row.seq,
+            actor: format!("pid:{}", row.pid),
+            action: format!("{}.{}", row.service, row.action),
+            detail: redact_ui_secret_text(&row.resource),
+        });
+    }
+    model.last_control_status = state.status_line.clone();
+    model
 }
 
 const SECRETS: &str =

@@ -62,7 +62,13 @@ impl EditorBus for MockEditorBus {
                 None,
             )),
             ("ui", "set_scene") => {
-                assert!(matches!(req.arg("cmds"), Some(Value::List(v)) if !v.is_empty()));
+                if let Some(Value::Bytes(bin)) = req.arg("scene_bin") {
+                    assert!(bin.len() >= 4, "scene_bin must carry cmd_count header");
+                    let count = u32::from_le_bytes([bin[0], bin[1], bin[2], bin[3]]);
+                    assert!(count > 0, "scene_bin must encode at least one draw cmd");
+                } else {
+                    assert!(matches!(req.arg("cmds"), Some(Value::List(v)) if !v.is_empty()));
+                }
                 if let Some(Value::List(nodes)) = req.arg("nodes") {
                     for n in nodes {
                         match n.get("name").and_then(Value::as_str) {
@@ -137,6 +143,13 @@ impl EditorBus for MockEditorBus {
                     String::from(req.arg("text").and_then(Value::as_str).unwrap_or(""));
                 Ok(ok_resp(Value::Null, None))
             }
+            ("ui", "clipboard_get") => Ok(ok_resp(
+                Value::Map(vec![(
+                    String::from("text"),
+                    Value::Str(self.clipboard.clone()),
+                )]),
+                None,
+            )),
             ("ui", "close") => {
                 self.closed = true;
                 Ok(ok_resp(Value::Null, None))
@@ -350,8 +363,8 @@ fn editor_v5_theme_accent_sync_responsive_resize_and_cmd_budget() {
             .any(|c| c.get("kind").and_then(Value::as_str) == Some("rounded_rect"))
     );
     assert!(
-        dark_cmds.len() < 160,
-        "dark 680x480 cmd count exceeded 160: {}",
+        dark_cmds.len() <= 2048,
+        "dark 680x480 cmd count exceeded binary MAX_CMDS (2048): {}",
         dark_cmds.len()
     );
 
@@ -381,14 +394,21 @@ fn editor_v5_theme_accent_sync_responsive_resize_and_cmd_budget() {
         Some("text_input")
     );
 
-    // Responsive resize across 320x240 .. 3840x2160 stays strictly < 160 cmds
-    for (cw, ch) in [(320u64, 240u64), (480, 600), (1280, 800), (3840, 2160)] {
+    // Responsive resize across 320x240 .. 3840x2160 stays within binary MAX_CMDS (2048)
+    // and tall 2560x1600 renders full syntax highlighting + lines without 142-cmd truncation.
+    for (cw, ch) in [
+        (320u64, 240u64),
+        (480, 600),
+        (1280, 800),
+        (2560, 1600),
+        (3840, 2160),
+    ] {
         let (nodes, cmds) = build_scene(&state, cw + 2, ch + 35);
         assert_eq!(nodes[0].get("w").and_then(Value::as_u64), Some(cw));
         assert_eq!(nodes[0].get("h").and_then(Value::as_u64), Some(ch));
         assert!(
-            cmds.len() < 160,
-            "cmd count at {cw}x{ch} exceeded 160: {}",
+            cmds.len() <= 2048,
+            "cmd count at {cw}x{ch} exceeded binary MAX_CMDS (2048): {}",
             cmds.len()
         );
     }
@@ -422,7 +442,17 @@ fn editor_v5_theme_accent_sync_responsive_resize_and_cmd_budget() {
                     None,
                 )),
                 ("ui", "set_scene") => {
-                    if let Some(Value::List(cmds)) = req.arg("cmds") {
+                    if let Some(Value::Bytes(bin)) = req.arg("scene_bin")
+                        && bin.len() >= 25
+                    {
+                        let count = u32::from_le_bytes([bin[0], bin[1], bin[2], bin[3]]) as usize;
+                        self.max_cmds = self.max_cmds.max(count);
+                        // Cmd 0 is CMD_FILL_RECT (tag=1, x:4, y:4, w:4, h:4, color:4 -> bytes 21..25).
+                        if bin[4] == 1 {
+                            let col = u32::from_le_bytes([bin[21], bin[22], bin[23], bin[24]]);
+                            self.last_bg = Some(u64::from(col));
+                        }
+                    } else if let Some(Value::List(cmds)) = req.arg("cmds") {
                         self.max_cmds = self.max_cmds.max(cmds.len());
                         self.last_bg = cmds
                             .first()
@@ -495,5 +525,160 @@ fn editor_v5_theme_accent_sync_responsive_resize_and_cmd_budget() {
     let azure_light = ThemePalette::for_theme(false, AccentKind::Azure);
     assert_eq!(live_bus.last_bg, Some(u64::from(azure_light.bg_window)));
     assert_eq!(live_bus.last_root_wh, Some((1440, 900)));
-    assert!(live_bus.max_cmds > 0 && live_bus.max_cmds < 160);
+    assert!(live_bus.max_cmds > 0 && live_bus.max_cmds <= 2048);
+}
+
+#[test]
+fn editor_v6_find_and_open_clipboard_isolation_and_focus_request() {
+    use rustic_editor_gui::app::NODE_BTN_FIND;
+
+    struct InspectBus {
+        inner: MockEditorBus,
+        saw_find_focus_req: bool,
+        saw_open_focus_req: bool,
+        open_input_focused_after_blur: bool,
+        last_find_value: String,
+        last_open_value: String,
+    }
+    impl EditorBus for InspectBus {
+        fn call(&mut self, req: &CallRequest) -> Result<CallResponse, RBusError> {
+            if req.service == "ui"
+                && req.action == "set_scene"
+                && let Some(Value::List(nodes)) = req.arg("nodes")
+            {
+                for n in nodes {
+                    let id = n.get("id").and_then(Value::as_u64).unwrap_or(0);
+                    let has_freq = n
+                        .get("actions")
+                        .and_then(Value::as_list)
+                        .is_some_and(|a| a.iter().any(|v| v.as_str() == Some("focus_request")));
+                    if id == NODE_FIND_INPUT {
+                        if has_freq {
+                            self.saw_find_focus_req = true;
+                        }
+                        self.last_find_value =
+                            String::from(n.get("value").and_then(Value::as_str).unwrap_or(""));
+                    } else if id == NODE_OPEN_INPUT {
+                        if has_freq {
+                            self.saw_open_focus_req = true;
+                        }
+                        self.last_open_value =
+                            String::from(n.get("value").and_then(Value::as_str).unwrap_or(""));
+                        if n.get("focused").and_then(Value::as_bool) == Some(true) {
+                            self.open_input_focused_after_blur = true;
+                        }
+                    }
+                }
+            }
+            self.inner.call(req)
+        }
+        fn sleep_briefly(&mut self) {}
+    }
+
+    let orig = "fn alpha() {}\nfn beta() {}\n";
+    let mut bus = InspectBus {
+        inner: MockEditorBus::single(
+            "/work/iso.rs",
+            orig,
+            1,
+            vec![
+                // Open Find bar via button -> emits focus_request
+                (NODE_BTN_FIND, "click", ""),
+                (0, "", ""),
+                // Paste into Find bar: must NOT mutate code buffer!
+                (0, "clipboard_paste", "alpha"),
+                // Select all + copy + cut inside Find bar -> must NOT cut code line!
+                (0, "select_all", ""),
+                (0, "clipboard_copy", ""),
+                (0, "clipboard_cut", ""),
+                // Paste back using clipboard_get fallback (empty arg)
+                (0, "clipboard_paste", ""),
+                (0, "", ""),
+                // Open the Open-Tab bar -> emits focus_request, test blur + NODE_OPEN_INPUT click
+                (NODE_BTN_NEW_TAB, "click", ""),
+                (0, "", ""),
+                (0, "window_blur", ""),
+                (0, "", ""),
+                (NODE_OPEN_INPUT, "click", ""),
+                // Paste path fragment into Open bar while focused -> must NOT corrupt code buffer!
+                (0, "clipboard_paste", "target.rs"),
+                (0, "", ""),
+                // Save file to prove source buffer remained untouched!
+                (NODE_BTN_SAVE, "click", ""),
+                (0, "close", ""),
+            ],
+        ),
+        saw_find_focus_req: false,
+        saw_open_focus_req: false,
+        open_input_focused_after_blur: false,
+        last_find_value: String::new(),
+        last_open_value: String::new(),
+    };
+    let cfg = EditorConfig {
+        path: String::from("/work/iso.rs"),
+        ..EditorConfig::default()
+    };
+    execute(&mut bus, &cfg).unwrap();
+
+    assert!(bus.saw_find_focus_req, "Find bar must emit focus_request");
+    assert!(bus.saw_open_focus_req, "Open bar must emit focus_request");
+    assert!(
+        bus.open_input_focused_after_blur,
+        "Clicking NODE_OPEN_INPUT after window_blur must restore window_focused=true"
+    );
+    assert_eq!(bus.last_find_value, "alpha");
+    assert_eq!(bus.inner.clipboard, "alpha");
+    assert_eq!(bus.last_open_value, "/work/target.rs");
+    assert_eq!(
+        bus.inner.files["/work/iso.rs"].0, orig,
+        "Clipboard paste/cut/copy inside Find/Open bars must NEVER corrupt the code buffer"
+    );
+}
+
+#[test]
+fn editor_v6_tall_2560x1600_scene_bin_no_142_cmd_truncation() {
+    use rustic_editor_gui::app::{EditorState, NODE_LINE_ROW_BASE};
+    use rustic_editor_gui::scene::{build_scene, build_scene_binary_request};
+    use rustic_sdk::ui_kit::ThemePack;
+
+    let mut state = EditorState::new(String::from("/work/large.rs"));
+    let mut src = String::new();
+    for i in 0..80 {
+        src.push_str(&format!(
+            "pub fn compute_{i}(x: u64) -> u64 {{ let y = x + {i}; /* comment */ y }}\n"
+        ));
+    }
+    state.tab_mut().buf = TextBuffer::from_text(&src);
+    // Place cursor on line 60 (well past legacy 142-cmd budget cutoff!)
+    state.tab_mut().buf.set_cursor(Pos::new(60, 4), false);
+
+    let (nodes, cmds) = build_scene(&state, 2562, 1635);
+    assert!(
+        cmds.len() > 142 && cmds.len() <= 2048,
+        "2560x1600 tall syntax-highlighted editor must exceed legacy 142 cap and stay <= 2048 (got {})",
+        cmds.len()
+    );
+    // Verify line 61 semantic row exists and cursor caret is rendered at line 60!
+    assert!(
+        nodes
+            .iter()
+            .any(|n| n.get("id").and_then(Value::as_u64) == Some(NODE_LINE_ROW_BASE + 60)),
+        "2560x1600 viewport must render visible row 60"
+    );
+    let expected_cursor = ThemePack::Obsidian.terminal_palette().cursor;
+    assert!(
+        cmds.iter().any(|c| {
+            c.get("kind").and_then(Value::as_str) == Some("fill_rect")
+                && c.get("w").and_then(Value::as_u64) == Some(2)
+                && c.get("color").and_then(Value::as_u64) == Some(u64::from(expected_cursor))
+        }),
+        "2560x1600 tall editor must draw the 2px cursor caret even on line 60"
+    );
+    // Verify binary request encodes scene_bin with matching command count.
+    let req = build_scene_binary_request(1, &mut state, 2562, 1635);
+    let Some(Value::Bytes(bin)) = req.arg("scene_bin") else {
+        panic!("build_scene_binary_request must set scene_bin");
+    };
+    let encoded_count = u32::from_le_bytes([bin[0], bin[1], bin[2], bin[3]]) as usize;
+    assert_eq!(encoded_count, cmds.len());
 }

@@ -200,7 +200,7 @@ impl ActiveDiffView {
 /// `CALL_IN_CAP` (32 KiB) with `text_v6` + clipping while allowing full scrolling across diffs.
 pub(super) fn visible_diff_rows_for_height(panel_h: u64) -> usize {
     let body_h = panel_h.saturating_sub(DIFF_HEADER_CHROME_H);
-    (body_h / DIFF_ROW_H).clamp(1, 10) as usize
+    (body_h / DIFF_ROW_H).clamp(1, 36) as usize
 }
 
 /// Returns calm tonal `(del_bg, del_fg, add_bg, add_fg)` synchronized with all 5 `ThemePack`s.

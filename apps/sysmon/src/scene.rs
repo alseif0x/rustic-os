@@ -514,7 +514,13 @@ fn render_subsystems_strip(
     let pad = 12u64;
     let card_w = cw.saturating_sub(pad * 2);
 
-    // Always keep semantic nodes for Memory / Desktop / Subsystems / Drivers intact.
+    // Compact windows (<330dp) hide the subsystem summary card; omit unrendered semantic nodes
+    // instead of emitting overlapping phantom nodes on top of the process table.
+    if ch < 330 {
+        return top_y;
+    }
+
+    // Keep semantic Memory summary node anchored to the KPI strip bottom (non-overlapping).
     sb.push_node(
         NODE_UPTIME,
         "label",
@@ -522,43 +528,9 @@ fn render_subsystems_strip(
         &ms.mem_line,
         "",
         false,
-        (pad, top_y, card_w, 16),
+        (pad, top_y.saturating_sub(24), card_w, 16),
         &[],
     );
-
-    if ch < 330 {
-        sb.push_node(
-            NODE_DESKTOP,
-            "label",
-            "Desktop",
-            &ms.desktop_line,
-            "",
-            false,
-            (pad, top_y, card_w, 14),
-            &[],
-        );
-        sb.push_node(
-            NODE_NET,
-            "label",
-            "Subsystems",
-            &ms.sub_line,
-            "",
-            false,
-            (pad, top_y, card_w, 14),
-            &[],
-        );
-        sb.push_node(
-            NODE_AUDIO,
-            "label",
-            "Drivers",
-            &snap.drivers_summary,
-            "",
-            false,
-            (pad, top_y, card_w, 14),
-            &[],
-        );
-        return top_y;
-    }
 
     let strip_h = 66u64;
     sb.card(pal, pad, top_y, card_w, strip_h, RADIUS_LG);
@@ -717,8 +689,9 @@ fn render_process_table(
     let row_h = if table_h < 110 { 20u64 } else { 24u64 };
     let row_stride = row_h + 2;
     let max_fit = ((table_h.saturating_sub(38)) / row_stride).max(1) as usize;
-    let visible_procs = snap.procs.len().min(MAX_VISIBLE_PROCS).min(max_fit);
-    let max_scroll = snap.procs.len().saturating_sub(visible_procs);
+    let row_cap = MAX_VISIBLE_PROCS.min(max_fit);
+    let visible_procs = snap.procs.len().min(row_cap);
+    let max_scroll = snap.procs.len().saturating_sub(row_cap);
     let scroll = snap.proc_scroll.min(max_scroll);
 
     let vp = UiRect::new(

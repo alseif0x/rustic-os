@@ -13,14 +13,15 @@ use rustic_sdk::ui_kit::{
     WEIGHT_SEMIBOLD, center_text_y, icon,
 };
 
+use super::ecosystem_view::build_live_ecosystem_model;
 use super::model::{AgentSessionItem, AgentsTab, MissionItem};
 use super::state::GuardState;
 use super::{
     MAX_SIDEBAR_MISSIONS, MAX_SIDEBAR_SESSIONS, NODE_DIFF_LABEL, NODE_MISSION_NEXT,
     NODE_MISSION_PREV, NODE_MISSION_SELECT_BASE, NODE_REFRESH, NODE_SESSION_NEXT,
     NODE_SESSION_PAUSE, NODE_SESSION_PREV, NODE_SESSION_SELECT_BASE, NODE_SESSION_STAGE_LABEL,
-    NODE_SESSION_STOP, NODE_STATUS_LABEL, NODE_TAB_CHANGES, NODE_TAB_HISTORY, NODE_TAB_OBJECTIVES,
-    NODE_TAB_PERMISSIONS, NODE_TAB_RUNS,
+    NODE_SESSION_STOP, NODE_STATUS_LABEL, NODE_TAB_CHANGES, NODE_TAB_ECOSYSTEM, NODE_TAB_HISTORY,
+    NODE_TAB_OBJECTIVES, NODE_TAB_PERMISSIONS, NODE_TAB_RUNS,
 };
 
 /// Draws compositor-measured v6 text with smooth ellipsis clipping (`CMD_TEXT_V6`).
@@ -75,7 +76,23 @@ pub(super) fn mission_state_tone(state: &str, conflicts: u64) -> BadgeTone {
 }
 
 impl GuardState {
+    #[allow(dead_code)]
     pub(super) fn render_scene(&self) -> (Vec<Value>, Vec<Value>) {
+        let mut field = self.feedback_field.clone();
+        self.render_scene_with_field(&mut field)
+    }
+
+    pub(super) fn render_scene_mut(&mut self) -> (Vec<Value>, Vec<Value>) {
+        let mut field = core::mem::take(&mut self.feedback_field);
+        let out = self.render_scene_with_field(&mut field);
+        self.feedback_field = field;
+        out
+    }
+
+    fn render_scene_with_field(
+        &self,
+        feedback_field: &mut rustic_sdk::ui_kit::TextFieldState,
+    ) -> (Vec<Value>, Vec<Value>) {
         let w = u64::from(self.client_w).max(320);
         let h = u64::from(self.client_h).max(240);
         let pal = self.theme.palette();
@@ -109,7 +126,15 @@ impl GuardState {
         let mut rendered_diff_label = false;
         match self.tab {
             AgentsTab::Changes => {
-                self.render_changes_tab(&mut sb, &pal, main_x, content_y, card_w, status_y);
+                self.render_changes_tab(
+                    &mut sb,
+                    &pal,
+                    feedback_field,
+                    main_x,
+                    content_y,
+                    card_w,
+                    status_y,
+                );
             }
             AgentsTab::Runs => {
                 self.render_runs_tab(&mut sb, &pal, main_x, content_y, card_w, status_y);
@@ -123,6 +148,11 @@ impl GuardState {
             }
             AgentsTab::Objectives => {
                 self.render_objectives_tab(&mut sb, &pal, main_x, content_y, card_w, status_y);
+            }
+            AgentsTab::Ecosystem => {
+                let eco = build_live_ecosystem_model(self);
+                let eco_h = status_y.saturating_sub(content_y + 8).max(168);
+                eco.render_panel(&mut sb, &pal, (main_x, content_y, card_w, eco_h));
             }
         }
 
@@ -205,7 +235,7 @@ impl GuardState {
         let footer_y = h.saturating_sub(24);
         let rail_top = 48u64;
         let rail_h = footer_y.saturating_sub(rail_top + 4);
-        let sessions_h = ((rail_h * 46) / 100).clamp(96, 236);
+        let sessions_h = ((rail_h * 46) / 100).clamp(96, 680);
         let missions_y = rail_top + sessions_h + 6;
         let missions_bottom = footer_y.saturating_sub(4);
 
@@ -300,13 +330,9 @@ impl GuardState {
                 "No agent sessions.",
             );
         } else {
-            for (slot, sess) in self
-                .sessions
-                .iter()
-                .skip(self.session_offset)
-                .take(MAX_SIDEBAR_SESSIONS)
-                .enumerate()
-            {
+            let max_off = self.sessions.len().saturating_sub(max_fit);
+            let off = self.session_offset.min(max_off);
+            for (slot, sess) in self.sessions.iter().skip(off).take(max_fit).enumerate() {
                 let ry = list_y + (slot as u64) * 42;
                 if ry + 38 > list_bottom {
                     break;
@@ -528,13 +554,9 @@ impl GuardState {
             );
             return;
         }
-        for (slot, m) in self
-            .missions
-            .iter()
-            .skip(self.mission_offset)
-            .take(MAX_SIDEBAR_MISSIONS)
-            .enumerate()
-        {
+        let max_off = self.missions.len().saturating_sub(max_fit);
+        let off = self.mission_offset.min(max_off);
+        for (slot, m) in self.missions.iter().skip(off).take(max_fit).enumerate() {
             let ry = list_y + (slot as u64) * 44;
             if ry + 40 > y_end {
                 break;
@@ -666,11 +688,11 @@ impl GuardState {
         };
 
         let tabs_avail = ref_x.saturating_sub(main_x + 8);
-        let (w_chg, w_run, w_prm, w_his, w_obj, gap) = if tabs_avail >= 445 {
-            (76u64, 72u64, 96u64, 68u64, 86u64, 5u64)
+        let (w_chg, w_run, w_prm, w_his, w_obj, w_eco, gap) = if tabs_avail >= 520 {
+            (72u64, 68u64, 92u64, 64u64, 82u64, 82u64, 5u64)
         } else {
-            let unit = tabs_avail.saturating_sub(20) / 5;
-            (unit, unit, unit, unit, unit, 4u64)
+            let unit = tabs_avail.saturating_sub(20) / 6;
+            (unit, unit, unit, unit, unit, unit, 4u64)
         };
 
         let style = |t| {
@@ -717,6 +739,13 @@ impl GuardState {
                 w_obj,
                 AgentsTab::Objectives,
             ),
+            (
+                NODE_TAB_ECOSYSTEM,
+                "tab_ecosystem",
+                if w_eco >= 70 { "Ecosystem" } else { "Eco" },
+                w_eco,
+                AgentsTab::Ecosystem,
+            ),
         ];
         for (nid, name, label, bw, tab) in specs {
             if bw < 32 || tx + bw > ref_x.saturating_sub(4) {
@@ -737,9 +766,9 @@ impl GuardState {
                 ButtonStyle::Ghost
             }
         };
-        let ref_w = 52u64;
+        let ref_w = 50u64;
         let ref_x = w.saturating_sub(ref_w + 6);
-        let unit = ref_x.saturating_sub(26) / 5;
+        let unit = ref_x.saturating_sub(30) / 6;
         let tabs = [
             (
                 NODE_TAB_CHANGES,
@@ -754,23 +783,28 @@ impl GuardState {
                 "Perms",
                 AgentsTab::Permissions,
             ),
-            (
-                NODE_TAB_HISTORY,
-                "tab_history",
-                "History",
-                AgentsTab::History,
-            ),
+            (NODE_TAB_HISTORY, "tab_history", "Hist", AgentsTab::History),
             (
                 NODE_TAB_OBJECTIVES,
                 "tab_objectives",
                 "Obj",
                 AgentsTab::Objectives,
             ),
+            (
+                NODE_TAB_ECOSYSTEM,
+                "tab_ecosystem",
+                "Eco",
+                AgentsTab::Ecosystem,
+            ),
         ];
         let mut tx = 6u64;
+        let bw = unit.max(34);
         for (nid, name, lbl, tab) in tabs {
-            sb.button(nid, name, lbl, style(tab), tx, 7, unit.max(36), 26, pal);
-            tx += unit.max(36) + 4;
+            if tx + bw > ref_x.saturating_sub(4) {
+                break;
+            }
+            sb.button(nid, name, lbl, style(tab), tx, 7, bw, 26, pal);
+            tx += bw + 4;
         }
         sb.button(
             NODE_REFRESH,
