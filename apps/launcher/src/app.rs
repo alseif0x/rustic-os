@@ -1,20 +1,22 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Pure `#![no_std]` state machine and `RBus` controller for `/bin/launcher.elf` (Spotlight).
+//! Pure `#![no_std]` state machine and `RBus` controller for `/bin/launcher.elf` (Spotlight v6).
 
 use alloc::{format, string::String, vec, vec::Vec};
 use rustic_sdk::{
     rbus::{CallRequest, CallResponse, RBusError, Value},
     ui_kit::{
-        ShellThemeSnapshot, WIN_FLAG_CENTERED, WIN_FLAG_FRAMELESS, WIN_FLAG_OVERLAY,
-        open_window_request, parse_shell_config, query_shell_config_request,
+        ScrollState, ShellThemeSnapshot, TextFieldOutcome, TextFieldState, WIN_FLAG_CENTERED,
+        WIN_FLAG_FRAMELESS, WIN_FLAG_OVERLAY, open_window_request, parse_shell_config,
+        query_shell_config_request,
     },
 };
 
+use crate::commands::{SystemCommand, execute_system_command};
 use crate::query::{
     collect_dir_files, discover_installed_apps, discover_linux_apps, rebuild_results,
 };
 pub use crate::query::{parse_app_manifest, parse_guest_apps_tsv, parse_linux_apps_tsv};
-use crate::scene::build_scene;
+use crate::scene::{LIST_ROW_H, LIST_ROW_STRIDE, build_scene_mut, list_viewport_rect};
 
 pub const NODE_WINDOW: u64 = 0;
 pub const NODE_HEADING: u64 = 1;
@@ -30,6 +32,8 @@ pub const MAX_VISIBLE_RESULTS: usize = 8;
 pub const GRID_COLS: usize = 4;
 pub const GRID_ROWS: usize = 3;
 pub const GRID_PAGE_SIZE: usize = GRID_COLS * GRID_ROWS;
+
+pub(crate) const SEARCH_PLACEHOLDER: &str = "Search apps, files, = calc, or system commands...";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AppCategory {
@@ -123,6 +127,8 @@ pub enum ResultTarget {
     AndroidApp(String),
     IosApp(String),
     OpenUrl(String),
+    CalcCopy(String),
+    Command(SystemCommand),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -156,6 +162,7 @@ pub struct LauncherState {
     pub theme: String,
     pub shell_theme: ShellThemeSnapshot,
     pub query: String,
+    pub query_field: TextFieldState,
     pub query_focused: bool,
     pub refocus_query: bool,
     pub category: AppCategory,
@@ -168,15 +175,26 @@ pub struct LauncherState {
     pub cached_files: Vec<String>,
     pub results: Vec<SearchResult>,
     pub selected: usize,
+    pub list_scroll: ScrollState,
     pub status_line: String,
 }
 
+impl Default for LauncherState {
+    fn default() -> Self {
+        Self::new(String::from("/work"))
+    }
+}
+
 impl LauncherState {
-    fn new(scope: String) -> Self {
+    pub fn new(scope: String) -> Self {
+        let mut query_field = TextFieldState::new(SEARCH_PLACEHOLDER);
+        query_field.focused = true;
+        query_field.max_len = 512;
         Self {
             theme: String::from("dark"),
             shell_theme: ShellThemeSnapshot::default(),
             query: String::new(),
+            query_field,
             query_focused: true,
             refocus_query: false,
             category: AppCategory::All,
@@ -189,9 +207,8 @@ impl LauncherState {
             cached_files: Vec::new(),
             results: Vec::new(),
             selected: 0,
-            status_line: String::from(
-                "Browse all apps or type to search · Enter: Launch · Esc: Close",
-            ),
+            list_scroll: ScrollState::new(668, 368),
+            status_line: String::from("Browse apps or type to search · Enter: Launch · Esc: Close"),
         }
     }
 
@@ -211,6 +228,7 @@ impl LauncherState {
         if self.results.is_empty() {
             self.selected = 0;
             self.page = 0;
+            self.list_scroll.offset_y = 0;
             return;
         }
         if self.selected >= self.results.len() {
@@ -223,6 +241,44 @@ impl LauncherState {
             }
         } else {
             self.page = 0;
+        }
+    }
+
+    pub(crate) fn sync_query_from_field(&mut self) {
+        self.query = self.query_field.text.clone();
+        self.query_focused = self.query_field.focused;
+    }
+
+    pub(crate) fn set_query_text(&mut self, text: &str) {
+        self.query_field.set_text(text);
+        self.query = self.query_field.text.clone();
+    }
+
+    pub(crate) fn set_query_focus(&mut self, focused: bool) {
+        self.query_focused = focused;
+        self.query_field.focused = focused;
+        if !focused {
+            self.query_field.anchor = None;
+        }
+    }
+
+    pub(crate) fn sync_list_scroll_metrics(&mut self, w: u64, h: u64) {
+        let vp = list_viewport_rect(w.max(440), h.max(300));
+        let content_h = if self.results.is_empty() {
+            0
+        } else {
+            (self.results.len() as u64)
+                .saturating_mul(LIST_ROW_STRIDE)
+                .saturating_sub(LIST_ROW_STRIDE.saturating_sub(LIST_ROW_H))
+        };
+        self.list_scroll.set_metrics(vp.w, content_h, vp.w, vp.h);
+    }
+
+    pub(crate) fn scroll_selected_into_view(&mut self, w: u64, h: u64) {
+        self.sync_list_scroll_metrics(w, h);
+        if !self.is_grid_mode() && !self.results.is_empty() {
+            let item_y = (self.selected as u64).saturating_mul(LIST_ROW_STRIDE);
+            self.list_scroll.scroll_into_view(item_y, LIST_ROW_H);
         }
     }
 }
@@ -244,6 +300,61 @@ pub(crate) fn rbus_req(
     }
 }
 
+fn clipboard_get(bus: &mut impl LauncherBus) -> Option<String> {
+    let resp = bus
+        .call(&rbus_req("ui", "clipboard_get", "service:ui", Vec::new()))
+        .ok()?;
+    if resp.status.is_err() {
+        return None;
+    }
+    resp.payload
+        .get("text")
+        .and_then(Value::as_str)
+        .map(String::from)
+}
+
+fn clipboard_set(bus: &mut impl LauncherBus, text: &str) -> bool {
+    matches!(
+        bus.call(&rbus_req(
+            "ui",
+            "clipboard_set",
+            "service:ui",
+            vec![(String::from("text"), Value::Str(String::from(text)))],
+        )),
+        Ok(resp) if resp.status.is_ok()
+    )
+}
+
+fn dispatch_query_field(
+    state: &mut LauncherState,
+    action: &str,
+    arg: &str,
+    bus: &mut impl LauncherBus,
+) -> TextFieldOutcome {
+    let needs_clip = matches!(action, "paste" | "clipboard_paste")
+        || (matches!(action, "key" | "key_down" | "shortcut")
+            && arg.to_ascii_lowercase().ends_with("ctrl+v"));
+    let pre_clip = if (needs_clip && arg.is_empty())
+        || (needs_clip && action != "paste" && action != "clipboard_paste")
+    {
+        clipboard_get(bus)
+    } else {
+        None
+    };
+    let mut copied: Option<String> = None;
+    let out = state.query_field.handle_action(
+        action,
+        arg,
+        || pre_clip.clone(),
+        |s| copied = Some(String::from(s)),
+    );
+    if let Some(c) = copied {
+        let _ = clipboard_set(bus, &c);
+    }
+    state.sync_query_from_field();
+    out
+}
+
 fn sync_shell_theme(bus: &mut impl LauncherBus, state: &mut LauncherState) {
     let mut snap = ShellThemeSnapshot::default();
     let mut theme_from_shell = false;
@@ -252,7 +363,13 @@ fn sync_shell_theme(bus: &mut impl LauncherBus, state: &mut LauncherState) {
         && resp.payload.as_map().is_some()
     {
         snap = parse_shell_config(&resp.payload);
-        if resp.payload.get("theme").and_then(Value::as_str).is_some() {
+        if resp.payload.get("theme").and_then(Value::as_str).is_some()
+            || resp
+                .payload
+                .get("theme_pack")
+                .and_then(Value::as_str)
+                .is_some()
+        {
             theme_from_shell = true;
         }
         if let Some(layout) = resp.payload.get("layout").and_then(Value::as_str) {
@@ -312,8 +429,35 @@ fn init_session_and_files(bus: &mut impl LauncherBus, state: &mut LauncherState)
     state.cached_files = files;
 }
 
-fn activate_result(bus: &mut impl LauncherBus, target: &ResultTarget) -> bool {
+enum ActivateResult {
+    Close { flush: bool },
+    KeepOpen,
+}
+
+fn activate_result(
+    bus: &mut impl LauncherBus,
+    state: &mut LauncherState,
+    target: &ResultTarget,
+    dirty_before: bool,
+) -> ActivateResult {
     match target {
+        ResultTarget::CalcCopy(val) => {
+            if clipboard_set(bus, val) {
+                state.status_line = format!("Copied {val}");
+            } else {
+                state.status_line = format!("= {val} (clipboard unavailable)");
+            }
+            ActivateResult::KeepOpen
+        }
+        ResultTarget::Command(cmd) => {
+            let outcome = execute_system_command(bus, state, cmd);
+            state.status_line = outcome.status;
+            if outcome.keep_open {
+                ActivateResult::KeepOpen
+            } else {
+                ActivateResult::Close { flush: true }
+            }
+        }
         ResultTarget::App(app_id) => {
             let req = rbus_req(
                 "sys",
@@ -321,7 +465,14 @@ fn activate_result(bus: &mut impl LauncherBus, target: &ResultTarget) -> bool {
                 "service:sys",
                 vec![(String::from("app"), Value::Str(app_id.clone()))],
             );
-            matches!(bus.call(&req), Ok(resp) if resp.status.is_ok())
+            if matches!(bus.call(&req), Ok(resp) if resp.status.is_ok()) {
+                ActivateResult::Close {
+                    flush: dirty_before,
+                }
+            } else {
+                state.status_line = String::from("Launch denied or unavailable");
+                ActivateResult::KeepOpen
+            }
         }
         ResultTarget::File(path) => {
             let req = rbus_req(
@@ -330,7 +481,14 @@ fn activate_result(bus: &mut impl LauncherBus, target: &ResultTarget) -> bool {
                 "service:sys",
                 vec![(String::from("path"), Value::Str(path.clone()))],
             );
-            matches!(bus.call(&req), Ok(resp) if resp.status.is_ok())
+            if matches!(bus.call(&req), Ok(resp) if resp.status.is_ok()) {
+                ActivateResult::Close {
+                    flush: dirty_before,
+                }
+            } else {
+                state.status_line = String::from("Launch denied or unavailable");
+                ActivateResult::KeepOpen
+            }
         }
         ResultTarget::LinuxApp(app_id)
         | ResultTarget::WindowsApp(app_id)
@@ -353,7 +511,14 @@ fn activate_result(bus: &mut impl LauncherBus, target: &ResultTarget) -> bool {
                     (String::from("domain"), Value::Str(String::from(domain))),
                 ],
             );
-            matches!(bus.call(&req), Ok(resp) if resp.status.is_ok())
+            if matches!(bus.call(&req), Ok(resp) if resp.status.is_ok()) {
+                ActivateResult::Close {
+                    flush: dirty_before,
+                }
+            } else {
+                state.status_line = String::from("Launch denied or unavailable");
+                ActivateResult::KeepOpen
+            }
         }
         ResultTarget::OpenUrl(url) => {
             let launch_req = rbus_req(
@@ -367,7 +532,9 @@ fn activate_result(bus: &mut impl LauncherBus, target: &ResultTarget) -> bool {
                 ],
             );
             if matches!(bus.call(&launch_req), Ok(resp) if resp.status.is_ok()) {
-                return true;
+                return ActivateResult::Close {
+                    flush: dirty_before,
+                };
             }
             let fallback_req = rbus_req(
                 "sys",
@@ -375,7 +542,14 @@ fn activate_result(bus: &mut impl LauncherBus, target: &ResultTarget) -> bool {
                 "service:sys",
                 vec![(String::from("app"), Value::Str(String::from("browser")))],
             );
-            matches!(bus.call(&fallback_req), Ok(resp) if resp.status.is_ok())
+            if matches!(bus.call(&fallback_req), Ok(resp) if resp.status.is_ok()) {
+                ActivateResult::Close {
+                    flush: dirty_before,
+                }
+            } else {
+                state.status_line = String::from("Launch denied or unavailable");
+                ActivateResult::KeepOpen
+            }
         }
     }
 }
@@ -383,11 +557,11 @@ fn activate_result(bus: &mut impl LauncherBus, target: &ResultTarget) -> bool {
 fn push_scene(
     bus: &mut impl LauncherBus,
     window_id: u64,
-    state: &LauncherState,
+    state: &mut LauncherState,
     w: u64,
     h: u64,
 ) -> Result<(), &'static str> {
-    let (nodes, cmds) = build_scene(state, w, h);
+    let (nodes, cmds) = build_scene_mut(state, w, h);
     let resp = bus
         .call(&rbus_req(
             "ui",
@@ -404,6 +578,36 @@ fn push_scene(
         return Err("set_scene_err");
     }
     Ok(())
+}
+
+fn move_selection_next(state: &mut LauncherState, w: u64, h: u64) -> bool {
+    if state.results.is_empty() {
+        return false;
+    }
+    state.selected = (state.selected + 1) % state.results.len();
+    if state.is_grid_mode() {
+        state.page = state.selected / GRID_PAGE_SIZE;
+    } else {
+        state.scroll_selected_into_view(w, h);
+    }
+    true
+}
+
+fn move_selection_prev(state: &mut LauncherState, w: u64, h: u64) -> bool {
+    if state.results.is_empty() {
+        return false;
+    }
+    state.selected = if state.selected == 0 {
+        state.results.len() - 1
+    } else {
+        state.selected - 1
+    };
+    if state.is_grid_mode() {
+        state.page = state.selected / GRID_PAGE_SIZE;
+    } else {
+        state.scroll_selected_into_view(w, h);
+    }
+    true
 }
 
 pub fn execute(bus: &mut impl LauncherBus, cfg: &LauncherConfig) -> Result<(), &'static str> {
@@ -433,7 +637,8 @@ pub fn execute(bus: &mut impl LauncherBus, cfg: &LauncherConfig) -> Result<(), &
 
     let mut w = cfg.w;
     let mut h = cfg.h;
-    push_scene(bus, window_id, &state, w, h)?;
+    state.sync_list_scroll_metrics(w, h);
+    push_scene(bus, window_id, &mut state, w, h)?;
 
     let mut idle_polls = 0u64;
     loop {
@@ -485,7 +690,7 @@ pub fn execute(bus: &mut impl LauncherBus, cfg: &LauncherConfig) -> Result<(), &
 
             if action == "close"
                 || action == "window_blur"
-                || (action == "key" && arg == "Escape")
+                || (matches!(action, "key" | "key_down") && arg == "Escape")
                 || (action == "click" && node_id == NODE_BTN_CLOSE)
             {
                 should_close = true;
@@ -499,6 +704,7 @@ pub fn execute(bus: &mut impl LauncherBus, cfg: &LauncherConfig) -> Result<(), &
                     {
                         w = nw.clamp(440, 1200);
                         h = nh.clamp(300, 800);
+                        state.sync_list_scroll_metrics(w, h);
                         dirty = true;
                     }
                 }
@@ -506,53 +712,91 @@ pub fn execute(bus: &mut impl LauncherBus, cfg: &LauncherConfig) -> Result<(), &
                     let focused_node = arg.trim().parse::<u64>().unwrap_or(0);
                     let next_focus = focused_node == NODE_QUERY;
                     if state.query_focused != next_focus {
-                        state.query_focused = next_focus;
+                        state.set_query_focus(next_focus);
                         dirty = true;
                     }
                 }
-                "focus" | "click" if node_id == NODE_QUERY => {
+                "focus" if node_id == NODE_QUERY => {
                     if !state.query_focused {
-                        state.query_focused = true;
+                        state.set_query_focus(true);
+                        dirty = true;
+                    }
+                }
+                "click" | "double_click" | "triple_click" | "drag" if node_id == NODE_QUERY => {
+                    let out = dispatch_query_field(&mut state, action, arg, bus);
+                    if out.needs_redraw() {
                         dirty = true;
                     }
                 }
                 "set_value" if node_id == NODE_QUERY => {
-                    state.query = String::from(arg);
-                    state.query_focused = true;
+                    state.set_query_text(arg);
+                    state.set_query_focus(true);
                     state.selected = 0;
                     state.page = 0;
                     rebuild_results(bus, &mut state);
+                    state.sync_list_scroll_metrics(w, h);
                     dirty = true;
+                }
+                "text" | "paste" | "clipboard_paste" | "copy" | "clipboard_copy" | "cut"
+                | "clipboard_cut" | "select_all" | "shortcut"
+                    if node_id == NODE_QUERY || state.query_focused =>
+                {
+                    let prev_query = state.query.clone();
+                    let out = dispatch_query_field(&mut state, action, arg, bus);
+                    if out == TextFieldOutcome::Submitted {
+                        if let Some(item) = state.results.get(state.selected) {
+                            let target = item.target.clone();
+                            match activate_result(bus, &mut state, &target, dirty) {
+                                ActivateResult::Close { flush } => {
+                                    should_close = true;
+                                    flush_before_close = flush;
+                                    break;
+                                }
+                                ActivateResult::KeepOpen => dirty = true,
+                            }
+                        }
+                    } else if out.needs_redraw() {
+                        if state.query != prev_query {
+                            state.selected = 0;
+                            state.page = 0;
+                            rebuild_results(bus, &mut state);
+                            state.sync_list_scroll_metrics(w, h);
+                        }
+                        dirty = true;
+                    }
                 }
                 "submit" if node_id == NODE_QUERY => {
                     if !arg.is_empty() && arg != state.query {
-                        state.query = String::from(arg);
+                        state.set_query_text(arg);
                         state.selected = 0;
                         state.page = 0;
                         rebuild_results(bus, &mut state);
+                        state.sync_list_scroll_metrics(w, h);
                         dirty = true;
                     }
                     if let Some(item) = state.results.get(state.selected) {
                         let target = item.target.clone();
-                        should_close = activate_result(bus, &target);
-                        if should_close {
-                            flush_before_close = dirty;
-                            break;
+                        match activate_result(bus, &mut state, &target, dirty) {
+                            ActivateResult::Close { flush } => {
+                                should_close = true;
+                                flush_before_close = flush;
+                                break;
+                            }
+                            ActivateResult::KeepOpen => dirty = true,
                         }
-                        state.status_line = String::from("Launch denied or unavailable");
-                        dirty = true;
                     }
                 }
                 "click" if node_id == NODE_BTN_LAUNCH => {
                     if let Some(item) = state.results.get(state.selected) {
                         let target = item.target.clone();
-                        should_close = activate_result(bus, &target);
-                        if should_close {
-                            flush_before_close = dirty;
-                            break;
+                        match activate_result(bus, &mut state, &target, dirty) {
+                            ActivateResult::Close { flush } => {
+                                should_close = true;
+                                flush_before_close = flush;
+                                break;
+                            }
+                            ActivateResult::KeepOpen => dirty = true,
                         }
-                        state.status_line = String::from("Launch denied or unavailable");
-                        dirty = true;
                     }
                 }
                 "click" if (NODE_CAT_BASE..NODE_CAT_BASE + 4).contains(&node_id) => {
@@ -564,7 +808,7 @@ pub fn execute(bus: &mut impl LauncherBus, cfg: &LauncherConfig) -> Result<(), &
                         state.page = 0;
                         rebuild_results(bus, &mut state);
                     }
-                    state.query_focused = true;
+                    state.set_query_focus(true);
                     state.refocus_query = true;
                     dirty = true;
                 }
@@ -573,7 +817,7 @@ pub fn execute(bus: &mut impl LauncherBus, cfg: &LauncherConfig) -> Result<(), &
                         state.page -= 1;
                         state.selected = state.page * GRID_PAGE_SIZE;
                     }
-                    state.query_focused = true;
+                    state.set_query_focus(true);
                     state.refocus_query = true;
                     dirty = true;
                 }
@@ -582,7 +826,7 @@ pub fn execute(bus: &mut impl LauncherBus, cfg: &LauncherConfig) -> Result<(), &
                         state.page += 1;
                         state.selected = state.page * GRID_PAGE_SIZE;
                     }
-                    state.query_focused = true;
+                    state.set_query_focus(true);
                     state.refocus_query = true;
                     dirty = true;
                 }
@@ -594,19 +838,25 @@ pub fn execute(bus: &mut impl LauncherBus, cfg: &LauncherConfig) -> Result<(), &
                         slot
                     };
                     if let Some(item) = state.results.get(idx) {
+                        state.selected = idx;
                         let target = item.target.clone();
-                        should_close = activate_result(bus, &target);
-                        if should_close {
-                            flush_before_close = dirty;
-                            break;
+                        match activate_result(bus, &mut state, &target, dirty) {
+                            ActivateResult::Close { flush } => {
+                                should_close = true;
+                                flush_before_close = flush;
+                                break;
+                            }
+                            ActivateResult::KeepOpen => dirty = true,
                         }
-                        state.status_line = String::from("Launch denied or unavailable");
-                        dirty = true;
                     }
                 }
-                "scroll" => {
-                    let delta = arg.trim().parse::<i64>().unwrap_or(0);
+                "scroll" | "scroll_up" | "scroll_down" | "page_up" | "page_down" => {
                     if state.is_grid_mode() {
+                        let delta = match action {
+                            "scroll_down" | "page_down" => -1,
+                            "scroll_up" | "page_up" => 1,
+                            _ => arg.trim().parse::<i64>().unwrap_or(0),
+                        };
                         if delta < 0 && state.page + 1 < state.total_pages() {
                             state.page += 1;
                             state.selected = state.page * GRID_PAGE_SIZE;
@@ -617,33 +867,50 @@ pub fn execute(bus: &mut impl LauncherBus, cfg: &LauncherConfig) -> Result<(), &
                             dirty = true;
                         }
                     } else if !state.results.is_empty() {
-                        let next = if delta < 0 {
-                            (state.selected + 1).min(state.results.len() - 1)
-                        } else if delta > 0 {
-                            state.selected.saturating_sub(1)
+                        state.sync_list_scroll_metrics(w, h);
+                        if state.list_scroll.can_scroll_y() {
+                            if state
+                                .list_scroll
+                                .handle_scroll_action(action, arg, LIST_ROW_STRIDE)
+                            {
+                                dirty = true;
+                            }
                         } else {
-                            state.selected
-                        };
-                        if next != state.selected {
-                            state.selected = next;
-                            dirty = true;
+                            let delta = arg.trim().parse::<i64>().unwrap_or(0);
+                            let next = if delta < 0 || action == "scroll_down" {
+                                (state.selected + 1).min(state.results.len() - 1)
+                            } else if delta > 0 || action == "scroll_up" {
+                                state.selected.saturating_sub(1)
+                            } else {
+                                state.selected
+                            };
+                            if next != state.selected {
+                                state.selected = next;
+                                dirty = true;
+                            }
                         }
                     }
                 }
-                "key" => match arg {
+                "key" | "key_down" => match arg {
+                    "Tab" => {
+                        if move_selection_next(&mut state, w, h) {
+                            dirty = true;
+                        }
+                    }
+                    "Shift+Tab" => {
+                        if move_selection_prev(&mut state, w, h) {
+                            dirty = true;
+                        }
+                    }
                     "Right" if state.is_grid_mode() && !state.results.is_empty() => {
-                        state.selected = (state.selected + 1) % state.results.len();
-                        state.page = state.selected / GRID_PAGE_SIZE;
-                        dirty = true;
+                        if move_selection_next(&mut state, w, h) {
+                            dirty = true;
+                        }
                     }
                     "Left" if state.is_grid_mode() && !state.results.is_empty() => {
-                        state.selected = if state.selected == 0 {
-                            state.results.len() - 1
-                        } else {
-                            state.selected - 1
-                        };
-                        state.page = state.selected / GRID_PAGE_SIZE;
-                        dirty = true;
+                        if move_selection_prev(&mut state, w, h) {
+                            dirty = true;
+                        }
                     }
                     "Down" if !state.results.is_empty() => {
                         if state.is_grid_mode() {
@@ -652,6 +919,7 @@ pub fn execute(bus: &mut impl LauncherBus, cfg: &LauncherConfig) -> Result<(), &
                             state.page = state.selected / GRID_PAGE_SIZE;
                         } else {
                             state.selected = (state.selected + 1) % state.results.len();
+                            state.scroll_selected_into_view(w, h);
                         }
                         dirty = true;
                     }
@@ -665,6 +933,7 @@ pub fn execute(bus: &mut impl LauncherBus, cfg: &LauncherConfig) -> Result<(), &
                             } else {
                                 state.selected - 1
                             };
+                            state.scroll_selected_into_view(w, h);
                         }
                         dirty = true;
                     }
@@ -678,17 +947,50 @@ pub fn execute(bus: &mut impl LauncherBus, cfg: &LauncherConfig) -> Result<(), &
                         state.selected = state.page * GRID_PAGE_SIZE;
                         dirty = true;
                     }
-                    "Enter" => {
+                    "PageDown" if !state.is_grid_mode() => {
+                        state.sync_list_scroll_metrics(w, h);
+                        if state
+                            .list_scroll
+                            .handle_scroll_action("page_down", "", LIST_ROW_STRIDE)
+                        {
+                            dirty = true;
+                        }
+                    }
+                    "PageUp" if !state.is_grid_mode() => {
+                        state.sync_list_scroll_metrics(w, h);
+                        if state
+                            .list_scroll
+                            .handle_scroll_action("page_up", "", LIST_ROW_STRIDE)
+                        {
+                            dirty = true;
+                        }
+                    }
+                    "Enter" | "Return" => {
                         if let Some(item) = state.results.get(state.selected) {
                             let target = item.target.clone();
-                            should_close = activate_result(bus, &target);
-                            if should_close {
-                                flush_before_close = dirty;
-                                break;
+                            match activate_result(bus, &mut state, &target, dirty) {
+                                ActivateResult::Close { flush } => {
+                                    should_close = true;
+                                    flush_before_close = flush;
+                                    break;
+                                }
+                                ActivateResult::KeepOpen => dirty = true,
                             }
                         }
                     }
-                    _ => {}
+                    other => {
+                        let prev_query = state.query.clone();
+                        let out = dispatch_query_field(&mut state, action, other, bus);
+                        if out.needs_redraw() {
+                            if state.query != prev_query {
+                                state.selected = 0;
+                                state.page = 0;
+                                rebuild_results(bus, &mut state);
+                                state.sync_list_scroll_metrics(w, h);
+                            }
+                            dirty = true;
+                        }
+                    }
                 },
                 _ => {}
             }
@@ -699,7 +1001,7 @@ pub fn execute(bus: &mut impl LauncherBus, cfg: &LauncherConfig) -> Result<(), &
         }
         if should_close {
             if flush_before_close {
-                push_scene(bus, window_id, &state, w, h)?;
+                push_scene(bus, window_id, &mut state, w, h)?;
             }
             let _ = bus.call(&rbus_req(
                 "ui",
@@ -710,7 +1012,7 @@ pub fn execute(bus: &mut impl LauncherBus, cfg: &LauncherConfig) -> Result<(), &
             break;
         }
         if dirty {
-            push_scene(bus, window_id, &state, w, h)?;
+            push_scene(bus, window_id, &mut state, w, h)?;
             state.refocus_query = false;
         }
         if handled_any {
@@ -736,3 +1038,7 @@ pub fn execute(bus: &mut impl LauncherBus, cfg: &LauncherConfig) -> Result<(), &
 #[cfg(test)]
 #[path = "app_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "tests_v6.rs"]
+mod tests_v6;

@@ -1,15 +1,23 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Spotlight discovery, `.app`/TSV manifest parsing, query matching, and result ranking.
+//! Spotlight discovery, `.app`/TSV manifest parsing, fuzzy matching, calculator/command routing,
+//! and result ranking.
 
 #![forbid(unsafe_code)]
 
 use alloc::{format, string::String, vec, vec::Vec};
 use rustic_sdk::rbus::Value;
 
-use crate::app::{
-    AppCategory, InstalledApp, LauncherBus, LauncherState, LinuxDesktopApp, MAX_VISIBLE_RESULTS,
-    ResultTarget, SearchResult, rbus_req,
+use crate::{
+    app::{
+        AppCategory, InstalledApp, LauncherBus, LauncherState, LinuxDesktopApp, ResultTarget,
+        SearchResult, rbus_req,
+    },
+    calc,
+    commands::{contains_ascii_ci, fuzzy_score_primary, match_system_commands, score_secondary},
 };
+
+/// Maximum ranked search results retained in list mode (scrollable via `ScrollState`).
+pub(crate) const MAX_SEARCH_RESULTS: usize = 24;
 
 #[derive(Clone, Copy, Debug)]
 struct BuiltinApp {
@@ -128,22 +136,6 @@ fn builtin_display(app: &BuiltinApp, firefox_available: bool) -> (&'static str, 
     } else {
         (app.title, app.subtitle)
     }
-}
-
-fn contains_ascii_ci(haystack: &str, needle: &str) -> bool {
-    if needle.is_empty() {
-        return true;
-    }
-    let h = haystack.as_bytes();
-    let n = needle.as_bytes();
-    if n.len() > h.len() {
-        return false;
-    }
-    h.windows(n.len()).any(|w| {
-        w.iter()
-            .zip(n.iter())
-            .all(|(a, b)| a.eq_ignore_ascii_case(b))
-    })
 }
 
 pub(crate) fn collect_dir_files(bus: &mut impl LauncherBus, dir: &str, out: &mut Vec<String>) {
@@ -463,6 +455,20 @@ fn guest_app_result(app: &LinuxDesktopApp) -> SearchResult {
     }
 }
 
+fn domain_keywords(domain: &str) -> &'static str {
+    if domain.eq_ignore_ascii_case("windows") {
+        "windows wine"
+    } else if domain.eq_ignore_ascii_case("macos") {
+        "macos mac darling darwin"
+    } else if domain.eq_ignore_ascii_case("android") {
+        "android waydroid apk xapk"
+    } else if domain.eq_ignore_ascii_case("ios") {
+        "ios ipa touchhle"
+    } else {
+        "linux"
+    }
+}
+
 fn rebuild_grid_results(state: &mut LauncherState) {
     let mut results = Vec::new();
     let cat = state.category;
@@ -508,7 +514,7 @@ fn rebuild_grid_results(state: &mut LauncherState) {
         format!("No {} apps installed · Type to search files", cat.label())
     } else {
         format!(
-            "{} apps · Click or Enter to launch · Type to search",
+            "{} apps · Enter to launch · Type = to calculate",
             state.results.len()
         )
     };
@@ -520,130 +526,162 @@ fn is_launchable_url(q: &str) -> bool {
     has_scheme && q.len() <= 512 && !q.bytes().any(|b| b < 0x20 || b == 0x7f)
 }
 
+fn best_opt(a: Option<i32>, b: Option<i32>) -> Option<i32> {
+    match (a, b) {
+        (Some(x), Some(y)) => Some(x.max(y)),
+        (Some(x), None) => Some(x),
+        (None, Some(y)) => Some(y),
+        (None, None) => None,
+    }
+}
+
 pub(crate) fn rebuild_results(bus: &mut impl LauncherBus, state: &mut LauncherState) {
     let q = state.query.trim();
     if q.is_empty() {
+        state.list_scroll.offset_y = 0;
         rebuild_grid_results(state);
         return;
     }
 
-    let mut results = Vec::new();
+    let mut ranked: Vec<(i32, usize, SearchResult)> = Vec::new();
+    let mut seq = 0usize;
+    let mut push_ranked = |score: i32, item: SearchResult| {
+        ranked.push((score, seq, item));
+        seq += 1;
+    };
 
+    // 0. Instant inline calculator (`= 1280 * 2`, `1280*2`, `= 2^10`, `= 0xff + 1`).
+    if let Some(res) = calc::eval_query(q) {
+        push_ranked(
+            2000,
+            SearchResult {
+                badge: "CALC",
+                label: format!("= {}", res.formatted),
+                detail: format!("{} · Press Enter to copy", res.expression),
+                target: ResultTarget::CalcCopy(res.formatted),
+            },
+        );
+    }
+
+    // 1. Direct URL launch (`http://` / `https://`).
     if is_launchable_url(q) {
         let url_lbl = if state.firefox_available {
             "Open URL in Firefox"
         } else {
             "Open URL in Browser"
         };
-        results.push(SearchResult {
-            badge: "URL",
-            label: String::from(url_lbl),
-            detail: String::from(q),
-            target: ResultTarget::OpenUrl(String::from(q)),
-        });
+        push_ranked(
+            1800,
+            SearchResult {
+                badge: "URL",
+                label: String::from(url_lbl),
+                detail: String::from(q),
+                target: ResultTarget::OpenUrl(String::from(q)),
+            },
+        );
     }
 
-    let mut primary = Vec::new();
-    let mut secondary = Vec::new();
+    // 2. Quick System Commands (`lock`, `reboot`, `poweroff`, `theme ...`, `brightness ...`, ...).
+    for (score, item) in match_system_commands(q) {
+        push_ranked(score, item);
+    }
 
-    // 1. Installed `.rpkg` applications discovered under `/apps` and `/opt` (high visibility).
+    // 3. Installed `.rpkg` applications discovered under `/apps` and `/opt`.
     for app in &state.installed_apps {
-        let primary_match = contains_ascii_ci(&app.name, q);
-        let secondary_match = !primary_match
-            && (contains_ascii_ci(&app.desc, q) || contains_ascii_ci(&app.keywords, q));
-        if primary_match || secondary_match {
-            let item = SearchResult {
-                badge: "PKG",
-                label: app.name.clone(),
-                detail: app.desc.clone(),
-                target: ResultTarget::File(app.exec.clone()),
-            };
-            if primary_match {
-                primary.push(item);
-            } else {
-                secondary.push(item);
-            }
+        let primary = fuzzy_score_primary(&app.name, q);
+        let secondary = best_opt(
+            score_secondary(&app.desc, q),
+            score_secondary(&app.keywords, q),
+        );
+        if let Some(score) = best_opt(primary.map(|s| s + 15), secondary) {
+            push_ranked(
+                score,
+                SearchResult {
+                    badge: "PKG",
+                    label: app.name.clone(),
+                    detail: app.desc.clone(),
+                    target: ResultTarget::File(app.exec.clone()),
+                },
+            );
         }
     }
 
-    // 2. Built-in first-party desktop applications.
+    // 4. Built-in first-party desktop applications.
     for app in BUILTIN_APPS {
         let (title, subtitle) = builtin_display(app, state.firefox_available);
-        let primary_match = contains_ascii_ci(title, q) || contains_ascii_ci(app.id, q);
-        let secondary_match = !primary_match && contains_ascii_ci(app.keywords, q);
-        if primary_match || secondary_match {
-            let item = SearchResult {
-                badge: "APP",
-                label: String::from(title),
-                detail: String::from(subtitle),
-                target: ResultTarget::App(String::from(app.id)),
-            };
-            if primary_match {
-                primary.push(item);
-            } else {
-                secondary.push(item);
-            }
+        let primary = best_opt(
+            fuzzy_score_primary(title, q),
+            fuzzy_score_primary(app.id, q),
+        );
+        let secondary = best_opt(
+            score_secondary(app.keywords, q),
+            score_secondary(subtitle, q).map(|s| s - 20),
+        );
+        // Slightly prefer primary `browser` over `browser-fallback` on equal keyword matches.
+        let bonus = if app.id == "browser" { 8 } else { 0 };
+        if let Some(score) = best_opt(primary, secondary).map(|s| s + bonus) {
+            push_ranked(
+                score,
+                SearchResult {
+                    badge: "APP",
+                    label: String::from(title),
+                    detail: String::from(subtitle),
+                    target: ResultTarget::App(String::from(app.id)),
+                },
+            );
         }
     }
 
-    // 3. Discovered Linux, Windows, macOS, Android & iOS App-Domain applications (`apps.list`).
+    // 5. Discovered Linux, Windows, macOS, Android & iOS App-Domain applications (`apps.list`).
     for app in &state.linux_apps {
-        let dom = app.domain.as_str();
-        let primary_match = contains_ascii_ci(&app.name, q) || contains_ascii_ci(&app.id, q);
-        let domain_kw_match = if dom.eq_ignore_ascii_case("windows") {
-            contains_ascii_ci("windows", q) || contains_ascii_ci("wine", q)
-        } else if dom.eq_ignore_ascii_case("macos") {
-            contains_ascii_ci("macos", q)
-                || contains_ascii_ci("mac", q)
-                || contains_ascii_ci("darling", q)
-                || contains_ascii_ci("darwin", q)
-        } else if dom.eq_ignore_ascii_case("android") {
-            contains_ascii_ci("android", q)
-                || contains_ascii_ci("waydroid", q)
-                || contains_ascii_ci("apk", q)
-                || contains_ascii_ci("xapk", q)
-        } else if dom.eq_ignore_ascii_case("ios") {
-            contains_ascii_ci("ios", q)
-                || contains_ascii_ci("ipa", q)
-                || contains_ascii_ci("touchhle", q)
-        } else {
-            contains_ascii_ci("linux", q)
-        };
-        let secondary_match = !primary_match
-            && (contains_ascii_ci(&app.categories, q)
-                || contains_ascii_ci(&app.exec, q)
-                || domain_kw_match);
-        if primary_match || secondary_match {
-            let item = guest_app_result(app);
-            if primary_match {
-                primary.push(item);
-            } else {
-                secondary.push(item);
-            }
+        let primary = best_opt(
+            fuzzy_score_primary(&app.name, q),
+            fuzzy_score_primary(&app.id, q),
+        );
+        let dom_score = score_secondary(domain_keywords(&app.domain), q).map(|s| s + 10);
+        let meta_score = best_opt(
+            score_secondary(&app.categories, q),
+            score_secondary(&app.exec, q),
+        );
+        let secondary = best_opt(dom_score, meta_score);
+        if let Some(score) = best_opt(primary, secondary) {
+            push_ranked(score, guest_app_result(app));
         }
     }
 
-    results.extend(primary);
-    results.extend(secondary);
-
-    // Match cached filenames in user home, Downloads, and active scope.
+    // 6. Recent files in user home, Downloads, and active scope (`/work`) with fuzzy filename scoring.
     for path in &state.cached_files {
-        if results.len() >= MAX_VISIBLE_RESULTS {
-            break;
-        }
-        if q.is_empty() || contains_ascii_ci(path, q) {
-            let name = path.rsplit('/').next().unwrap_or(path);
-            results.push(SearchResult {
-                badge: "FILE",
-                label: String::from(name),
-                detail: path.clone(),
-                target: ResultTarget::File(path.clone()),
-            });
+        let name = path.rsplit('/').next().unwrap_or(path);
+        let fname_score = fuzzy_score_primary(name, q).map(|s| s - 30);
+        let path_score = if contains_ascii_ci(path, q) {
+            Some(360)
+        } else {
+            None
+        };
+        if let Some(score) = best_opt(fname_score, path_score) {
+            push_ranked(
+                score,
+                SearchResult {
+                    badge: "FILE",
+                    label: String::from(name),
+                    detail: path.clone(),
+                    target: ResultTarget::File(path.clone()),
+                },
+            );
         }
     }
 
-    // Query semantic content index when a search term is typed.
-    if q.len() >= 2 && results.len() < MAX_VISIBLE_RESULTS {
+    // Sort highest score first; break ties deterministically by discovery order.
+    ranked.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+
+    let mut results: Vec<SearchResult> = ranked
+        .into_iter()
+        .take(MAX_SEARCH_RESULTS)
+        .map(|(_, _, item)| item)
+        .collect();
+
+    // 7. Query semantic content index when a search term is typed and slots remain.
+    if q.len() >= 2 && !q.starts_with('=') && results.len() < MAX_SEARCH_RESULTS {
         let req = rbus_req(
             "index",
             "search",
@@ -659,7 +697,7 @@ pub(crate) fn rebuild_results(bus: &mut impl LauncherBus, state: &mut LauncherSt
             && let Some(Value::List(hits)) = resp.payload.get("hits")
         {
             for hit in hits {
-                if results.len() >= MAX_VISIBLE_RESULTS {
+                if results.len() >= MAX_SEARCH_RESULTS {
                     break;
                 }
                 let Some(path) = hit.get("path").and_then(Value::as_str) else {
@@ -682,16 +720,25 @@ pub(crate) fn rebuild_results(bus: &mut impl LauncherBus, state: &mut LauncherSt
         }
     }
 
-    results.truncate(MAX_VISIBLE_RESULTS);
+    results.truncate(MAX_SEARCH_RESULTS);
     state.results = results;
     if state.selected >= state.results.len() {
         state.selected = 0;
     }
+    state.list_scroll.offset_y = 0;
     state.status_line = if state.results.is_empty() {
         format!("No matches for '{q}' · Esc to close")
+    } else if matches!(
+        state.results.first().map(|r| &r.target),
+        Some(ResultTarget::CalcCopy(_))
+    ) {
+        format!(
+            "{} result(s) · Enter to copy calculation · Esc to close",
+            state.results.len()
+        )
     } else {
         format!(
-            "{} result(s) · Enter or click to launch",
+            "{} result(s) · Enter to launch · ↑↓ navigate · Esc to close",
             state.results.len()
         )
     };
