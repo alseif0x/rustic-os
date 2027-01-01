@@ -18,7 +18,7 @@ use rustic_web::{
 use super::profile::*;
 use super::quickjs::{OriginStorageStore, run_page_scripts};
 use super::scene::{
-    encode_browser_scene_v6, find_text_matches, page_window_title, scale_i32, scale_u32,
+    encode_browser_scene_v6, find_text_matches, page_document_title, scale_i32, scale_u32,
 };
 use super::v6_actions::{BrowserToast, DEFAULT_ZOOM_PCT};
 use super::*;
@@ -854,7 +854,7 @@ impl BrowserWindow {
     pub(super) fn tab_titles(&self) -> Vec<String> {
         self.tabs
             .iter()
-            .map(|t| page_window_title(&t.page))
+            .map(|t| page_document_title(&t.page))
             .collect()
     }
 

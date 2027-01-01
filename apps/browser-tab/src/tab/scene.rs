@@ -55,7 +55,7 @@ pub fn verify_local_text_glyphs(text: &str) -> u32 {
 /// Converts a [`WebPage`]'s semantic tree and painter's-order display list into
 /// the `ui.set_scene` `(nodes, cmds)` `RBus` values, including the top tab bar and toolbar.
 pub fn encode_page_scene(page: &WebPage, client_w: u32, client_h: u32) -> (Vec<Value>, Vec<Value>) {
-    let title = page_window_title(page);
+    let title = page_document_title(page);
     let tab_titles = [title];
     encode_browser_scene(
         page,
@@ -79,7 +79,7 @@ pub fn encode_page_scene_with_toolbar(
     client_h: u32,
     scroll_y: i32,
 ) -> (Vec<Value>, Vec<Value>) {
-    let title = page_window_title(page);
+    let title = page_document_title(page);
     let tab_titles = [title];
     encode_browser_scene(
         page,
@@ -293,7 +293,7 @@ pub(super) fn encode_browser_scene_v6(
         child_ids.push(Value::U64(n.node_id as u64));
     }
 
-    let title = page_window_title(page);
+    let title = page_document_title(page);
     let mut nodes = Vec::with_capacity(sem_nodes.len() + tab_titles.len() + 21);
     nodes.push(Value::Map(vec![
         (String::from("id"), Value::U64(0)),
@@ -735,6 +735,19 @@ const fn coord_to_u64(v: i32) -> u64 {
     if v < 0 { 0 } else { v as u64 }
 }
 
+/// Raw HTML `<title>` used for the semantic document root (`node=0`) and tab strip labels.
+pub(super) fn page_document_title(page: &WebPage) -> String {
+    let title = page.title();
+    let trimmed = title.trim();
+    if trimmed.is_empty() {
+        String::from("RusticBrowser")
+    } else {
+        String::from(trimmed)
+    }
+}
+
+/// Compositor window title always suffixed with `" — RusticBrowser"` so Floating Dock
+/// pinned-icon tracking (`pinned_index_for_window`) stays matched across navigations.
 pub(super) fn page_window_title(page: &WebPage) -> String {
     let title = page.title();
     let trimmed = title.trim();
