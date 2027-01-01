@@ -117,15 +117,14 @@ pub(super) fn compute_edge_resize_bounds(
     dy: i32,
     desk_w: u32,
     work: Rect,
-    min_win_w: u32,
-    min_win_h: u32,
+    min_size: (u32, u32),
 ) -> Rect {
     let orig_l = start.x;
     let orig_r = start.right();
     let orig_t = start.y;
     let orig_b = start.bottom();
-    let min_w = min_win_w.min(desk_w.max(1)) as i32;
-    let min_h = min_win_h.min(work.h.max(1)) as i32;
+    let min_w = min_size.0.min(desk_w.max(1)) as i32;
+    let min_h = min_size.1.min(work.h.max(1)) as i32;
     let max_r = (desk_w as i32).max(orig_l + min_w);
     let min_t = work.y.min(orig_t);
     let max_b = work.bottom().max(orig_t + min_h);

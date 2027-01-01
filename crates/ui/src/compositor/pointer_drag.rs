@@ -656,8 +656,7 @@ impl Desktop {
                     dy,
                     self.width(),
                     work,
-                    self.min_window_width_px(),
-                    self.min_window_height_px(),
+                    (self.min_window_width_px(), self.min_window_height_px()),
                 );
                 self.apply_paired_edge_resize(id, edge, old_bounds, new_bounds, outcomes);
                 if let Some(actual) = self.window(id).map(|w| w.bounds) {

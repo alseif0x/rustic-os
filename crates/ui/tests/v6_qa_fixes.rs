@@ -451,8 +451,10 @@ fn alabaster_to_obsidian_theme_pack_switch_updates_dark_mode() {
     let mut desktop = Desktop::new(1280, 800);
     assert_eq!(desktop.theme(), ThemeMode::Dark);
 
-    let mut cfg = ShellConfig::default();
-    cfg.theme_pack = ThemePack::Alabaster;
+    let mut cfg = ShellConfig {
+        theme_pack: ThemePack::Alabaster,
+        ..ShellConfig::default()
+    };
     desktop.set_shell_config(cfg);
     assert_eq!(desktop.theme(), ThemeMode::Light);
     assert!(desktop.shell_palette().is_light());
