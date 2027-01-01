@@ -1,18 +1,19 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Aurora Forge v5 renderers for the `Changes` (mission review + scrollable diff)
-//! and `Runs` (isolated execution list + scrollable console output) tabs.
+//! RusticOS Desktop v6 calm tonal renderers for the `Changes` (mission review + scrollable diff)
+//! and `Runs` (clipped isolated execution list + clipped console output) tabs.
 
 use alloc::format;
 use alloc::string::String;
 
 use rustic_sdk::ui_kit::{
-    BadgeTone, ButtonStyle, FAMILY_MONO, FAMILY_SANS, SceneBuilder, ThemePalette, WEIGHT_BOLD,
-    WEIGHT_MEDIUM, WEIGHT_REGULAR, center_text_y,
+    BadgeTone, ButtonStyle, FAMILY_MONO, FAMILY_SANS, RADIUS_LG, RADIUS_SM, SceneBuilder,
+    ScrollState, TYPE_BODY, TYPE_CAPTION, TYPE_SMALL, TextFieldState, ThemePalette, UiRect,
+    WEIGHT_MEDIUM, WEIGHT_REGULAR, WEIGHT_SEMIBOLD, center_text_y, text_width_family,
 };
 
 use super::diff::render_scrollable_diff_panel;
 use super::model::RunItem;
-use super::render::{clip_chars, mission_state_tone};
+use super::render::{draw_text_v6, mission_state_tone};
 use super::state::GuardState;
 use super::{
     MAX_VISIBLE_RUNS, NODE_FEEDBACK_CANCEL, NODE_FEEDBACK_INPUT, NODE_FEEDBACK_PRESET_BASE,
@@ -49,20 +50,24 @@ impl GuardState {
             } else {
                 118u64
             };
-            sb.card(pal, x, y0, card_w, empty_h, 10);
-            sb.text_px(
+            sb.card(pal, x, y0, card_w, empty_h, RADIUS_LG);
+            draw_text_v6(
+                sb,
                 x + 14,
                 y0 + 12,
-                13,
-                WEIGHT_BOLD,
+                card_w.saturating_sub(28),
+                TYPE_BODY,
+                WEIGHT_SEMIBOLD,
                 FAMILY_SANS,
                 pal.text_primary,
                 "No Mission Selected",
             );
-            sb.text_px(
+            draw_text_v6(
+                sb,
                 x + 14,
                 y0 + 36,
-                12,
+                card_w.saturating_sub(28),
+                TYPE_SMALL,
                 WEIGHT_REGULAR,
                 FAMILY_SANS,
                 pal.text_muted,
@@ -78,7 +83,7 @@ impl GuardState {
                     y0 + 64,
                     card_w.saturating_sub(24),
                     24,
-                    6,
+                    RADIUS_SM,
                     pal.warning_soft,
                 );
                 sb.rounded_border(
@@ -86,18 +91,20 @@ impl GuardState {
                     y0 + 64,
                     card_w.saturating_sub(24),
                     24,
-                    6,
+                    RADIUS_SM,
                     1,
-                    pal.warning,
+                    pal.border_subtle,
                 );
-                sb.text_px(
+                draw_text_v6(
+                    sb,
                     x + 20,
                     y0 + 70,
-                    11,
-                    WEIGHT_BOLD,
+                    card_w.saturating_sub(40),
+                    TYPE_CAPTION,
+                    WEIGHT_SEMIBOLD,
                     FAMILY_MONO,
                     pal.warning,
-                    &clip_chars(&alert, (card_w.saturating_sub(40) / 7).max(12) as usize),
+                    &alert,
                 );
             }
             render_scrollable_diff_panel(
@@ -119,7 +126,7 @@ impl GuardState {
         } else {
             base_h
         };
-        sb.card(pal, x, y0, card_w, header_h, 10);
+        sb.card(pal, x, y0, card_w, header_h, RADIUS_LG);
 
         // Line 1: Mission title + State badge + short review_digest (from active diff when loaded).
         let mut right_x = x + card_w.saturating_sub(12);
@@ -137,12 +144,15 @@ impl GuardState {
             .unwrap_or_else(|| m.short_digest());
         if !digest.is_empty() && card_w >= 340 {
             let dig_lbl = format!("sha:{digest}");
-            let dig_w = (dig_lbl.len() as u64) * 7 + 12;
+            let dig_w =
+                text_width_family(&dig_lbl, 10, WEIGHT_MEDIUM, FAMILY_MONO).saturating_add(14);
             right_x = right_x.saturating_sub(dig_w);
-            sb.rounded_rect(right_x, y0 + 8, dig_w, 20, 6, pal.bg_elevated);
-            sb.text_px(
+            sb.rounded_rect(right_x, y0 + 8, dig_w, 20, RADIUS_SM, pal.bg_elevated);
+            draw_text_v6(
+                sb,
                 right_x + 6,
                 y0 + 12,
+                dig_w.saturating_sub(10),
                 10,
                 WEIGHT_MEDIUM,
                 FAMILY_MONO,
@@ -164,14 +174,16 @@ impl GuardState {
         );
         let title_line = format!("#{} {}", m.id, m.title);
         let title_w = right_x.saturating_sub(x + 20).max(60);
-        sb.text_px(
+        draw_text_v6(
+            sb,
             x + 12,
             y0 + 10,
-            13,
-            WEIGHT_BOLD,
+            title_w,
+            TYPE_BODY,
+            WEIGHT_SEMIBOLD,
             FAMILY_SANS,
             pal.text_primary,
-            &clip_chars(&title_line, (title_w / 8).max(8) as usize),
+            &title_line,
         );
 
         // Line 2: Scope, branch, file count, egress.
@@ -179,17 +191,19 @@ impl GuardState {
             "Scope: {}  |  {}  |  {} files  |  egress: {}",
             m.scope, m.display_branch, m.changes, m.egress_policy
         );
-        sb.text_px(
+        draw_text_v6(
+            sb,
             x + 12,
             y0 + 32,
-            11,
+            card_w.saturating_sub(24),
+            TYPE_CAPTION,
             WEIGHT_REGULAR,
             FAMILY_MONO,
             pal.text_secondary,
-            &clip_chars(&meta, (card_w.saturating_sub(24) / 7).max(16) as usize),
+            &meta,
         );
 
-        // Optional reconcile / orphan / conflict alert banner.
+        // Calm tonal reconcile / orphan / conflict alert banner (zero neon border!).
         if has_alert {
             let alert_txt = if m.reconcile_status != "ok" {
                 format!(
@@ -217,7 +231,7 @@ impl GuardState {
                 y0 + 50,
                 card_w.saturating_sub(20),
                 20,
-                6,
+                RADIUS_SM,
                 pal.warning_soft,
             );
             sb.rounded_border(
@@ -225,18 +239,20 @@ impl GuardState {
                 y0 + 50,
                 card_w.saturating_sub(20),
                 20,
-                6,
+                RADIUS_SM,
                 1,
-                pal.warning,
+                pal.border_subtle,
             );
-            sb.text_px(
+            draw_text_v6(
+                sb,
                 x + 16,
                 y0 + 54,
+                card_w.saturating_sub(32),
                 10,
-                WEIGHT_BOLD,
+                WEIGHT_SEMIBOLD,
                 FAMILY_MONO,
                 pal.warning,
-                &clip_chars(&alert_txt, (card_w.saturating_sub(32) / 6).max(16) as usize),
+                &alert_txt,
             );
         }
 
@@ -329,10 +345,12 @@ impl GuardState {
             );
         } else {
             let note = format!("Mission is {} (read-only)", m.state_label());
-            sb.text_px(
+            draw_text_v6(
+                sb,
                 bx,
                 act_y + 6,
-                11,
+                max_x.saturating_sub(bx),
+                TYPE_CAPTION,
                 WEIGHT_MEDIUM,
                 FAMILY_SANS,
                 pal.text_muted,
@@ -340,7 +358,7 @@ impl GuardState {
             );
         }
 
-        // Expandable Request Changes composer with quick presets + editable note.
+        // Expandable Request Changes composer with quick presets + v6 TextFieldState input.
         if self.request_changes_open {
             let comp_y = act_y + 32;
             let preset_labels = ["Fix tests", "Narrow scope", "Edge cases"];
@@ -366,18 +384,16 @@ impl GuardState {
             let send_w = 64u64;
             let cancel_w = 60u64;
             let input_w = card_w.saturating_sub(24 + send_w + cancel_w + 12).max(90);
-            sb.input_field(
+            let mut tf =
+                TextFieldState::with_text(&self.feedback_note, "Enter feedback note for agent...");
+            tf.focused = self.feedback_focused;
+            tf.render(
+                sb,
                 NODE_FEEDBACK_INPUT,
                 "feedback_note",
-                &self.feedback_note,
-                "Enter feedback note for agent...",
-                self.feedback_focused,
-                false,
-                x + 12,
-                input_y,
-                input_w,
-                26,
+                UiRect::new(x + 12, input_y, input_w, 26),
                 pal,
+                false,
             );
             let send_x = x + 12 + input_w + 6;
             sb.button(
@@ -430,8 +446,8 @@ impl GuardState {
         let out_y = y0 + list_h + 8;
         let out_h = status_y.saturating_sub(out_y + 6).max(96);
 
-        // Card 1: Runs list with mission scope filter toggle.
-        sb.card(pal, x, y0, card_w, list_h, 10);
+        // Card 1: Clipped runs list with mission scope filter toggle + 4dp scrollbar.
+        sb.card(pal, x, y0, card_w, list_h, RADIUS_LG);
         let filter_lbl = if self.run_filter_mission {
             "Filter: Mission"
         } else {
@@ -482,55 +498,86 @@ impl GuardState {
             );
         }
         let hdr = format!("Isolated Runs ({})", self.runs.len());
-        sb.text_px(
+        draw_text_v6(
+            sb,
             x + 12,
             y0 + 10,
-            12,
-            WEIGHT_BOLD,
+            right_x.saturating_sub(x + 18),
+            TYPE_SMALL,
+            WEIGHT_SEMIBOLD,
             FAMILY_SANS,
             pal.text_secondary,
-            &clip_chars(&hdr, (right_x.saturating_sub(x + 18) / 7).max(10) as usize),
+            &hdr,
         );
         sb.divider(pal, x + 1, y0 + 32, card_w.saturating_sub(2));
 
-        if self.runs.is_empty() {
-            sb.text_px(
-                x + 12,
-                y0 + 44,
-                12,
-                WEIGHT_REGULAR,
-                FAMILY_SANS,
-                pal.text_muted,
-                "No isolated runs recorded for this scope.",
-            );
-        } else {
-            for (slot, run) in self
-                .runs
-                .iter()
-                .skip(self.run_offset)
-                .take(MAX_VISIBLE_RUNS)
-                .enumerate()
-            {
-                let ry = y0 + 38 + (slot as u64) * 30;
-                if ry + 26 > y0 + list_h.saturating_sub(4) {
-                    break;
-                }
-                let is_sel = self.selected_run_id == Some(run.id);
-                self.render_run_row(
+        let runs_vp = UiRect::new(
+            x + 2,
+            y0 + 34,
+            card_w.saturating_sub(4),
+            list_h.saturating_sub(38),
+        );
+        if !runs_vp.is_empty() {
+            sb.push_clip(runs_vp.x, runs_vp.y, runs_vp.w, runs_vp.h, 0);
+            if self.runs.is_empty() {
+                draw_text_v6(
                     sb,
-                    pal,
-                    run,
-                    slot,
-                    x + 8,
-                    ry,
-                    card_w.saturating_sub(16),
-                    is_sel,
+                    x + 12,
+                    y0 + 44,
+                    card_w.saturating_sub(24),
+                    TYPE_SMALL,
+                    WEIGHT_REGULAR,
+                    FAMILY_SANS,
+                    pal.text_muted,
+                    "No isolated runs recorded for this scope.",
                 );
+            } else {
+                let sb_pad = if self.runs.len() > run_fit {
+                    6u64
+                } else {
+                    0u64
+                };
+                for (slot, run) in self
+                    .runs
+                    .iter()
+                    .skip(self.run_offset)
+                    .take(MAX_VISIBLE_RUNS)
+                    .enumerate()
+                {
+                    let ry = y0 + 38 + (slot as u64) * 30;
+                    if ry + 26 > y0 + list_h.saturating_sub(4) {
+                        break;
+                    }
+                    let is_sel = self.selected_run_id == Some(run.id);
+                    self.render_run_row(
+                        sb,
+                        pal,
+                        run,
+                        slot,
+                        x + 8,
+                        ry,
+                        card_w.saturating_sub(16 + sb_pad),
+                        is_sel,
+                    );
+                }
+            }
+            sb.pop_clip();
+            if self.runs.len() > run_fit {
+                let mut rs = ScrollState {
+                    offset_y: (self.run_offset as u64).saturating_mul(30),
+                    offset_x: 0,
+                    content_h: (self.runs.len() as u64).saturating_mul(30),
+                    content_w: runs_vp.w,
+                    viewport_h: (run_fit as u64).saturating_mul(30),
+                    viewport_w: runs_vp.w,
+                };
+                rs.clamp();
+                rs.draw_scrollbar(sb, runs_vp, pal);
             }
         }
 
-        // Card 2: Scrollable Captured Console Output Viewer.
-        sb.card(pal, x, out_y, card_w, out_h, 10);
+        // Card 2: Clipped Scrollable Captured Console Output Viewer.
+        sb.card(pal, x, out_y, card_w, out_h, RADIUS_LG);
         let mut out_right = x + card_w.saturating_sub(10);
         if let Some(sel_run) = self.selected_run()
             && sel_run.is_active()
@@ -599,35 +646,44 @@ impl GuardState {
             );
             out_right = out_right.saturating_sub(6);
         }
-        sb.text_px(
+        draw_text_v6(
+            sb,
             x + 12,
             out_y + 10,
-            12,
-            WEIGHT_BOLD,
+            out_right.saturating_sub(x + 18),
+            TYPE_SMALL,
+            WEIGHT_SEMIBOLD,
             FAMILY_SANS,
             pal.text_secondary,
-            &clip_chars(
-                &out_hdr,
-                (out_right.saturating_sub(x + 18) / 7).max(12) as usize,
-            ),
+            &out_hdr,
         );
         sb.divider(pal, x + 1, out_y + 33, card_w.saturating_sub(2));
 
-        // Terminal output viewport box.
+        // Clipped terminal output viewport box + 4dp floating scrollbar.
         let box_x = x + 10;
         let box_y = out_y + 38;
         let box_w = card_w.saturating_sub(20);
         let box_h = out_h.saturating_sub(46);
         if box_h >= 24 && box_w >= 80 {
-            sb.rounded_rect(box_x, box_y, box_w, box_h, 6, pal.bg_input);
-            sb.rounded_border(box_x, box_y, box_w, box_h, 6, 1, pal.border_subtle);
+            sb.rounded_rect(box_x, box_y, box_w, box_h, RADIUS_SM, pal.bg_input);
+            sb.rounded_border(box_x, box_y, box_w, box_h, RADIUS_SM, 1, pal.border_subtle);
+
+            let out_vp = UiRect::new(
+                box_x + 1,
+                box_y + 1,
+                box_w.saturating_sub(2),
+                box_h.saturating_sub(2),
+            );
+            sb.push_clip(out_vp.x, out_vp.y, out_vp.w, out_vp.h, 0);
 
             if let Some(ref out) = self.run_output {
                 if out.lines.is_empty() {
-                    sb.text_px(
+                    draw_text_v6(
+                        sb,
                         box_x + 10,
                         box_y + 8,
-                        11,
+                        box_w.saturating_sub(20),
+                        TYPE_CAPTION,
                         WEIGHT_REGULAR,
                         FAMILY_MONO,
                         pal.text_muted,
@@ -635,35 +691,54 @@ impl GuardState {
                     );
                 } else {
                     let line_h = 16u64;
-                    let vis_lines = (box_h.saturating_sub(8) / line_h).clamp(1, 16) as usize;
+                    let vis_lines = (box_h.saturating_sub(8) / line_h).clamp(1, 12) as usize;
                     let max_off = out.lines.len().saturating_sub(vis_lines);
                     let start = out.scroll_offset.min(max_off);
                     let end = (start + vis_lines).min(out.lines.len());
-                    let max_ch = (box_w.saturating_sub(18) / 7).max(12) as usize;
+                    let text_w = box_w.saturating_sub(22);
                     for (idx, line) in out.lines[start..end].iter().enumerate() {
                         let ly = box_y + 5 + (idx as u64) * line_h;
-                        sb.text_px(
+                        draw_text_v6(
+                            sb,
                             box_x + 8,
                             ly,
-                            11,
+                            text_w,
+                            TYPE_CAPTION,
                             WEIGHT_REGULAR,
                             FAMILY_MONO,
                             pal.text_primary,
-                            &clip_chars(line, max_ch),
+                            line,
                         );
                     }
+                    sb.pop_clip();
+                    if out.lines.len() > vis_lines {
+                        let mut os = ScrollState {
+                            offset_y: (start as u64).saturating_mul(line_h),
+                            offset_x: 0,
+                            content_h: (out.lines.len() as u64).saturating_mul(line_h),
+                            content_w: out_vp.w,
+                            viewport_h: (vis_lines as u64).saturating_mul(line_h),
+                            viewport_w: out_vp.w,
+                        };
+                        os.clamp();
+                        os.draw_scrollbar(sb, out_vp, pal);
+                    }
+                    return;
                 }
             } else {
-                sb.text_px(
+                draw_text_v6(
+                    sb,
                     box_x + 10,
                     box_y + 8,
-                    11,
+                    box_w.saturating_sub(20),
+                    TYPE_CAPTION,
                     WEIGHT_REGULAR,
                     FAMILY_SANS,
                     pal.text_muted,
                     "Click any isolated run row to fetch captured stdout/stderr via run.output.",
                 );
             }
+            sb.pop_clip();
         }
     }
 
@@ -680,15 +755,13 @@ impl GuardState {
         selected: bool,
     ) {
         let h = 26u64;
+        // Calm tonal selection highlight (ZERO neon borders!).
         let bg = if selected {
             pal.accent_soft
         } else {
             pal.bg_elevated
         };
-        sb.rounded_rect(x, y, w, h, 6, bg);
-        if selected {
-            sb.rounded_border(x, y, w, h, 6, 1, pal.accent);
-        }
+        sb.rounded_rect(x, y, w, h, RADIUS_SM, bg);
 
         let mut right_x = x + w.saturating_sub(4);
         if run.is_active() {
@@ -738,14 +811,16 @@ impl GuardState {
         );
         let text_x = x + 52;
         let text_w = right_x.saturating_sub(text_x + 4).max(40);
-        sb.text_px(
+        draw_text_v6(
+            sb,
             text_x,
-            center_text_y(y, h, 11),
-            11,
+            center_text_y(y, h, TYPE_CAPTION),
+            text_w,
+            TYPE_CAPTION,
             WEIGHT_MEDIUM,
             FAMILY_MONO,
             pal.text_primary,
-            &clip_chars(&label, (text_w / 7).max(8) as usize),
+            &label,
         );
 
         let sel_w = right_x.saturating_sub(x).max(40);

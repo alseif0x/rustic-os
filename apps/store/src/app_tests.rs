@@ -1089,3 +1089,68 @@ fn store_resize_uses_client_dimensions_blur_clears_focus_and_scroll_pages_items(
         "window_blur must clear focus on all Store nodes"
     );
 }
+
+#[test]
+fn store_v6_theme_packs_text_v6_clip_and_self_caret_inputs() {
+    use rustic_sdk::ui_kit::{AccentKind, ThemePack};
+
+    let cfg = StoreConfig::default();
+    let mut state = StoreState::new(&cfg);
+    for i in 0..8 {
+        state.items.push(StoreItem {
+            name: format!("pkg-{i}"),
+            version: String::from("1.2.3"),
+            kind: if i % 2 == 0 {
+                PkgKind::Installed
+            } else {
+                PkgKind::RepoAvailable
+            },
+            source: format!("/repo/pkg-{i}.rpkg"),
+            size_bytes: 4096 * (i as u64 + 1),
+            launch_exec: None,
+        });
+    }
+
+    for pack in ThemePack::ALL {
+        state.theme = ShellThemeSnapshot {
+            dark: pack.is_dark(),
+            theme_pack: pack,
+            accent: AccentKind::Azure,
+            ..ShellThemeSnapshot::default()
+        };
+        let (nodes, cmds) = build_scene(&state, 680, 480);
+        let expected_pal = state.theme.palette();
+        assert_eq!(
+            cmds[0].get("color").and_then(Value::as_u64),
+            Some(u64::from(expected_pal.bg_window)),
+            "Store bg_window must match ThemePack::{pack:?}"
+        );
+        assert!(
+            cmds.iter()
+                .any(|c| c.get("kind").and_then(Value::as_str) == Some("text_v6")),
+            "Store must emit text_v6 commands"
+        );
+        assert!(
+            cmds.iter()
+                .any(|c| c.get("kind").and_then(Value::as_str) == Some("push_clip"))
+                && cmds
+                    .iter()
+                    .any(|c| c.get("kind").and_then(Value::as_str) == Some("pop_clip")),
+            "Store package list must clip scrollable pane"
+        );
+        let repo_in = nodes
+            .iter()
+            .find(|n| n.get("id").and_then(Value::as_u64) == Some(NODE_INPUT_REPO_URL))
+            .expect("repo url input node");
+        let acts = repo_in.get("actions").and_then(Value::as_list).unwrap();
+        assert!(
+            acts.iter().any(|a| a.as_str() == Some("self_caret")),
+            "TextFieldState input must declare self_caret"
+        );
+        assert!(
+            cmds.len() < 160,
+            "Store cmd count exceeded 160: {}",
+            cmds.len()
+        );
+    }
+}

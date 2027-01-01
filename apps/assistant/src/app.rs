@@ -187,6 +187,7 @@ struct AssistantUiState {
     client_w: u32,
     client_h: u32,
     prompt: String,
+    prompt_focused: bool,
     scroll_offset: usize,
     theme: ShellThemeSnapshot,
     engine: AssistantEngine,
@@ -203,6 +204,7 @@ impl AssistantUiState {
             client_w,
             client_h,
             prompt: String::from("Update /work/welcome.txt with M14 AI note"),
+            prompt_focused: true,
             scroll_offset: 0,
             theme: ShellThemeSnapshot::default(),
             engine: AssistantEngine::new(config, persisted_model),
@@ -218,6 +220,7 @@ impl AssistantUiState {
             provider: self.engine.provider,
             model: &self.engine.model,
             prompt: &self.prompt,
+            prompt_focused: self.prompt_focused,
             transcript: &self.engine.transcript,
             scroll_offset: self.scroll_offset,
             mission_id: self.engine.mission.mission_id,
@@ -354,21 +357,61 @@ pub fn execute(
                         scene_dirty = true;
                     }
                 }
-                "scroll" => {
-                    if let Ok(delta) = arg.trim().parse::<i32>() {
-                        let max_off = state.engine.transcript.len().saturating_sub(1);
-                        let prev = state.scroll_offset;
-                        if delta > 0 {
+                "window_blur" => {
+                    if state.prompt_focused {
+                        state.prompt_focused = false;
+                        scene_dirty = true;
+                    }
+                }
+                "focus_changed" => {
+                    let fid = arg.trim().parse::<u64>().unwrap_or(0);
+                    let next = fid == NODE_PROMPT_INPUT;
+                    if next != state.prompt_focused {
+                        state.prompt_focused = next;
+                        scene_dirty = true;
+                    }
+                }
+                "scroll" | "scroll_up" | "scroll_down" | "page_up" | "page_down" => {
+                    let max_off = state.engine.transcript.len().saturating_sub(1);
+                    let prev = state.scroll_offset;
+                    match action {
+                        "scroll" => {
+                            if let Ok(delta) = arg.trim().parse::<i32>() {
+                                if delta > 0 {
+                                    state.scroll_offset =
+                                        state.scroll_offset.saturating_add(1).min(max_off);
+                                } else if delta < 0 {
+                                    state.scroll_offset = state.scroll_offset.saturating_sub(1);
+                                }
+                            }
+                        }
+                        "scroll_up" => {
                             state.scroll_offset =
                                 state.scroll_offset.saturating_add(1).min(max_off);
-                        } else if delta < 0 {
+                        }
+                        "scroll_down" => {
                             state.scroll_offset = state.scroll_offset.saturating_sub(1);
                         }
-                        scene_dirty = state.scroll_offset != prev;
+                        "page_up" => {
+                            state.scroll_offset =
+                                state.scroll_offset.saturating_add(4).min(max_off);
+                        }
+                        "page_down" => {
+                            state.scroll_offset = state.scroll_offset.saturating_sub(4);
+                        }
+                        _ => {}
+                    }
+                    scene_dirty = state.scroll_offset != prev;
+                }
+                "focus" if node_id == NODE_PROMPT_INPUT => {
+                    if !state.prompt_focused {
+                        state.prompt_focused = true;
+                        scene_dirty = true;
                     }
                 }
                 "set_value" if node_id == NODE_PROMPT_INPUT => {
                     state.prompt = String::from(arg);
+                    state.prompt_focused = true;
                     scene_dirty = true;
                 }
                 "submit" if node_id == NODE_PROMPT_INPUT => {
@@ -381,6 +424,9 @@ pub fn execute(
                 }
                 "click" => {
                     match node_id {
+                        NODE_PROMPT_INPUT => {
+                            state.prompt_focused = true;
+                        }
                         NODE_ASK => {
                             state.engine.start_prompt(&state.prompt, now);
                             state.scroll_offset = 0;

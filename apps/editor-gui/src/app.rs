@@ -9,7 +9,8 @@ use alloc::vec::Vec;
 
 use rustic_sdk::rbus::{CallRequest, CallResponse, RBusError, Value};
 use rustic_sdk::ui_kit::{
-    ShellThemeSnapshot, parse_shell_config, query_shell_config_request, query_theme_request,
+    ShellThemeSnapshot, ThemePack, parse_shell_config, query_shell_config_request,
+    query_theme_request,
 };
 
 use crate::buffer::{Pos, TextBuffer};
@@ -263,6 +264,7 @@ impl EditorState {
         let mut snap = self.shell_theme.clone();
         if self.theme.eq_ignore_ascii_case("light") {
             snap.dark = false;
+            snap.theme_pack = ThemePack::Alabaster;
         }
         snap
     }
@@ -437,7 +439,12 @@ fn refresh_theme(bus: &mut impl EditorBus, state: &mut EditorState) -> bool {
         && resp.status.is_ok()
         && resp.payload.as_map().is_some()
     {
-        got_theme = resp.payload.get("theme").and_then(Value::as_str).is_some();
+        got_theme = resp.payload.get("theme").and_then(Value::as_str).is_some()
+            || resp
+                .payload
+                .get("theme_pack")
+                .and_then(Value::as_str)
+                .is_some();
         next = parse_shell_config(&resp.payload);
     }
     if !got_theme
@@ -446,6 +453,15 @@ fn refresh_theme(bus: &mut impl EditorBus, state: &mut EditorState) -> bool {
         && let Some(t) = resp.payload.get("theme").and_then(Value::as_str)
     {
         next.dark = !t.eq_ignore_ascii_case("light");
+        next.theme_pack = if next.dark {
+            if matches!(next.theme_pack, ThemePack::Alabaster) {
+                ThemePack::Obsidian
+            } else {
+                next.theme_pack
+            }
+        } else {
+            ThemePack::Alabaster
+        };
         got_theme = true;
     }
     if !got_theme
@@ -459,6 +475,15 @@ fn refresh_theme(bus: &mut impl EditorBus, state: &mut EditorState) -> bool {
         && let Some(t) = resp.payload.get("theme").and_then(Value::as_str)
     {
         next.dark = !t.eq_ignore_ascii_case("light");
+        next.theme_pack = if next.dark {
+            if matches!(next.theme_pack, ThemePack::Alabaster) {
+                ThemePack::Obsidian
+            } else {
+                next.theme_pack
+            }
+        } else {
+            ThemePack::Alabaster
+        };
     }
     let changed = next != state.shell_theme;
     state.set_shell_theme(next);

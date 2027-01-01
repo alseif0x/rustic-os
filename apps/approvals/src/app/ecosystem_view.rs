@@ -4,8 +4,8 @@
 
 use alloc::{format, string::String, vec::Vec};
 use rustic_sdk::ui_kit::{
-    BadgeTone, ButtonStyle, FAMILY_MONO, FAMILY_SANS, SceneBuilder, ThemePalette, WEIGHT_BOLD,
-    WEIGHT_MEDIUM, WEIGHT_REGULAR,
+    BadgeTone, ButtonStyle, FAMILY_MONO, FAMILY_SANS, RADIUS_LG, SceneBuilder, TEXT_ALIGN_LEFT,
+    ThemePalette, WEIGHT_MEDIUM, WEIGHT_REGULAR, WEIGHT_SEMIBOLD,
 };
 use rustic_ui::InputOrigin;
 
@@ -183,8 +183,22 @@ pub struct EcosystemOverviewModel {
 fn lbl(sb: &mut SceneBuilder, id: u64, nm: &str, txt: &str, r: (u64, u64, u64, u64)) {
     sb.push_node(id, "label", nm, txt, "", false, r, &[]);
 }
-fn mono(sb: &mut SceneBuilder, x: u64, y: u64, wt: u64, col: u32, txt: &str) {
-    sb.text_px(x, y, 10, wt, FAMILY_MONO, col, txt);
+fn mono(sb: &mut SceneBuilder, x: u64, y: u64, max_w: u64, wt: u64, col: u32, txt: &str) {
+    let mw = max_w.min(u64::from(u16::MAX)) as u16;
+    if mw > 0 && !txt.is_empty() {
+        sb.text_v6(
+            x,
+            y,
+            mw,
+            10,
+            wt,
+            FAMILY_MONO,
+            TEXT_ALIGN_LEFT,
+            true,
+            col,
+            txt,
+        );
+    }
 }
 
 impl EcosystemOverviewModel {
@@ -256,14 +270,17 @@ impl EcosystemOverviewModel {
         rect: (u64, u64, u64, u64),
     ) {
         let (x, y, w, h) = rect;
-        sb.card(pal, x, y, w, h, 10);
+        sb.card(pal, x, y, w, h, RADIUS_LG);
         let (lx, lw) = (x + 10, w.saturating_sub(20));
-        sb.text_px(
+        sb.text_v6(
             lx,
             y + 8,
+            lw.min(u64::from(u16::MAX)) as u16,
             12,
-            WEIGHT_BOLD,
+            WEIGHT_SEMIBOLD,
             FAMILY_SANS,
+            TEXT_ALIGN_LEFT,
+            true,
             pal.text_primary,
             "Agents Ecosystem (WP8)",
         );
@@ -292,7 +309,7 @@ impl EcosystemOverviewModel {
         );
         let (e, r, s, u) = self.cost_state_counts();
         let cost = format!("Usage: est={e} | res={r} | set={s} | unk={u}");
-        mono(sb, lx, y + 50, WEIGHT_MEDIUM, pal.text_secondary, &cost);
+        mono(sb, lx, y + 50, lw, WEIGHT_MEDIUM, pal.text_secondary, &cost);
         lbl(
             sb,
             NODE_ECO_COST_LABEL,
@@ -325,7 +342,15 @@ impl EcosystemOverviewModel {
                 .map_or("-", |l| l.text.as_str());
             let (tag, tone) = orig.badge();
             sb.badge(tag, tone, lx, ry, bw, 18, pal);
-            mono(sb, lx + bw + 6, ry + 3, WEIGHT_REGULAR, col, txt);
+            mono(
+                sb,
+                lx + bw + 6,
+                ry + 3,
+                lw.saturating_sub(bw + 6),
+                WEIGHT_REGULAR,
+                col,
+                txt,
+            );
             lbl(sb, nid, nm, &format!("{tag} {txt}"), (lx, ry, lw, 18));
         }
         let (by, cw) = (y + h.saturating_sub(30), (w.saturating_sub(44) / 7).max(48));

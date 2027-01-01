@@ -8,7 +8,9 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use rustic_sdk::rbus::{CallRequest, Value};
-use rustic_sdk::ui_kit::{ShellThemeSnapshot, parse_shell_config, query_shell_config_request};
+use rustic_sdk::ui_kit::{
+    ShellThemeSnapshot, ThemePack, parse_shell_config, query_shell_config_request,
+};
 
 use super::continuum_view::ContinuumUiState;
 use super::diff::{ActiveDiffView, visible_diff_rows_for_height};
@@ -143,7 +145,12 @@ impl GuardState {
         if let Ok(resp) = bus.call(&query_shell_config_request())
             && resp.status.is_ok()
         {
-            got_theme_from_shell = resp.payload.get("theme").and_then(Value::as_str).is_some();
+            got_theme_from_shell = resp.payload.get("theme").and_then(Value::as_str).is_some()
+                || resp
+                    .payload
+                    .get("theme_pack")
+                    .and_then(Value::as_str)
+                    .is_some();
             next = parse_shell_config(&resp.payload);
         }
         if !got_theme_from_shell
@@ -160,6 +167,15 @@ impl GuardState {
             && let Some(t) = resp.payload.get("theme").and_then(Value::as_str)
         {
             next.dark = !t.eq_ignore_ascii_case("light");
+            next.theme_pack = if next.dark {
+                if matches!(next.theme_pack, ThemePack::Alabaster) {
+                    ThemePack::Obsidian
+                } else {
+                    next.theme_pack
+                }
+            } else {
+                ThemePack::Alabaster
+            };
             got_theme_from_shell = true;
         }
         if !got_theme_from_shell
@@ -176,6 +192,15 @@ impl GuardState {
             && let Some(t) = resp.payload.get("theme").and_then(Value::as_str)
         {
             next.dark = !t.eq_ignore_ascii_case("light");
+            next.theme_pack = if next.dark {
+                if matches!(next.theme_pack, ThemePack::Alabaster) {
+                    ThemePack::Obsidian
+                } else {
+                    next.theme_pack
+                }
+            } else {
+                ThemePack::Alabaster
+            };
         }
         if next != self.theme {
             self.theme = next;

@@ -1,19 +1,20 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Aurora Forge v5 renderers for the `Permissions` (exact-content approvals, untrusted
-//! agent rationale box, active grants, `/etc/agents/policy`, App Firewall egress) and
-//! `History` (merged/undone missions, CoW snapshots, chained audit log + `audit.verify`) tabs.
+//! RusticOS Desktop v6 calm tonal renderers for the `Permissions` (exact-content approvals,
+//! untrusted agent rationale container, active grants, `/etc/agents/policy`, App Firewall egress)
+//! and `History` (merged/undone missions, CoW snapshots, chained audit log + `audit.verify`) tabs.
 
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
 use rustic_sdk::ui_kit::{
-    BadgeTone, ButtonStyle, FAMILY_MONO, FAMILY_SANS, SceneBuilder, ThemePalette, WEIGHT_BOLD,
-    WEIGHT_MEDIUM, WEIGHT_REGULAR, center_text_y,
+    BadgeTone, ButtonStyle, FAMILY_MONO, FAMILY_SANS, RADIUS_LG, RADIUS_MD, RADIUS_SM,
+    SceneBuilder, ScrollState, TYPE_CAPTION, TYPE_SMALL, ThemePalette, UiRect, WEIGHT_MEDIUM,
+    WEIGHT_REGULAR, WEIGHT_SEMIBOLD, center_text_y,
 };
 
 use super::model::{ApprovalItem, AuditVerifyStatus, PermSubview};
-use super::render::{clip_chars, mission_state_tone, render_section_row_text};
+use super::render::{draw_text_v6, mission_state_tone, render_section_row_text};
 use super::state::GuardState;
 use super::{
     MAX_HISTORY_MISSIONS, MAX_VISIBLE_APPROVALS, MAX_VISIBLE_AUDIT, MAX_VISIBLE_FW,
@@ -106,7 +107,7 @@ impl GuardState {
         card_w: u64,
         card_h: u64,
     ) {
-        sb.card(pal, x, y0, card_w, card_h, 10);
+        sb.card(pal, x, y0, card_w, card_h, RADIUS_LG);
         let pending_cnt = self.pending_approval_count();
         let header = if self.items.len() > 1 {
             format!(
@@ -117,14 +118,16 @@ impl GuardState {
         } else {
             format!("Pending Approvals Queue ({pending_cnt} pending)")
         };
-        sb.text_px(
+        draw_text_v6(
+            sb,
             x + 12,
             y0 + 9,
-            12,
-            WEIGHT_BOLD,
+            card_w.saturating_sub(110),
+            TYPE_SMALL,
+            WEIGHT_SEMIBOLD,
             FAMILY_SANS,
             pal.text_secondary,
-            &clip_chars(&header, (card_w.saturating_sub(110) / 7).max(16) as usize),
+            &header,
         );
         if self.items.len() > 1 {
             sb.button(
@@ -153,10 +156,12 @@ impl GuardState {
         sb.divider(pal, x + 1, y0 + 29, card_w.saturating_sub(2));
 
         if self.items.is_empty() {
-            sb.text_px(
+            draw_text_v6(
+                sb,
                 x + 12,
                 y0 + 42,
-                12,
+                card_w.saturating_sub(24),
+                TYPE_SMALL,
                 WEIGHT_REGULAR,
                 FAMILY_SANS,
                 pal.text_muted,
@@ -182,29 +187,19 @@ impl GuardState {
         {
             let row_h = 24u64;
             let is_sel = sel_id == Some(item.id);
+            // Calm tonal selection highlight (ZERO neon accent borders!).
             sb.rounded_rect(
                 x + 8,
                 ry,
                 card_w.saturating_sub(16),
                 row_h,
-                6,
+                RADIUS_SM,
                 if is_sel {
                     pal.accent_soft
                 } else {
                     pal.bg_elevated
                 },
             );
-            if is_sel {
-                sb.rounded_border(
-                    x + 8,
-                    ry,
-                    card_w.saturating_sub(16),
-                    row_h,
-                    6,
-                    1,
-                    pal.accent,
-                );
-            }
             let state_col = match item.state.as_str() {
                 "pending" => pal.warning,
                 "approved" => pal.success,
@@ -222,14 +217,16 @@ impl GuardState {
             );
             let btn_reserve = if item.is_pending() { 132u64 } else { 14u64 };
             let label_w = card_w.saturating_sub(btn_reserve + 20).max(60);
-            sb.text_px(
+            draw_text_v6(
+                sb,
                 x + 14,
-                center_text_y(ry, row_h, 11),
-                11,
+                center_text_y(ry, row_h, TYPE_CAPTION),
+                label_w,
+                TYPE_CAPTION,
                 WEIGHT_MEDIUM,
                 FAMILY_MONO,
                 state_col,
-                &clip_chars(&line, (label_w / 7).max(12) as usize),
+                &line,
             );
             sb.push_node(
                 NODE_APPROVAL_SELECT_BASE + slot as u64,
@@ -307,8 +304,8 @@ impl GuardState {
         w: u64,
         h: u64,
     ) {
-        sb.rounded_rect(x, y, w, h, 8, pal.bg_elevated);
-        sb.rounded_border(x, y, w, h, 8, 1, pal.border_strong);
+        sb.rounded_rect(x, y, w, h, RADIUS_MD, pal.bg_elevated);
+        sb.rounded_border(x, y, w, h, RADIUS_MD, 1, pal.border_subtle);
 
         let mut right_x = x + w.saturating_sub(8);
         if !sel.short_code.is_empty() {
@@ -351,17 +348,16 @@ impl GuardState {
             "Ticket #{} [{}] pid={} {}.{}",
             sel.id, sel.status, sel.pid, sel.service, sel.action
         );
-        sb.text_px(
+        draw_text_v6(
+            sb,
             x + 10,
             y + 8,
-            11,
-            WEIGHT_BOLD,
+            right_x.saturating_sub(x + 14),
+            TYPE_CAPTION,
+            WEIGHT_SEMIBOLD,
             FAMILY_MONO,
             pal.text_primary,
-            &clip_chars(
-                &call_summary,
-                (right_x.saturating_sub(x + 14) / 7).max(12) as usize,
-            ),
+            &call_summary,
         );
 
         let mut cy = y + 25;
@@ -422,7 +418,7 @@ impl GuardState {
         };
         let (target_weight, target_color) = if sel.truncated {
             (
-                WEIGHT_BOLD,
+                WEIGHT_SEMIBOLD,
                 if sel.reached_inspection_cap() {
                     pal.danger
                 } else {
@@ -432,18 +428,20 @@ impl GuardState {
         } else {
             (WEIGHT_MEDIUM, pal.accent)
         };
-        sb.text_px(
+        draw_text_v6(
+            sb,
             x + 10,
             cy,
-            11,
+            w.saturating_sub(20),
+            TYPE_CAPTION,
             target_weight,
             FAMILY_MONO,
             target_color,
-            &clip_chars(&target_hdr, max_ch),
+            &target_hdr,
         );
         cy += 14;
 
-        // Scrollable full-content viewport (no 120-char blind truncation).
+        // Clipped scrollable full-content viewport + 4dp floating overlay scrollbar.
         let box_top = cy;
         let shown_slice = if all_lines.is_empty() {
             &[][..]
@@ -452,22 +450,44 @@ impl GuardState {
         };
         let content_rows_h = (shown_slice.len().max(1) as u64) * 13;
         let content_limit_y = (y + h).saturating_sub(pre_reserve + reason_reserve + btn_reserve);
+        let clip_h = content_limit_y.saturating_sub(box_top);
+        let content_vp = UiRect::new(x + 8, box_top, w.saturating_sub(16), clip_h);
         let mut rendered_lines = Vec::new();
-        for line in shown_slice {
-            if cy + 13 > content_limit_y {
-                break;
+        if clip_h >= 13 {
+            sb.push_clip(content_vp.x, content_vp.y, content_vp.w, content_vp.h, 0);
+            let sb_pad = if total_lines > vis_lines { 8u64 } else { 0u64 };
+            let line_max_w = w.saturating_sub(20 + sb_pad);
+            for line in shown_slice {
+                if cy + 13 > content_limit_y {
+                    break;
+                }
+                draw_text_v6(
+                    sb,
+                    x + 10,
+                    cy,
+                    line_max_w,
+                    TYPE_CAPTION,
+                    WEIGHT_REGULAR,
+                    FAMILY_MONO,
+                    pal.text_primary,
+                    line,
+                );
+                rendered_lines.push(line.as_str());
+                cy += 13;
             }
-            sb.text_px(
-                x + 10,
-                cy,
-                11,
-                WEIGHT_REGULAR,
-                FAMILY_MONO,
-                pal.text_primary,
-                line,
-            );
-            rendered_lines.push(line.as_str());
-            cy += 13;
+            sb.pop_clip();
+            if total_lines > vis_lines {
+                let mut cs = ScrollState {
+                    offset_y: (start_idx as u64).saturating_mul(13),
+                    offset_x: 0,
+                    content_h: (total_lines as u64).saturating_mul(13),
+                    content_w: content_vp.w,
+                    viewport_h: (vis_lines as u64).saturating_mul(13),
+                    viewport_w: content_vp.w,
+                };
+                cs.clamp();
+                cs.draw_scrollbar(sb, content_vp, pal);
+            }
         }
         let semantic_content = rendered_lines.join("\n");
         sb.push_node(
@@ -494,48 +514,69 @@ impl GuardState {
             String::from("Precondition: none")
         };
         if cy + 13 <= y + h.saturating_sub(btn_reserve) {
-            sb.text_px(
+            draw_text_v6(
+                sb,
                 x + 10,
                 cy,
+                w.saturating_sub(20),
                 10,
                 WEIGHT_REGULAR,
                 FAMILY_MONO,
                 pal.text_secondary,
-                &clip_chars(&pre_txt, max_ch),
+                &pre_txt,
             );
             cy += 14;
         }
 
-        // Clearly boxed UNTRUSTED AGENT RATIONALE warning container.
+        // Calm tonal UNTRUSTED AGENT RATIONALE warning container (zero neon border!).
         let avail_for_reason = (y + h).saturating_sub(cy + btn_reserve);
         if let Some(ref reason) = sel.agent_reason
             && avail_for_reason >= 28
         {
             let box_h = avail_for_reason.min(38);
-            sb.rounded_rect(x + 8, cy, w.saturating_sub(16), box_h, 6, pal.warning_soft);
-            sb.rounded_border(x + 8, cy, w.saturating_sub(16), box_h, 6, 1, pal.warning);
-            sb.text_px(
+            sb.rounded_rect(
+                x + 8,
+                cy,
+                w.saturating_sub(16),
+                box_h,
+                RADIUS_SM,
+                pal.warning_soft,
+            );
+            sb.rounded_border(
+                x + 8,
+                cy,
+                w.saturating_sub(16),
+                box_h,
+                RADIUS_SM,
+                1,
+                pal.border_subtle,
+            );
+            draw_text_v6(
+                sb,
                 x + 14,
                 cy + 3,
+                w.saturating_sub(28),
                 10,
-                WEIGHT_BOLD,
+                WEIGHT_SEMIBOLD,
                 FAMILY_SANS,
                 pal.warning,
                 "UNTRUSTED AGENT RATIONALE",
             );
-            sb.text_px(
+            draw_text_v6(
+                sb,
                 x + 14,
                 cy + 17,
-                11,
+                w.saturating_sub(28),
+                TYPE_CAPTION,
                 WEIGHT_REGULAR,
                 FAMILY_SANS,
                 pal.text_primary,
-                &clip_chars(reason, (w.saturating_sub(28) / 7).max(12) as usize),
+                reason,
             );
         }
 
         // Exact decision & pagination controls: while `sel.truncated` is true, hide
-        // Approve Once / For Mission and show Load More + warning banner (`P2 #4`).
+        // Approve Once / For Mission and show Load More + calm warning pill (`P2 #4`).
         if sel.is_pending() || sel.truncated {
             let by = y + h.saturating_sub(26);
             let mut bx = x + 10;
@@ -573,14 +614,23 @@ impl GuardState {
                     } else {
                         "TRUNCATED - Click Load More before approving"
                     };
-                    let tone = if sel.reached_inspection_cap() {
-                        BadgeTone::Danger
+                    let (wbg, wfg) = if sel.reached_inspection_cap() {
+                        (pal.danger_soft, pal.danger)
                     } else {
-                        BadgeTone::Warning
+                        (pal.warning_soft, pal.warning)
                     };
-                    let clipped =
-                        clip_chars(warn_txt, (warn_w.saturating_sub(12) / 7).max(10) as usize);
-                    sb.badge(&clipped, tone, bx, by + 1, warn_w, 20, pal);
+                    sb.rounded_rect(bx, by + 1, warn_w, 20, 10, wbg);
+                    draw_text_v6(
+                        sb,
+                        bx + 8,
+                        center_text_y(by + 1, 20, TYPE_CAPTION),
+                        warn_w.saturating_sub(16),
+                        TYPE_CAPTION,
+                        WEIGHT_MEDIUM,
+                        FAMILY_SANS,
+                        wfg,
+                        warn_txt,
+                    );
                 }
             } else {
                 sb.button(
@@ -638,7 +688,7 @@ impl GuardState {
         card_w: u64,
         card_h: u64,
     ) {
-        sb.card(pal, x, y0, card_w, card_h, 10);
+        sb.card(pal, x, y0, card_w, card_h, RADIUS_LG);
         let style = |sub| {
             if self.perm_subview == sub {
                 ButtonStyle::ActivePill
@@ -715,9 +765,11 @@ impl GuardState {
             self.fw_total_allowed,
             self.fw_total_blocked
         );
-        sb.text_px(
+        draw_text_v6(
+            sb,
             x + 12,
             y0 + 37,
+            card_w.saturating_sub(24),
             10,
             WEIGHT_MEDIUM,
             FAMILY_MONO,
@@ -726,7 +778,7 @@ impl GuardState {
             } else {
                 pal.text_muted
             },
-            &clip_chars(&summary, (card_w.saturating_sub(24) / 6).max(16) as usize),
+            &summary,
         );
 
         let body_y = y0 + 53;
@@ -734,10 +786,12 @@ impl GuardState {
         match self.perm_subview {
             PermSubview::Grants => {
                 if self.subjects.is_empty() {
-                    sb.text_px(
+                    draw_text_v6(
+                        sb,
                         x + 12,
                         body_y + 4,
-                        11,
+                        card_w.saturating_sub(24),
+                        TYPE_CAPTION,
                         WEIGHT_REGULAR,
                         FAMILY_SANS,
                         pal.text_muted,
@@ -754,7 +808,7 @@ impl GuardState {
                             ry,
                             card_w.saturating_sub(16),
                             22,
-                            6,
+                            RADIUS_SM,
                             pal.bg_elevated,
                         );
                         let line = format!(
@@ -765,9 +819,10 @@ impl GuardState {
                             sb,
                             x + 14,
                             ry,
+                            card_w.saturating_sub(108),
                             22,
                             pal.text_primary,
-                            &clip_chars(&line, (card_w.saturating_sub(108) / 7).max(12) as usize),
+                            &line,
                         );
                         sb.button(
                             NODE_REVOKE_BASE + idx as u64,
@@ -789,20 +844,24 @@ impl GuardState {
                         "FAIL-CLOSED ({}): {}",
                         self.policy_status.error_code, self.policy_status.error
                     );
-                    sb.text_px(
+                    draw_text_v6(
+                        sb,
                         x + 12,
                         body_y + 4,
-                        11,
-                        WEIGHT_BOLD,
+                        card_w.saturating_sub(24),
+                        TYPE_CAPTION,
+                        WEIGHT_SEMIBOLD,
                         FAMILY_MONO,
                         pal.danger,
-                        &clip_chars(&err_line, (card_w.saturating_sub(24) / 7).max(16) as usize),
+                        &err_line,
                     );
                 } else if self.policy_status.rules.is_empty() {
-                    sb.text_px(
+                    draw_text_v6(
+                        sb,
                         x + 12,
                         body_y + 4,
-                        11,
+                        card_w.saturating_sub(24),
+                        TYPE_CAPTION,
                         WEIGHT_REGULAR,
                         FAMILY_SANS,
                         pal.text_muted,
@@ -823,24 +882,28 @@ impl GuardState {
                             r.confirmation,
                             r.max_ttl_ms / 1000
                         );
-                        sb.text_px(
+                        draw_text_v6(
+                            sb,
                             x + 12,
                             ry,
-                            11,
+                            card_w.saturating_sub(24),
+                            TYPE_CAPTION,
                             WEIGHT_REGULAR,
                             FAMILY_MONO,
                             pal.text_primary,
-                            &clip_chars(&line, (card_w.saturating_sub(24) / 7).max(16) as usize),
+                            &line,
                         );
                     }
                 }
             }
             PermSubview::Firewall => {
                 if self.fw_rows.is_empty() {
-                    sb.text_px(
+                    draw_text_v6(
+                        sb,
                         x + 12,
                         body_y + 4,
-                        11,
+                        card_w.saturating_sub(24),
+                        TYPE_CAPTION,
                         WEIGHT_REGULAR,
                         FAMILY_SANS,
                         pal.text_muted,
@@ -857,7 +920,7 @@ impl GuardState {
                             ry,
                             card_w.saturating_sub(16),
                             22,
-                            6,
+                            RADIUS_SM,
                             pal.bg_elevated,
                         );
                         let pol_col = if row.policy == "deny" {
@@ -884,9 +947,10 @@ impl GuardState {
                             sb,
                             x + 14,
                             ry,
+                            card_w.saturating_sub(142),
                             22,
                             pol_col,
-                            &clip_chars(&line, (card_w.saturating_sub(142) / 7).max(12) as usize),
+                            &line,
                         );
                         sb.button(
                             NODE_FW_ALLOW_BASE + idx as u64,
@@ -936,22 +1000,27 @@ impl GuardState {
         let audit_h = status_y.saturating_sub(audit_y + 6).max(112);
 
         // Card 1: Completed / Merged / Undone Missions with 1-click Undo.
-        sb.card(pal, x, y0, card_w, hist_h, 10);
+        sb.card(pal, x, y0, card_w, hist_h, RADIUS_LG);
         let hist = self.historical_missions();
-        sb.text_px(
+        let hist_hdr = format!("Mission History ({})", hist.len());
+        draw_text_v6(
+            sb,
             x + 12,
             y0 + 8,
-            12,
-            WEIGHT_BOLD,
+            card_w.saturating_sub(24),
+            TYPE_SMALL,
+            WEIGHT_SEMIBOLD,
             FAMILY_SANS,
             pal.text_secondary,
-            &format!("Mission History ({})", hist.len()),
+            &hist_hdr,
         );
         if hist.is_empty() {
-            sb.text_px(
+            draw_text_v6(
+                sb,
                 x + 12,
                 y0 + 34,
-                11,
+                card_w.saturating_sub(24),
+                TYPE_CAPTION,
                 WEIGHT_REGULAR,
                 FAMILY_SANS,
                 pal.text_muted,
@@ -963,7 +1032,14 @@ impl GuardState {
                 if ry + 22 > y0 + hist_h.saturating_sub(4) {
                     break;
                 }
-                sb.rounded_rect(x + 8, ry, card_w.saturating_sub(16), 22, 6, pal.bg_elevated);
+                sb.rounded_rect(
+                    x + 8,
+                    ry,
+                    card_w.saturating_sub(16),
+                    22,
+                    RADIUS_SM,
+                    pal.bg_elevated,
+                );
                 let line = format!("#{} {} [{}] {}", m.id, m.title, m.state_label(), m.scope);
                 let reserve = if m.state == "merged" && m.undo_available {
                     84u64
@@ -974,12 +1050,10 @@ impl GuardState {
                     sb,
                     x + 14,
                     ry,
+                    card_w.saturating_sub(reserve + 16),
                     22,
                     pal.text_primary,
-                    &clip_chars(
-                        &line,
-                        (card_w.saturating_sub(reserve + 16) / 7).max(12) as usize,
-                    ),
+                    &line,
                 );
                 if m.state == "merged" && m.undo_available {
                     sb.button(
@@ -1008,28 +1082,29 @@ impl GuardState {
         }
 
         // Card 2: CoW Snapshots (Diff & Rollback).
-        sb.card(pal, x, snap_y, card_w, snap_h, 10);
-        sb.text_px(
+        sb.card(pal, x, snap_y, card_w, snap_h, RADIUS_LG);
+        draw_text_v6(
+            sb,
             x + 12,
             snap_y + 8,
-            12,
-            WEIGHT_BOLD,
+            card_w.saturating_sub(24),
+            TYPE_SMALL,
+            WEIGHT_SEMIBOLD,
             FAMILY_SANS,
             pal.text_secondary,
             "CoW Snapshots (Diff & Rollback)",
         );
         let diff_y = snap_y + 26;
-        sb.text_px(
+        draw_text_v6(
+            sb,
             x + 12,
             diff_y,
-            11,
+            card_w.saturating_sub(24),
+            TYPE_CAPTION,
             WEIGHT_REGULAR,
             FAMILY_MONO,
             pal.accent,
-            &clip_chars(
-                &self.diff_summary,
-                (card_w.saturating_sub(24) / 7).max(14) as usize,
-            ),
+            &self.diff_summary,
         );
         sb.push_node(
             NODE_DIFF_LABEL,
@@ -1043,10 +1118,12 @@ impl GuardState {
         );
 
         if self.snapshots.is_empty() {
-            sb.text_px(
+            draw_text_v6(
+                sb,
                 x + 12,
                 diff_y + 20,
-                11,
+                card_w.saturating_sub(24),
+                TYPE_CAPTION,
                 WEIGHT_REGULAR,
                 FAMILY_SANS,
                 pal.text_muted,
@@ -1058,8 +1135,23 @@ impl GuardState {
                 if ry + 22 > snap_y + snap_h.saturating_sub(4) {
                     break;
                 }
-                sb.rounded_rect(x + 8, ry, card_w.saturating_sub(16), 22, 6, pal.bg_elevated);
-                render_section_row_text(sb, x + 14, ry, 22, pal.text_primary, snap);
+                sb.rounded_rect(
+                    x + 8,
+                    ry,
+                    card_w.saturating_sub(16),
+                    22,
+                    RADIUS_SM,
+                    pal.bg_elevated,
+                );
+                render_section_row_text(
+                    sb,
+                    x + 14,
+                    ry,
+                    card_w.saturating_sub(162),
+                    22,
+                    pal.text_primary,
+                    snap,
+                );
                 sb.button(
                     NODE_DIFF_BASE + idx as u64,
                     &format!("diff_{snap}"),
@@ -1086,7 +1178,7 @@ impl GuardState {
         }
 
         // Card 3: Chained Audit Log + [Verify Chain] status pill.
-        sb.card(pal, x, audit_y, card_w, audit_h, 10);
+        sb.card(pal, x, audit_y, card_w, audit_h, RADIUS_LG);
         let ver_btn_w = 94u64;
         let ver_btn_x = x + card_w.saturating_sub(ver_btn_w + 10);
         sb.button(
@@ -1151,11 +1243,13 @@ impl GuardState {
             ),
             &[],
         );
-        sb.text_px(
+        draw_text_v6(
+            sb,
             x + 12,
             audit_y + 10,
-            12,
-            WEIGHT_BOLD,
+            pill_x.saturating_sub(x + 18).max(80),
+            TYPE_SMALL,
+            WEIGHT_SEMIBOLD,
             FAMILY_SANS,
             pal.text_secondary,
             "Chained Audit Log",
@@ -1163,10 +1257,12 @@ impl GuardState {
         sb.divider(pal, x + 1, audit_y + 32, card_w.saturating_sub(2));
 
         if self.audit_rows.is_empty() {
-            sb.text_px(
+            draw_text_v6(
+                sb,
                 x + 12,
                 audit_y + 42,
-                11,
+                card_w.saturating_sub(24),
+                TYPE_CAPTION,
                 WEIGHT_REGULAR,
                 FAMILY_SANS,
                 pal.text_muted,
@@ -1188,14 +1284,16 @@ impl GuardState {
                     "#{} [{}] pid={} {}.{} {}",
                     row.seq, row.outcome, row.pid, row.service, row.action, row.resource
                 );
-                sb.text_px(
+                draw_text_v6(
+                    sb,
                     x + 12,
                     ry,
-                    11,
+                    card_w.saturating_sub(24),
+                    TYPE_CAPTION,
                     WEIGHT_REGULAR,
                     FAMILY_MONO,
                     color,
-                    &clip_chars(&line, (card_w.saturating_sub(24) / 7).max(16) as usize),
+                    &line,
                 );
             }
         }
@@ -1241,7 +1339,6 @@ impl GuardState {
                 }
             }
         }
-        let max_ch = (card_w.saturating_sub(24) / 7).max(16) as usize;
         let (l1, l2) = (
             self.trust_center.policy_summary_line(),
             self.trust_center.coverage_gaps_line(),
@@ -1252,26 +1349,29 @@ impl GuardState {
             } else {
                 pal.text_primary
             };
-            sb.text_px(
+            draw_text_v6(
+                sb,
                 x + 12,
                 body_y + 26,
+                card_w.saturating_sub(24),
                 10,
-                WEIGHT_BOLD,
+                WEIGHT_SEMIBOLD,
                 FAMILY_MONO,
                 col,
-                &clip_chars(&l1, max_ch),
+                &l1,
             );
         }
         if body_y + 52 <= body_limit {
-            let t2 = clip_chars(&l2, max_ch);
-            sb.text_px(
+            draw_text_v6(
+                sb,
                 x + 12,
                 body_y + 40,
+                card_w.saturating_sub(24),
                 10,
                 WEIGHT_MEDIUM,
                 FAMILY_MONO,
                 pal.text_muted,
-                &t2,
+                &l2,
             );
         }
         let y_lbl = body_y.min(body_limit.saturating_sub(14));

@@ -3,7 +3,9 @@
 
 use alloc::{format, string::String, vec, vec::Vec};
 use rustic_sdk::rbus::{CallRequest, CallResponse, RBusError, Value};
-use rustic_sdk::ui_kit::{ShellThemeSnapshot, parse_shell_config, query_shell_config_request};
+use rustic_sdk::ui_kit::{
+    ShellThemeSnapshot, ThemePack, parse_shell_config, query_shell_config_request,
+};
 
 use crate::scene::{STORE_CHROME_H, STORE_CHROME_W, build_scene_client};
 
@@ -375,7 +377,12 @@ fn refresh_theme(bus: &mut impl StoreBus, state: &mut StoreState) -> bool {
     if let Ok(resp) = bus.call(&query_shell_config_request())
         && resp.status.is_ok()
     {
-        got_theme_from_shell = resp.payload.get("theme").and_then(Value::as_str).is_some();
+        got_theme_from_shell = resp.payload.get("theme").and_then(Value::as_str).is_some()
+            || resp
+                .payload
+                .get("theme_pack")
+                .and_then(Value::as_str)
+                .is_some();
         next = parse_shell_config(&resp.payload);
     }
     if !got_theme_from_shell
@@ -384,6 +391,15 @@ fn refresh_theme(bus: &mut impl StoreBus, state: &mut StoreState) -> bool {
         && let Some(t) = resp.payload.get("theme").and_then(Value::as_str)
     {
         next.dark = !t.eq_ignore_ascii_case("light");
+        next.theme_pack = if next.dark {
+            if matches!(next.theme_pack, ThemePack::Alabaster) {
+                ThemePack::Obsidian
+            } else {
+                next.theme_pack
+            }
+        } else {
+            ThemePack::Alabaster
+        };
         got_theme_from_shell = true;
     }
     if !got_theme_from_shell
@@ -397,6 +413,15 @@ fn refresh_theme(bus: &mut impl StoreBus, state: &mut StoreState) -> bool {
         && let Some(t) = resp.payload.get("theme").and_then(Value::as_str)
     {
         next.dark = !t.eq_ignore_ascii_case("light");
+        next.theme_pack = if next.dark {
+            if matches!(next.theme_pack, ThemePack::Alabaster) {
+                ThemePack::Obsidian
+            } else {
+                next.theme_pack
+            }
+        } else {
+            ThemePack::Alabaster
+        };
     }
     if next != state.theme {
         state.theme = next;

@@ -6,6 +6,7 @@
 //! dark/light IDE palettes.
 
 use alloc::vec::Vec;
+use rustic_sdk::ui_kit::ThemePack;
 
 /// Supported programming and markup languages detected from file extension.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -102,6 +103,30 @@ pub const fn token_color(kind: TokenKind, light_theme: bool) -> u64 {
             TokenKind::MacroOrDirective => 0xFFF2_8452,
             TokenKind::Heading => 0xFF60_A5FA,
         }
+    }
+}
+
+/// Maps a [`TokenKind`] to an ARGB32 syntax color derived from the active v6 [`ThemePack`]'s
+/// curated [`TerminalPalette`](rustic_sdk::ui_kit::TerminalPalette) so Obsidian, Alabaster,
+/// Tokyo Night, Catppuccin Mocha, and Nord render cohesive Omarchy/Ghostty code themes.
+pub const fn token_color_for_pack(kind: TokenKind, pack: ThemePack) -> u32 {
+    let tp = pack.terminal_palette();
+    match kind {
+        TokenKind::Plain => tp.fg,
+        TokenKind::Keyword => tp.ansi[5],
+        TokenKind::TypeName => tp.ansi[6],
+        TokenKind::StringLit => tp.ansi[2],
+        TokenKind::Comment => {
+            if pack.is_dark() {
+                tp.ansi[8]
+            } else {
+                tp.ansi[7]
+            }
+        }
+        TokenKind::Number => tp.ansi[3],
+        TokenKind::TagOrAttr => tp.ansi[1],
+        TokenKind::MacroOrDirective => tp.ansi[9],
+        TokenKind::Heading => tp.ansi[4],
     }
 }
 
