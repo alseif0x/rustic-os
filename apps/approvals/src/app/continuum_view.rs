@@ -8,12 +8,12 @@ use alloc::vec::Vec;
 
 use rustic_sdk::rbus::{CallRequest, Value};
 use rustic_sdk::ui_kit::{
-    BadgeTone, ButtonStyle as Bs, FAMILY_MONO, FAMILY_SANS, SceneBuilder, ThemePalette,
-    WEIGHT_BOLD, WEIGHT_MEDIUM, WEIGHT_REGULAR,
+    BadgeTone, ButtonStyle as Bs, FAMILY_MONO, FAMILY_SANS, RADIUS_LG, SceneBuilder, ThemePalette,
+    WEIGHT_MEDIUM, WEIGHT_REGULAR, WEIGHT_SEMIBOLD,
 };
 
 use super::GuardBus;
-use super::render::clip_chars;
+use super::render::draw_text_v6;
 use super::state::GuardState;
 
 pub(super) const NODE_CONT_VIEW_TOGGLE: u64 = 700;
@@ -177,7 +177,7 @@ struct Draw<'a> {
 
 impl Draw<'_> {
     fn card(&mut self, y: u64, h: u64, div: bool) {
-        self.sb.card(self.pal, self.x, y, self.cw, h, 10);
+        self.sb.card(self.pal, self.x, y, self.cw, h, RADIUS_LG);
         if div {
             self.sb
                 .divider(self.pal, self.x + 1, y + 29, self.cw.saturating_sub(2));
@@ -196,20 +196,27 @@ impl Draw<'_> {
         self.sb.push_node(id, "label", &nm, t, "", false, r, &[]);
     }
     fn hdr(&mut self, y: u64, px: u16, rpad: u64, t: &str) {
-        let ch = (self.cw.saturating_sub(rpad) / 7).max(10) as usize;
-        let (x, c) = (self.x + 10, self.pal.text_secondary);
-        self.sb
-            .text_px(x, y, px, WEIGHT_BOLD, FAMILY_SANS, c, &clip_chars(t, ch));
+        let w = self.cw.saturating_sub(rpad + 10);
+        draw_text_v6(
+            self.sb,
+            self.x + 10,
+            y,
+            w,
+            px,
+            WEIGHT_SEMIBOLD,
+            FAMILY_SANS,
+            self.pal.text_secondary,
+            t,
+        );
     }
     fn mono(&mut self, dx: u64, y: u64, px: u16, wt: u64, muted: bool, t: &str) {
-        let ch = (self.cw.saturating_sub(dx + 12) / 6).max(12) as usize;
+        let w = self.cw.saturating_sub(dx + 12);
         let c = if muted {
             self.pal.text_muted
         } else {
             self.pal.text_primary
         };
-        self.sb
-            .text_px(self.x + dx, y, px, wt, FAMILY_MONO, c, &clip_chars(t, ch));
+        draw_text_v6(self.sb, self.x + dx, y, w, px, wt, FAMILY_MONO, c, t);
     }
     fn row(&mut self, y: u64, h: u64, btns: &[Btn<'_>]) {
         let n = btns.len() as u64;
@@ -561,7 +568,7 @@ impl GuardState {
             if sel {
                 d.sb.rounded_rect(x + 8, ry, cw.saturating_sub(16), 18, 4, d.pal.accent_soft);
             }
-            let wt = if sel { WEIGHT_BOLD } else { WEIGHT_REGULAR };
+            let wt = if sel { WEIGHT_SEMIBOLD } else { WEIGHT_REGULAR };
             d.mono(12, ry + 3, 10, wt, false, &r.1);
         }
         let pv = c

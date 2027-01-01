@@ -1,15 +1,17 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Aurora Forge v5 semantic scene builder for `/bin/sysmon.elf` (`M93`).
+//! RusticOS Desktop v6 calm tonal semantic scene builder for `/bin/sysmon.elf`.
 //!
-//! Renders elevated CPU / Memory / Processes / Uptime metric cards with vector icons,
-//! rounded progress bars, semantic status pills, a compact subsystem telemetry card,
-//! and an interactive alternating-row Ring-3 process table across `320x240`..`3840x2160`.
+//! Renders a 4-card top KPI strip (`CPU`, `Memory`, `Processes`, `Uptime`) with smooth `4dp`
+//! rounded usage bars in calm green/amber/red tones, a clean subsystem telemetry card, and a
+//! clipped alternating-row Ring-3 process table with a `4dp` floating overlay scrollbar across
+//! `320x240`..`3840x2160`.
 
 use alloc::{format, string::String, vec, vec::Vec};
 use rustic_sdk::rbus::Value;
 use rustic_sdk::ui_kit::{
-    BadgeTone, ButtonStyle, FAMILY_MONO, FAMILY_SANS, SceneBuilder, ThemePalette, WEIGHT_BOLD,
-    WEIGHT_MEDIUM, WEIGHT_REGULAR, center_text_y, icon,
+    BadgeTone, ButtonStyle, FAMILY_MONO, FAMILY_SANS, RADIUS_LG, RADIUS_SM, SceneBuilder,
+    ScrollState, TEXT_ALIGN_LEFT, TYPE_CAPTION, TYPE_HEADING, TYPE_SMALL, ThemePalette, UiRect,
+    WEIGHT_MEDIUM, WEIGHT_REGULAR, WEIGHT_SEMIBOLD, center_text_y, icon, text_width,
 };
 
 use crate::app::{
@@ -18,14 +20,33 @@ use crate::app::{
     NODE_UPTIME, NODE_VAULT, TelemetrySnapshot,
 };
 
-fn fit_line(text: &str, max_px: u64) -> String {
-    let max_chars = (max_px / 7) as usize;
-    if max_chars <= 3 || text.chars().count() <= max_chars {
-        return String::from(text);
+#[allow(clippy::too_many_arguments)]
+fn draw_text(
+    sb: &mut SceneBuilder,
+    x: u64,
+    y: u64,
+    max_w: u64,
+    px: u16,
+    weight: u64,
+    family: u64,
+    color: u32,
+    text: &str,
+) {
+    let mw = max_w.min(u64::from(u16::MAX)) as u16;
+    if mw > 0 && !text.is_empty() {
+        sb.text_v6(
+            x,
+            y,
+            mw,
+            px,
+            weight,
+            family,
+            TEXT_ALIGN_LEFT,
+            true,
+            color,
+            text,
+        );
     }
-    let mut out: String = text.chars().take(max_chars - 3).collect();
-    out.push_str("...");
-    out
 }
 
 fn usage_tone(pct: u64) -> BadgeTone {
@@ -35,6 +56,37 @@ fn usage_tone(pct: u64) -> BadgeTone {
         BadgeTone::Warning
     } else {
         BadgeTone::Success
+    }
+}
+
+fn usage_bar_color(pct: u8, pal: &ThemePalette) -> u32 {
+    if pct >= 80 {
+        pal.danger
+    } else if pct >= 55 {
+        pal.warning
+    } else {
+        pal.success
+    }
+}
+
+/// Draws a smooth `4dp` rounded KPI usage bar in calm green/amber/red tones (zero neon borders).
+fn draw_usage_bar(sb: &mut SceneBuilder, pct: u8, x: u64, y: u64, w: u64, pal: &ThemePalette) {
+    const BAR_H: u64 = 4;
+    if w == 0 {
+        return;
+    }
+    sb.rounded_rect(x, y, w, BAR_H, 2, pal.bg_elevated);
+    let clamped = pct.min(100);
+    let fill_w = w.saturating_mul(u64::from(clamped)) / 100;
+    if fill_w > 0 {
+        sb.rounded_rect(
+            x,
+            y,
+            fill_w.max(BAR_H.min(w)),
+            BAR_H,
+            2,
+            usage_bar_color(clamped, pal),
+        );
     }
 }
 
@@ -145,24 +197,28 @@ fn draw_metric_card(
     bar_pct: Option<u8>,
     subtext: &str,
 ) {
-    sb.card(pal, x, y, w, h, 10);
+    sb.card(pal, x, y, w, h, RADIUS_LG);
     let ultra_compact = h < 44;
-    let icon_sz: u16 = if ultra_compact { 14 } else { 16 };
+    let icon_sz: u16 = if ultra_compact { 14 } else { 15 };
     let top_y = y + if ultra_compact { 9 } else { 10 };
     sb.icon(x + 10, top_y, icon_sz, icon_id, pal.accent);
 
-    let pill_w = ((pill_label.chars().count() as u64) * 7 + 14).clamp(38, 66);
+    let pill_w = text_width(pill_label, TYPE_CAPTION, WEIGHT_MEDIUM)
+        .saturating_add(14)
+        .clamp(38, 66);
     let title_x = x + 10 + u64::from(icon_sz) + 6;
-    let title_w = w.saturating_sub((title_x - x) + pill_w + 12);
+    let title_w = w.saturating_sub((title_x - x) + pill_w + 14);
     if title_w >= 24 {
-        sb.text_px(
+        draw_text(
+            sb,
             title_x,
             top_y,
-            12,
-            WEIGHT_BOLD,
+            title_w,
+            TYPE_SMALL,
+            WEIGHT_SEMIBOLD,
             FAMILY_SANS,
             pal.text_primary,
-            &fit_line(title, title_w),
+            title,
         );
     }
     if w >= pill_w + 28 {
@@ -184,19 +240,20 @@ fn draw_metric_card(
 
     let inner_w = w.saturating_sub(20);
     if let Some(pct) = bar_pct {
-        let bar_y = y + 34;
-        sb.progress_bar(pct, x + 10, bar_y, inner_w, 7, pal);
+        draw_usage_bar(sb, pct, x + 10, y + 35, inner_w, pal);
     }
     if h >= 54 {
-        let sub_y = if bar_pct.is_some() { y + 48 } else { y + 36 };
-        sb.text_px(
+        let sub_y = if bar_pct.is_some() { y + 47 } else { y + 36 };
+        draw_text(
+            sb,
             x + 10,
             sub_y,
-            11,
+            inner_w,
+            TYPE_CAPTION,
             WEIGHT_REGULAR,
             FAMILY_SANS,
             pal.text_secondary,
-            &fit_line(subtext, inner_w),
+            subtext,
         );
     }
 }
@@ -209,10 +266,10 @@ fn render_header(
     cw: u64,
     hdr_h: u64,
 ) {
-    sb.fill_rect(0, 0, cw, hdr_h, pal.bg_surface);
+    sb.fill_rect(0, 0, cw, hdr_h, pal.bg_window);
     sb.divider(pal, 0, hdr_h.saturating_sub(1), cw);
 
-    let icon_sz: u16 = if hdr_h <= 34 { 16 } else { 18 };
+    let icon_sz: u16 = if hdr_h <= 34 { 15 } else { 17 };
     sb.icon(
         12,
         hdr_h.saturating_sub(u64::from(icon_sz)) / 2,
@@ -225,11 +282,19 @@ fn render_header(
     } else {
         "SysMon"
     };
-    sb.text_px(
+    let ref_pill = format!("#{}", snap.refreshes);
+    let ref_w = text_width(&ref_pill, TYPE_CAPTION, WEIGHT_MEDIUM)
+        .saturating_add(16)
+        .clamp(38, 64);
+    let pill_y = hdr_h.saturating_sub(20) / 2;
+    let right_reserve = ref_w + 18 + if cw >= 380 { 104 } else { 0 };
+    draw_text(
+        sb,
         36,
-        center_text_y(0, hdr_h, 14),
-        14,
-        WEIGHT_BOLD,
+        center_text_y(0, hdr_h, TYPE_HEADING),
+        cw.saturating_sub(36 + right_reserve).max(40),
+        TYPE_HEADING,
+        WEIGHT_SEMIBOLD,
         FAMILY_SANS,
         pal.text_primary,
         title_lbl,
@@ -245,9 +310,6 @@ fn render_header(
         &[],
     );
 
-    let ref_pill = format!("#{}", snap.refreshes);
-    let ref_w = ((ref_pill.chars().count() as u64) * 7 + 16).clamp(38, 64);
-    let pill_y = hdr_h.saturating_sub(20) / 2;
     sb.badge(
         &ref_pill,
         BadgeTone::Neutral,
@@ -302,7 +364,7 @@ fn render_metric_cards(
     };
 
     if cw >= 520 {
-        // Wide layout: 4 elevated metric cards in one crisp row
+        // Wide layout: 4 calm KPI cards in one crisp row (`CPU`, `Memory`, `Processes`, `Uptime`).
         let card_h = if ch >= 360 { 68u64 } else { 54u64 };
         let card_w = avail_w.saturating_sub(gap * 3) / 4;
         draw_metric_card(
@@ -341,7 +403,7 @@ fn render_metric_cards(
             card_w,
             card_h,
             icon::CODE,
-            "Procs",
+            if card_w >= 136 { "Processes" } else { "Procs" },
             &proc_pill,
             BadgeTone::Info,
             None,
@@ -365,7 +427,7 @@ fn render_metric_cards(
         );
         top_y + card_h + 8
     } else {
-        // Compact / Auto-Tiling split pane: 2x2 grid
+        // Compact / Auto-Tiling split pane: 2x2 grid.
         let row_h = if ch >= 320 { 52u64 } else { 32u64 };
         let row_gap = 6u64;
         let card_w = avail_w.saturating_sub(gap) / 2;
@@ -397,7 +459,7 @@ fn render_metric_cards(
             right_w,
             row_h,
             icon::PACKAGE,
-            "RAM",
+            "Memory",
             &ram_pill,
             usage_tone(ms.used_pct),
             if row_h >= 44 {
@@ -465,7 +527,6 @@ fn render_subsystems_strip(
     );
 
     if ch < 330 {
-        // Ultra-compact split pane: preserve semantic nodes while giving height to process table.
         sb.push_node(
             NODE_DESKTOP,
             "label",
@@ -500,18 +561,20 @@ fn render_subsystems_strip(
     }
 
     let strip_h = 66u64;
-    sb.card(pal, pad, top_y, card_w, strip_h, 10);
+    sb.card(pal, pad, top_y, card_w, strip_h, RADIUS_LG);
 
     let badge_w = 88u64;
     let text_w = card_w.saturating_sub(badge_w + 28);
-    sb.text_px(
+    draw_text(
+        sb,
         pad + 10,
         top_y + 8,
-        12,
+        text_w,
+        TYPE_SMALL,
         WEIGHT_MEDIUM,
         FAMILY_SANS,
         pal.text_primary,
-        &fit_line(&ms.desktop_line, text_w),
+        &ms.desktop_line,
     );
     sb.push_node(
         NODE_DESKTOP,
@@ -542,14 +605,16 @@ fn render_subsystems_strip(
     }
 
     let full_w = card_w.saturating_sub(20);
-    sb.text_px(
+    draw_text(
+        sb,
         pad + 10,
         top_y + 27,
-        11,
+        full_w,
+        TYPE_CAPTION,
         WEIGHT_REGULAR,
         FAMILY_SANS,
         pal.text_secondary,
-        &fit_line(&ms.sub_line, full_w),
+        &ms.sub_line,
     );
     sb.push_node(
         NODE_NET,
@@ -562,14 +627,16 @@ fn render_subsystems_strip(
         &[],
     );
 
-    sb.text_px(
+    draw_text(
+        sb,
         pad + 10,
         top_y + 45,
-        11,
+        full_w,
+        TYPE_CAPTION,
         WEIGHT_REGULAR,
         FAMILY_SANS,
         pal.text_muted,
-        &fit_line(&snap.drivers_summary, full_w),
+        &snap.drivers_summary,
     );
     sb.push_node(
         NODE_AUDIO,
@@ -595,17 +662,19 @@ fn render_process_table(
 ) {
     let pad = 12u64;
     let card_w = cw.saturating_sub(pad * 2);
-    sb.card(pal, pad, table_y, card_w, table_h, 10);
+    sb.card(pal, pad, table_y, card_w, table_h, RADIUS_LG);
 
     let hdr_text = format!("Active Ring-3 Processes ({} total)", snap.procs.len());
-    sb.text_px(
+    draw_text(
+        sb,
         pad + 12,
         table_y + 8,
-        13,
-        WEIGHT_BOLD,
+        card_w.saturating_sub(110),
+        TYPE_SMALL,
+        WEIGHT_SEMIBOLD,
         FAMILY_SANS,
         pal.text_primary,
-        &fit_line(&hdr_text, card_w.saturating_sub(90)),
+        &hdr_text,
     );
     sb.push_node(
         NODE_VAULT,
@@ -619,11 +688,21 @@ fn render_process_table(
     );
 
     if card_w >= 340 {
-        let count_pill = format!("{} running", snap.procs.len());
-        let pw = 76u64;
+        let count_pill = if snap.selected_pid > 0 {
+            format!("PID {} sel", snap.selected_pid)
+        } else {
+            format!("{} running", snap.procs.len())
+        };
+        let pw = text_width(&count_pill, TYPE_CAPTION, WEIGHT_MEDIUM)
+            .saturating_add(16)
+            .clamp(68, 92);
         sb.badge(
             &count_pill,
-            BadgeTone::Neutral,
+            if snap.selected_pid > 0 {
+                BadgeTone::Accent
+            } else {
+                BadgeTone::Neutral
+            },
             pad + card_w.saturating_sub(pw + 10),
             table_y + 7,
             pw,
@@ -642,21 +721,51 @@ fn render_process_table(
     let max_scroll = snap.procs.len().saturating_sub(visible_procs);
     let scroll = snap.proc_scroll.min(max_scroll);
 
+    let vp = UiRect::new(
+        pad + 1,
+        rows_top,
+        card_w.saturating_sub(2),
+        table_h.saturating_sub(36),
+    );
+    if vp.is_empty() {
+        return;
+    }
+
+    let mut scroll_state = ScrollState {
+        offset_y: (scroll as u64).saturating_mul(row_stride),
+        offset_x: 0,
+        content_h: (snap.procs.len() as u64).saturating_mul(row_stride),
+        content_w: vp.w,
+        viewport_h: vp.h,
+        viewport_w: vp.w,
+    };
+    scroll_state.clamp();
+
+    sb.push_clip(vp.x, vp.y, vp.w, vp.h, 0);
+
     if visible_procs == 0 {
-        sb.text_px(
+        draw_text(
+            sb,
             pad + 12,
             rows_top + 6,
-            12,
+            card_w.saturating_sub(24),
+            TYPE_SMALL,
             WEIGHT_REGULAR,
             FAMILY_SANS,
             pal.text_muted,
             "Telemetry pending — click Refresh.",
         );
+        sb.pop_clip();
         return;
     }
 
+    let sb_gutter = if scroll_state.can_scroll_y() {
+        8u64
+    } else {
+        0u64
+    };
     let row_x = pad + 8;
-    let row_w = card_w.saturating_sub(16);
+    let row_w = card_w.saturating_sub(16 + sb_gutter).max(80);
     let show_type_pill = row_w >= 320;
     for (idx, p) in snap
         .procs
@@ -669,11 +778,11 @@ fn render_process_table(
         let row_id = NODE_PROC_ROW_BASE + idx as u64;
         let is_sel = p.pid == snap.selected_pid;
 
+        // Calm tonal selection highlight & alternating rows (ZERO neon borders!).
         if is_sel {
-            sb.rounded_rect(row_x, ry, row_w, row_h, 6, pal.accent_soft);
-            sb.rounded_border(row_x, ry, row_w, row_h, 6, 1, pal.accent);
+            sb.rounded_rect(row_x, ry, row_w, row_h, RADIUS_SM, pal.accent_soft);
         } else if idx % 2 == 1 {
-            sb.rounded_rect(row_x, ry, row_w, row_h, 6, pal.bg_row_alt);
+            sb.rounded_rect(row_x, ry, row_w, row_h, RADIUS_SM, pal.bg_row_alt);
         }
 
         let tag = if p.killable { "[User]" } else { "[Sys] " };
@@ -682,7 +791,7 @@ fn render_process_table(
             p.pid, p.cpu_pct, p.name, p.role
         );
 
-        let ty = center_text_y(ry, row_h, 12);
+        let ty = center_text_y(ry, row_h, TYPE_SMALL);
         let row_fg = if is_sel || p.killable {
             pal.text_primary
         } else {
@@ -691,10 +800,12 @@ fn render_process_table(
 
         if show_type_pill {
             let pid_cpu = format!("PID {:<3} {:>3}%", p.pid, p.cpu_pct);
-            sb.text_px(
+            draw_text(
+                sb,
                 row_x + 8,
                 ty,
-                12,
+                94,
+                TYPE_SMALL,
                 WEIGHT_MEDIUM,
                 FAMILY_MONO,
                 if is_sel { pal.accent } else { pal.text_muted },
@@ -718,10 +829,12 @@ fn render_process_table(
             let name_x = pill_x + 52;
             let name_w = (row_x + row_w).saturating_sub(name_x + 8);
             let name_role = format!("{}  ·  {}", p.name, p.role);
-            sb.text_px(
+            draw_text(
+                sb,
                 name_x,
                 ty,
-                12,
+                name_w,
+                TYPE_SMALL,
                 if is_sel || p.killable {
                     WEIGHT_MEDIUM
                 } else {
@@ -729,17 +842,19 @@ fn render_process_table(
                 },
                 FAMILY_SANS,
                 row_fg,
-                &fit_line(&name_role, name_w),
+                &name_role,
             );
         } else {
-            sb.text_px(
+            draw_text(
+                sb,
                 row_x + 6,
-                ty,
-                11,
+                center_text_y(ry, row_h, TYPE_CAPTION),
+                row_w.saturating_sub(12),
+                TYPE_CAPTION,
                 WEIGHT_REGULAR,
                 FAMILY_MONO,
                 row_fg,
-                &fit_line(&node_label, row_w.saturating_sub(12)),
+                &node_label,
             );
         }
 
@@ -755,6 +870,9 @@ fn render_process_table(
         );
         set_last_node_value(sb, format!("{}", p.pid));
     }
+
+    sb.pop_clip();
+    scroll_state.draw_scrollbar(sb, vp, pal);
 }
 
 fn render_footer(
@@ -765,7 +883,7 @@ fn render_footer(
     footer_y: u64,
     footer_h: u64,
 ) {
-    sb.fill_rect(0, footer_y, cw, footer_h, pal.bg_surface);
+    sb.fill_rect(0, footer_y, cw, footer_h, pal.bg_window);
     sb.divider(pal, 0, footer_y, cw);
 
     let btn_h = 26u64;
@@ -792,11 +910,21 @@ fn render_footer(
     );
     x += ref_w + gap;
 
+    let selected_protected = snap.selected_pid > 0
+        && snap
+            .procs
+            .iter()
+            .find(|p| p.pid == snap.selected_pid)
+            .is_some_and(|p| !p.killable);
     sb.button(
         NODE_BTN_KILL,
         "EndApp",
         if compact { "Kill" } else { "End App" },
-        ButtonStyle::Danger,
+        if selected_protected {
+            ButtonStyle::Secondary
+        } else {
+            ButtonStyle::Danger
+        },
         x,
         btn_y,
         kill_w,
@@ -820,15 +948,29 @@ fn render_footer(
 
     let close_x = cw.saturating_sub(close_w + 12);
     let status_w = close_x.saturating_sub(x + 8);
+    let status_col = if snap.status_line.starts_with("Refused")
+        || snap.status_line.contains("error")
+        || snap.status_line.contains("protected")
+    {
+        pal.danger
+    } else if snap.status_line.starts_with("Ended PID")
+        || snap.status_line.starts_with("Audio driver")
+    {
+        pal.success
+    } else {
+        pal.text_secondary
+    };
     if status_w >= 48 {
-        sb.text_px(
+        draw_text(
+            sb,
             x,
-            center_text_y(footer_y, footer_h, 12),
-            12,
+            center_text_y(footer_y, footer_h, TYPE_SMALL),
+            status_w,
+            TYPE_SMALL,
             WEIGHT_REGULAR,
             FAMILY_SANS,
-            pal.text_secondary,
-            &fit_line(&snap.status_line, status_w),
+            status_col,
+            &snap.status_line,
         );
     }
     sb.push_node(
@@ -881,7 +1023,7 @@ pub fn visible_proc_capacity(w: u64, h: u64) -> usize {
     MAX_VISIBLE_PROCS.min(max_fit)
 }
 
-/// Builds the Aurora Forge v5 semantic tree and draw commands for System Monitor.
+/// Builds the Desktop v6 calm tonal semantic tree and draw commands for System Monitor.
 pub fn build_scene(snap: &TelemetrySnapshot, w: u64, h: u64) -> (Vec<Value>, Vec<Value>) {
     let cw = w.saturating_sub(2).clamp(320, 3840);
     let ch = h.saturating_sub(35).clamp(240, 2160);
@@ -893,6 +1035,7 @@ pub fn build_scene(snap: &TelemetrySnapshot, w: u64, h: u64) -> (Vec<Value>, Vec
     let footer_y = ch.saturating_sub(footer_h);
 
     let mut sb = SceneBuilder::new();
+    // Must remain cmds[0] with `pal.bg_window` for theme-sync tests.
     sb.window_bg(&pal, cw, ch);
 
     render_header(&mut sb, &pal, snap, &ms, cw, hdr_h);

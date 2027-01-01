@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Full scrollable side-by-side diff model, `mission.diff` response parser, and
-//! Aurora Forge v5 split-pane monospace renderer for the Agents `Changes` tab.
+//! Desktop v6 calm tonal split-pane monospace renderer for the Agents `Changes` tab.
 
 use alloc::format;
 use alloc::string::String;
@@ -8,11 +8,12 @@ use alloc::vec::Vec;
 
 use rustic_sdk::rbus::Value;
 use rustic_sdk::ui_kit::{
-    BadgeTone, ButtonStyle, FAMILY_MONO, FAMILY_SANS, SceneBuilder, ThemePalette, WEIGHT_BOLD,
-    WEIGHT_MEDIUM, WEIGHT_REGULAR,
+    BadgeTone, ButtonStyle, FAMILY_MONO, FAMILY_SANS, RADIUS_LG, RADIUS_SM, SceneBuilder,
+    ScrollState, TYPE_CAPTION, TYPE_SMALL, ThemePalette, UiRect, WEIGHT_MEDIUM, WEIGHT_REGULAR,
+    WEIGHT_SEMIBOLD, text_width_family,
 };
 
-use super::render::clip_chars;
+use super::render::draw_text_v6;
 use super::{
     NODE_DIFF_NEXT_FILE, NODE_DIFF_PAGE_DOWN, NODE_DIFF_PAGE_UP, NODE_DIFF_PREV_FILE,
     NODE_DIFF_SCROLL_DOWN, NODE_DIFF_SCROLL_UP, NODE_DIFF_VIEW_LABEL,
@@ -195,23 +196,19 @@ impl ActiveDiffView {
 }
 
 /// Computes how many monospace diff rows fit vertically inside a diff panel of height `panel_h`.
-/// Capped at 14 rows so maximized windows (e.g. 1920x1080) always stay well within `RBus`
-/// `CALL_IN_CAP` (32 KiB) while allowing full scrolling across diffs of arbitrary length.
+/// Capped at 10 rows so maximized windows (e.g. 1920x1080) always stay comfortably within `RBus`
+/// `CALL_IN_CAP` (32 KiB) with `text_v6` + clipping while allowing full scrolling across diffs.
 pub(super) fn visible_diff_rows_for_height(panel_h: u64) -> usize {
     let body_h = panel_h.saturating_sub(DIFF_HEADER_CHROME_H);
-    (body_h / DIFF_ROW_H).clamp(1, 14) as usize
+    (body_h / DIFF_ROW_H).clamp(1, 10) as usize
 }
 
-/// Returns adaptive `(del_bg, del_fg, add_bg, add_fg)` tailored for Dark and Light mode.
+/// Returns calm tonal `(del_bg, del_fg, add_bg, add_fg)` synchronized with all 5 `ThemePack`s.
 pub(super) const fn diff_line_colors(pal: &ThemePalette) -> (u32, u32, u32, u32) {
-    if pal.dark {
-        (0xFF3A_1920, 0xFFFC_A5A5, 0xFF13_3324, 0xFF86_EFAC)
-    } else {
-        (0xFFFE_E2E2, 0xFF99_1B1B, 0xFFDC_FCE7, 0xFF16_6534)
-    }
+    (pal.danger_soft, pal.danger, pal.success_soft, pal.success)
 }
 
-/// Renders the elevated scrollable Side-by-Side Monospace Diff Viewer card inside `Changes`.
+/// Renders the clipped scrollable Side-by-Side Monospace Diff Viewer card inside `Changes`.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn render_scrollable_diff_panel(
     sb: &mut SceneBuilder,
@@ -227,22 +224,26 @@ pub(super) fn render_scrollable_diff_panel(
         return;
     }
 
-    sb.card(pal, x, panel_y, card_w, panel_h, 10);
+    sb.card(pal, x, panel_y, card_w, panel_h, RADIUS_LG);
     let Some(diff) = active else {
-        sb.text_px(
+        draw_text_v6(
+            sb,
             x + 12,
             panel_y + 10,
-            12,
-            WEIGHT_BOLD,
+            card_w.saturating_sub(24),
+            TYPE_SMALL,
+            WEIGHT_SEMIBOLD,
             FAMILY_SANS,
             pal.text_primary,
             "Mission Diff Viewer",
         );
         sb.divider(pal, x + 1, panel_y + 32, card_w.saturating_sub(2));
-        sb.text_px(
+        draw_text_v6(
+            sb,
             x + 12,
             panel_y + 44,
-            12,
+            card_w.saturating_sub(24),
+            TYPE_SMALL,
             WEIGHT_REGULAR,
             FAMILY_SANS,
             pal.text_muted,
@@ -277,12 +278,15 @@ pub(super) fn render_scrollable_diff_panel(
             pal,
         );
         let counter = format!("{}/{}", diff.selected_file + 1, diff.files.len());
-        let cnt_w = (counter.len() as u64) * 7 + 10;
+        let cnt_w = text_width_family(&counter, TYPE_CAPTION, WEIGHT_MEDIUM, FAMILY_MONO)
+            .saturating_add(10);
         right_cursor = right_cursor.saturating_sub(cnt_w);
-        sb.text_px(
+        draw_text_v6(
+            sb,
             right_cursor + 5,
             panel_y + 11,
-            11,
+            cnt_w.saturating_sub(6),
+            TYPE_CAPTION,
             WEIGHT_MEDIUM,
             FAMILY_MONO,
             pal.text_muted,
@@ -318,20 +322,24 @@ pub(super) fn render_scrollable_diff_panel(
 
     let Some(file) = diff.files.get(diff.selected_file) else {
         let hdr = format!("Diff {}: clean (0 changed files)", diff.display_branch);
-        sb.text_px(
+        draw_text_v6(
+            sb,
             x + 12,
             panel_y + 10,
-            12,
-            WEIGHT_BOLD,
+            hdr_w,
+            TYPE_SMALL,
+            WEIGHT_SEMIBOLD,
             FAMILY_SANS,
             pal.text_primary,
-            &clip_chars(&hdr, (hdr_w / 7).max(12) as usize),
+            &hdr,
         );
         sb.divider(pal, x + 1, panel_y + 34, card_w.saturating_sub(2));
-        sb.text_px(
+        draw_text_v6(
+            sb,
             x + 12,
             panel_y + 46,
-            12,
+            card_w.saturating_sub(24),
+            TYPE_SMALL,
             WEIGHT_REGULAR,
             FAMILY_SANS,
             pal.text_muted,
@@ -359,18 +367,20 @@ pub(super) fn render_scrollable_diff_panel(
         "{} [{}] +{} -{}",
         file.path, file.kind, file.added_lines, file.removed_lines
     );
-    sb.text_px(
+    draw_text_v6(
+        sb,
         x + 12,
         panel_y + 10,
-        12,
-        WEIGHT_BOLD,
+        path_w,
+        TYPE_SMALL,
+        WEIGHT_SEMIBOLD,
         FAMILY_MONO,
         if file.conflict {
             pal.warning
         } else {
             pal.accent
         },
-        &clip_chars(&hdr, (path_w / 7).max(10) as usize),
+        &hdr,
     );
     sb.divider(pal, x + 1, panel_y + 33, card_w.saturating_sub(2));
 
@@ -419,14 +429,16 @@ pub(super) fn render_scrollable_diff_panel(
         )
     };
     let range_w = nav_right.saturating_sub(x + 14).max(40);
-    sb.text_px(
+    draw_text_v6(
+        sb,
         x + 12,
         nav_y + 4,
-        11,
+        range_w,
+        TYPE_CAPTION,
         WEIGHT_REGULAR,
         FAMILY_MONO,
         pal.text_muted,
-        &clip_chars(&range_txt, (range_w / 7).max(8) as usize),
+        &range_txt,
     );
 
     // Split pane headers.
@@ -438,105 +450,115 @@ pub(super) fn render_scrollable_diff_panel(
     let left_x = x + 10;
     let right_x = left_x + half_w + 6;
 
-    sb.rounded_rect(left_x, pane_top, half_w, 20, 6, del_bg);
-    sb.text_px(
+    sb.rounded_rect(left_x, pane_top, half_w, 20, RADIUS_SM, del_bg);
+    draw_text_v6(
+        sb,
         left_x + 8,
         pane_top + 4,
-        11,
-        WEIGHT_BOLD,
+        half_w.saturating_sub(14),
+        TYPE_CAPTION,
+        WEIGHT_SEMIBOLD,
         FAMILY_SANS,
         del_fg,
         "BASE (LIVE)",
     );
-    sb.rounded_rect(right_x, pane_top, half_w, 20, 6, add_bg);
-    sb.text_px(
+    sb.rounded_rect(right_x, pane_top, half_w, 20, RADIUS_SM, add_bg);
+    draw_text_v6(
+        sb,
         right_x + 8,
         pane_top + 4,
-        11,
-        WEIGHT_BOLD,
+        half_w.saturating_sub(14),
+        TYPE_CAPTION,
+        WEIGHT_SEMIBOLD,
         FAMILY_SANS,
         add_fg,
         "STAGED (BRANCH)",
     );
 
     let rows_y = pane_top + 24;
-    let max_chars = (half_w.saturating_sub(42) / 7).max(8) as usize;
     let row_limit_y = panel_y + panel_h.saturating_sub(6);
+    let clip_h = row_limit_y.saturating_sub(rows_y);
+    let diff_vp = UiRect::new(x + 8, rows_y, card_w.saturating_sub(16), clip_h);
 
-    for (slot, row) in file.rows[start_idx..end_idx].iter().enumerate() {
-        let ry = rows_y + (slot as u64) * DIFF_ROW_H;
-        if ry + DIFF_ROW_H > row_limit_y {
-            break;
-        }
-        let (l_bg, l_fg, l_sig) = match row.kind.as_str() {
-            "del" | "chg" => (del_bg, del_fg, '-'),
-            "add" => (pal.bg_row_alt, pal.text_muted, ' '),
-            _ => (pal.bg_surface, pal.text_primary, ' '),
-        };
-        let (r_bg, r_fg, r_sig) = match row.kind.as_str() {
-            "add" | "chg" => (add_bg, add_fg, '+'),
-            "del" => (pal.bg_row_alt, pal.text_muted, ' '),
-            _ => (pal.bg_surface, pal.text_primary, ' '),
-        };
-
-        if l_bg != pal.bg_surface {
-            sb.fill_rect(left_x, ry, half_w, DIFF_ROW_H, l_bg);
-        }
-        if r_bg != pal.bg_surface {
-            sb.fill_rect(right_x, ry, half_w, DIFF_ROW_H, r_bg);
-        }
-
-        if row.left_no > 0 || !row.left.is_empty() {
-            let line = format!(
-                "{:>3}{} {}",
-                if row.left_no > 0 { row.left_no } else { 0 },
-                l_sig,
-                clip_chars(&row.left, max_chars)
-            );
-            sb.text_px(
-                left_x + 5,
-                ry + 3,
-                11,
-                WEIGHT_REGULAR,
-                FAMILY_MONO,
-                l_fg,
-                &line,
-            );
-        }
-        if row.right_no > 0 || !row.right.is_empty() {
-            let line = format!(
-                "{:>3}{} {}",
-                if row.right_no > 0 { row.right_no } else { 0 },
-                r_sig,
-                clip_chars(&row.right, max_chars)
-            );
-            sb.text_px(
-                right_x + 5,
-                ry + 3,
-                11,
-                WEIGHT_REGULAR,
-                FAMILY_MONO,
-                r_fg,
-                &line,
-            );
-        }
-    }
-
-    // Visual vertical scrollbar when diff exceeds the viewport.
-    if total_rows > visible_rows {
-        let track_x = x + card_w.saturating_sub(13);
-        let track_h = row_limit_y.saturating_sub(rows_y);
-        if track_h >= 24 {
-            sb.rounded_rect(track_x, rows_y, 5, track_h, 2, pal.bg_elevated);
-            let thumb_h =
-                ((track_h * (visible_rows as u64)) / (total_rows as u64)).clamp(16, track_h);
-            let travel = track_h.saturating_sub(thumb_h);
-            let thumb_y = if max_off == 0 {
-                rows_y
-            } else {
-                rows_y + (travel * (start_idx as u64)) / (max_off as u64)
+    if clip_h >= DIFF_ROW_H {
+        sb.push_clip(diff_vp.x, diff_vp.y, diff_vp.w, diff_vp.h, 0);
+        let text_max_w = half_w.saturating_sub(10);
+        for (slot, row) in file.rows[start_idx..end_idx].iter().enumerate() {
+            let ry = rows_y + (slot as u64) * DIFF_ROW_H;
+            if ry + DIFF_ROW_H > row_limit_y {
+                break;
+            }
+            let (l_bg, l_fg, l_sig) = match row.kind.as_str() {
+                "del" | "chg" => (del_bg, del_fg, '-'),
+                "add" => (pal.bg_row_alt, pal.text_muted, ' '),
+                _ => (pal.bg_surface, pal.text_primary, ' '),
             };
-            sb.rounded_rect(track_x, thumb_y, 5, thumb_h, 2, pal.accent);
+            let (r_bg, r_fg, r_sig) = match row.kind.as_str() {
+                "add" | "chg" => (add_bg, add_fg, '+'),
+                "del" => (pal.bg_row_alt, pal.text_muted, ' '),
+                _ => (pal.bg_surface, pal.text_primary, ' '),
+            };
+
+            if l_bg != pal.bg_surface {
+                sb.fill_rect(left_x, ry, half_w, DIFF_ROW_H, l_bg);
+            }
+            if r_bg != pal.bg_surface {
+                sb.fill_rect(right_x, ry, half_w, DIFF_ROW_H, r_bg);
+            }
+
+            if row.left_no > 0 || !row.left.is_empty() {
+                let line = format!(
+                    "{:>3}{} {}",
+                    if row.left_no > 0 { row.left_no } else { 0 },
+                    l_sig,
+                    row.left
+                );
+                draw_text_v6(
+                    sb,
+                    left_x + 5,
+                    ry + 3,
+                    text_max_w,
+                    TYPE_CAPTION,
+                    WEIGHT_REGULAR,
+                    FAMILY_MONO,
+                    l_fg,
+                    &line,
+                );
+            }
+            if row.right_no > 0 || !row.right.is_empty() {
+                let line = format!(
+                    "{:>3}{} {}",
+                    if row.right_no > 0 { row.right_no } else { 0 },
+                    r_sig,
+                    row.right
+                );
+                draw_text_v6(
+                    sb,
+                    right_x + 5,
+                    ry + 3,
+                    text_max_w,
+                    TYPE_CAPTION,
+                    WEIGHT_REGULAR,
+                    FAMILY_MONO,
+                    r_fg,
+                    &line,
+                );
+            }
+        }
+        sb.pop_clip();
+
+        // Calm 4dp floating overlay vertical scrollbar via `ScrollState`.
+        if total_rows > visible_rows {
+            let mut scroll_state = ScrollState {
+                offset_y: (start_idx as u64).saturating_mul(DIFF_ROW_H),
+                offset_x: 0,
+                content_h: (total_rows as u64).saturating_mul(DIFF_ROW_H),
+                content_w: diff_vp.w,
+                viewport_h: (visible_rows as u64).saturating_mul(DIFF_ROW_H),
+                viewport_w: diff_vp.w,
+            };
+            scroll_state.clamp();
+            scroll_state.draw_scrollbar(sb, diff_vp, pal);
         }
     }
 }

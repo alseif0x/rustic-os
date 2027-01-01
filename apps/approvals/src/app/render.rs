@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Aurora Forge v5 root layout, Agents & Missions left sidebar rail, top 4-tab bar,
-//! and shared typography/badge helpers for the **Agents** app (`/bin/approvals.elf`).
+//! RusticOS Desktop v6 calm tonal root layout, Agents & Missions left sidebar rail, top tab
+//! bar, and shared typography/badge helpers for the **Agents** app (`/bin/approvals.elf`).
 
 use alloc::format;
 use alloc::string::String;
@@ -8,8 +8,9 @@ use alloc::vec::Vec;
 
 use rustic_sdk::rbus::Value;
 use rustic_sdk::ui_kit::{
-    BadgeTone, ButtonStyle, FAMILY_MONO, FAMILY_SANS, SceneBuilder, ThemePalette, WEIGHT_BOLD,
-    WEIGHT_MEDIUM, WEIGHT_REGULAR, center_text_y, icon,
+    BadgeTone, ButtonStyle, FAMILY_MONO, FAMILY_SANS, RADIUS_MD, RADIUS_SM, SceneBuilder,
+    TEXT_ALIGN_LEFT, TYPE_CAPTION, TYPE_HEADING, ThemePalette, WEIGHT_MEDIUM, WEIGHT_REGULAR,
+    WEIGHT_SEMIBOLD, center_text_y, icon,
 };
 
 use super::model::{AgentSessionItem, AgentsTab, MissionItem};
@@ -22,19 +23,34 @@ use super::{
     NODE_TAB_PERMISSIONS, NODE_TAB_RUNS,
 };
 
-pub(super) fn clip_chars(text: &str, max_chars: usize) -> String {
-    if max_chars == 0 {
-        return String::new();
+/// Draws compositor-measured v6 text with smooth ellipsis clipping (`CMD_TEXT_V6`).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn draw_text_v6(
+    sb: &mut SceneBuilder,
+    x: u64,
+    y: u64,
+    max_w: u64,
+    px: u16,
+    weight: u64,
+    family: u64,
+    color: u32,
+    text: &str,
+) {
+    let mw = max_w.min(u64::from(u16::MAX)) as u16;
+    if mw > 0 && !text.is_empty() {
+        sb.text_v6(
+            x,
+            y,
+            mw,
+            px,
+            weight,
+            family,
+            TEXT_ALIGN_LEFT,
+            true,
+            color,
+            text,
+        );
     }
-    if text.chars().count() <= max_chars {
-        return String::from(text);
-    }
-    if max_chars <= 3 {
-        return text.chars().take(max_chars).collect();
-    }
-    let mut out: String = text.chars().take(max_chars - 3).collect();
-    out.push_str("...");
-    out
 }
 
 pub(super) fn session_state_tone(state: &str) -> BadgeTone {
@@ -78,6 +94,7 @@ impl GuardState {
         let status_y = h.saturating_sub(24);
 
         let mut sb = SceneBuilder::new();
+        // Must remain cmds[0] with `pal.bg_window` for theme-sync tests.
         sb.window_bg(&pal, w, h);
 
         let content_y = if use_sidebar {
@@ -122,22 +139,23 @@ impl GuardState {
             );
         }
 
-        // Bottom status footer.
+        // Calm bottom status footer.
         sb.divider(
             &pal,
             sidebar_w,
             status_y.saturating_sub(3),
             w.saturating_sub(sidebar_w),
         );
-        let status_clip = clip_chars(&self.status_line, (card_w / 7).max(16) as usize);
-        sb.text_px(
+        draw_text_v6(
+            &mut sb,
             main_x,
             status_y + 2,
-            11,
+            card_w,
+            TYPE_CAPTION,
             WEIGHT_MEDIUM,
             FAMILY_SANS,
             pal.text_secondary,
-            &status_clip,
+            &self.status_line,
         );
         sb.push_node(
             NODE_STATUS_LABEL,
@@ -156,13 +174,15 @@ impl GuardState {
     fn render_sidebar(&self, sb: &mut SceneBuilder, pal: &ThemePalette, sw: u64, h: u64) {
         sb.sidebar(pal, sw, h);
 
-        // Brand bar (0..44)
-        sb.icon(12, 13, 18, icon::SHIELD_CHECK, pal.accent);
-        sb.text_px(
-            36,
-            14,
-            14,
-            WEIGHT_BOLD,
+        // Brand bar (0..44) matching Settings/Files v6 sidebar header.
+        sb.icon(12, 13, 17, icon::SHIELD_CHECK, pal.accent);
+        draw_text_v6(
+            sb,
+            35,
+            center_text_y(0, 44, TYPE_HEADING),
+            sw.saturating_sub(106).max(40),
+            TYPE_HEADING,
+            WEIGHT_SEMIBOLD,
             FAMILY_SANS,
             pal.text_primary,
             "Agents",
@@ -193,18 +213,20 @@ impl GuardState {
         sb.divider(pal, 10, rail_top + sessions_h + 2, sw.saturating_sub(20));
         self.render_missions_rail(sb, pal, sw, missions_y, missions_bottom);
 
-        // Sidebar footer summary
+        // Sidebar footer summary.
         sb.divider(pal, 0, footer_y.saturating_sub(2), sw.saturating_sub(1));
         let active_runs = self.runs.iter().filter(|r| r.is_active()).count();
         let foot = format!("{pending_cnt} pend | {active_runs} runs");
-        sb.text_px(
+        draw_text_v6(
+            sb,
             12,
             footer_y + 3,
+            sw.saturating_sub(24),
             10,
             WEIGHT_MEDIUM,
             FAMILY_MONO,
             pal.text_muted,
-            &clip_chars(&foot, (sw.saturating_sub(24) / 6).max(10) as usize),
+            &foot,
         );
     }
 
@@ -218,11 +240,13 @@ impl GuardState {
     ) {
         let inner_w = sw.saturating_sub(17);
         let hdr = format!("SESSIONS ({})", self.sessions.len());
-        sb.text_px(
+        draw_text_v6(
+            sb,
             10,
             y0 + 2,
+            sw.saturating_sub(64),
             10,
-            WEIGHT_BOLD,
+            WEIGHT_SEMIBOLD,
             FAMILY_SANS,
             pal.text_muted,
             &hdr,
@@ -264,10 +288,12 @@ impl GuardState {
         }
 
         if self.sessions.is_empty() {
-            sb.text_px(
+            draw_text_v6(
+                sb,
                 10,
                 list_y + 6,
-                11,
+                inner_w,
+                TYPE_CAPTION,
                 WEIGHT_REGULAR,
                 FAMILY_SANS,
                 pal.text_muted,
@@ -304,18 +330,17 @@ impl GuardState {
                 } else {
                     (pal.warning_soft, pal.warning)
                 };
-                sb.rounded_rect(8, ctrl_y, inner_w, 20, 6, bg);
-                sb.text_px(
+                sb.rounded_rect(8, ctrl_y, inner_w, 20, RADIUS_SM, bg);
+                draw_text_v6(
+                    sb,
                     14,
                     ctrl_y + 4,
+                    inner_w.saturating_sub(12),
                     10,
-                    WEIGHT_BOLD,
+                    WEIGHT_SEMIBOLD,
                     FAMILY_MONO,
                     fg,
-                    &clip_chars(
-                        &stage_txt,
-                        (inner_w.saturating_sub(12) / 6).max(10) as usize,
-                    ),
+                    &stage_txt,
                 );
                 sb.push_node(
                     NODE_SESSION_STAGE_LABEL,
@@ -373,18 +398,14 @@ impl GuardState {
         selected: bool,
     ) {
         let h = 38u64;
+        // Calm tonal selection card (ZERO neon accent borders!).
         let bg = if selected {
             pal.accent_soft
         } else {
             pal.bg_surface
         };
-        let border = if selected {
-            pal.accent
-        } else {
-            pal.border_subtle
-        };
-        sb.rounded_rect(x, y, w, h, 7, bg);
-        sb.rounded_border(x, y, w, h, 7, 1, border);
+        sb.rounded_rect(x, y, w, h, RADIUS_MD, bg);
+        sb.rounded_border(x, y, w, h, RADIUS_MD, 1, pal.border_subtle);
 
         let eff = sess.effective_state(self.is_session_paused(sess.id));
         let badge_w = 56u64;
@@ -397,28 +418,31 @@ impl GuardState {
             16,
             pal,
         );
-        let name_max = (w.saturating_sub(badge_w + 18) / 7).max(6) as usize;
-        sb.text_px(
+        draw_text_v6(
+            sb,
             x + 7,
             y + 5,
-            11,
-            WEIGHT_BOLD,
+            w.saturating_sub(badge_w + 18),
+            TYPE_CAPTION,
+            WEIGHT_SEMIBOLD,
             FAMILY_SANS,
             pal.text_primary,
-            &clip_chars(&sess.name, name_max),
+            &sess.name,
         );
 
         let kind = sess.kind_label();
         let ttl = sess.ttl_label(self.last_tick);
         let meta = format!("{kind}  {ttl}");
-        sb.text_px(
+        draw_text_v6(
+            sb,
             x + 7,
             y + 22,
+            w.saturating_sub(14),
             10,
             WEIGHT_REGULAR,
             FAMILY_MONO,
             pal.text_muted,
-            &clip_chars(&meta, (w.saturating_sub(14) / 6).max(8) as usize),
+            &meta,
         );
 
         let node_text = format!("{} [{}] {} {}", sess.name, eff, kind, ttl);
@@ -448,11 +472,13 @@ impl GuardState {
         } else {
             format!("MISSIONS ({}) !{}", self.missions.len(), self.orphans.len())
         };
-        sb.text_px(
+        draw_text_v6(
+            sb,
             10,
             y0 + 2,
+            sw.saturating_sub(64),
             10,
-            WEIGHT_BOLD,
+            WEIGHT_SEMIBOLD,
             FAMILY_SANS,
             if self.orphans.is_empty() {
                 pal.text_muted
@@ -489,10 +515,12 @@ impl GuardState {
             );
         }
         if self.missions.is_empty() {
-            sb.text_px(
+            draw_text_v6(
+                sb,
                 10,
                 list_y + 6,
-                11,
+                inner_w,
+                TYPE_CAPTION,
                 WEIGHT_REGULAR,
                 FAMILY_SANS,
                 pal.text_muted,
@@ -529,18 +557,14 @@ impl GuardState {
         selected: bool,
     ) {
         let h = 40u64;
+        // Calm tonal selection card (ZERO neon accent borders!).
         let bg = if selected {
             pal.accent_soft
         } else {
             pal.bg_surface
         };
-        let border = if selected {
-            pal.accent
-        } else {
-            pal.border_subtle
-        };
-        sb.rounded_rect(x, y, w, h, 7, bg);
-        sb.rounded_border(x, y, w, h, 7, 1, border);
+        sb.rounded_rect(x, y, w, h, RADIUS_MD, bg);
+        sb.rounded_border(x, y, w, h, RADIUS_MD, 1, pal.border_subtle);
 
         let st = m.state_label();
         let badge_w = 62u64;
@@ -555,15 +579,16 @@ impl GuardState {
         );
 
         let title_str = format!("#{} {}", m.id, m.title);
-        let title_max = (w.saturating_sub(badge_w + 18) / 7).max(6) as usize;
-        sb.text_px(
+        draw_text_v6(
+            sb,
             x + 7,
             y + 5,
-            11,
-            WEIGHT_BOLD,
+            w.saturating_sub(badge_w + 18),
+            TYPE_CAPTION,
+            WEIGHT_SEMIBOLD,
             FAMILY_SANS,
             pal.text_primary,
-            &clip_chars(&title_str, title_max),
+            &title_str,
         );
 
         let files_txt = if m.conflicts > 0 {
@@ -572,9 +597,11 @@ impl GuardState {
             format!("{} files", m.changes)
         };
         let meta = format!("{} | {files_txt}", m.scope);
-        sb.text_px(
+        draw_text_v6(
+            sb,
             x + 7,
             y + 23,
+            w.saturating_sub(14),
             10,
             WEIGHT_REGULAR,
             FAMILY_MONO,
@@ -583,7 +610,7 @@ impl GuardState {
             } else {
                 pal.text_muted
             },
-            &clip_chars(&meta, (w.saturating_sub(14) / 6).max(8) as usize),
+            &meta,
         );
 
         let node_text = format!("#{} {} [{}] {} ({})", m.id, m.title, st, m.scope, files_txt);
@@ -608,7 +635,7 @@ impl GuardState {
         main_x: u64,
     ) {
         let area_w = w.saturating_sub(sidebar_w);
-        sb.fill_rect(sidebar_w, 0, area_w, 44, pal.bg_surface);
+        sb.fill_rect(sidebar_w, 0, area_w, 44, pal.bg_window);
         sb.divider(pal, sidebar_w, 43, area_w);
 
         let ref_w = 72u64;
@@ -701,7 +728,7 @@ impl GuardState {
     }
 
     fn render_compact_top_tabs(&self, sb: &mut SceneBuilder, pal: &ThemePalette, w: u64) {
-        sb.fill_rect(0, 0, w, 40, pal.bg_surface);
+        sb.fill_rect(0, 0, w, 40, pal.bg_window);
         sb.divider(pal, 0, 39, w);
         let style = |t| {
             if self.tab == t {
@@ -763,14 +790,17 @@ pub(super) fn render_section_row_text(
     sb: &mut SceneBuilder,
     x: u64,
     y: u64,
+    max_w: u64,
     h: u64,
     color: u32,
     text: &str,
 ) {
-    sb.text_px(
+    draw_text_v6(
+        sb,
         x,
-        center_text_y(y, h, 11),
-        11,
+        center_text_y(y, h, TYPE_CAPTION),
+        max_w,
+        TYPE_CAPTION,
         WEIGHT_REGULAR,
         FAMILY_MONO,
         color,

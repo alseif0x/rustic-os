@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Aurora Forge v5 semantic scene renderer and draw-command builders for RusticOS Copilot (`/bin/assistant.elf`).
+//! RusticOS Desktop v6 calm tonal semantic scene renderer and draw-command builders for
+//! RusticOS Copilot (`/bin/assistant.elf`).
 
 use alloc::format;
 use alloc::string::String;
@@ -7,9 +8,11 @@ use alloc::vec::Vec;
 
 use rustic_sdk::rbus::{CallRequest, Value};
 use rustic_sdk::ui_kit::{
-    BadgeTone, ButtonStyle, FAMILY_MONO, FAMILY_SANS, SceneBuilder, ShellThemeSnapshot,
-    ThemePalette, WEIGHT_BOLD, WEIGHT_MEDIUM, WEIGHT_REGULAR, center_text_y, icon,
-    parse_shell_config, query_shell_config_request,
+    BadgeTone, ButtonStyle, FAMILY_MONO, FAMILY_SANS, RADIUS_LG, SceneBuilder, ScrollState,
+    SegmentOption, SegmentedControl, ShellThemeSnapshot, TEXT_ALIGN_LEFT, TYPE_CAPTION,
+    TYPE_HEADING, TYPE_SMALL, TextFieldState, ThemePack, ThemePalette, UiRect, WEIGHT_MEDIUM,
+    WEIGHT_REGULAR, WEIGHT_SEMIBOLD, center_text_y, icon, parse_shell_config,
+    query_shell_config_request, text_width, text_width_family,
 };
 
 use crate::app::{
@@ -20,7 +23,35 @@ use crate::app::{
 use crate::providers::LlmProvider;
 
 const NODE_LINE_BASE: u64 = 100;
-const CHAR_W: u64 = 7;
+
+#[allow(clippy::too_many_arguments)]
+fn draw_text(
+    sb: &mut SceneBuilder,
+    x: u64,
+    y: u64,
+    max_w: u64,
+    px: u16,
+    weight: u64,
+    family: u64,
+    color: u32,
+    text: &str,
+) {
+    let mw = max_w.min(u64::from(u16::MAX)) as u16;
+    if mw > 0 && !text.is_empty() {
+        sb.text_v6(
+            x,
+            y,
+            mw,
+            px,
+            weight,
+            family,
+            TEXT_ALIGN_LEFT,
+            true,
+            color,
+            text,
+        );
+    }
+}
 
 /// Snapshot of Copilot UI state consumed by [`render_copilot_scene`].
 pub(crate) struct SceneSnapshot<'a> {
@@ -29,6 +60,7 @@ pub(crate) struct SceneSnapshot<'a> {
     pub(crate) provider: LlmProvider,
     pub(crate) model: &'a str,
     pub(crate) prompt: &'a str,
+    pub(crate) prompt_focused: bool,
     pub(crate) transcript: &'a [String],
     pub(crate) scroll_offset: usize,
     pub(crate) mission_id: u64,
@@ -41,7 +73,7 @@ pub(crate) struct SceneSnapshot<'a> {
     pub(crate) theme: &'a ShellThemeSnapshot,
 }
 
-/// Queries `ui.shell_config` (with `session.status` theme fallback) for live Dark/Light/Accent sync.
+/// Queries `ui.shell_config` (with `ui.theme` and `session.status` fallbacks) for live 5-`ThemePack` sync.
 pub(crate) fn sync_copilot_theme(
     bus: &mut impl AssistantBus,
     current: &mut ShellThemeSnapshot,
@@ -51,7 +83,12 @@ pub(crate) fn sync_copilot_theme(
     if let Ok(resp) = bus.call(&query_shell_config_request())
         && resp.status.is_ok()
     {
-        got_theme_from_shell = resp.payload.get("theme").and_then(Value::as_str).is_some();
+        got_theme_from_shell = resp.payload.get("theme").and_then(Value::as_str).is_some()
+            || resp
+                .payload
+                .get("theme_pack")
+                .and_then(Value::as_str)
+                .is_some();
         next = parse_shell_config(&resp.payload);
     }
     if !got_theme_from_shell
@@ -60,6 +97,15 @@ pub(crate) fn sync_copilot_theme(
         && let Some(theme) = resp.payload.get("theme").and_then(Value::as_str)
     {
         next.dark = !theme.eq_ignore_ascii_case("light");
+        next.theme_pack = if next.dark {
+            if matches!(next.theme_pack, ThemePack::Alabaster) {
+                ThemePack::Obsidian
+            } else {
+                next.theme_pack
+            }
+        } else {
+            ThemePack::Alabaster
+        };
         got_theme_from_shell = true;
     }
     if !got_theme_from_shell
@@ -76,6 +122,15 @@ pub(crate) fn sync_copilot_theme(
         && let Some(theme) = resp.payload.get("theme").and_then(Value::as_str)
     {
         next.dark = !theme.eq_ignore_ascii_case("light");
+        next.theme_pack = if next.dark {
+            if matches!(next.theme_pack, ThemePack::Alabaster) {
+                ThemePack::Obsidian
+            } else {
+                next.theme_pack
+            }
+        } else {
+            ThemePack::Alabaster
+        };
     }
     if next != *current {
         *current = next;
@@ -85,16 +140,17 @@ pub(crate) fn sync_copilot_theme(
     }
 }
 
-/// Renders the Aurora Forge v5 Copilot semantic tree and compositor draw commands.
+/// Renders the Desktop v6 calm tonal Copilot semantic tree and compositor draw commands.
 pub(crate) fn render_copilot_scene(s: &SceneSnapshot<'_>) -> (Vec<Value>, Vec<Value>) {
     let w = u64::from(s.client_w).max(280);
     let h = u64::from(s.client_h).max(220);
     let pal = s.theme.palette();
 
     let mut sb = SceneBuilder::new();
+    // Must remain cmds[0] with `pal.bg_window` for theme-sync tests.
     sb.window_bg(&pal, w, h);
 
-    // 1. Compact top header bar (`y = 0..44`) with Copilot icon, model pill, provider pills & Clear.
+    // 1. Clean top header bar (`y = 0..44`) with Copilot icon, model pill, SegmentedControl providers & Clear.
     render_header(&mut sb, &pal, s, w);
 
     // 2. Compact CoW Mission, Guard, Cancel, and Resume action strip (`y = 44..78`).
@@ -103,12 +159,12 @@ pub(crate) fn render_copilot_scene(s: &SceneSnapshot<'_>) -> (Vec<Value>, Vec<Va
     // 3. Compact live budget & turn phase strip (`y = 78..102`).
     render_budget_strip(&mut sb, &pal, s, w);
 
-    // 4. Bottom-anchored prompt composer (`y = h - 72..h`) with rounded input + copper Send button.
+    // 4. Bottom-anchored prompt composer (`y = h - 72..h`) with v6 TextFieldState + Send button.
     let composer_h = 72u64;
     let composer_y = h.saturating_sub(composer_h).max(140);
     render_bottom_composer(&mut sb, &pal, s, w, h, composer_y);
 
-    // 5. Scrollable middle chat message area (`y = 104..composer_y - 6`) with rounded chat bubbles.
+    // 5. Clipped scrollable chat transcript (`y = 104..composer_y - 6`) with calm tonal bubbles + 4dp scrollbar.
     let chat_y = 104u64;
     let chat_h = composer_y.saturating_sub(chat_y + 6).max(36);
     render_chat_bubbles(&mut sb, &pal, s, w, chat_y, chat_h);
@@ -117,15 +173,17 @@ pub(crate) fn render_copilot_scene(s: &SceneSnapshot<'_>) -> (Vec<Value>, Vec<Va
 }
 
 fn render_header(sb: &mut SceneBuilder, pal: &ThemePalette, s: &SceneSnapshot<'_>, w: u64) {
-    sb.fill_rect(0, 0, w, 44, pal.bg_surface);
+    sb.fill_rect(0, 0, w, 44, pal.bg_window);
     sb.divider(pal, 0, 43, w);
 
-    sb.icon(12, 13, 18, icon::COPILOT, pal.accent);
-    sb.text_px(
-        36,
-        13,
-        14,
-        WEIGHT_BOLD,
+    sb.icon(12, 13, 17, icon::COPILOT, pal.accent);
+    draw_text(
+        sb,
+        35,
+        center_text_y(0, 44, TYPE_HEADING),
+        64,
+        TYPE_HEADING,
+        WEIGHT_SEMIBOLD,
         FAMILY_SANS,
         pal.text_primary,
         "Copilot",
@@ -133,89 +191,71 @@ fn render_header(sb: &mut SceneBuilder, pal: &ThemePalette, s: &SceneSnapshot<'_
 
     let compact = w < 560;
     let clear_w = if compact { 44u64 } else { 52u64 };
-    let oai_w = if compact { 48u64 } else { 58u64 };
-    let anth_w = if compact { 60u64 } else { 74u64 };
-    let gem_w = if compact { 48u64 } else { 58u64 };
-    let oll_w = if compact { 48u64 } else { 58u64 };
-    let gap = 5u64;
-
     let clear_x = w.saturating_sub(clear_w + 10);
-    let oll_x = clear_x.saturating_sub(oll_w + gap + 3);
-    let gem_x = oll_x.saturating_sub(gem_w + gap);
-    let anth_x = gem_x.saturating_sub(anth_w + gap);
-    let oai_x = anth_x.saturating_sub(oai_w + gap);
 
-    // Show model pill between title and provider pills when space allows.
-    let model_x = 100u64;
-    if oai_x > model_x + 76 {
-        let max_badge_w = oai_x.saturating_sub(model_x + 12).min(138);
-        let model_lbl = truncate_chars(
+    let seg_w = if compact {
+        w.saturating_sub(clear_w + 112).clamp(160, 232)
+    } else {
+        268u64
+    };
+    let seg_x = clear_x.saturating_sub(seg_w + 8);
+
+    // Show model badge between title and provider selector when space permits.
+    let model_x = 98u64;
+    if seg_x > model_x + 76 {
+        let max_badge_w = seg_x.saturating_sub(model_x + 12).min(144);
+        sb.rounded_rect(model_x, 12, max_badge_w, 20, 10, pal.accent_soft);
+        draw_text(
+            sb,
+            model_x + 8,
+            center_text_y(12, 20, TYPE_CAPTION),
+            max_badge_w.saturating_sub(16),
+            TYPE_CAPTION,
+            WEIGHT_MEDIUM,
+            FAMILY_SANS,
+            pal.accent,
             s.model,
-            (max_badge_w.saturating_sub(14) / 7).max(5) as usize,
-        );
-        sb.badge(
-            &model_lbl,
-            BadgeTone::Accent,
-            model_x,
-            12,
-            max_badge_w,
-            20,
-            pal,
         );
     }
 
-    let p_style = |prov: LlmProvider| {
-        if s.provider == prov {
-            ButtonStyle::ActivePill
-        } else {
-            ButtonStyle::Ghost
-        }
+    let active_idx = match s.provider {
+        LlmProvider::OpenAi => 0,
+        LlmProvider::Anthropic => 1,
+        LlmProvider::Gemini => 2,
+        LlmProvider::Ollama => 3,
     };
+    let options = [
+        SegmentOption {
+            id: NODE_PROV_OPENAI,
+            name: "provider_openai",
+            label: "OpenAI",
+            icon_id: None,
+        },
+        SegmentOption {
+            id: NODE_PROV_ANTHROPIC,
+            name: "provider_anthropic",
+            label: if compact { "Claude" } else { "Anthropic" },
+            icon_id: None,
+        },
+        SegmentOption {
+            id: NODE_PROV_GEMINI,
+            name: "provider_gemini",
+            label: "Gemini",
+            icon_id: None,
+        },
+        SegmentOption {
+            id: NODE_PROV_OLLAMA,
+            name: "provider_ollama",
+            label: "Ollama",
+            icon_id: None,
+        },
+    ];
+    let seg = SegmentedControl {
+        options: &options,
+        active_idx,
+    };
+    seg.render(sb, UiRect::new(seg_x, 8, seg_w, 28), pal);
 
-    sb.button(
-        NODE_PROV_OPENAI,
-        "provider_openai",
-        "OpenAI",
-        p_style(LlmProvider::OpenAi),
-        oai_x,
-        9,
-        oai_w,
-        26,
-        pal,
-    );
-    sb.button(
-        NODE_PROV_ANTHROPIC,
-        "provider_anthropic",
-        if compact { "Claude" } else { "Anthropic" },
-        p_style(LlmProvider::Anthropic),
-        anth_x,
-        9,
-        anth_w,
-        26,
-        pal,
-    );
-    sb.button(
-        NODE_PROV_GEMINI,
-        "provider_gemini",
-        "Gemini",
-        p_style(LlmProvider::Gemini),
-        gem_x,
-        9,
-        gem_w,
-        26,
-        pal,
-    );
-    sb.button(
-        NODE_PROV_OLLAMA,
-        "provider_ollama",
-        "Ollama",
-        p_style(LlmProvider::Ollama),
-        oll_x,
-        9,
-        oll_w,
-        26,
-        pal,
-    );
     sb.button(
         NODE_CLEAR,
         "clear_chat",
@@ -302,14 +342,23 @@ fn render_action_strip(sb: &mut SceneBuilder, pal: &ThemePalette, s: &SceneSnaps
     let badge_x = resume_x + resume_w + 8;
     if w > badge_x + 56 {
         let badge_w = w.saturating_sub(badge_x + 10);
-        let badge_chars = (badge_w.saturating_sub(14) / CHAR_W).max(8) as usize;
-        let badge_clip = truncate_chars(s.mission_badge, badge_chars);
-        let tone = if s.mission_id > 0 {
-            BadgeTone::Success
+        let (bg, fg) = if s.mission_id > 0 {
+            (pal.success_soft, pal.success)
         } else {
-            BadgeTone::Info
+            (pal.info_soft, pal.info)
         };
-        sb.badge(&badge_clip, tone, badge_x, strip_y + 6, badge_w, 22, pal);
+        sb.rounded_rect(badge_x, strip_y + 6, badge_w, 22, 11, bg);
+        draw_text(
+            sb,
+            badge_x + 8,
+            center_text_y(strip_y + 6, 22, TYPE_CAPTION),
+            badge_w.saturating_sub(16),
+            TYPE_CAPTION,
+            WEIGHT_MEDIUM,
+            FAMILY_SANS,
+            fg,
+            s.mission_badge,
+        );
         sb.push_node(
             NODE_MISSION_BADGE,
             "label",
@@ -350,15 +399,16 @@ fn render_budget_strip(sb: &mut SceneBuilder, pal: &ThemePalette, s: &SceneSnaps
     );
 
     let budget_w = phase_x.saturating_sub(20).max(120);
-    let budget_clip = truncate_chars(s.budget_summary, (budget_w / CHAR_W).max(14) as usize);
-    sb.text_px(
+    draw_text(
+        sb,
         12,
-        bar_y + 6,
-        11,
+        center_text_y(bar_y, 24, TYPE_CAPTION),
+        budget_w,
+        TYPE_CAPTION,
         WEIGHT_MEDIUM,
         FAMILY_MONO,
         pal.text_secondary,
-        &budget_clip,
+        s.budget_summary,
     );
     sb.push_node(
         NODE_BUDGET_BADGE,
@@ -380,28 +430,35 @@ fn render_chat_bubbles(
     chat_y: u64,
     chat_h: u64,
 ) {
+    let vp = UiRect::new(0, chat_y, w, chat_h);
     let pad_x = 12u64;
-    let inner_w = w.saturating_sub(pad_x * 2).max(160);
+    let inner_w = w.saturating_sub(pad_x * 2 + 8).max(150);
     let max_bubble_w = ((inner_w * 78) / 100).max(150).min(inner_w);
-    let max_chars = (max_bubble_w.saturating_sub(24) / CHAR_W).max(18) as usize;
+    let max_text_w = max_bubble_w.saturating_sub(24).max(80);
 
-    // Pre-wrap transcript lines into visual bubble specs so we can lay them out cleanly bottom-up.
     struct Bubble<'a> {
         idx: usize,
         raw: &'a str,
         lines: Vec<String>,
         h: u64,
+        family: u64,
     }
 
     let mut bubbles: Vec<Bubble<'_>> = Vec::with_capacity(s.transcript.len());
     for (idx, line) in s.transcript.iter().enumerate() {
-        let wrapped = wrap_text(line, max_chars, 3);
-        let bh = 12 + (wrapped.len() as u64) * 16;
+        let family = if line.starts_with("[Tool]") {
+            FAMILY_MONO
+        } else {
+            FAMILY_SANS
+        };
+        let wrapped = wrap_text_px(line, max_text_w, TYPE_SMALL, family, 3);
+        let bh = 14 + (wrapped.len() as u64) * 16;
         bubbles.push(Bubble {
             idx,
             raw: line.as_str(),
             lines: wrapped,
             h: bh,
+            family,
         });
     }
 
@@ -410,7 +467,7 @@ fn render_chat_bubbles(
         .saturating_sub(s.scroll_offset.min(bubbles.len().saturating_sub(1)));
     let mut selected_start = end_idx;
     let mut used_h = 0u64;
-    let gap = 7u64;
+    let gap = 8u64;
     while selected_start > 0 {
         let cand_h = bubbles[selected_start - 1].h + if used_h > 0 { gap } else { 0 };
         if used_h + cand_h > chat_h && selected_start < end_idx {
@@ -420,8 +477,28 @@ fn render_chat_bubbles(
         selected_start -= 1;
     }
 
+    let total_content_h: u64 = bubbles
+        .iter()
+        .map(|b| b.h + gap)
+        .sum::<u64>()
+        .saturating_add(8);
+    let hidden_above_h: u64 = bubbles[..selected_start].iter().map(|b| b.h + gap).sum();
+    let mut scroll_state = ScrollState {
+        offset_y: hidden_above_h,
+        offset_x: 0,
+        content_h: total_content_h,
+        content_w: vp.w,
+        viewport_h: vp.h,
+        viewport_w: vp.w,
+    };
+    scroll_state.clamp();
+
+    sb.push_clip(vp.x, vp.y, vp.w, vp.h, 0);
+
     let mut cur_y = chat_y + 4;
     let chat_bottom = chat_y + chat_h;
+    let right_edge = w.saturating_sub(pad_x + if scroll_state.can_scroll_y() { 8 } else { 0 });
+
     for b in &bubbles[selected_start..end_idx] {
         if cur_y + 20 > chat_bottom {
             break;
@@ -437,52 +514,54 @@ fn render_chat_bubbles(
         let is_ai =
             b.raw.starts_with("AI:") || b.raw.starts_with("AI [") || b.raw.starts_with("Approved");
 
-        let longest = b
+        let longest_px = b
             .lines
             .iter()
-            .map(|l| l.chars().count() as u64)
+            .map(|l| text_width_family(l, TYPE_SMALL, WEIGHT_REGULAR, b.family))
             .max()
-            .unwrap_or(10);
-        let bw = (longest.saturating_mul(CHAR_W) + 26).clamp(112, max_bubble_w);
+            .unwrap_or(80);
+        let bw = longest_px.saturating_add(26).clamp(112, max_bubble_w);
         let bx = if is_user {
-            w.saturating_sub(pad_x + bw)
+            right_edge.saturating_sub(bw).max(pad_x)
         } else {
             pad_x
         };
         let bh = b.h.min(chat_bottom.saturating_sub(cur_y));
 
-        let (bg, border, fg, family) = if is_user {
-            (pal.accent_soft, pal.accent, pal.text_primary, FAMILY_SANS)
+        // Calm tonal bubbles with subtle 1px `border_subtle` hairlines (ZERO neon borders!).
+        let (bg, fg) = if is_user {
+            (pal.accent_soft, pal.text_primary)
         } else if is_error {
-            (pal.danger_soft, pal.danger, pal.danger, FAMILY_SANS)
+            (pal.danger_soft, pal.danger)
         } else if is_tool {
-            (pal.success_soft, pal.success, pal.success, FAMILY_MONO)
+            (pal.success_soft, pal.success)
         } else if is_warn {
-            (pal.warning_soft, pal.warning, pal.warning, FAMILY_SANS)
+            (pal.warning_soft, pal.warning)
         } else if is_ai {
-            (
-                pal.bg_surface,
-                pal.border_strong,
-                pal.text_primary,
-                FAMILY_SANS,
-            )
+            (pal.bg_surface, pal.text_primary)
         } else {
-            (
-                pal.bg_elevated,
-                pal.border_subtle,
-                pal.text_secondary,
-                FAMILY_SANS,
-            )
+            (pal.bg_elevated, pal.text_secondary)
         };
 
-        sb.rounded_rect(bx, cur_y, bw, bh, 10, bg);
-        sb.rounded_border(bx, cur_y, bw, bh, 10, 1, border);
+        sb.rounded_rect(bx, cur_y, bw, bh, RADIUS_LG, bg);
+        sb.rounded_border(bx, cur_y, bw, bh, RADIUS_LG, 1, pal.border_subtle);
+        let line_max_w = bw.saturating_sub(24);
         for (li, ltxt) in b.lines.iter().enumerate() {
-            let ty = cur_y + 6 + (li as u64) * 16;
+            let ty = cur_y + 7 + (li as u64) * 16;
             if ty + 14 > cur_y + bh {
                 break;
             }
-            sb.text_px(bx + 12, ty, 12, WEIGHT_REGULAR, family, fg, ltxt);
+            draw_text(
+                sb,
+                bx + 12,
+                ty,
+                line_max_w,
+                TYPE_SMALL,
+                WEIGHT_REGULAR,
+                b.family,
+                fg,
+                ltxt,
+            );
         }
 
         sb.push_node(
@@ -498,25 +577,9 @@ fn render_chat_bubbles(
         cur_y += bh + gap;
     }
 
-    // Visual scroll indicator on right edge when scrolled or overflowed.
-    if selected_start > 0 || s.scroll_offset > 0 {
-        let track_x = w.saturating_sub(6);
-        sb.rounded_rect(
-            track_x,
-            chat_y + 4,
-            4,
-            chat_h.saturating_sub(8),
-            2,
-            pal.bg_elevated,
-        );
-        let total = bubbles.len().max(1) as u64;
-        let vis = (end_idx.saturating_sub(selected_start)).max(1) as u64;
-        let track_h = chat_h.saturating_sub(8);
-        let thumb_h = ((track_h * vis) / total).clamp(16, track_h);
-        let max_off = bubbles.len().saturating_sub(vis as usize).max(1) as u64;
-        let from_top = (max_off.saturating_sub(s.scroll_offset as u64)).min(max_off);
-        let thumb_y = chat_y + 4 + ((track_h.saturating_sub(thumb_h)) * from_top) / max_off;
-        sb.rounded_rect(track_x, thumb_y, 4, thumb_h, 2, pal.accent);
+    sb.pop_clip();
+    if selected_start > 0 || s.scroll_offset > 0 || scroll_state.can_scroll_y() {
+        scroll_state.draw_scrollbar(sb, vp, pal);
     }
 }
 
@@ -543,36 +606,19 @@ fn render_bottom_composer(
     let input_w = w.saturating_sub(send_w + 30).max(140);
     let send_x = 12 + input_w + 8;
 
-    // Rounded prompt composer input with accent focus ring (`role = "text_input"`).
-    sb.rounded_rect(12, input_y, input_w, input_h, 10, pal.bg_input);
-    sb.rounded_border(12, input_y, input_w, input_h, 10, 2, pal.accent);
-    let max_in_chars = (input_w.saturating_sub(22) / CHAR_W).max(12) as usize;
-    let (display, fg) = if s.prompt.is_empty() {
-        (String::from("Ask RusticOS Copilot..."), pal.text_muted)
-    } else {
-        (truncate_chars(s.prompt, max_in_chars), pal.text_primary)
-    };
-    sb.text_px(
-        22,
-        center_text_y(input_y, input_h, 13),
-        13,
-        WEIGHT_REGULAR,
-        FAMILY_SANS,
-        fg,
-        &display,
-    );
-    sb.push_node(
+    // Calm v6 TextFieldState prompt input (`2px` accent focus ring ONLY when focused, `self_caret` automatic).
+    let mut tf = TextFieldState::with_text(s.prompt, "Ask RusticOS Copilot...");
+    tf.focused = s.prompt_focused;
+    tf.render(
+        sb,
         NODE_PROMPT_INPUT,
-        "text_input",
         "prompt",
-        "",
-        s.prompt,
-        true,
-        (12, input_y, input_w, input_h),
-        &["focus", "click", "set_value", "submit"],
+        UiRect::new(12, input_y, input_w, input_h),
+        pal,
+        false,
     );
 
-    // Copper primary Send button (`NODE_ASK`, `name = "ask"`).
+    // Primary Send button (`NODE_ASK`, `name = "ask"`).
     sb.button(
         NODE_ASK,
         "ask",
@@ -587,18 +633,16 @@ fn render_bottom_composer(
 
     // Subtle status footer directly underneath composer.
     let status_y = h.saturating_sub(21);
-    let status_clip = truncate_chars(
-        s.status_line,
-        (w.saturating_sub(24) / CHAR_W).max(16) as usize,
-    );
-    sb.text_px(
+    draw_text(
+        sb,
         12,
         status_y,
-        11,
+        w.saturating_sub(24),
+        TYPE_CAPTION,
         WEIGHT_MEDIUM,
         FAMILY_SANS,
         pal.text_muted,
-        &status_clip,
+        s.status_line,
     );
     sb.push_node(
         NODE_STATUS,
@@ -612,65 +656,46 @@ fn render_bottom_composer(
     );
 }
 
-fn wrap_text(text: &str, max_chars: usize, max_lines: usize) -> Vec<String> {
-    if max_chars == 0 || max_lines == 0 {
+fn wrap_text_px(text: &str, max_px: u64, px: u16, family: u64, max_lines: usize) -> Vec<String> {
+    if max_px == 0 || max_lines == 0 {
         return Vec::new();
     }
+    let measure = |s: &str| {
+        if family == FAMILY_MONO {
+            text_width_family(s, px, WEIGHT_REGULAR, FAMILY_MONO)
+        } else {
+            text_width(s, px, WEIGHT_REGULAR)
+        }
+    };
     let mut lines = Vec::new();
     let mut cur = String::new();
-    let mut cur_len = 0usize;
 
     for word in text.split_whitespace() {
-        let wlen = word.chars().count();
-        if cur_len == 0 {
-            if wlen <= max_chars {
-                cur.push_str(word);
-                cur_len = wlen;
-            } else {
-                let clipped = truncate_chars(word, max_chars);
-                cur.push_str(&clipped);
-                cur_len = max_chars;
-            }
-        } else if cur_len + 1 + wlen <= max_chars {
-            cur.push(' ');
+        if cur.is_empty() {
             cur.push_str(word);
-            cur_len += 1 + wlen;
         } else {
-            lines.push(core::mem::take(&mut cur));
-            if lines.len() >= max_lines {
-                if let Some(last) = lines.last_mut() {
-                    *last = truncate_chars(last, max_chars.saturating_sub(3)) + "...";
-                }
-                return lines;
-            }
-            let piece = if wlen <= max_chars {
-                String::from(word)
+            let mut candidate = cur.clone();
+            candidate.push(' ');
+            candidate.push_str(word);
+            if measure(&candidate) <= max_px {
+                cur = candidate;
             } else {
-                truncate_chars(word, max_chars)
-            };
-            cur_len = piece.chars().count();
-            cur = piece;
+                lines.push(core::mem::take(&mut cur));
+                if lines.len() >= max_lines {
+                    if let Some(last) = lines.last_mut() {
+                        last.push(' ');
+                        last.push_str(word);
+                    }
+                    return lines;
+                }
+                cur.push_str(word);
+            }
         }
     }
     if !cur.is_empty() || lines.is_empty() {
         lines.push(cur);
     }
     lines
-}
-
-fn truncate_chars(text: &str, max_chars: usize) -> String {
-    if max_chars == 0 {
-        return String::new();
-    }
-    if text.chars().count() <= max_chars {
-        return String::from(text);
-    }
-    if max_chars <= 3 {
-        return text.chars().take(max_chars).collect();
-    }
-    let mut out: String = text.chars().take(max_chars - 3).collect();
-    out.push_str("...");
-    out
 }
 
 pub(crate) fn ui_req(action: &str, args: Vec<(String, Value)>) -> CallRequest {
@@ -710,6 +735,7 @@ mod tests {
             provider: LlmProvider::OpenAi,
             model: "gpt-4o-mini",
             prompt: "hello",
+            prompt_focused: true,
             transcript: &transcript,
             scroll_offset: 0,
             mission_id: 1,
@@ -761,5 +787,79 @@ mod tests {
             cmds[0].get("color").and_then(Value::as_u64),
             Some(u64::from(theme.palette().bg_window))
         );
+    }
+
+    #[test]
+    fn copilot_v6_theme_packs_calm_bubbles_clip_and_self_caret() {
+        let transcript = vec![
+            String::from("You: explain CoW rollback"),
+            String::from("AI: RusticFS creates atomic CoW snapshots before writes."),
+            String::from("[Tool] snap.list -> 3 snapshots"),
+            String::from("Error: sample error bubble"),
+        ];
+        for pack in ThemePack::ALL {
+            let theme = ShellThemeSnapshot {
+                dark: pack.is_dark(),
+                theme_pack: pack,
+                accent: AccentKind::Azure,
+                ..ShellThemeSnapshot::default()
+            };
+            let pal = theme.palette();
+            let (nodes, cmds) = render_copilot_scene(&SceneSnapshot {
+                client_w: 680,
+                client_h: 460,
+                provider: LlmProvider::Anthropic,
+                model: "claude-sonnet-4",
+                prompt: "check snapshots",
+                prompt_focused: false,
+                transcript: &transcript,
+                scroll_offset: 0,
+                mission_id: 2,
+                mission_badge: "Mission #2",
+                budget_summary: "Turns 1/8 | 1s/120s | ~120/32000 tok",
+                phase_label: "Idle",
+                is_active: false,
+                is_paused: false,
+                status_line: "Ready",
+                theme: &theme,
+            });
+            assert_eq!(
+                cmds[0].get("color").and_then(Value::as_u64),
+                Some(u64::from(pal.bg_window)),
+                "Copilot bg_window must match ThemePack::{pack:?}"
+            );
+            assert!(
+                cmds.iter()
+                    .any(|c| c.get("kind").and_then(Value::as_str) == Some("text_v6"))
+            );
+            assert!(
+                cmds.iter()
+                    .any(|c| c.get("kind").and_then(Value::as_str) == Some("push_clip"))
+                    && cmds
+                        .iter()
+                        .any(|c| c.get("kind").and_then(Value::as_str) == Some("pop_clip"))
+            );
+            // Zero neon borders on chat bubbles (no accent/danger/success rounded_border when prompt unfocused).
+            assert!(
+                !cmds.iter().any(|c| {
+                    c.get("kind").and_then(Value::as_str) == Some("rounded_border")
+                        && c.get("radius").and_then(Value::as_u64) == Some(u64::from(RADIUS_LG))
+                        && c.get("color").and_then(Value::as_u64)
+                            != Some(u64::from(pal.border_subtle))
+                }),
+                "Chat bubbles must use calm 1px border_subtle hairlines, zero neon outlines"
+            );
+            let prompt_node = nodes
+                .iter()
+                .find(|n| n.get("id").and_then(Value::as_u64) == Some(NODE_PROMPT_INPUT))
+                .expect("prompt input");
+            let acts = prompt_node.get("actions").and_then(Value::as_list).unwrap();
+            assert!(acts.iter().any(|a| a.as_str() == Some("self_caret")));
+            assert!(
+                cmds.len() < 180,
+                "Copilot cmds exceeded 180: {}",
+                cmds.len()
+            );
+        }
     }
 }

@@ -8,7 +8,8 @@
 use alloc::{format, string::String, vec, vec::Vec};
 use rustic_sdk::rbus::{CallRequest, CallResponse, RBusError, Value};
 use rustic_sdk::ui_kit::{
-    ShellThemeSnapshot, parse_shell_config, query_shell_config_request, query_theme_request,
+    ShellThemeSnapshot, ThemePack, parse_shell_config, query_shell_config_request,
+    query_theme_request,
 };
 
 pub use crate::scene::build_scene;
@@ -122,6 +123,7 @@ impl TelemetrySnapshot {
         let mut snap = self.shell_theme.clone();
         if self.theme.eq_ignore_ascii_case("light") {
             snap.dark = false;
+            snap.theme_pack = ThemePack::Alabaster;
         }
         snap
     }
@@ -166,7 +168,12 @@ fn query_live_theme(bus: &mut impl SysMonBus, session_theme: Option<&str>) -> Sh
         && resp.status.is_ok()
         && resp.payload.as_map().is_some()
     {
-        got_theme = resp.payload.get("theme").and_then(Value::as_str).is_some();
+        got_theme = resp.payload.get("theme").and_then(Value::as_str).is_some()
+            || resp
+                .payload
+                .get("theme_pack")
+                .and_then(Value::as_str)
+                .is_some();
         snap = parse_shell_config(&resp.payload);
     }
     if !got_theme
@@ -175,10 +182,28 @@ fn query_live_theme(bus: &mut impl SysMonBus, session_theme: Option<&str>) -> Sh
         && let Some(t) = resp.payload.get("theme").and_then(Value::as_str)
     {
         snap.dark = !t.eq_ignore_ascii_case("light");
+        snap.theme_pack = if snap.dark {
+            if matches!(snap.theme_pack, ThemePack::Alabaster) {
+                ThemePack::Obsidian
+            } else {
+                snap.theme_pack
+            }
+        } else {
+            ThemePack::Alabaster
+        };
         got_theme = true;
     }
     if !got_theme && let Some(t) = session_theme {
         snap.dark = !t.eq_ignore_ascii_case("light");
+        snap.theme_pack = if snap.dark {
+            if matches!(snap.theme_pack, ThemePack::Alabaster) {
+                ThemePack::Obsidian
+            } else {
+                snap.theme_pack
+            }
+        } else {
+            ThemePack::Alabaster
+        };
     }
     snap
 }
@@ -619,14 +644,35 @@ pub fn execute(bus: &mut impl SysMonBus, cfg: &SysMonConfig) -> Result<(), &'sta
                 snap = collect_snapshot(bus, refreshes, snap.selected_pid, status);
                 let vis = crate::scene::visible_proc_capacity(w, h);
                 snap.proc_scroll = prev_scroll.min(snap.procs.len().saturating_sub(vis));
-            } else if action == "scroll" {
-                let delta = arg.trim().parse::<i64>().unwrap_or(0);
+            } else if matches!(
+                action,
+                "scroll" | "scroll_up" | "scroll_down" | "page_up" | "page_down"
+            ) {
                 let vis = crate::scene::visible_proc_capacity(w, h);
                 let max_scroll = snap.procs.len().saturating_sub(vis);
-                if delta < 0 {
-                    snap.proc_scroll = snap.proc_scroll.saturating_add(1).min(max_scroll);
-                } else if delta > 0 {
-                    snap.proc_scroll = snap.proc_scroll.saturating_sub(1);
+                match action {
+                    "scroll" => {
+                        let delta = arg.trim().parse::<i64>().unwrap_or(0);
+                        if delta < 0 {
+                            snap.proc_scroll = snap.proc_scroll.saturating_add(1).min(max_scroll);
+                        } else if delta > 0 {
+                            snap.proc_scroll = snap.proc_scroll.saturating_sub(1);
+                        }
+                    }
+                    "scroll_down" => {
+                        snap.proc_scroll = snap.proc_scroll.saturating_add(1).min(max_scroll);
+                    }
+                    "scroll_up" => {
+                        snap.proc_scroll = snap.proc_scroll.saturating_sub(1);
+                    }
+                    "page_down" => {
+                        snap.proc_scroll =
+                            snap.proc_scroll.saturating_add(vis.max(1)).min(max_scroll);
+                    }
+                    "page_up" => {
+                        snap.proc_scroll = snap.proc_scroll.saturating_sub(vis.max(1));
+                    }
+                    _ => {}
                 }
             } else if action == "click"
                 && (NODE_PROC_ROW_BASE..NODE_PROC_ROW_BASE + MAX_VISIBLE_PROCS as u64)
@@ -637,7 +683,14 @@ pub fn execute(bus: &mut impl SysMonBus, cfg: &SysMonConfig) -> Result<(), &'sta
                 let idx = scroll + (node_id - NODE_PROC_ROW_BASE) as usize;
                 if let Some(p) = snap.procs.get(idx) {
                     snap.selected_pid = p.pid;
-                    snap.status_line = format!("Selected {} (PID {})", p.name, p.pid);
+                    snap.status_line = if p.killable {
+                        format!("Selected {} (PID {}) — ready to end", p.name, p.pid)
+                    } else {
+                        format!(
+                            "Selected {} (PID {}) — protected system process",
+                            p.name, p.pid
+                        )
+                    };
                 }
             }
         }
@@ -1101,5 +1154,79 @@ mod tests {
                 .all(|n| n.get("focused").and_then(Value::as_bool) != Some(true)),
             "SysMon process rows must not declare focused: true"
         );
+    }
+
+    #[test]
+    fn sysmon_v6_theme_packs_calm_rows_clip_and_text_v6() {
+        use rustic_sdk::ui_kit::{AccentKind, ThemePack};
+
+        let mut snap = TelemetrySnapshot {
+            total_frames: 4000,
+            free_frames: 1500,
+            cpu_usage_pct: 62,
+            cpu_cores: 4,
+            cpu_core_pcts: vec![55, 68, 42, 83],
+            uptime_ticks: 12_340,
+            aslr_source: String::from("RDRAND"),
+            fb_summary: String::from("Display: 1280x800 (virtio-gpu) | wins=2"),
+            net_summary: String::from("Net: 10.0.2.15 (2 rules)"),
+            audio_summary: String::from("Audio: VirtIO-Snd 80%"),
+            vault_summary: String::from("Vault: unlocked"),
+            drivers_summary: String::from("Watchdog: OK (0 rec)"),
+            status_line: String::from("Selected app-1 (PID 11) — ready to end"),
+            selected_pid: 11,
+            refreshes: 3,
+            ..TelemetrySnapshot::default()
+        };
+        for pid in 10..26u64 {
+            snap.procs.push(ProcEntry {
+                pid,
+                name: format!("app-{pid}"),
+                role: String::from("User App"),
+                killable: pid % 2 == 1,
+                cpu_pct: pid % 10,
+                stack_top: 0,
+                heap_base: 0,
+            });
+        }
+
+        for pack in ThemePack::ALL {
+            snap.set_shell_theme(ShellThemeSnapshot {
+                dark: pack.is_dark(),
+                theme_pack: pack,
+                accent: AccentKind::Azure,
+                ..ShellThemeSnapshot::default()
+            });
+            let expected = snap.effective_shell_theme().palette();
+            let (_nodes, cmds) = build_scene(&snap, 802, 535);
+            assert_eq!(
+                cmds[0].get("color").and_then(Value::as_u64),
+                Some(u64::from(expected.bg_window)),
+                "SysMon bg_window must match ThemePack::{pack:?}"
+            );
+            assert!(
+                cmds.iter()
+                    .any(|c| c.get("kind").and_then(Value::as_str) == Some("text_v6")),
+                "SysMon must emit text_v6 commands"
+            );
+            assert!(
+                cmds.iter()
+                    .any(|c| c.get("kind").and_then(Value::as_str) == Some("push_clip"))
+                    && cmds
+                        .iter()
+                        .any(|c| c.get("kind").and_then(Value::as_str) == Some("pop_clip")),
+                "SysMon process table must wrap rows in push_clip/pop_clip"
+            );
+            assert!(
+                !cmds.iter().any(|c| {
+                    c.get("kind").and_then(Value::as_str) == Some("rounded_border")
+                        && c.get("color").and_then(Value::as_u64)
+                            == Some(u64::from(expected.accent))
+                        && c.get("h").and_then(Value::as_u64) == Some(24)
+                }),
+                "Selected process rows must use calm tonal fills with zero neon accent borders"
+            );
+            assert!(cmds.len() < 160, "SysMon cmds exceeded 160: {}", cmds.len());
+        }
     }
 }

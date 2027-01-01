@@ -1271,3 +1271,64 @@ fn live_vfs_write_hides_and_refuses_for_mission_button() {
         st.status_line
     );
 }
+
+#[test]
+fn agents_v6_theme_packs_calm_sidebar_tonal_diff_and_clip() {
+    use rustic_sdk::ui_kit::{AccentKind, ThemePack};
+
+    let cfg = GuardConfig::parse("").unwrap();
+    for pack in ThemePack::ALL {
+        let expected_pal = ThemePalette::for_pack(pack, AccentKind::Azure);
+        let mut bus = MockAgentsBus::new([
+            MockEvent::hw(0, "resize", "960x640"),
+            MockEvent::hw(NODE_TAB_CHANGES, "click", ""),
+            MockEvent::hw(0, "close", ""),
+        ]);
+        bus.shell_config = Some(Value::Map(vec![
+            (
+                String::from("theme_pack"),
+                Value::Str(String::from(pack.as_str())),
+            ),
+            (String::from("accent"), Value::Str(String::from("azure"))),
+        ]));
+        execute(&cfg, &mut bus).unwrap();
+
+        assert_eq!(
+            bus.last_scene_cmds[0].get("color").and_then(Value::as_u64),
+            Some(u64::from(expected_pal.bg_window)),
+            "Agents bg_window must match ThemePack::{pack:?}"
+        );
+        assert!(
+            bus.last_scene_cmds
+                .iter()
+                .any(|c| c.get("kind").and_then(Value::as_str) == Some("text_v6")),
+            "Agents must emit text_v6 commands"
+        );
+        assert!(
+            bus.last_scene_cmds
+                .iter()
+                .any(|c| c.get("kind").and_then(Value::as_str) == Some("push_clip"))
+                && bus
+                    .last_scene_cmds
+                    .iter()
+                    .any(|c| c.get("kind").and_then(Value::as_str) == Some("pop_clip")),
+            "Agents diff panel must wrap rows in push_clip/pop_clip"
+        );
+        assert!(
+            !bus.last_scene_cmds.iter().any(|c| {
+                c.get("kind").and_then(Value::as_str) == Some("rounded_border")
+                    && c.get("color").and_then(Value::as_u64)
+                        == Some(u64::from(expected_pal.accent))
+                    && c.get("h").and_then(Value::as_u64).is_some_and(|h| h >= 36)
+            }),
+            "Selected sidebar session/mission cards must not draw neon accent outlines"
+        );
+        assert_scene_valid(
+            &bus.last_scene_nodes,
+            &bus.last_scene_cmds,
+            bus.last_scene_wire_bytes,
+            960,
+            640,
+        );
+    }
+}

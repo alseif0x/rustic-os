@@ -1,12 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Aurora Forge v5 semantic tree and syntax-highlighted in-canvas multi-line IDE renderer
-//! for `/bin/editor-gui.elf` (`M93`).
+//! RusticOS Desktop v6 calm tonal semantic tree and `ThemePack`-synced syntax-highlighted
+//! multi-line IDE renderer for `/bin/editor-gui.elf`.
 
 use alloc::{format, string::String, vec, vec::Vec};
 use rustic_sdk::rbus::Value;
 use rustic_sdk::ui_kit::{
-    BadgeTone, ButtonStyle, FAMILY_MONO, FAMILY_SANS, SceneBuilder, ThemePalette, WEIGHT_BOLD,
-    WEIGHT_MEDIUM, WEIGHT_REGULAR, center_text_y, icon,
+    BadgeTone, ButtonStyle, FAMILY_MONO, FAMILY_SANS, RADIUS_MD, RADIUS_SM, SceneBuilder,
+    ScrollState, TEXT_ALIGN_LEFT, TYPE_BODY, TYPE_CAPTION, TYPE_SMALL, TextFieldState,
+    ThemePalette, UiRect, WEIGHT_MEDIUM, WEIGHT_REGULAR, WEIGHT_SEMIBOLD, center_text_y, icon,
+    text_width,
 };
 
 use crate::app::{
@@ -18,20 +20,39 @@ use crate::app::{
     NODE_TAB_CLOSE_BASE, ROW_H, STATUS_BAR_H, find_ascii_ci,
 };
 use crate::buffer::{Pos, char_to_byte};
-use crate::highlight::{TokenKind, token_color, tokenize_line};
+use crate::highlight::{TokenKind, token_color_for_pack, tokenize_line};
 
-/// Hard command ceiling before the scrollbar + status footer so `cmds.len()` stays `< 160`
-/// across all viewport sizes (`320x240`..`3840x2160`) and well inside the 32 KiB RBus limit.
-const CMD_BUDGET_BEFORE_FOOTER: usize = 148;
+/// Hard command ceiling before `pop_clip` + scrollbar + 28dp status bar so `cmds.len()` stays
+/// strictly `< 160` across `320x240`..`3840x2160` and well inside the RBus payload budget.
+const CMD_BUDGET_BEFORE_FOOTER: usize = 142;
 
-fn fit_line(text: &str, max_px: u64) -> String {
-    let max_chars = (max_px / 7) as usize;
-    if max_chars <= 3 || text.chars().count() <= max_chars {
-        return String::from(text);
+#[allow(clippy::too_many_arguments)]
+fn draw_text(
+    sb: &mut SceneBuilder,
+    x: u64,
+    y: u64,
+    max_w: u64,
+    px: u16,
+    weight: u64,
+    family: u64,
+    color: u32,
+    text: &str,
+) {
+    let mw = max_w.min(u64::from(u16::MAX)) as u16;
+    if mw > 0 && !text.is_empty() {
+        sb.text_v6(
+            x,
+            y,
+            mw,
+            px,
+            weight,
+            family,
+            TEXT_ALIGN_LEFT,
+            true,
+            color,
+            text,
+        );
     }
-    let mut out: String = text.chars().take(max_chars - 3).collect();
-    out.push_str("...");
-    out
 }
 
 fn set_last_node_children(sb: &mut SceneBuilder, children: &[u64]) {
@@ -88,11 +109,11 @@ fn render_toolbar(
     compact_nav_in_tabs: bool,
 ) {
     let tab = state.tab();
-    sb.fill_rect(0, 0, cw, 40, pal.bg_surface);
+    sb.fill_rect(0, 0, cw, 40, pal.bg_window);
     sb.divider(pal, 0, 39, cw);
 
-    // Editor app icon on the left
-    sb.icon(10, 11, 18, icon::EDITOR, pal.accent);
+    // Editor app icon on the left.
+    sb.icon(10, 11, 17, icon::EDITOR, pal.accent);
 
     let compact = cw < 560;
     let gap = if compact { 4u64 } else { 6u64 };
@@ -147,20 +168,6 @@ fn render_toolbar(
         pal,
     );
     x += redo_w + gap;
-
-    let snap_w = if compact { 40 } else { 48 };
-    sb.button(
-        NODE_BTN_SNAP,
-        "SnapFile",
-        "Snap",
-        ButtonStyle::Secondary,
-        x,
-        7,
-        snap_w,
-        26,
-        pal,
-    );
-    x += snap_w + gap;
 
     let reload_w = if compact { 46 } else { 56 };
     let reload_lbl = if compact { "Load" } else { "Reload" };
@@ -217,14 +224,16 @@ fn render_toolbar(
             (x, 10, path_w, 20),
             &[],
         );
-        sb.text_px(
+        draw_text(
+            sb,
             x,
-            center_text_y(0, 40, 13),
-            13,
+            center_text_y(0, 40, TYPE_BODY),
+            path_w,
+            TYPE_BODY,
             WEIGHT_MEDIUM,
             FAMILY_SANS,
             pal.text_primary,
-            &fit_line(&tab.path, path_w),
+            &tab.path,
         );
         if show_badge {
             let (lbl, tone) = if tab.buf.dirty {
@@ -293,32 +302,36 @@ fn render_tab_strip(
     let mut cur_x = 8u64;
     let can_close = state.tabs.len() > 1;
     let max_tab_w =
-        (max_tabs_right.saturating_sub(8) / (state.tabs.len().max(1) as u64)).clamp(76, 176);
+        (max_tabs_right.saturating_sub(8) / (state.tabs.len().max(1) as u64)).clamp(76, 184);
 
     for (idx, t) in state.tabs.iter().take(MAX_TABS).enumerate() {
         let is_active = idx == state.active_tab;
+        let file_name = t.file_name();
         let tab_label = if t.buf.dirty {
-            format!("{}*", t.file_name())
+            format!("{file_name}*")
         } else {
-            String::from(t.file_name())
+            String::from(file_name)
         };
         let close_w = if can_close { 18u64 } else { 0u64 };
-        let wanted = ((tab_label.chars().count() as u64) * 7 + 20)
+        let dot_extra = if t.buf.dirty { 12u64 } else { 0u64 };
+        let weight = if is_active {
+            WEIGHT_SEMIBOLD
+        } else {
+            WEIGHT_REGULAR
+        };
+        let wanted = text_width(file_name, TYPE_SMALL, weight)
+            .saturating_add(20 + dot_extra)
             .clamp(68, max_tab_w.saturating_sub(close_w));
         let body_w = wanted.min(max_tabs_right.saturating_sub(cur_x + close_w));
         if body_w < 36 {
             break;
         }
         let total_w = body_w + close_w;
+        // Calm tonal active/inactive tabs (ZERO neon borders!).
         let bg = if is_active {
             pal.bg_surface
         } else {
             pal.bg_window
-        };
-        let border = if is_active {
-            pal.accent
-        } else {
-            pal.border_subtle
         };
         let fg = if is_active {
             pal.text_primary
@@ -327,20 +340,34 @@ fn render_tab_strip(
         };
 
         let tid = NODE_TAB_BASE + idx as u64;
-        sb.rounded_rect(cur_x, tab_y + 3, total_w, 22, 6, bg);
-        sb.rounded_border(cur_x, tab_y + 3, total_w, 22, 6, 1, border);
-        sb.text_px(
-            cur_x + 8,
-            center_text_y(tab_y + 3, 22, 12),
-            12,
-            if is_active {
-                WEIGHT_BOLD
-            } else {
-                WEIGHT_REGULAR
-            },
+        sb.rounded_rect(cur_x, tab_y + 3, total_w, 22, RADIUS_SM, bg);
+        if is_active {
+            sb.rounded_border(
+                cur_x,
+                tab_y + 3,
+                total_w,
+                22,
+                RADIUS_SM,
+                1,
+                pal.border_subtle,
+            );
+        }
+        let mut label_x = cur_x + 8;
+        if t.buf.dirty {
+            sb.circle(cur_x + 11, tab_y + 14, 3, pal.warning);
+            label_x += 10;
+        }
+        let label_w = (cur_x + body_w).saturating_sub(label_x + 4);
+        draw_text(
+            sb,
+            label_x,
+            center_text_y(tab_y + 3, 22, TYPE_SMALL),
+            label_w,
+            TYPE_SMALL,
+            weight,
             FAMILY_SANS,
             fg,
-            &fit_line(&tab_label, body_w.saturating_sub(10)),
+            file_name,
         );
         sb.push_node(
             tid,
@@ -357,15 +384,7 @@ fn render_tab_strip(
         if can_close {
             let cid = NODE_TAB_CLOSE_BASE + idx as u64;
             let cx = cur_x + body_w;
-            sb.text_px(
-                cx + 4,
-                center_text_y(tab_y + 3, 22, 12),
-                12,
-                WEIGHT_BOLD,
-                FAMILY_SANS,
-                pal.danger,
-                "x",
-            );
+            sb.icon(cx + 3, tab_y + 9, 10, icon::CLOSE, pal.text_muted);
             sb.push_node(
                 cid,
                 "button",
@@ -428,10 +447,12 @@ fn render_subbar(sb: &mut SceneBuilder, pal: &ThemePalette, state: &EditorState,
     if state.open_bar_open {
         sb.fill_rect(0, sub_y, cw, 30, pal.bg_surface);
         sb.divider(pal, 0, sub_y + 29, cw);
-        sb.text_px(
+        draw_text(
+            sb,
             10,
-            center_text_y(sub_y, 30, 12),
-            12,
+            center_text_y(sub_y, 30, TYPE_SMALL),
+            42,
+            TYPE_SMALL,
             WEIGHT_MEDIUM,
             FAMILY_SANS,
             pal.text_secondary,
@@ -440,18 +461,15 @@ fn render_subbar(sb: &mut SceneBuilder, pal: &ThemePalette, state: &EditorState,
         let open_w = cw.saturating_sub(150).max(110);
         let go_x = 56 + open_w + 6;
         let cancel_x = go_x + 54;
-        sb.input_field(
+        let mut tf = TextFieldState::with_text(&state.open_path_buf, "/work/file.rs");
+        tf.focused = state.open_bar_focused;
+        tf.render(
+            sb,
             NODE_OPEN_INPUT,
             "OpenTabInput",
-            &state.open_path_buf,
-            "/work/file.rs",
-            state.open_bar_focused,
-            false,
-            56,
-            sub_y + 3,
-            open_w,
-            24,
+            UiRect::new(56, sub_y + 3, open_w, 24),
             pal,
+            false,
         );
         sb.button(
             NODE_BTN_OPEN_GO,
@@ -478,10 +496,12 @@ fn render_subbar(sb: &mut SceneBuilder, pal: &ThemePalette, state: &EditorState,
     } else if state.find_open {
         sb.fill_rect(0, sub_y, cw, 30, pal.bg_surface);
         sb.divider(pal, 0, sub_y + 29, cw);
-        sb.text_px(
+        draw_text(
+            sb,
             10,
-            center_text_y(sub_y, 30, 12),
-            12,
+            center_text_y(sub_y, 30, TYPE_SMALL),
+            42,
+            TYPE_SMALL,
             WEIGHT_MEDIUM,
             FAMILY_SANS,
             pal.text_secondary,
@@ -501,18 +521,15 @@ fn render_subbar(sb: &mut SceneBuilder, pal: &ThemePalette, state: &EditorState,
                 state.find_matches.len()
             )
         };
-        sb.input_field(
+        let mut tf = TextFieldState::with_text(&state.find_query, "Search in file...");
+        tf.focused = state.find_focused;
+        tf.render(
+            sb,
             NODE_FIND_INPUT,
             "EditorFindInput",
-            &state.find_query,
-            "Search in file...",
-            state.find_focused,
-            false,
-            54,
-            sub_y + 3,
-            find_w,
-            24,
+            UiRect::new(54, sub_y + 3, find_w, 24),
             pal,
+            true,
         );
         let mut bx = 54 + find_w + 6;
         if show_badge {
@@ -553,47 +570,42 @@ pub fn build_scene(state: &EditorState, w: u64, h: u64) -> (Vec<Value>, Vec<Valu
     let m = CanvasMetrics::compute(w, h, state.subbar_open());
     let cw = m.cw;
     let ch = m.ch;
-    let pal = state.effective_shell_theme().palette();
-    let is_light = !pal.dark;
+    let eff_theme = state.effective_shell_theme();
+    let pal = eff_theme.palette();
+    let pack = eff_theme.theme_pack;
+    let term_pal = pack.terminal_palette();
     let tab = state.tab();
     let lang = tab.language();
     let compact_nav_in_tabs = cw < 480;
 
     let mut sb = SceneBuilder::new();
+    // Must remain cmds[0] with `pal.bg_window` for theme-sync tests.
     sb.window_bg(&pal, cw, ch);
 
     render_toolbar(&mut sb, &pal, state, cw, compact_nav_in_tabs);
     render_tab_strip(&mut sb, &pal, state, cw, compact_nav_in_tabs);
     render_subbar(&mut sb, &pal, state, cw);
 
-    // Code viewport container + rounded line-number gutter
+    // Code viewport container + gutter synchronized with `ThemePack::terminal_palette()`.
     let canvas_focused = state.canvas_focused();
-    let paper_bg = if pal.dark {
-        pal.bg_input
-    } else {
-        pal.bg_surface
-    };
+    let paper_bg = term_pal.bg;
     let row_active_bg = if pal.dark {
-        pal.bg_elevated
+        pal.bg_surface
     } else {
-        0xFFE8_F1FD
+        pal.bg_row_alt
     };
-    let selection_bg = if pal.dark { 0xFF25_4476 } else { 0xFFBF_DBFE };
-    let match_row_tint = if pal.dark {
-        pal.warning_soft
-    } else {
-        0xFFFE_F9C3
-    };
+    let selection_bg = term_pal.selection_bg;
+    let match_row_tint = pal.warning_soft;
 
-    sb.rounded_rect(CANVAS_X, m.doc_y, m.doc_w, m.doc_h, 8, paper_bg);
-    // Rounded line-number gutter strip on left of code viewport
+    sb.rounded_rect(CANVAS_X, m.doc_y, m.doc_w, m.doc_h, RADIUS_MD, paper_bg);
+    // Clean line-number gutter strip on left of code viewport.
     let gutter_w = (CODE_X - 6).saturating_sub(CANVAS_X + 1);
     sb.rounded_rect(
         CANVAS_X + 1,
         m.doc_y + 1,
         gutter_w,
         m.doc_h.saturating_sub(2),
-        6,
+        RADIUS_SM,
         pal.bg_sidebar,
     );
     sb.fill_rect(
@@ -608,13 +620,9 @@ pub fn build_scene(state: &EditorState, w: u64, h: u64) -> (Vec<Value>, Vec<Valu
         m.doc_y,
         m.doc_w,
         m.doc_h,
-        8,
+        RADIUS_MD,
         1,
-        if canvas_focused {
-            pal.accent
-        } else {
-            pal.border_subtle
-        },
+        pal.border_subtle,
     );
 
     let has_scrollbar = tab.buf.lines.len() > m.visible_rows;
@@ -628,6 +636,20 @@ pub fn build_scene(state: &EditorState, w: u64, h: u64) -> (Vec<Value>, Vec<Valu
     let active_match_line = state.find_matches.get(state.find_match_idx).copied();
     let end = (tab.scroll_top + m.visible_rows).min(tab.buf.lines.len());
     let total_vis = end.saturating_sub(tab.scroll_top);
+
+    let canvas_clip = UiRect::new(
+        CANVAS_X + 1,
+        m.doc_y + 1,
+        m.doc_w.saturating_sub(2),
+        m.doc_h.saturating_sub(2),
+    );
+    sb.push_clip(
+        canvas_clip.x,
+        canvas_clip.y,
+        canvas_clip.w,
+        canvas_clip.h,
+        0,
+    );
 
     let mut line_node_ids = Vec::with_capacity(total_vis);
     for (slot, line_idx) in (tab.scroll_top..end).enumerate() {
@@ -651,7 +673,7 @@ pub fn build_scene(state: &EditorState, w: u64, h: u64) -> (Vec<Value>, Vec<Valu
         let rows_left = total_vis.saturating_sub(slot + 1);
         let reserve_for_remaining = rows_left.saturating_mul(2);
 
-        // Active line or search match row backdrop
+        // Active line or search match row backdrop.
         if sb.cmds.len() + 2 <= CMD_BUDGET_BEFORE_FOOTER {
             if is_cur_line {
                 sb.fill_rect(
@@ -674,7 +696,7 @@ pub fn build_scene(state: &EditorState, w: u64, h: u64) -> (Vec<Value>, Vec<Valu
             }
         }
 
-        // Multi-line selection highlight rectangle on this row
+        // Multi-line selection highlight rectangle on this row.
         if let Some((s_pos, e_pos)) = sel_range
             && line_idx >= s_pos.line
             && line_idx <= e_pos.line
@@ -695,22 +717,21 @@ pub fn build_scene(state: &EditorState, w: u64, h: u64) -> (Vec<Value>, Vec<Valu
             }
         }
 
-        // Matching bracket highlight boxes (`()`, `[]`, `{}`)
+        // Calm tonal matching bracket pill (`()`, `[]`, `{}`, zero neon border).
         if let Some((b0, b1)) = bracket_pair {
             for bp in [b0, b1] {
                 if bp.line == line_idx
                     && bp.col >= tab.scroll_x
                     && bp.col < tab.scroll_x + m.visible_cols
-                    && sb.cmds.len() + 3 <= CMD_BUDGET_BEFORE_FOOTER
+                    && sb.cmds.len() + 2 <= CMD_BUDGET_BEFORE_FOOTER
                 {
                     let bx = CODE_X + ((bp.col - tab.scroll_x) as u64) * CHAR_W;
                     sb.rounded_rect(bx, ry + 1, CHAR_W, ROW_H - 2, 2, pal.accent_soft);
-                    sb.rounded_border(bx, ry + 1, CHAR_W, ROW_H - 2, 2, 1, pal.accent);
                 }
             }
         }
 
-        // Gutter line number
+        // Gutter line number.
         if sb.cmds.len() + 2 <= CMD_BUDGET_BEFORE_FOOTER {
             let gutter_col = if is_cur_line {
                 pal.accent
@@ -722,7 +743,7 @@ pub fn build_scene(state: &EditorState, w: u64, h: u64) -> (Vec<Value>, Vec<Valu
                 ry + 3,
                 12,
                 if is_cur_line {
-                    WEIGHT_BOLD
+                    WEIGHT_SEMIBOLD
                 } else {
                     WEIGHT_REGULAR
                 },
@@ -732,7 +753,7 @@ pub fn build_scene(state: &EditorState, w: u64, h: u64) -> (Vec<Value>, Vec<Valu
             );
         }
 
-        // Horizontally sliced syntax-highlighted code tokens (strict 8px mono alignment)
+        // Horizontally sliced syntax-highlighted code tokens (`ThemePack::terminal_palette`).
         let start_byte = char_to_byte(line_text, tab.scroll_x);
         let end_byte = char_to_byte(line_text, tab.scroll_x + m.visible_cols);
         let visible_slice = &line_text[start_byte..end_byte];
@@ -742,9 +763,9 @@ pub fn build_scene(state: &EditorState, w: u64, h: u64) -> (Vec<Value>, Vec<Valu
                 && sb.cmds.len() + spans.len() + reserve_for_remaining <= CMD_BUDGET_BEFORE_FOOTER;
             if spans.is_empty() || !can_emit_spans {
                 let single_col = if spans.len() == 1 {
-                    token_color(spans[0].kind, is_light) as u32
+                    token_color_for_pack(spans[0].kind, pack)
                 } else {
-                    token_color(TokenKind::Plain, is_light) as u32
+                    token_color_for_pack(TokenKind::Plain, pack)
                 };
                 sb.text_mono(CODE_X, ry + 2, single_col, visible_slice);
             } else {
@@ -752,14 +773,14 @@ pub fn build_scene(state: &EditorState, w: u64, h: u64) -> (Vec<Value>, Vec<Valu
                 for span in spans {
                     let slice = &visible_slice[span.start..span.end];
                     let col_px = CODE_X + col_chars * CHAR_W;
-                    let color = token_color(span.kind, is_light) as u32;
+                    let color = token_color_for_pack(span.kind, pack);
                     sb.text_mono(col_px, ry + 2, color, slice);
                     col_chars += slice.chars().count() as u64;
                 }
             }
         }
 
-        // Find query highlight overlay
+        // Find query highlight overlay.
         if state.find_open
             && !state.find_query.is_empty()
             && sb.cmds.len() + 3 <= CMD_BUDGET_BEFORE_FOOTER
@@ -782,10 +803,10 @@ pub fn build_scene(state: &EditorState, w: u64, h: u64) -> (Vec<Value>, Vec<Valu
                 3,
                 hl_color,
             );
-            sb.text_mono(CODE_X + col * CHAR_W, ry + 2, 0xFF0B_0E14, matched);
+            sb.text_mono(CODE_X + col * CHAR_W, ry + 2, term_pal.bg, matched);
         }
 
-        // Crisp 2px accent caret bar on active cursor position
+        // Crisp 2px cursor caret bar synced to `term_pal.cursor`.
         if canvas_focused
             && is_cur_line
             && tab.buf.cursor.col >= tab.scroll_x
@@ -793,11 +814,13 @@ pub fn build_scene(state: &EditorState, w: u64, h: u64) -> (Vec<Value>, Vec<Valu
             && sb.cmds.len() < CMD_BUDGET_BEFORE_FOOTER
         {
             let caret_x = CODE_X + ((tab.buf.cursor.col - tab.scroll_x) as u64) * CHAR_W;
-            sb.fill_rect(caret_x, ry + 1, 2, ROW_H - 2, pal.accent);
+            sb.fill_rect(caret_x, ry + 1, 2, ROW_H - 2, term_pal.cursor);
         }
     }
 
-    // Interactive CodeCanvas semantic document node (owns line paragraph children)
+    sb.pop_clip();
+
+    // Interactive CodeCanvas semantic document node (owns line paragraph children).
     let bracket_hint = match bracket_pair {
         Some((Pos { line: l0, col: c0 }, Pos { line: l1, col: c1 })) => {
             format!("match:{l0}:{c0}-{l1}:{c1}")
@@ -817,40 +840,59 @@ pub fn build_scene(state: &EditorState, w: u64, h: u64) -> (Vec<Value>, Vec<Valu
     );
     set_last_node_children(&mut sb, &line_node_ids);
 
-    // Rounded vertical scrollbar when file exceeds visible viewport
+    // Calm 4dp floating overlay vertical scrollbar via `ScrollState`.
     if has_scrollbar && m.doc_h > 24 {
-        let track_x = CANVAS_X + m.doc_w.saturating_sub(10);
-        let track_y = m.doc_y + 4;
-        let track_h = m.doc_h.saturating_sub(8);
-        sb.rounded_rect(track_x, track_y, 6, track_h, 3, pal.bg_elevated);
-        let max_scroll = tab.buf.lines.len().saturating_sub(m.visible_rows).max(1) as u64;
-        let thumb_h = ((track_h * (m.visible_rows as u64)) / (tab.buf.lines.len() as u64))
-            .max(20)
-            .min(track_h);
-        let top_clamped = (tab.scroll_top as u64).min(max_scroll);
-        let thumb_y = track_y + ((track_h.saturating_sub(thumb_h)) * top_clamped) / max_scroll;
-        sb.rounded_rect(track_x, thumb_y, 6, thumb_h, 3, pal.accent);
+        let mut scroll_state = ScrollState {
+            offset_y: (tab.scroll_top as u64).saturating_mul(ROW_H),
+            offset_x: 0,
+            content_h: (tab.buf.lines.len() as u64).saturating_mul(ROW_H),
+            content_w: canvas_clip.w,
+            viewport_h: (m.visible_rows as u64).saturating_mul(ROW_H),
+            viewport_w: canvas_clip.w,
+        };
+        scroll_state.clamp();
+        scroll_state.draw_scrollbar(&mut sb, canvas_clip, &pal);
     }
 
-    // Bottom Aurora Forge Status Footer
+    // Clean 28dp Bottom Status Bar: Status text | CoW Snapshot button | Language badge | Ln/Col.
+    render_status_bar(&mut sb, &pal, state, cw, ch, lang.display_name());
+
+    sb.finish("RusticOS Editor", cw, ch)
+}
+
+fn render_status_bar(
+    sb: &mut SceneBuilder,
+    pal: &ThemePalette,
+    state: &EditorState,
+    cw: u64,
+    ch: u64,
+    lang_name: &str,
+) {
     let bar_y = ch.saturating_sub(STATUS_BAR_H);
     sb.fill_rect(0, bar_y, cw, STATUS_BAR_H, pal.bg_surface);
-    sb.divider(&pal, 0, bar_y, cw);
+    sb.divider(pal, 0, bar_y, cw);
 
-    let status_y = center_text_y(bar_y, STATUS_BAR_H, 12);
+    let status_y = center_text_y(bar_y, STATUS_BAR_H, TYPE_CAPTION);
     let ide_meta = state.ide_meta_line();
-    let show_lang_pill = cw >= 460;
-    let lang_name = lang.display_name();
+
+    let meta_w = text_width(&ide_meta, TYPE_CAPTION, WEIGHT_MEDIUM)
+        .saturating_add(12)
+        .min(cw / 2);
+    let meta_x = cw.saturating_sub(meta_w + 8);
+
+    let show_lang_pill = cw >= 420;
     let lang_pill_w = if show_lang_pill {
-        ((lang_name.chars().count() as u64) * 7 + 16).clamp(48, 86)
+        text_width(lang_name, TYPE_CAPTION, WEIGHT_MEDIUM)
+            .saturating_add(16)
+            .clamp(48, 86)
     } else {
         0
     };
-    let meta_w = ((ide_meta.chars().count() as u64) * 7 + 10).min(cw / 2);
-    let meta_x = cw.saturating_sub(meta_w + 8);
-    let pill_x = meta_x.saturating_sub(lang_pill_w + 8);
-    let right_limit = if show_lang_pill { pill_x } else { meta_x };
-    let status_w = right_limit.saturating_sub(18).max(80);
+    let pill_x = meta_x.saturating_sub(lang_pill_w + if show_lang_pill { 8 } else { 0 });
+
+    let snap_w = if cw >= 480 { 66u64 } else { 46u64 };
+    let snap_x = pill_x.saturating_sub(snap_w + 8);
+    let status_w = snap_x.saturating_sub(18).max(40);
 
     sb.push_node(
         NODE_STATUS,
@@ -862,10 +904,12 @@ pub fn build_scene(state: &EditorState, w: u64, h: u64) -> (Vec<Value>, Vec<Valu
         (10, bar_y + 4, status_w, 20),
         &[],
     );
-    sb.text_px(
+    draw_text(
+        sb,
         10,
         status_y,
-        12,
+        status_w,
+        TYPE_CAPTION,
         WEIGHT_REGULAR,
         FAMILY_SANS,
         if state.status_is_error {
@@ -873,7 +917,20 @@ pub fn build_scene(state: &EditorState, w: u64, h: u64) -> (Vec<Value>, Vec<Valu
         } else {
             pal.text_secondary
         },
-        &fit_line(&state.status_line, status_w),
+        &state.status_line,
+    );
+
+    // Compact CoW Snapshot button inside the 28dp status bar.
+    sb.button(
+        NODE_BTN_SNAP,
+        "SnapFile",
+        if cw >= 480 { "Snapshot" } else { "Snap" },
+        ButtonStyle::Secondary,
+        snap_x,
+        bar_y + 4,
+        snap_w,
+        20,
+        pal,
     );
 
     if show_lang_pill {
@@ -884,7 +941,7 @@ pub fn build_scene(state: &EditorState, w: u64, h: u64) -> (Vec<Value>, Vec<Valu
             bar_y + 5,
             lang_pill_w,
             18,
-            &pal,
+            pal,
         );
     }
 
@@ -898,15 +955,86 @@ pub fn build_scene(state: &EditorState, w: u64, h: u64) -> (Vec<Value>, Vec<Valu
         (meta_x, bar_y + 4, meta_w, 20),
         &[],
     );
-    sb.text_px(
+    draw_text(
+        sb,
         meta_x + 4,
         status_y,
-        12,
+        meta_w.saturating_sub(4),
+        TYPE_CAPTION,
         WEIGHT_MEDIUM,
-        FAMILY_SANS,
+        FAMILY_MONO,
         pal.accent,
-        &fit_line(&ide_meta, meta_w),
+        &ide_meta,
     );
+}
 
-    sb.finish("RusticOS Editor", cw, ch)
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::buffer::TextBuffer;
+    use rustic_sdk::ui_kit::{AccentKind, ShellThemeSnapshot, ThemePack};
+
+    #[test]
+    fn editor_v6_syncs_all_five_theme_packs_clips_canvas_and_draws_modified_dot() {
+        let mut state = EditorState::new(String::from("/work/main.rs"));
+        state.tab_mut().buf = TextBuffer::from_text("fn main() {\n    let x = 42;\n}\n");
+        state.tab_mut().buf.dirty = true;
+        state.find_open = true;
+        state.find_focused = true;
+        state.find_query = String::from("main");
+
+        for pack in ThemePack::ALL {
+            state.set_shell_theme(ShellThemeSnapshot {
+                dark: pack.is_dark(),
+                theme_pack: pack,
+                accent: AccentKind::Azure,
+                ..ShellThemeSnapshot::default()
+            });
+            let expected_pal = state.effective_shell_theme().palette();
+            let expected_term = pack.terminal_palette();
+            let (nodes, cmds) = build_scene(&state, 680, 480);
+
+            assert_eq!(
+                cmds[0].get("color").and_then(Value::as_u64),
+                Some(u64::from(expected_pal.bg_window)),
+                "Editor bg_window must match ThemePack::{pack:?}"
+            );
+            assert!(
+                cmds.iter().any(|c| {
+                    c.get("kind").and_then(Value::as_str) == Some("rounded_rect")
+                        && c.get("color").and_then(Value::as_u64)
+                            == Some(u64::from(expected_term.bg))
+                }),
+                "Code canvas background must sync with ThemePack::{pack:?}.terminal_palette().bg"
+            );
+            assert!(
+                cmds.iter()
+                    .any(|c| c.get("kind").and_then(Value::as_str) == Some("circle")),
+                "Modified tab must draw a circle indicator dot"
+            );
+            assert!(
+                cmds.iter()
+                    .any(|c| c.get("kind").and_then(Value::as_str) == Some("push_clip"))
+                    && cmds
+                        .iter()
+                        .any(|c| c.get("kind").and_then(Value::as_str) == Some("pop_clip")),
+                "Code canvas must be wrapped in push_clip/pop_clip"
+            );
+            assert!(
+                cmds.iter()
+                    .any(|c| c.get("kind").and_then(Value::as_str) == Some("text_v6")),
+                "Editor chrome must emit text_v6 commands"
+            );
+            let find_in = nodes
+                .iter()
+                .find(|n| n.get("id").and_then(Value::as_u64) == Some(NODE_FIND_INPUT))
+                .expect("find input");
+            let acts = find_in.get("actions").and_then(Value::as_list).unwrap();
+            assert!(
+                acts.iter().any(|a| a.as_str() == Some("self_caret")),
+                "Find input must declare self_caret via TextFieldState"
+            );
+            assert!(cmds.len() < 160, "Editor cmds exceeded 160: {}", cmds.len());
+        }
+    }
 }
