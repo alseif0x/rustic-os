@@ -872,8 +872,10 @@ impl Desktop {
         else {
             return;
         };
+        let s = self.chrome_scale_pct();
+        let hdr_h = dp(MAG_HEADER_H, s).min(lens.h.saturating_sub(8));
         let (cx, cy) = self.magnifier_focus_center();
-        let (vp_w, vp_h) = (lens.w - 4, lens.h - 4 - MAG_HEADER_H);
+        let (vp_w, vp_h) = (lens.w - 4, lens.h - 4 - hdr_h);
         let (mx, my) = (
             self.surface.width().saturating_sub(1) as i32,
             self.surface.height().saturating_sub(1) as i32,
@@ -898,22 +900,22 @@ impl Desktop {
         }
         self.surface.blit_argb_slice(
             lens.x + 2,
-            lens.y + 2 + MAG_HEADER_H as i32,
+            lens.y + 2 + hdr_h as i32,
             vp_w,
             vp_h,
             &sampled,
             Some(lens),
         );
-        let hdr = Rect::new(lens.x + 2, lens.y + 2, lens.w - 4, MAG_HEADER_H);
+        let hdr = Rect::new(lens.x + 2, lens.y + 2, lens.w - 4, hdr_h);
         self.surface.fill_rect(hdr, HC_DESKTOP_BG);
         let p = self.a11y.magnifier_pct;
         let lbl = format!("MAG {}.{}x", p / 100, (p % 100) / 10);
         draw_vcentered(
             self,
             hdr,
-            hdr.x + 6,
+            hdr.x + dp(6, s) as i32,
             FontWeight::Regular,
-            DEFAULT_UI_FONT_PX,
+            dp(DEFAULT_UI_FONT_PX, s),
             HC_MAG_BORDER,
             &lbl,
         );

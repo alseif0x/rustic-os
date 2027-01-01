@@ -121,17 +121,19 @@ fn control_center_toggles_volume_slider_keymap_usb_and_footer_actions() {
     assert_eq!(card.w, CONTROL_CENTER_WIDTH_DP);
     let _ = desktop.render();
 
-    // 2x2 toggles: Network, Bluetooth, SSH, Theme.
+    // 2x2 toggles: Network, Bluetooth, SSH, Theme (Wi-Fi/BT/Theme delegate state to Supervisor).
     assert!(desktop.shell_telemetry().net_online);
     let net_r = desktop.control_center_item_rect("network").unwrap();
     let out = click_center(&mut desktop, net_r);
-    assert!(!desktop.shell_telemetry().net_online);
+    assert!(desktop.shell_telemetry().net_online);
     assert!(out.contains(&DesktopOutcome::LaunchRequested(String::from("toggle_net"))));
+    assert_eq!(desktop.active_overlay(), ShellOverlayKind::None);
+    desktop.set_shell_overlay(ShellOverlayKind::ControlCenter);
 
     assert!(!desktop.shell_telemetry().bt_enabled);
     let bt_r = desktop.control_center_item_rect("bluetooth").unwrap();
     let out = click_center(&mut desktop, bt_r);
-    assert!(desktop.shell_telemetry().bt_enabled);
+    assert!(!desktop.shell_telemetry().bt_enabled);
     assert!(out.contains(&DesktopOutcome::LaunchRequested(String::from("toggle_bt"))));
     assert_eq!(desktop.active_overlay(), ShellOverlayKind::None);
     desktop.set_shell_overlay(ShellOverlayKind::ControlCenter);
@@ -145,7 +147,7 @@ fn control_center_toggles_volume_slider_keymap_usb_and_footer_actions() {
     assert_eq!(desktop.theme(), ThemeMode::Dark);
     let theme_r = desktop.control_center_item_rect("theme").unwrap();
     let out = click_center(&mut desktop, theme_r);
-    assert_eq!(desktop.theme(), ThemeMode::Light);
+    assert_eq!(desktop.theme(), ThemeMode::Dark);
     assert!(out.contains(&DesktopOutcome::LaunchRequested(String::from(
         "toggle_theme"
     ))));

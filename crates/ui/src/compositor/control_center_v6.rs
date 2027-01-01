@@ -908,11 +908,9 @@ impl Desktop {
             self.drag = Some(DragMode::VolumeSlider { is_drawer: false });
             self.apply_volume_slider_x(l.vol_slider, px, outcomes);
         } else if l.wifi.contains_point(px, py) {
-            self.m92.telemetry.net_online = !self.m92.telemetry.net_online;
-            self.mark_full_dirty();
+            self.set_shell_overlay(ShellOverlayKind::None);
             outcomes.push(DesktopOutcome::LaunchRequested(String::from("toggle_net")));
         } else if l.bluetooth.contains_point(px, py) {
-            self.m92.telemetry.bt_enabled = !self.m92.telemetry.bt_enabled;
             self.set_shell_overlay(ShellOverlayKind::None);
             outcomes.push(DesktopOutcome::LaunchRequested(String::from("toggle_bt")));
         } else if l.power_profile.contains_point(px, py) {
@@ -924,11 +922,6 @@ impl Desktop {
                 next.as_str()
             )));
         } else if l.theme.contains_point(px, py) {
-            let next = match self.theme {
-                ThemeMode::Dark => ThemeMode::Light,
-                ThemeMode::Light => ThemeMode::Dark,
-            };
-            self.set_theme(next);
             outcomes.push(DesktopOutcome::LaunchRequested(String::from(
                 "toggle_theme",
             )));

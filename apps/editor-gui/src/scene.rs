@@ -943,8 +943,9 @@ fn render_status_bar(
     let status_y = center_text_y(bar_y, STATUS_BAR_H, TYPE_CAPTION);
     let ide_meta = state.ide_meta_line();
 
-    let meta_w = text_width(&ide_meta, TYPE_CAPTION, WEIGHT_MEDIUM)
-        .saturating_add(12)
+    let meta_w = (ide_meta.chars().count() as u64)
+        .saturating_mul(7)
+        .saturating_add(16)
         .min(cw / 2);
     let meta_x = cw.saturating_sub(meta_w + 8);
 

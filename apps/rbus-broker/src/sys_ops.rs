@@ -193,12 +193,26 @@ pub(crate) fn register_sys_schema(registry: &mut SchemaRegistry) {
                 "Request supervisor to launch a named desktop application from Spotlight or launcher",
             ),
             required_action: ActionMask::EXEC,
-            params: vec![p(
-                "app",
-                ParamType::Str,
-                true,
-                "Application identifier (terminal, browser, files, editor, guard, ai, store, sysmon, settings)",
-            )],
+            params: vec![
+                p(
+                    "app",
+                    ParamType::Str,
+                    true,
+                    "Application identifier (terminal, browser, files, editor, guard, ai, store, sysmon, settings)",
+                ),
+                p(
+                    "path",
+                    ParamType::Str,
+                    false,
+                    "Optional absolute directory/file path for file manager launches",
+                ),
+                p(
+                    "url",
+                    ParamType::Str,
+                    false,
+                    "Optional HTTP(S) URL for browser handoff launches",
+                ),
+            ],
         },
         ActionDesc {
             name: String::from("set_timezone"),
@@ -443,10 +457,29 @@ impl<F: BrokerFs> BrokerEngine<F> {
                 "invalid_launch_app",
             ));
         }
-        self.sys.pending_launch_app = Some(String::from(app));
+        let queued = if app == "files"
+            && let Some(raw_path) = req
+                .args
+                .iter()
+                .find(|(k, _)| k == "path")
+                .and_then(|(_, v)| v.as_str())
+        {
+            let trimmed = raw_path.trim();
+            if trimmed.starts_with('/')
+                && trimmed.len() <= 256
+                && !trimmed.chars().any(|c| c.is_control())
+            {
+                format!("files:{trimmed}")
+            } else {
+                String::from(app)
+            }
+        } else {
+            String::from(app)
+        };
+        self.sys.pending_launch_app = Some(queued.clone());
         let payload = Value::Map(vec![
             (String::from("queued"), Value::Bool(true)),
-            (String::from("app"), Value::Str(String::from(app))),
+            (String::from("app"), Value::Str(queued)),
         ]);
         Ok((None, payload, String::from("service:sys")))
     }

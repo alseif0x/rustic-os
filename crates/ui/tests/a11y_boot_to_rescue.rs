@@ -296,11 +296,16 @@ fn mouse_free_boot_to_rescue_journey_control_center_and_quick_drawer_tab_nav() {
     let _ = press_key(&mut desktop, KEY_TAB);
     assert_eq!(desktop.control_center_focused_item(), Some("network"));
 
-    // Activate Network toggle with Enter without touching the mouse.
+    // Activate Network tile with Enter without touching the mouse (opens Settings Wi-Fi via Supervisor).
     let net_before = desktop.shell_telemetry().net_online;
     let cc_net_out = press_key(&mut desktop, KEY_ENTER);
-    assert_eq!(desktop.shell_telemetry().net_online, !net_before);
+    assert_eq!(desktop.shell_telemetry().net_online, net_before);
     assert!(cc_net_out.contains(&DesktopOutcome::LaunchRequested(String::from("toggle_net"))));
+    assert_eq!(desktop.active_overlay(), ShellOverlayKind::None);
+    // Re-open Control Center for keyboard slider navigation check.
+    desktop.set_shell_overlay(ShellOverlayKind::ControlCenter);
+    let _ = press_key(&mut desktop, KEY_TAB);
+    assert_eq!(desktop.control_center_focused_item(), Some("network"));
 
     // Tab to vol_slider (index 5) and step volume with Left/Right + Space, rendering focus ring cleanly.
     for _ in 0..5 {

@@ -402,7 +402,7 @@ pub(crate) fn browser_tab_grants(
         ),
         (
             ResourceScope::Service(String::from("apps")),
-            ActionMask::READ | ActionMask::EXEC,
+            ActionMask::READ | ActionMask::WRITE | ActionMask::EXEC,
             ConfirmationPolicy::None,
         ),
         (

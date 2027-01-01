@@ -236,9 +236,11 @@ impl Desktop {
         outcomes: &mut Vec<DesktopOutcome>,
     ) {
         let use_graceful = self.hung_app.graceful_close_enabled
-            && self
-                .window(win_id)
-                .is_some_and(|w| w.owner_pid > 0 && (w.flags & super::WIN_FLAG_OVERLAY) == 0);
+            && self.window(win_id).is_some_and(|w| {
+                w.owner_pid > 0
+                    && (w.flags & super::WIN_FLAG_OVERLAY) == 0
+                    && (w.client_surface.is_some() || w.tree.nodes.len() > 1)
+            });
         if use_graceful {
             if self.request_graceful_close(win_id).is_ok() {
                 outcomes.push(DesktopOutcome::Action(super::ActionEvent {

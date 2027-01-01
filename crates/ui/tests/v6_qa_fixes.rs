@@ -679,8 +679,39 @@ fn live_graceful_close_triggers_hung_app_modal_with_safe_wait_default() {
     let mut desktop = Desktop::new(1280, 800);
     desktop.set_reduced_motion(true);
     desktop.set_graceful_close_enabled(true);
+    // Empty dummy window (no scene / surface, like `ui open DragMe ...`) closes immediately.
+    let dummy = desktop
+        .open_window(19, String::from("DragMe"), Rect::new(100, 100, 300, 180))
+        .unwrap();
+    let dummy_close = WindowChrome::v5_button_rects(
+        desktop.window(dummy).unwrap().bounds,
+        WindowControlsSide::Right,
+        100,
+    )[2]
+    .1;
+    let dummy_out = click_center(&mut desktop, dummy_close);
+    assert!(
+        dummy_out
+            .iter()
+            .any(|o| matches!(o, DesktopOutcome::WindowClosed(id) if *id == dummy)),
+        "empty dummy window without scene must close immediately: {dummy_out:?}"
+    );
+    assert!(desktop.window(dummy).is_none());
+
     let wid = desktop
         .open_window(77, String::from("HungApp"), Rect::new(200, 120, 480, 320))
+        .unwrap();
+    let mut hung_root = SemanticNode::new(0, Role::Window, "HungApp", Rect::new(0, 0, 480, 286));
+    hung_root.children = vec![1];
+    let hung_body = SemanticNode::new(1, Role::Label, "Body", Rect::new(16, 16, 200, 24));
+    desktop
+        .set_window_tree(
+            wid,
+            SemanticTree {
+                root: 0,
+                nodes: vec![hung_root, hung_body],
+            },
+        )
         .unwrap();
     let _ = desktop.render();
 

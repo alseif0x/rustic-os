@@ -484,15 +484,23 @@ impl Desktop {
                 )
                 .intersect(clip)
                 {
+                    let body_fpx = dp(10, s);
+                    let body_fit = fit_text_ellipsis(
+                        &mut self.typography,
+                        FontWeight::Regular,
+                        body_fpx,
+                        &body,
+                        body_w,
+                    );
                     draw_text_w(
                         &mut self.surface,
                         &mut self.typography,
                         FontWeight::Regular,
-                        dp(10, s),
+                        body_fpx,
                         tx,
                         nr.y + dp(25, s) as i32,
                         pal.text_secondary,
-                        &body,
+                        &body_fit,
                         Some(bc),
                     );
                 }
@@ -786,4 +794,38 @@ impl Desktop {
             Some(clip),
         );
     }
+}
+
+fn fit_text_ellipsis(
+    typo: &mut crate::glyph_atlas::TypographyEngine,
+    weight: FontWeight,
+    fpx: u32,
+    text: &str,
+    max_w: u32,
+) -> String {
+    if typo
+        .measure_text_weighted(FontFamily::Sans, weight, fpx, text)
+        .0
+        <= max_w
+    {
+        return String::from(text);
+    }
+    let ellipsis = "...";
+    let (ell_w, _) = typo.measure_text_weighted(FontFamily::Sans, weight, fpx, ellipsis);
+    if ell_w >= max_w {
+        return String::from(ellipsis);
+    }
+    let budget = max_w - ell_w;
+    let mut end = 0usize;
+    for (idx, ch) in text.char_indices() {
+        let next = idx + ch.len_utf8();
+        let (w, _) = typo.measure_text_weighted(FontFamily::Sans, weight, fpx, &text[..next]);
+        if w > budget {
+            break;
+        }
+        end = next;
+    }
+    let mut out = String::from(text[..end].trim_end());
+    out.push_str(ellipsis);
+    out
 }
