@@ -86,6 +86,13 @@ pub(super) const fn volume_icon_for_pct(pct: u8) -> IconId {
 
 impl Desktop {
     pub(super) fn compute_control_center_layout(&self) -> Option<ControlCenterLayout> {
+        self.compute_control_center_layout_offset(0)
+    }
+
+    pub(super) fn compute_control_center_layout_offset(
+        &self,
+        dy: i32,
+    ) -> Option<ControlCenterLayout> {
         if self.m92.active_overlay != ShellOverlayKind::ControlCenter {
             return None;
         }
@@ -118,7 +125,7 @@ impl Desktop {
         let h = total_h.min(self.height().saturating_sub(dp(16, s)).max(160));
         let margin = dp(10, s);
         let x = self.width().saturating_sub(w + margin) as i32;
-        let y = if self.shell_config.layout_mode == ShellLayoutMode::FloatingDock {
+        let base_y = if self.shell_config.layout_mode == ShellLayoutMode::FloatingDock {
             let anchor_b = self
                 .top_bar_rect()
                 .map_or(self.work_area().y, |r| r.bottom());
@@ -131,6 +138,7 @@ impl Desktop {
             anchor_y.saturating_sub(h as i32 + dp(6, s) as i32).max(4)
         };
 
+        let y = base_y.saturating_add(dy).max(0);
         let card = Rect::new(x, y, w, h);
         let ix = card.x + pad as i32;
         let iw = card.w.saturating_sub(pad * 2);
@@ -218,6 +226,19 @@ impl Desktop {
         self.compute_control_center_layout().map(|l| l.card)
     }
 
+    pub(super) fn control_center_visual_rect(&self) -> Option<Rect> {
+        let dy = self.popover_spring_dy(super::PopoverSpringKind::QuickSettings);
+        self.compute_control_center_layout_offset(dy)
+            .map(|l| l.card)
+    }
+
+    pub(super) fn control_center_visual_shadow_bounds(&self) -> Option<Rect> {
+        let card = self.control_center_visual_rect()?;
+        ShadowElevation::Floating
+            .expand_bounds_scaled(card, self.display_scale)
+            .intersect(self.surface.bounds())
+    }
+
     /// Returns the interactive rectangle for a Quick Settings control:
     /// `"network"`/`"wifi"`, `"bluetooth"`, `"power_profile"`, `"theme"`, `"dnd"`,
     /// `"screenshot"`, `"brightness_icon"`, `"brightness_slider"`, `"vol_mute"`,
@@ -248,7 +269,8 @@ impl Desktop {
     }
 
     pub(super) fn render_control_center(&mut self) {
-        let Some(l) = self.compute_control_center_layout() else {
+        let dy = self.popover_spring_dy(super::PopoverSpringKind::QuickSettings);
+        let Some(l) = self.compute_control_center_layout_offset(dy) else {
             return;
         };
         let s = self.chrome_scale_pct();

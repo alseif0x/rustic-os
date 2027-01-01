@@ -59,6 +59,14 @@ impl Desktop {
         }
     }
 
+    pub(super) fn active_tray_popup_visual_rect(&self) -> Option<Rect> {
+        match self.tray_popup {
+            Some(TrayPopup::Volume) => self.volume_popup_rect(),
+            Some(TrayPopup::Calendar) => self.calendar_popup_visual_rect(),
+            None => None,
+        }
+    }
+
     pub(super) fn hit_tray_popup_btn(&self, px: i32, py: i32) -> Option<u8> {
         match self.tray_popup {
             Some(TrayPopup::Volume) => {
@@ -79,9 +87,16 @@ impl Desktop {
 
     pub(super) fn dismiss_tray_popup(&mut self) -> bool {
         self.hovered_tray_popup_btn = None;
-        if let Some(rect) = self.active_tray_popup_rect() {
+        let vis_rect = self.active_tray_popup_visual_rect();
+        let log_rect = self.active_tray_popup_rect();
+        let _ = self.cancel_popover_spring(super::PopoverSpringKind::NotificationCenter);
+        if let Some(rect) = vis_rect.or(log_rect) {
             self.tray_popup = None;
-            self.mark_shadowed_dirty(rect, ShadowElevation::Floating);
+            let dirty = match (vis_rect, log_rect) {
+                (Some(a), Some(b)) => a.union(b),
+                _ => rect,
+            };
+            self.mark_shadowed_dirty(dirty, ShadowElevation::Floating);
             self.mark_shell_bars_dirty();
             true
         } else {

@@ -1208,7 +1208,8 @@ pub(super) fn poll_and_launch_gui_app(
             update_taskbar_status(rbus, desktop_session, true);
         }
         "screenshot" | "brightness_up" | "brightness_down" => {
-            let _ = desktop_actions::try_handle_desktop_action(vfs, rbus, desktop_session, app);
+            let _ =
+                desktop_actions::try_handle_desktop_action(vfs, rbus, jobs, desktop_session, app);
         }
         "eject_usb" => {
             eject_usb_drive(vfs, rbus, desktop_session);
@@ -1470,8 +1471,8 @@ pub(super) fn poll_and_launch_gui_app(
                 update_taskbar_status(rbus, desktop_session, true);
             }
         }
-        s if s.starts_with("brightness_set:") => {
-            let _ = desktop_actions::try_handle_desktop_action(vfs, rbus, desktop_session, s);
+        s if s.starts_with("brightness_set:") || s.starts_with("force_kill:") => {
+            let _ = desktop_actions::try_handle_desktop_action(vfs, rbus, jobs, desktop_session, s);
         }
         other => dispatch_desktop_launch(me, vfs, rbus, jobs, pending_rbus, desktop_session, other),
     }
