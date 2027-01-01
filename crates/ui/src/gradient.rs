@@ -3,7 +3,7 @@
 //! independent Aurora Forge atmospheric mesh wallpapers (`#![no_std]`, `#![forbid(unsafe_code)]`).
 
 use crate::color::{Color, blend_argb};
-use crate::draw::{blend_pixel_cov, walk_rounded_rect};
+use crate::draw::{blend_pixel_cov, span_all_opaque, walk_rounded_rect};
 use crate::surface::{Rect, Surface};
 
 /// Maximum stops supported by [`LinearGradient`] and [`RadialGradient`].
@@ -201,6 +201,71 @@ fn paint_dithered<F: Fn(u32, u32, usize, usize) -> Color>(
     );
 }
 
+struct PreparedStops {
+    count: usize,
+    all_opaque: bool,
+    pos_q16: [u32; MAX_GRADIENT_STOPS],
+    inv_span_q32: [u64; MAX_GRADIENT_STOPS],
+    colors: [Color; MAX_GRADIENT_STOPS],
+}
+
+impl PreparedStops {
+    fn new(stops: &[GradientStop]) -> Self {
+        let count = stops.len().min(MAX_GRADIENT_STOPS);
+        let mut pos_q16 = [0u32; MAX_GRADIENT_STOPS];
+        let mut inv_span_q32 = [0u64; MAX_GRADIENT_STOPS];
+        let mut colors = [Color::TRANSPARENT; MAX_GRADIENT_STOPS];
+        let mut all_opaque = count > 0;
+        for i in 0..count {
+            pos_q16[i] = ((stops[i].pos_u8 as u32) << 16) / 255;
+            colors[i] = stops[i].color;
+            if stops[i].color.a != 255 {
+                all_opaque = false;
+            }
+        }
+        for i in 0..count.saturating_sub(1) {
+            let span = pos_q16[i + 1].saturating_sub(pos_q16[i]) as u64;
+            if span > 0 {
+                inv_span_q32[i] = (1u64 << 32).div_ceil(span);
+            }
+        }
+        Self {
+            count,
+            all_opaque,
+            pos_q16,
+            inv_span_q32,
+            colors,
+        }
+    }
+
+    #[inline]
+    fn sample_fp4(&self, t_q16: u32) -> [u16; 4] {
+        if self.count == 0 {
+            return [0; 4];
+        }
+        let t = t_q16.min(65_536);
+        if self.count == 1 || t <= self.pos_q16[0] {
+            return fp4(self.colors[0]);
+        }
+        for i in 0..(self.count - 1) {
+            let p1 = self.pos_q16[i + 1];
+            if t <= p1 {
+                let p0 = self.pos_q16[i];
+                if p1 <= p0 {
+                    return fp4(self.colors[i + 1]);
+                }
+                let frac = (((t - p0) as u64 * self.inv_span_q32[i]) >> 16).min(65_536);
+                let inv = 65_536 - frac;
+                let (c0, c1) = (self.colors[i], self.colors[i + 1]);
+                let mix = |a: u8, b: u8| ((a as u64 * inv + b as u64 * frac) >> 12) as u16;
+                let a = ((c0.a as u64 * inv + c1.a as u64 * frac + 32_768) >> 16) as u16;
+                return [mix(c0.r, c1.r), mix(c0.g, c1.g), mix(c0.b, c1.b), a];
+            }
+        }
+        fp4(self.colors[self.count - 1])
+    }
+}
+
 /// Fills a rounded rectangle with a multi-stop [`LinearGradient`] using 4x4 Bayer RGB dithering.
 pub fn fill_linear_gradient(
     surface: &mut Surface,
@@ -212,38 +277,83 @@ pub fn fill_linear_gradient(
     if grad.count == 0 || rect.is_empty() {
         return;
     }
-    let stops = &grad.stops[..grad.count];
+    let prep = PreparedStops::new(&grad.stops[..grad.count]);
     let w_den = rect.w.saturating_sub(1).max(1) as u64;
     let h_den = rect.h.saturating_sub(1).max(1) as u64;
     let d_den = (rect.w.saturating_sub(1) + rect.h.saturating_sub(1)).max(1) as u64;
     if grad.dir == GradientDir::Vertical {
+        let step_y_q32 = (1u64 << 32).div_ceil(h_den);
         walk_rounded_rect(
             surface,
             rect,
             [radius; 4],
             clip,
             |span, _, ly, dx0, dy| {
-                let fp = sample_stops_fp4(stops, (((ly as u64) << 16) / h_den) as u32);
+                let t = ((ly as u64 * step_y_q32) >> 16).min(65_536) as u32;
+                let fp = prep.sample_fp4(t);
                 let pat = BAYER_4X4[dy & 3].map(|b| quantize_fp4(fp, b));
-                for (i, px) in span.iter_mut().enumerate() {
-                    blend_pixel_cov(px, pat[(dx0 + i) & 3], 255);
+                if prep.all_opaque {
+                    let argb = pat.map(Color::to_argb_u32);
+                    for (i, px) in span.iter_mut().enumerate() {
+                        *px = argb[(dx0 + i) & 3];
+                    }
+                } else {
+                    for (i, px) in span.iter_mut().enumerate() {
+                        blend_pixel_cov(px, pat[(dx0 + i) & 3], 255);
+                    }
                 }
             },
             |px, _, ly, dx, dy, cov| {
-                let fp = sample_stops_fp4(stops, (((ly as u64) << 16) / h_den) as u32);
+                let t = ((ly as u64 * step_y_q32) >> 16).min(65_536) as u32;
+                let fp = prep.sample_fp4(t);
                 blend_pixel_cov(px, quantize_fp4(fp, BAYER_4X4[dy & 3][dx & 3]), cov);
             },
         );
         return;
     }
-    paint_dithered(surface, rect, radius, clip, |lx, ly, dx, dy| {
-        let t = if grad.dir == GradientDir::Horizontal {
-            (((lx as u64) << 16) / w_den) as u32
-        } else {
-            ((((lx + ly) as u64) << 16) / d_den) as u32
-        };
-        quantize_fp4(sample_stops_fp4(stops, t), BAYER_4X4[dy & 3][dx & 3])
-    });
+
+    let step_q32 = if grad.dir == GradientDir::Horizontal {
+        (1u64 << 32).div_ceil(w_den)
+    } else {
+        (1u64 << 32).div_ceil(d_den)
+    };
+    let is_diag = grad.dir == GradientDir::Diagonal;
+
+    walk_rounded_rect(
+        surface,
+        rect,
+        [radius; 4],
+        clip,
+        |span, lx0, ly, dx0, dy| {
+            let bayer_row = &BAYER_4X4[dy & 3];
+            let start_idx = if is_diag {
+                (lx0 + ly) as u64
+            } else {
+                lx0 as u64
+            };
+            let mut acc = start_idx * step_q32;
+            if prep.all_opaque {
+                for (i, px) in span.iter_mut().enumerate() {
+                    let t = (acc >> 16).min(65_536) as u32;
+                    acc += step_q32;
+                    *px = quantize_fp4(prep.sample_fp4(t), bayer_row[(dx0 + i) & 3]).to_argb_u32();
+                }
+            } else {
+                for (i, px) in span.iter_mut().enumerate() {
+                    let t = (acc >> 16).min(65_536) as u32;
+                    acc += step_q32;
+                    let c = quantize_fp4(prep.sample_fp4(t), bayer_row[(dx0 + i) & 3]);
+                    blend_pixel_cov(px, c, 255);
+                }
+            }
+        },
+        |px, lx, ly, dx, dy, cov| {
+            let idx = if is_diag { (lx + ly) as u64 } else { lx as u64 };
+            let t = ((idx * step_q32) >> 16).min(65_536) as u32;
+            let c = quantize_fp4(prep.sample_fp4(t), BAYER_4X4[dy & 3][dx & 3]);
+            blend_pixel_cov(px, c, cov);
+        },
+    );
 }
 
 /// Fills a rounded rectangle with a [`RadialGradient`] using 4x4 Bayer dithering, clipped to `clip`.
@@ -257,18 +367,20 @@ pub fn fill_radial_gradient(
     if grad.count == 0 || grad.rx == 0 || grad.ry == 0 || rect.is_empty() {
         return;
     }
-    let (stops, rx, ry) = (&grad.stops[..grad.count], grad.rx as u64, grad.ry as u64);
+    let prep = PreparedStops::new(&grad.stops[..grad.count]);
+    let inv_rx_q28 = ((1u64 << 28) + grad.rx as u64 / 2) / grad.rx as u64;
+    let inv_ry_q28 = ((1u64 << 28) + grad.ry as u64 / 2) / grad.ry as u64;
     paint_dithered(surface, rect, radius, clip, |_, _, dx, dy| {
-        let nx = (((dx as i64 - grad.cx as i64).unsigned_abs()) << 12) / rx;
-        let ny = (((dy as i64 - grad.cy as i64).unsigned_abs()) << 12) / ry;
+        let nx = ((dx as i64 - grad.cx as i64).unsigned_abs() * inv_rx_q28) >> 16;
+        let ny = ((dy as i64 - grad.cy as i64).unsigned_abs() * inv_ry_q28) >> 16;
         let d2 = nx.saturating_mul(nx).saturating_add(ny.saturating_mul(ny));
-        let fp = sample_stops_fp4(stops, (d2.isqrt().min(4096) << 4) as u32);
+        let fp = prep.sample_fp4((d2.isqrt().min(4096) << 4) as u32);
         quantize_fp4(fp, BAYER_4X4[dy & 3][dx & 3])
     });
 }
 
 /// Blends a soft elliptical atmospheric glow centered at `(cx, cy)` with radii `(rx, ry)`
-/// using smooth quartic falloff `(1 - d^2)^2`, 4x4 Bayer alpha dithering, and SWAR blending.
+/// using smooth quartic falloff `(1 - d^2)^2`, 4x4 Bayer alpha dithering, and SIMD blending.
 pub fn blend_radial_glow(
     surface: &mut Surface,
     cx: i32,
@@ -294,28 +406,58 @@ pub fn blend_radial_glow(
     let (stride, pixels) = (surface.width() as usize, surface.pixels_mut());
     let (rgb, base_a) = (color.to_argb_u32() & 0x00FF_FFFF, color.a as u64);
     let (rx_u, ry_u) = (rx as u64, ry as u64);
+    let inv_rx_q28 = ((1u64 << 28) + rx_u / 2) / rx_u;
+    let inv_ry_q28 = ((1u64 << 28) + ry_u / 2) / ry_u;
+    let mut alpha_buf = [0u8; 256];
 
     for y in by0..by1 {
-        let ny = ((y - cy as i64).unsigned_abs() << 12) / ry_u;
+        let ny = ((y - cy as i64).unsigned_abs() * inv_ry_q28) >> 16;
         let ny2 = (ny * ny) >> 12;
         if ny2 >= 4096 {
             continue;
         }
         let max_dx = ((((4096 - ny2) << 12).isqrt() * rx_u) >> 12) as i64 + 1;
         let (row_base, bayer_row) = ((y as usize) * stride, &BAYER_4X4[(y as usize) & 3]);
-        for x in bx0.max(cx as i64 - max_dx)..bx1.min(cx as i64 + max_dx + 1) {
-            let nx = ((x - cx as i64).unsigned_abs() << 12) / rx_u;
-            let d2 = ((nx * nx) >> 12) + ny2;
-            if d2 >= 4096 {
-                continue;
+        let row_x0 = bx0.max(cx as i64 - max_dx);
+        let row_x1 = bx1.min(cx as i64 + max_dx + 1);
+        let mut x_cur = row_x0;
+        while x_cur < row_x1 {
+            let chunk_len = ((row_x1 - x_cur) as usize).min(alpha_buf.len());
+            let mut any_nonzero = false;
+            for (i, slot) in alpha_buf[..chunk_len].iter_mut().enumerate() {
+                let x = x_cur + i as i64;
+                let nx = ((x - cx as i64).unsigned_abs() * inv_rx_q28) >> 16;
+                let d2 = ((nx * nx) >> 12) + ny2;
+                if d2 >= 4096 {
+                    *slot = 0;
+                    continue;
+                }
+                let om = 4096 - d2;
+                let a_fp4 = ((base_a * ((om * om) >> 12)) >> 8) as u16;
+                let eff_a = ((a_fp4 + bayer_row[(x as usize) & 3]) >> 4).min(255) as u8;
+                *slot = eff_a;
+                if eff_a > 0 {
+                    any_nonzero = true;
+                }
             }
-            let om = 4096 - d2;
-            let a_fp4 = ((base_a * ((om * om) >> 12)) >> 8) as u16;
-            let eff_a = ((a_fp4 + bayer_row[(x as usize) & 3]) >> 4).min(255) as u8;
-            if eff_a > 0 {
-                let px = &mut pixels[row_base + x as usize];
-                *px = blend_argb(((eff_a as u32) << 24) | rgb, *px);
+            if any_nonzero {
+                let dst_start = row_base + x_cur as usize;
+                let dst_chunk = &mut pixels[dst_start..dst_start + chunk_len];
+                if span_all_opaque(dst_chunk) {
+                    rustic_simd_blit::blend_shadow_alpha_row(
+                        dst_chunk,
+                        &alpha_buf[..chunk_len],
+                        rgb,
+                    );
+                } else {
+                    for (px, &eff_a) in dst_chunk.iter_mut().zip(&alpha_buf[..chunk_len]) {
+                        if eff_a > 0 {
+                            *px = blend_argb(((eff_a as u32) << 24) | rgb, *px);
+                        }
+                    }
+                }
             }
+            x_cur += chunk_len as i64;
         }
     }
 }

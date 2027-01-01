@@ -19,7 +19,7 @@ use crate::wire::{SceneCmd, TEXT_ALIGN_CENTER, TEXT_ALIGN_RIGHT, TEXT_FLAG_ELLIP
 
 use super::hidpi;
 use super::scene_v5::{SceneV5State, decode_font_family, decode_font_weight};
-use super::{BlitSink, CompositorService, MAX_EVENTS_PER_WINDOW, QueuedEvent};
+use super::{BlitSink, CompositorService, QueuedEvent, lifecycle::push_bounded_event};
 
 /// Maximum nested `CMD_PUSH_CLIP` depth enforced by [`ClipStack`].
 pub const MAX_CLIP_DEPTH: usize = 16;
@@ -715,23 +715,19 @@ fn push_coalesced_resize(
     arg: String,
     origin: InputOrigin,
 ) {
-    if let Some(existing) = queue.iter_mut().rev().find(|e| e.event.action == "resize") {
-        existing.event.arg = arg;
-        return;
-    }
-    if queue.len() >= MAX_EVENTS_PER_WINDOW {
-        let _ = queue.pop_front();
-    }
-    queue.push_back(QueuedEvent {
-        event: ActionEvent {
-            window_id,
-            node_id: 0,
-            action: String::from("resize"),
-            arg,
+    push_bounded_event(
+        queue,
+        QueuedEvent {
+            event: ActionEvent {
+                window_id,
+                node_id: 0,
+                action: String::from("resize"),
+                arg,
+            },
+            origin,
+            admin_synthetic: false,
         },
-        origin,
-        admin_synthetic: false,
-    });
+    );
 }
 
 /// Pushes (or updates in-place) a logical `"resize"` action event for `window_id`.
@@ -756,8 +752,9 @@ pub(super) fn push_window_resize_event<S: BlitSink>(
     push_coalesced_resize(q, window_id, arg, InputOrigin::Hardware);
 }
 
-/// Enqueues a compositor-generated [`ActionEvent`] onto `svc`, unscaling HiDPI coordinates
-/// and coalescing `"resize"`, `"scroll"`, and `"scroll_h"` in-place at any queue position.
+/// Enqueues a compositor-generated [`ActionEvent`] onto `svc`, unscaling HiDPI coordinates,
+/// coalescing `"resize"`, `"scroll"`, `"scroll_h"`, and consecutive `"drag"` events in-place,
+/// and protecting lifecycle events from eviction.
 pub(super) fn enqueue_window_action<S: BlitSink>(
     svc: &mut CompositorService<S>,
     mut ev: ActionEvent,
@@ -767,29 +764,14 @@ pub(super) fn enqueue_window_action<S: BlitSink>(
     let win_id = ev.window_id;
     if svc.desktop.window(win_id).is_some() {
         let q = svc.events.entry(win_id).or_default();
-        if ev.action == "resize" {
-            push_coalesced_resize(q, win_id, ev.arg, origin);
-            return;
-        }
-        if (ev.action == "scroll" || ev.action == "scroll_h")
-            && let Ok(delta) = ev.arg.parse::<i32>()
-            && let Some(existing) = q
-                .iter_mut()
-                .rev()
-                .find(|e| e.event.action == ev.action && e.event.node_id == ev.node_id)
-            && let Ok(prev) = existing.event.arg.parse::<i32>()
-        {
-            existing.event.arg = format!("{}", prev.saturating_add(delta));
-            return;
-        }
-        if q.len() >= MAX_EVENTS_PER_WINDOW {
-            let _ = q.pop_front();
-        }
-        q.push_back(QueuedEvent {
-            event: ev,
-            origin,
-            admin_synthetic: false,
-        });
+        push_bounded_event(
+            q,
+            QueuedEvent {
+                event: ev,
+                origin,
+                admin_synthetic: false,
+            },
+        );
     } else {
         let owner_pid = svc
             .window_owners

@@ -17,6 +17,7 @@ members = [
     "crates/crypto",
     "crates/pkg",
     "crates/net",
+    "crates/simd-blit",
     "crates/ui",
     "crates/web",
     "crates/wasm",

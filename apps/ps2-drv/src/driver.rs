@@ -421,7 +421,6 @@ mod guest {
                     }
                 }
                 Request::Poll => {
-                    driver.poll();
                     let (events, count) = driver.drain_events();
                     if send_reply(&endpoint, correlation, Reply::events(&events[..count])).is_err()
                     {

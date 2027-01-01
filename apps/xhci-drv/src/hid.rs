@@ -241,6 +241,12 @@ impl KeyboardState {
             out.push(VirtioInputEvent::new(EV_SYN, SYN_REPORT, 0));
         }
     }
+
+    /// Emits evdev key-up events (`value = 0`) for every currently held modifier and key
+    /// (called on USB port detach so unplugged keyboards never leave stuck keys).
+    pub fn release_all(&mut self, out: &mut Vec<VirtioInputEvent>) {
+        self.process_report(&[0u8; 8], out);
+    }
 }
 
 /// Stateful USB HID Boot Protocol Mouse translator (3- or 4-byte report -> evdev buttons + REL).
@@ -287,6 +293,12 @@ impl MouseState {
         if out.len() > start_len {
             out.push(VirtioInputEvent::new(EV_SYN, SYN_REPORT, 0));
         }
+    }
+
+    /// Emits evdev button-up events (`value = 0`) for every currently held mouse button
+    /// (called on USB port detach so unplugged mice never leave stuck buttons).
+    pub fn release_all(&mut self, out: &mut Vec<VirtioInputEvent>) {
+        self.process_report(&[0u8; 4], out);
     }
 }
 
@@ -338,7 +350,7 @@ pub const fn hid_usage_to_evdev(usage: u8) -> Option<u16> {
         0x2e => Some(13),                                // =
         0x2f => Some(26),                                // [
         0x30 => Some(27),                                // ]
-        0x31 => Some(43),                                // \
+        0x31 | 0x32 => Some(43),                         // \ / ISO Non-US # (ç/Ç/} on ISO-ES)
         0x33 => Some(39),                                // ;
         0x34 => Some(40),                                // '
         0x35 => Some(41),                                // `
@@ -349,6 +361,7 @@ pub const fn hid_usage_to_evdev(usage: u8) -> Option<u16> {
         0x3a..=0x43 => Some(59 + (usage - 0x3a) as u16), // F1..F10
         0x44 => Some(87),                                // F11
         0x45 => Some(88),                                // F12
+        0x46 => Some(99),                                // PrintScreen / SysRq
         0x49 => Some(110),                               // Insert
         0x4a => Some(102),                               // Home
         0x4b => Some(104),                               // PageUp
@@ -359,6 +372,25 @@ pub const fn hid_usage_to_evdev(usage: u8) -> Option<u16> {
         0x50 => Some(105),                               // Left
         0x51 => Some(108),                               // Down
         0x52 => Some(103),                               // Up
+        0x53 => Some(69),                                // NumLock
+        0x54 => Some(98),                                // KP /
+        0x55 => Some(55),                                // KP *
+        0x56 => Some(74),                                // KP -
+        0x57 => Some(78),                                // KP +
+        0x58 => Some(96),                                // KP Enter
+        0x59 => Some(79),                                // KP 1
+        0x5a => Some(80),                                // KP 2
+        0x5b => Some(81),                                // KP 3
+        0x5c => Some(75),                                // KP 4
+        0x5d => Some(76),                                // KP 5
+        0x5e => Some(77),                                // KP 6
+        0x5f => Some(71),                                // KP 7
+        0x60 => Some(72),                                // KP 8
+        0x61 => Some(73),                                // KP 9
+        0x62 => Some(82),                                // KP 0
+        0x63 => Some(83),                                // KP .
+        0x64 => Some(86),                                // ISO 102nd (< / > / | on ISO-ES)
+        0x65 => Some(127),                               // Application / Menu (KEY_COMPOSE)
         _ => None,
     }
 }
@@ -433,6 +465,76 @@ mod tests {
                 VirtioInputEvent::new(EV_REL, REL_X, 5),
                 VirtioInputEvent::new(EV_REL, REL_Y, (-3i32) as u32),
                 VirtioInputEvent::new(EV_REL, REL_WHEEL, 1),
+                VirtioInputEvent::new(EV_SYN, SYN_REPORT, 0),
+            ]
+        );
+    }
+
+    #[test]
+    fn maps_iso_es_numpad_and_releases_all_keys_on_detach() {
+        // ISO-ES Non-US keys: 0x32 -> KEY_BACKSLASH (43 = ç/Ç/}), 0x64 -> KEY_102ND (86 = </>|).
+        assert_eq!(hid_usage_to_evdev(0x32), Some(43));
+        assert_eq!(hid_usage_to_evdev(0x64), Some(86));
+        assert_eq!(hid_usage_to_evdev(0x46), Some(99));
+        assert_eq!(hid_usage_to_evdev(0x65), Some(127));
+
+        // Full Numpad block 0x53..=0x63.
+        let expected_numpad: [(u8, u16); 17] = [
+            (0x53, 69),
+            (0x54, 98),
+            (0x55, 55),
+            (0x56, 74),
+            (0x57, 78),
+            (0x58, 96),
+            (0x59, 79),
+            (0x5a, 80),
+            (0x5b, 81),
+            (0x5c, 75),
+            (0x5d, 76),
+            (0x5e, 77),
+            (0x5f, 71),
+            (0x60, 72),
+            (0x61, 73),
+            (0x62, 82),
+            (0x63, 83),
+        ];
+        for (usage, evdev) in expected_numpad {
+            assert_eq!(
+                hid_usage_to_evdev(usage),
+                Some(evdev),
+                "usage 0x{usage:02x}"
+            );
+        }
+
+        // USB port detach releases all held keys, modifiers, and buttons cleanly.
+        let mut kbd = KeyboardState::default();
+        let mut out = Vec::new();
+        kbd.process_report(&[0x03, 0, 0x32, 0x64, 0, 0, 0, 0], &mut out);
+        out.clear();
+        kbd.release_all(&mut out);
+        assert_eq!(
+            out,
+            [
+                VirtioInputEvent::new(EV_KEY, 29, 0),
+                VirtioInputEvent::new(EV_KEY, 42, 0),
+                VirtioInputEvent::new(EV_KEY, 43, 0),
+                VirtioInputEvent::new(EV_KEY, 86, 0),
+                VirtioInputEvent::new(EV_SYN, SYN_REPORT, 0),
+            ]
+        );
+        out.clear();
+        kbd.release_all(&mut out);
+        assert!(out.is_empty(), "second release_all is a no-op");
+
+        let mut mouse = MouseState::default();
+        mouse.process_report(&[0x03, 0, 0, 0], &mut out);
+        out.clear();
+        mouse.release_all(&mut out);
+        assert_eq!(
+            out,
+            [
+                VirtioInputEvent::new(EV_KEY, BTN_LEFT, 0),
+                VirtioInputEvent::new(EV_KEY, BTN_RIGHT, 0),
                 VirtioInputEvent::new(EV_SYN, SYN_REPORT, 0),
             ]
         );

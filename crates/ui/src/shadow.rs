@@ -10,7 +10,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::color::{blend_argb, div255_round};
-use crate::draw::corner_coverage;
+use crate::draw::{corner_coverage, span_all_opaque};
 use crate::surface::{Rect, Surface};
 
 const MAX_CACHED_CORNER_RADIUS: u32 = 128;
@@ -419,24 +419,50 @@ impl ShadowCache {
             let left_end = vx1.min(skip_x0.max(vx0));
             let right_start = vx0.max(skip_x1.max(left_end));
 
-            for x in (vx0..left_end).chain(right_start..vx1) {
-                let a_key = if in_key_y && x >= kx0 && x < kx1 {
-                    let klx = (x - kx0).min(kx1 - 1 - x) as usize;
-                    self.key.sample(klx, kly, key_spec.alpha)
-                } else {
-                    0
-                };
-                let a_amb = if in_amb_y && x >= ax0 && x < ax1 {
-                    let alx = (x - ax0).min(ax1 - 1 - x) as usize;
-                    self.ambient.sample(alx, aly, amb_spec.alpha)
-                } else {
-                    0
-                };
-
-                let a = combine_shadow_alpha(a_key, a_amb);
-                if a > 0 {
-                    let px = &mut pixels[row_base + x as usize];
-                    *px = blend_argb((a as u32) << 24, *px);
+            let mut alpha_buf = [0u8; 256];
+            for (seg_x0, seg_x1) in [(vx0, left_end), (right_start, vx1)] {
+                let mut cx = seg_x0;
+                while cx < seg_x1 {
+                    let chunk_len = ((seg_x1 - cx) as usize).min(alpha_buf.len());
+                    let mut any_nonzero = false;
+                    for (i, slot) in alpha_buf[..chunk_len].iter_mut().enumerate() {
+                        let x = cx + i as i64;
+                        let a_key = if in_key_y && x >= kx0 && x < kx1 {
+                            let klx = (x - kx0).min(kx1 - 1 - x) as usize;
+                            self.key.sample(klx, kly, key_spec.alpha)
+                        } else {
+                            0
+                        };
+                        let a_amb = if in_amb_y && x >= ax0 && x < ax1 {
+                            let alx = (x - ax0).min(ax1 - 1 - x) as usize;
+                            self.ambient.sample(alx, aly, amb_spec.alpha)
+                        } else {
+                            0
+                        };
+                        let a = combine_shadow_alpha(a_key, a_amb);
+                        *slot = a;
+                        if a > 0 {
+                            any_nonzero = true;
+                        }
+                    }
+                    if any_nonzero {
+                        let dst_start = row_base + cx as usize;
+                        let dst_chunk = &mut pixels[dst_start..dst_start + chunk_len];
+                        if span_all_opaque(dst_chunk) {
+                            rustic_simd_blit::blend_shadow_alpha_row(
+                                dst_chunk,
+                                &alpha_buf[..chunk_len],
+                                0,
+                            );
+                        } else {
+                            for (px, &a) in dst_chunk.iter_mut().zip(&alpha_buf[..chunk_len]) {
+                                if a > 0 {
+                                    *px = blend_argb((a as u32) << 24, *px);
+                                }
+                            }
+                        }
+                    }
+                    cx += chunk_len as i64;
                 }
             }
         }

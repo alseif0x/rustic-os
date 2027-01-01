@@ -11,11 +11,11 @@ use super::{BlitSink, CompositorService};
 
 impl<S: BlitSink> CompositorService<S> {
     pub(super) fn flush_pending_abs(&mut self) {
-        if self.abs_pending {
-            self.abs_pending = false;
+        if self.abs_ready {
+            self.abs_ready = false;
             self.handle_input_event_deferred(rustic_ui::InputEvent::PointerMoveAbs {
-                x_norm: self.abs_x,
-                y_norm: self.abs_y,
+                x_norm: self.abs_ready_x,
+                y_norm: self.abs_ready_y,
             });
         }
     }
@@ -39,18 +39,26 @@ impl<S: BlitSink> CompositorService<S> {
         }
     }
 
-    /// Dispatches any coalesced relative pointer/wheel deltas accumulated across `EV_REL` bursts.
+    /// Dispatches any coalesced pointer (`EV_ABS` / `EV_REL`) and wheel deltas accumulated across
+    /// an input polling burst.
     pub fn flush_pending_rel(&mut self) {
+        self.flush_pending_abs();
         self.flush_pending_rel_xy();
         self.flush_pending_wheel();
     }
 
     /// Synchronizes the compositor's live monotonic clock (`ms`) used for the 800 ms trusted
-    /// prompt arming hold and floating notification toast expiration. Returns `true` when
-    /// desktop visuals require a redraw.
+    /// prompt arming hold, floating notification toast expiration, and software typematic
+    /// key-repeat. Returns `true` when desktop visuals require a redraw.
     pub fn sync_clock_ms(&mut self, now_ms: u64) -> bool {
         self.clock_ms = now_ms;
-        self.desktop.sync_clock_ms(now_ms)
+        let mut dirty = self.desktop.sync_clock_ms(now_ms);
+        let repeat_outcomes = self.desktop.tick_key_repeat(now_ms);
+        if !repeat_outcomes.is_empty() {
+            self.apply_desktop_outcomes(repeat_outcomes, rustic_ui::InputOrigin::Hardware);
+            dirty = true;
+        }
+        dirty
     }
 
     /// Advances the compositor's monotonic clock by `dt_ms` milliseconds (host tests / ticks).

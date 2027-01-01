@@ -2,10 +2,78 @@
 //! Window focus/blur lifecycle delivery, scene focus preservation across redraws,
 //! and bounded exponential backoff for hardware input driver polling.
 
+use alloc::collections::VecDeque;
+use alloc::format;
 use alloc::string::String;
 use rustic_ui::{ActionEvent, InputOrigin, Role, SemanticTree, WindowId};
 
 use super::{BlitSink, CompositorService, MAX_EVENTS_PER_WINDOW, QueuedEvent};
+
+/// Lifecycle actions that must NEVER be evicted when a window's FIFO hits `MAX_EVENTS_PER_WINDOW`.
+pub(super) fn is_protected_lifecycle_action(action: &str) -> bool {
+    matches!(
+        action,
+        "close" | "window_focus" | "window_blur" | "resize" | "shell_config_changed"
+    )
+}
+
+/// Coalesces high-frequency events (`"resize"`, `"shell_config_changed"`, `"scroll"`,
+/// `"scroll_h"`, consecutive `"drag"`) in-place and protects lifecycle events from eviction.
+pub(super) fn push_bounded_event(queue: &mut VecDeque<QueuedEvent>, ev: QueuedEvent) {
+    let action = ev.event.action.as_str();
+    if action == "resize" {
+        if let Some(existing) = queue.iter_mut().rev().find(|e| e.event.action == "resize") {
+            existing.event.arg = ev.event.arg;
+            return;
+        }
+    } else if action == "shell_config_changed" {
+        if let Some(existing) = queue
+            .iter_mut()
+            .rev()
+            .find(|e| e.event.action == "shell_config_changed")
+        {
+            existing.event.arg = ev.event.arg;
+            return;
+        }
+    } else if (action == "scroll" || action == "scroll_h")
+        && let Ok(delta) = ev.event.arg.parse::<i32>()
+        && let Some(existing) = queue
+            .iter_mut()
+            .rev()
+            .find(|e| e.event.action == action && e.event.node_id == ev.event.node_id)
+        && let Ok(prev) = existing.event.arg.parse::<i32>()
+    {
+        existing.event.arg = format!("{}", prev.saturating_add(delta));
+        return;
+    } else if action == "drag"
+        && let Some(last) = queue.back_mut()
+        && last.event.action == "drag"
+        && last.event.node_id == ev.event.node_id
+    {
+        last.event.arg = ev.event.arg;
+        return;
+    }
+
+    if queue.len() >= MAX_EVENTS_PER_WINDOW {
+        if let Some(evict_idx) = queue
+            .iter()
+            .position(|e| !is_protected_lifecycle_action(&e.event.action))
+        {
+            let _ = queue.remove(evict_idx);
+        } else if is_protected_lifecycle_action(&ev.event.action) {
+            // Queue is 100% full of lifecycle events: only evict an older non-close entry.
+            if let Some(evict_idx) = queue.iter().position(|e| e.event.action != "close") {
+                let _ = queue.remove(evict_idx);
+            } else {
+                return;
+            }
+        } else {
+            // Drop incoming low-priority noise rather than evicting protected lifecycle events.
+            return;
+        }
+    }
+    queue.push_back(ev);
+}
 
 /// Exponential timeout backoff tracker (`5 -> 20 -> 50 -> 100` ticks) for guest input drivers.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -78,7 +146,7 @@ impl<S: BlitSink> CompositorService<S> {
         }
     }
 
-    fn enqueue_lifecycle_event(
+    pub(super) fn enqueue_lifecycle_event(
         &mut self,
         window_id: WindowId,
         action: &'static str,
@@ -88,19 +156,19 @@ impl<S: BlitSink> CompositorService<S> {
         if q.back().is_some_and(|last| last.event.action == action) {
             return;
         }
-        if q.len() >= MAX_EVENTS_PER_WINDOW {
-            let _ = q.pop_front();
-        }
-        q.push_back(QueuedEvent {
-            event: ActionEvent {
-                window_id,
-                node_id: 0,
-                action: String::from(action),
-                arg: String::new(),
+        push_bounded_event(
+            q,
+            QueuedEvent {
+                event: ActionEvent {
+                    window_id,
+                    node_id: 0,
+                    action: String::from(action),
+                    arg: String::new(),
+                },
+                origin,
+                admin_synthetic: false,
             },
-            origin,
-            admin_synthetic: false,
-        });
+        );
     }
 
     /// Preserves live `TextInput` buffers and compositor-owned focus across stale `set_scene`

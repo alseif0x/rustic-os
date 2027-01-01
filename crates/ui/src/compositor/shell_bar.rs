@@ -30,7 +30,13 @@ pub const DOCK_RADIUS_DP: u32 = 16;
 pub const DOCK_BOTTOM_MARGIN_DP: u32 = 8;
 pub const DOCK_TILE_DP: u32 = 40;
 pub const FULL_TASKBAR_HEIGHT_DP: u32 = 44;
-pub const DOCK_EDGE_REVEAL_PX: i32 = 4;
+pub const DOCK_EDGE_REVEAL_PX: i32 = 12;
+
+/// Returns the bottom-edge pointer reveal band height (`12dp`, i.e. `24px` at `2x` HiDPI)
+/// used to wake an auto-dodged Floating Dock.
+pub const fn dock_edge_reveal_band_px(scale_pct: u32) -> u32 {
+    dp(DOCK_EDGE_REVEAL_PX as u32, scale_pct)
+}
 
 pub(super) const TRAY_COUNT: usize = 6;
 

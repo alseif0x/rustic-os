@@ -923,3 +923,129 @@ pub(super) const VOL_POPUP_W: u32 = 212;
 pub(super) const VOL_POPUP_H: u32 = 114;
 pub(super) const CAL_POPUP_W: u32 = 236;
 pub(super) const CAL_POPUP_H: u32 = 216;
+
+/// Initial software typematic key-repeat delay in milliseconds (`400 ms`).
+pub const KEY_REPEAT_DELAY_MS: u64 = 400;
+/// Steady-state software typematic key-repeat interval in milliseconds (`33 ms` ~ 30 Hz).
+pub const KEY_REPEAT_INTERVAL_MS: u64 = 33;
+
+/// Tracks physical Left/Right modifier keys and CapsLock hold state separately so releasing one
+/// side never drops the other and repeated key-down reports never double-toggle CapsLock.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct ModifierKeysState {
+    pub(super) left_shift: bool,
+    pub(super) right_shift: bool,
+    pub(super) left_ctrl: bool,
+    pub(super) right_ctrl: bool,
+    pub(super) left_alt: bool,
+    pub(super) right_alt: bool,
+    pub(super) left_meta: bool,
+    pub(super) right_meta: bool,
+    pub(super) caps_lock_down: bool,
+}
+
+impl ModifierKeysState {
+    /// Updates physical modifier state for `code` and synchronizes `mods`.
+    /// Returns `true` when `code` was a modifier or CapsLock key.
+    pub(super) fn apply(
+        &mut self,
+        code: u16,
+        pressed: bool,
+        mods: &mut crate::input::Modifiers,
+    ) -> bool {
+        use crate::input::{
+            KEY_CAPSLOCK, KEY_LEFTALT, KEY_LEFTCTRL, KEY_LEFTMETA, KEY_LEFTSHIFT, KEY_RIGHTALT,
+            KEY_RIGHTCTRL, KEY_RIGHTMETA, KEY_RIGHTSHIFT,
+        };
+        match code {
+            KEY_LEFTSHIFT => self.left_shift = pressed,
+            KEY_RIGHTSHIFT => self.right_shift = pressed,
+            KEY_LEFTCTRL => self.left_ctrl = pressed,
+            KEY_RIGHTCTRL => self.right_ctrl = pressed,
+            KEY_LEFTALT => self.left_alt = pressed,
+            KEY_RIGHTALT => self.right_alt = pressed,
+            KEY_LEFTMETA => self.left_meta = pressed,
+            KEY_RIGHTMETA => self.right_meta = pressed,
+            KEY_CAPSLOCK => {
+                if pressed && !self.caps_lock_down {
+                    mods.caps_lock = !mods.caps_lock;
+                }
+                self.caps_lock_down = pressed;
+                return true;
+            }
+            _ => return false,
+        }
+        mods.shift = self.left_shift || self.right_shift;
+        mods.ctrl = self.left_ctrl || self.right_ctrl;
+        mods.alt = self.left_alt;
+        mods.altgr = self.right_alt;
+        mods.meta = self.left_meta || self.right_meta;
+        true
+    }
+}
+
+/// Software typematic key-repeat timer driven by [`super::Desktop::tick_key_repeat`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct KeyRepeatState {
+    pub(super) code: Option<u16>,
+    pub(super) next_fire_ms: u64,
+}
+
+impl KeyRepeatState {
+    pub(super) fn arm(&mut self, code: u16, now_ms: u64) {
+        if self.code == Some(code) {
+            self.next_fire_ms = now_ms.saturating_add(KEY_REPEAT_INTERVAL_MS);
+        } else {
+            self.code = Some(code);
+            self.next_fire_ms = now_ms.saturating_add(KEY_REPEAT_DELAY_MS);
+        }
+    }
+
+    pub(super) fn release(&mut self, code: u16) {
+        if self.code == Some(code) {
+            self.code = None;
+        }
+    }
+
+    pub(super) fn cancel(&mut self) {
+        self.code = None;
+    }
+
+    pub(super) const fn is_active(&self) -> bool {
+        self.code.is_some()
+    }
+
+    pub(super) fn poll_due(&mut self, now_ms: u64) -> Option<u16> {
+        let code = self.code?;
+        if now_ms < self.next_fire_ms {
+            return None;
+        }
+        let next = self.next_fire_ms.saturating_add(KEY_REPEAT_INTERVAL_MS);
+        self.next_fire_ms = if next <= now_ms {
+            now_ms.saturating_add(KEY_REPEAT_INTERVAL_MS)
+        } else {
+            next
+        };
+        Some(code)
+    }
+}
+
+pub(super) const fn is_repeatable_key_kind(kind: crate::input::KeyKind) -> bool {
+    use crate::input::KeyKind;
+    matches!(
+        kind,
+        KeyKind::Char(_)
+            | KeyKind::Backspace
+            | KeyKind::Delete
+            | KeyKind::Enter
+            | KeyKind::Left
+            | KeyKind::Right
+            | KeyKind::Up
+            | KeyKind::Down
+            | KeyKind::Home
+            | KeyKind::End
+            | KeyKind::PageUp
+            | KeyKind::PageDown
+            | KeyKind::Tab
+    )
+}

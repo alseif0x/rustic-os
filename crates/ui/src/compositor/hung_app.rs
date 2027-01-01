@@ -14,9 +14,7 @@ use crate::draw::{fill_rounded_rect_clipped, stroke_rounded_rect};
 use crate::glyph_atlas::{FontFamily, FontWeight};
 use crate::icons::{CursorShape, IconId};
 use crate::input::{
-    ABS_MAX, InputEvent, KEY_ENTER, KEY_ESC, KEY_KPENTER, KEY_LEFT, KEY_LEFTALT, KEY_LEFTCTRL,
-    KEY_LEFTMETA, KEY_LEFTSHIFT, KEY_RIGHT, KEY_RIGHTALT, KEY_RIGHTCTRL, KEY_RIGHTMETA,
-    KEY_RIGHTSHIFT, KEY_TAB, MouseButton,
+    ABS_MAX, InputEvent, KEY_ENTER, KEY_ESC, KEY_KPENTER, KEY_LEFT, KEY_RIGHT, KEY_TAB, MouseButton,
 };
 use crate::semantic::WindowId;
 use crate::shadow::ShadowElevation;
@@ -526,12 +524,11 @@ impl Desktop {
             | InputEvent::PointerScrollH { .. } => {}
             InputEvent::Key { code, pressed } => {
                 self.super_tap_clean = false;
+                self.key_repeat.cancel();
+                if self.mod_keys.apply(code, pressed, &mut self.modifiers) {
+                    return;
+                }
                 match code {
-                    KEY_LEFTSHIFT | KEY_RIGHTSHIFT => self.modifiers.shift = pressed,
-                    KEY_LEFTCTRL | KEY_RIGHTCTRL => self.modifiers.ctrl = pressed,
-                    KEY_LEFTALT => self.modifiers.alt = pressed,
-                    KEY_RIGHTALT => self.modifiers.altgr = pressed,
-                    KEY_LEFTMETA | KEY_RIGHTMETA => self.modifiers.meta = pressed,
                     KEY_ESC if pressed => {
                         let _ = self.dismiss_hung_app_prompt();
                     }

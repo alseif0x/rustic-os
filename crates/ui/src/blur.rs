@@ -190,6 +190,7 @@ fn composite_blurred_glass(
     let scale_u32 = src.scale.max(1);
     let s2 = (scale_u32 as i64) * 2;
     let exact_u_step = (256 % scale_u32 == 0).then_some((256 / scale_u32) as i32);
+    let mut row_buf = [0u32; 256];
 
     for row in 0..vis.h {
         let ly = ly0 + row;
@@ -200,7 +201,13 @@ fn composite_blurred_glass(
         let dx0 = rect.x + lx0 as i32;
         let mut u_q8_acc = ((((dx0 - src.origin_x) as i64 * 2 + 1) << 8) / s2 - 128) as i32;
 
-        for lx in lx0..lx1 {
+        // Fast interior SIMD-tinted span when `cov == 255`.
+        let l_end = lr.min(lx1);
+        let mid0 = lx0.max(lr);
+        let mid1 = lx1.min(rect.w - rr);
+        let r_start = (rect.w - rr).max(lx0).max(l_end);
+
+        for lx in lx0..l_end {
             let u_q8 = if let Some(step) = exact_u_step {
                 let cur = u_q8_acc;
                 u_q8_acc = u_q8_acc.wrapping_add(step);
@@ -209,13 +216,69 @@ fn composite_blurred_glass(
                 let dx = rect.x + lx as i32;
                 ((((dx - src.origin_x) as i64 * 2 + 1) << 8) / s2 - 128) as i32
             };
-            let cov = if lx < lr {
-                corner_coverage(2 * (lr - 1 - lx) + 1, ldy, lr)
-            } else if rr > 0 && lx >= rect.w - rr {
-                corner_coverage(2 * (lx - (rect.w - rr)) + 1, rdy, rr)
+            let cov = corner_coverage(2 * (lr - 1 - lx) + 1, ldy, lr);
+            if cov == 0 {
+                continue;
+            }
+            let dx = rect.x + lx as i32;
+            let blurred = sample_bilinear_q8(src.buf, bw_u, bh_u, u_q8, v_q8);
+            let tinted = if tint.a == 0 {
+                blurred
+            } else if tint.a == 255 {
+                tint_argb
             } else {
-                255
+                blend_argb_over_opaque(tint_argb, blurred)
             };
+            let dst_px = &mut pixels[row_base + dx as usize];
+            *dst_px = if cov == 255 {
+                tinted
+            } else {
+                blend_argb(((cov as u32) << 24) | (tinted & 0x00FF_FFFF), *dst_px)
+            };
+        }
+
+        if mid0 < mid1 {
+            let mut cur = mid0;
+            while cur < mid1 {
+                let n = ((mid1 - cur) as usize).min(row_buf.len());
+                if tint.a == 255 {
+                    let d0 = row_base + (rect.x + cur as i32) as usize;
+                    rustic_simd_blit::fill_u32(&mut pixels[d0..d0 + n], tint_argb);
+                    if let Some(step) = exact_u_step {
+                        u_q8_acc = u_q8_acc.wrapping_add(step.wrapping_mul(n as i32));
+                    }
+                } else {
+                    for (i, slot) in row_buf[..n].iter_mut().enumerate() {
+                        let u_q8 = if let Some(step) = exact_u_step {
+                            let c = u_q8_acc;
+                            u_q8_acc = u_q8_acc.wrapping_add(step);
+                            c
+                        } else {
+                            let dx = rect.x + (cur + i as u32) as i32;
+                            ((((dx - src.origin_x) as i64 * 2 + 1) << 8) / s2 - 128) as i32
+                        };
+                        *slot = sample_bilinear_q8(src.buf, bw_u, bh_u, u_q8, v_q8);
+                    }
+                    if tint.a > 0 {
+                        rustic_simd_blit::blend_solid_row(&mut row_buf[..n], tint_argb);
+                    }
+                    let d0 = row_base + (rect.x + cur as i32) as usize;
+                    rustic_simd_blit::copy_u32(&mut pixels[d0..d0 + n], &row_buf[..n]);
+                }
+                cur += n as u32;
+            }
+        }
+
+        for lx in r_start..lx1 {
+            let u_q8 = if let Some(step) = exact_u_step {
+                let cur = u_q8_acc;
+                u_q8_acc = u_q8_acc.wrapping_add(step);
+                cur
+            } else {
+                let dx = rect.x + lx as i32;
+                ((((dx - src.origin_x) as i64 * 2 + 1) << 8) / s2 - 128) as i32
+            };
+            let cov = corner_coverage(2 * (lx - (rect.w - rr)) + 1, rdy, rr);
             if cov == 0 {
                 continue;
             }

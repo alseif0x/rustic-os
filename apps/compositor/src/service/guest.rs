@@ -32,8 +32,8 @@ const GPU_STATUS_OK: u64 = 0;
 /// 256 pages = 1 MiB staging VMO (4x fewer IPC strips per 1920x1080 full-frame present).
 const GPU_STAGING_PAGES: u64 = 256;
 const GPU_RPC_TIMEOUT_TICKS: u64 = 250;
-/// Cooperative VSync pacing cadence (100 Hz kernel tick -> 1 tick = 10 ms for 90-100 Hz OLED smoothness).
-const VSYNC_PACING_TICKS: u64 = 1;
+/// Cooperative 60 Hz frame pacing budget (`16 ms` -> alternating 1..=2 ticks on 100 Hz clock).
+const FRAME_PACING_MS: u64 = 16;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum InputRpcError {
@@ -396,7 +396,6 @@ enum GuestSinkKind {
 struct GuestSink {
     kind: GuestSinkKind,
     brightness_pct: u8,
-    dim_row: Vec<u32>,
 }
 
 impl GuestSink {
@@ -404,7 +403,6 @@ impl GuestSink {
         Self {
             kind,
             brightness_pct: 100,
-            dim_row: Vec::new(),
         }
     }
 }
@@ -495,24 +493,26 @@ impl BlitSink for GuestSink {
     }
 
     fn write_row_u32(&mut self, byte_offset: usize, pixels: &[u32]) {
-        if self.brightness_pct < 100 {
-            let scale = (u32::from(self.brightness_pct) * 256 + 50) / 100;
-            self.dim_row.clear();
-            self.dim_row.reserve(pixels.len());
-            for &px in pixels {
-                let r = (((px >> 16) & 0xFF) * scale) >> 8;
-                let g = (((px >> 8) & 0xFF) * scale) >> 8;
-                let b = ((px & 0xFF) * scale) >> 8;
-                self.dim_row
-                    .push((px & 0xFF00_0000) | (r << 16) | (g << 8) | b);
-            }
-            if let GuestSinkKind::Gop(fb) = &self.kind {
-                let _ = fb.write_row_u32_unflushed(byte_offset, &self.dim_row);
-            }
-            return;
-        }
         if let GuestSinkKind::Gop(fb) = &self.kind {
-            let _ = fb.write_row_u32_unflushed(byte_offset, pixels);
+            if self.brightness_pct < 100 {
+                let scale = (u32::from(self.brightness_pct) * 256 + 50) / 100;
+                if byte_offset.is_multiple_of(4) {
+                    let pixel_off = byte_offset / 4;
+                    let pitch_bytes = (pixel_off + pixels.len()).saturating_mul(4);
+                    let _ = fb.write_rect_u32_dimmed_wc(
+                        pixel_off,
+                        0,
+                        pitch_bytes,
+                        pixels,
+                        pixels.len(),
+                        pixels.len(),
+                        1,
+                        scale,
+                    );
+                }
+            } else {
+                let _ = fb.write_row_u32_unflushed(byte_offset, pixels);
+            }
         }
     }
 
@@ -532,8 +532,52 @@ impl BlitSink for GuestSink {
         let brightness = self.brightness_pct;
         match &mut self.kind {
             GuestSinkKind::VirtioGpu(gpu) => Some(gpu.present_rect(rect, surface, brightness)),
-            GuestSinkKind::Gop(_) | GuestSinkKind::Headless => None,
+            GuestSinkKind::Gop(fb) => {
+                let info = fb.info();
+                let is_native_bgrx = info.bpp == 32
+                    && info.red_shift == 16
+                    && info.green_shift == 8
+                    && info.blue_shift == 0
+                    && (info.pitch as usize).is_multiple_of(4);
+                if !is_native_bgrx || rect.is_empty() {
+                    return None;
+                }
+                let surf_w = surface.width() as usize;
+                let x0 = rect.x as usize;
+                let y0 = rect.y as usize;
+                let start = y0.checked_mul(surf_w)?.checked_add(x0)?;
+                let src = surface.pixels().get(start..)?;
+                let res = if brightness < 100 {
+                    let scale = (u32::from(brightness) * 256 + 50) / 100;
+                    fb.write_rect_u32_dimmed_wc(
+                        x0,
+                        y0,
+                        info.pitch as usize,
+                        src,
+                        surf_w,
+                        rect.w as usize,
+                        rect.h as usize,
+                        scale,
+                    )
+                } else {
+                    fb.write_rect_u32_wc(
+                        x0,
+                        y0,
+                        info.pitch as usize,
+                        src,
+                        surf_w,
+                        rect.w as usize,
+                        rect.h as usize,
+                    )
+                };
+                Some(res.is_ok())
+            }
+            GuestSinkKind::Headless => None,
         }
+    }
+
+    fn timestamp_ns(&self) -> Option<u64> {
+        Some(sdk_runtime::time_monotonic_ns())
     }
 
     fn shutdown(&mut self) {
@@ -707,8 +751,9 @@ pub fn run(client_ep: u64, expected_pid: u64, packed_driver_eps: u64) -> u64 {
     }
     let mut vmo_state: Option<AttachedVmo> = None;
     let mut pending_input_blit = false;
-    let mut last_blit_tick = sdk_runtime::clock();
-    let mut last_anim_tick = last_blit_tick;
+    let init_tick = sdk_runtime::clock();
+    let mut next_frame_ms = init_tick.saturating_mul(10);
+    let mut last_anim_tick = init_tick;
 
     loop {
         let poll_tick = sdk_runtime::clock();
@@ -774,28 +819,40 @@ pub fn run(client_ep: u64, expected_pid: u64, packed_driver_eps: u64) -> u64 {
             }
         }
         let now_tick = sdk_runtime::clock();
+        let now_ms = now_tick.saturating_mul(10);
         if got_input {
             last_input_tick = Some(now_tick);
         }
-        if service.sync_clock_ms(now_tick.saturating_mul(10)) {
+        if service.sync_clock_ms(now_ms) {
             pending_input_blit = true;
             discrete_input = true;
         }
-        if pending_input_blit
-            && (discrete_input || now_tick.saturating_sub(last_blit_tick) >= VSYNC_PACING_TICKS)
-        {
+        let frame_due = now_ms >= next_frame_ms;
+        if pending_input_blit && (discrete_input || frame_due) {
             service.render_and_blit();
             pending_input_blit = false;
-            last_blit_tick = now_tick;
+            next_frame_ms = if now_ms > next_frame_ms.saturating_add(FRAME_PACING_MS * 2) {
+                now_ms.saturating_add(FRAME_PACING_MS)
+            } else {
+                next_frame_ms
+                    .saturating_add(FRAME_PACING_MS)
+                    .max(now_ms.saturating_add(10))
+            };
         }
         if service.has_active_animations() {
-            if now_tick > last_anim_tick {
+            if now_ms >= next_frame_ms && now_tick > last_anim_tick {
                 let dt_ms = (now_tick.saturating_sub(last_anim_tick) * 10).clamp(10, 100) as u32;
                 last_anim_tick = now_tick;
                 if service.tick_m92_animations(dt_ms) {
                     service.render_and_blit();
                     pending_input_blit = false;
-                    last_blit_tick = now_tick;
+                    next_frame_ms = if now_ms > next_frame_ms.saturating_add(FRAME_PACING_MS * 2) {
+                        now_ms.saturating_add(FRAME_PACING_MS)
+                    } else {
+                        next_frame_ms
+                            .saturating_add(FRAME_PACING_MS)
+                            .max(now_ms.saturating_add(10))
+                    };
                 }
             }
         } else {
@@ -884,7 +941,7 @@ pub fn run(client_ep: u64, expected_pid: u64, packed_driver_eps: u64) -> u64 {
             break;
         }
         if !serviced_any {
-            let wait_ticks = if service.has_active_animations() {
+            let wait_ticks = if service.has_active_animations() || service.has_active_key_repeat() {
                 ANIM_WAIT_TICKS
             } else if last_input_tick
                 .is_some_and(|t| now_tick.saturating_sub(t) < INPUT_ACTIVE_WINDOW_TICKS)

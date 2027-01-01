@@ -91,6 +91,7 @@ pub const fn hid_usage_to_evdev(usage: u8) -> Option<u16> {
         0x3a..=0x43 => Some(59 + (usage - 0x3a) as u16), // F1..F10
         0x44 => Some(87),                                // F11
         0x45 => Some(88),                                // F12
+        0x46 => Some(99),                                // PrintScreen / SysRq
         0x49 => Some(110),                               // Insert
         0x4a => Some(102),                               // Home
         0x4b => Some(104),                               // PageUp
@@ -101,7 +102,25 @@ pub const fn hid_usage_to_evdev(usage: u8) -> Option<u16> {
         0x50 => Some(105),                               // Left
         0x51 => Some(108),                               // Down
         0x52 => Some(103),                               // Up
+        0x53 => Some(69),                                // NumLock
+        0x54 => Some(98),                                // KP /
+        0x55 => Some(55),                                // KP *
+        0x56 => Some(74),                                // KP -
+        0x57 => Some(78),                                // KP +
+        0x58 => Some(96),                                // KP Enter
+        0x59 => Some(79),                                // KP 1
+        0x5a => Some(80),                                // KP 2
+        0x5b => Some(81),                                // KP 3
+        0x5c => Some(75),                                // KP 4
+        0x5d => Some(76),                                // KP 5
+        0x5e => Some(77),                                // KP 6
+        0x5f => Some(71),                                // KP 7
+        0x60 => Some(72),                                // KP 8
+        0x61 => Some(73),                                // KP 9
+        0x62 => Some(82),                                // KP 0
+        0x63 => Some(83),                                // KP .
         0x64 => Some(86),                                // Non-US \ | (ISO-ES < >)
+        0x65 => Some(127),                               // Menu / Compose
         _ => None,
     }
 }

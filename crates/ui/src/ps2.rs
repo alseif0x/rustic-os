@@ -58,7 +58,11 @@ const fn extended_set1_to_evdev(code: u8) -> Option<u16> {
     match code {
         0x1C => Some(96),  // KEY_KPENTER
         0x1D => Some(97),  // KEY_RIGHTCTRL
+        0x20 => Some(113), // KEY_MUTE
+        0x2E => Some(114), // KEY_VOLUMEDOWN
+        0x30 => Some(115), // KEY_VOLUMEUP
         0x35 => Some(98),  // KEY_KPSLASH
+        0x37 => Some(99),  // KEY_SYSRQ (PrintScreen)
         0x38 => Some(100), // KEY_RIGHTALT (AltGr!)
         0x47 => Some(102), // KEY_HOME
         0x48 => Some(103), // KEY_UP
@@ -72,6 +76,7 @@ const fn extended_set1_to_evdev(code: u8) -> Option<u16> {
         0x53 => Some(111), // KEY_DELETE
         0x5B => Some(125), // KEY_LEFTMETA
         0x5C => Some(126), // KEY_RIGHTMETA
+        0x5D => Some(127), // KEY_COMPOSE (Menu)
         _ => None,
     }
 }
@@ -250,6 +255,24 @@ mod tests {
                 pressed: true
             }
         );
+
+        // Extended PrintScreen, Mute, VolDown, VolUp, Menu.
+        for (sc, expected) in [
+            (0x37u8, 99u16),
+            (0x20, 113),
+            (0x2E, 114),
+            (0x30, 115),
+            (0x5D, 127),
+        ] {
+            assert_eq!(dec.feed(0xE0), None);
+            assert_eq!(
+                dec.feed(sc),
+                Some(InputEvent::Key {
+                    code: expected,
+                    pressed: true,
+                })
+            );
+        }
     }
 
     #[test]

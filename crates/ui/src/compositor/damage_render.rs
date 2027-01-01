@@ -76,8 +76,10 @@ impl CursorSaveUnder {
         for row in 0..(vis.h as usize) {
             let src_start = (src_off_y + row) * saved_w + src_off_x;
             let dst_start = (vis.y as usize + row) * dst_stride + dst_x0;
-            dst_pixels[dst_start..dst_start + vis_w]
-                .copy_from_slice(&self.pixels[src_start..src_start + vis_w]);
+            rustic_simd_blit::copy_u32(
+                &mut dst_pixels[dst_start..dst_start + vis_w],
+                &self.pixels[src_start..src_start + vis_w],
+            );
         }
         Some(vis)
     }
@@ -191,7 +193,9 @@ pub fn blit_surface_clipped(dst: &mut Surface, src: &Surface, dst_x: u32, dst_y:
         let src_row = &src_pixels[src_start..src_start + vis_w];
         let dst_row = &mut dst_pixels[dst_start..dst_start + vis_w];
         if span_all_opaque(src_row) {
-            dst_row.copy_from_slice(src_row);
+            rustic_simd_blit::copy_u32(dst_row, src_row);
+        } else if span_all_opaque(dst_row) {
+            rustic_simd_blit::blend_argb_over_opaque_row(dst_row, src_row);
         } else {
             for (dst_px, &src_argb) in dst_row.iter_mut().zip(src_row.iter()) {
                 let alpha = src_argb >> 24;
@@ -584,6 +588,208 @@ impl Desktop {
         }
         Ok(())
     }
+
+    /// Replaces `id`'s client surface with `new_surface`, computing the exact SIMD row/column
+    /// diff bounding box against the previous same-sized surface so `ui.set_scene` redraws only
+    /// damage pixels that actually changed. Returns the previous [`Surface`] for zero-allocation
+    /// scratch reuse.
+    pub fn replace_window_surface_diff(
+        &mut self,
+        id: WindowId,
+        new_surface: Surface,
+    ) -> Result<Option<Surface>, UiError> {
+        let opaque = span_all_opaque(new_surface.pixels());
+        let pos = self
+            .windows
+            .iter()
+            .position(|w| w.id == id)
+            .ok_or(UiError::WindowNotFound)?;
+        let win_bounds = self.windows[pos].bounds;
+        let client_rect = self.window_client_rect(&self.windows[pos]);
+        let was_opaque = self.is_client_opaque(id);
+
+        let diff_rect: Option<Option<Rect>> = self.windows[pos]
+            .client_surface
+            .as_ref()
+            .filter(|old| {
+                old.width() == new_surface.width()
+                    && old.height() == new_surface.height()
+                    && was_opaque == opaque
+            })
+            .map(|old| surface_diff_bounds(old, &new_surface));
+
+        let old_surface = self.windows[pos].client_surface.replace(new_surface);
+        self.set_client_opaque_flag(id, opaque);
+
+        match diff_rect {
+            Some(Some(local_diff)) => {
+                let dirty = Rect::new(
+                    client_rect.x.saturating_add(local_diff.x),
+                    client_rect.y.saturating_add(local_diff.y),
+                    local_diff.w,
+                    local_diff.h,
+                );
+                if let Some(in_win) = dirty.intersect(win_bounds) {
+                    self.mark_clamped_dirty(in_win);
+                }
+            }
+            Some(None) => {
+                // Bit-identical client surface: skip marking redundant pixel damage.
+            }
+            None => {
+                self.mark_clamped_dirty(win_bounds);
+            }
+        }
+        Ok(old_surface)
+    }
+
+    /// Replaces `id`'s [`crate::SemanticTree`] right after a diffed client-surface update,
+    /// keeping focus/caret bookkeeping in sync without clobbering tight surface damage with a
+    /// full-window dirty rectangle unless focus/caret visuals actually changed.
+    pub fn set_window_tree_after_surface(
+        &mut self,
+        id: WindowId,
+        tree: crate::SemanticTree,
+    ) -> Result<(), UiError> {
+        let pos = self
+            .windows
+            .iter()
+            .position(|w| w.id == id)
+            .ok_or(UiError::WindowNotFound)?;
+        let old_focused_id = self.windows[pos].tree.focused_node();
+        let old_focused_bounds = old_focused_id
+            .and_then(|fid| self.windows[pos].tree.get(fid))
+            .map(|n| n.bounds);
+        let old_focused_val = old_focused_id.and_then(|fid| {
+            self.windows[pos]
+                .tree
+                .get(fid)
+                .filter(|n| n.role == crate::Role::TextInput)
+                .map(|n| (fid, n.value.clone()))
+        });
+        let new_focused_id = tree.focused_node();
+        let new_focused_bounds = new_focused_id
+            .and_then(|fid| tree.get(fid))
+            .map(|n| n.bounds);
+        let new_focused_val = new_focused_id.and_then(|fid| {
+            tree.get(fid)
+                .filter(|n| n.role == crate::Role::TextInput)
+                .map(|n| (fid, n.value.clone()))
+        });
+        let old_caret = self.text_caret;
+        let has_surface = self.windows[pos].client_surface.is_some();
+        let client_rect = self.window_client_rect(&self.windows[pos]);
+        let win_bounds = self.windows[pos].bounds;
+
+        self.windows[pos].tree = tree;
+
+        if let Some((hwid, hnid)) = self.hovered_node
+            && hwid == id
+            && self.windows[pos]
+                .tree
+                .get(hnid)
+                .is_none_or(|n| n.is_disabled())
+        {
+            self.hovered_node = None;
+        }
+        if let Some((pwid, pnid)) = self.pressed_node
+            && pwid == id
+            && self.windows[pos]
+                .tree
+                .get(pnid)
+                .is_none_or(|n| n.is_disabled())
+        {
+            self.pressed_node = None;
+            self.pressed_inside = false;
+        }
+
+        if let Some((fid, new_val)) = new_focused_val {
+            let char_len = new_val.chars().count();
+            let same_val = old_focused_val
+                .as_ref()
+                .is_some_and(|(oid, ov)| *oid == fid && *ov == new_val);
+            if same_val
+                && let Some((cw, cn, pos_idx)) = self.text_caret
+                && cw == id
+                && cn == fid
+            {
+                self.text_caret = Some((id, fid, pos_idx.min(char_len)));
+            } else if self.windows[pos].active || self.text_caret.is_some_and(|(w, _, _)| w == id) {
+                self.text_caret = Some((id, fid, char_len));
+                self.text_select_all = false;
+                self.caret_blink_epoch_ms = self.clock_ms;
+            }
+        } else if self.text_caret.is_some_and(|(w, _, _)| w == id) {
+            self.text_caret = None;
+            self.text_select_all = false;
+        }
+
+        if !has_surface {
+            self.mark_clamped_dirty(win_bounds);
+        } else if old_focused_id != new_focused_id
+            || old_focused_bounds != new_focused_bounds
+            || old_caret != self.text_caret
+        {
+            let pad = 6i32;
+            for b in [old_focused_bounds, new_focused_bounds]
+                .into_iter()
+                .flatten()
+            {
+                let r = Rect::new(
+                    client_rect.x.saturating_add(b.x).saturating_sub(pad),
+                    client_rect.y.saturating_add(b.y).saturating_sub(pad),
+                    b.w.saturating_add((pad as u32) * 2),
+                    b.h.saturating_add((pad as u32) * 2),
+                );
+                if let Some(in_win) = r.intersect(win_bounds) {
+                    self.mark_clamped_dirty(in_win);
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Computes the exact tight bounding box of pixels that differ between two identically sized
+/// [`Surface`]s using SIMD row comparisons (`rustic_simd_blit::diff_u32_span`).
+pub fn surface_diff_bounds(old: &Surface, new: &Surface) -> Option<Rect> {
+    if old.width() != new.width() || old.height() != new.height() {
+        return Some(new.bounds());
+    }
+    let w = old.width() as usize;
+    let h = old.height() as usize;
+    if w == 0 || h == 0 {
+        return None;
+    }
+    let old_px = old.pixels();
+    let new_px = new.pixels();
+    let mut min_x = usize::MAX;
+    let mut min_y = usize::MAX;
+    let mut max_x = 0usize;
+    let mut max_y = 0usize;
+    for y in 0..h {
+        let start = y * w;
+        if let Some((first, last)) =
+            rustic_simd_blit::diff_u32_span(&old_px[start..start + w], &new_px[start..start + w])
+        {
+            if min_y == usize::MAX {
+                min_y = y;
+            }
+            max_y = y + 1;
+            min_x = min_x.min(first);
+            max_x = max_x.max(last);
+        }
+    }
+    if min_y == usize::MAX {
+        None
+    } else {
+        Some(Rect::new(
+            min_x as i32,
+            min_y as i32,
+            (max_x - min_x) as u32,
+            (max_y - min_y) as u32,
+        ))
+    }
 }
 
 #[cfg(test)]
@@ -691,5 +897,40 @@ mod tests {
             desktop.blit_window_surface_rect(999, 0, 0, 1, 1, &[red], false),
             Err(UiError::WindowNotFound)
         );
+    }
+
+    #[test]
+    fn replace_window_surface_diff_marks_only_changed_textbox_bounds() {
+        let mut desktop = Desktop::new(1024, 768);
+        let wid = desktop
+            .open_window(7, String::from("Editor"), Rect::new(40, 60, 640, 480))
+            .unwrap();
+        let client = desktop.window_client_rect(desktop.window(wid).unwrap());
+        let bg = Color::rgb(0x18, 0x20, 0x2B);
+        let s1 = Surface::new(client.w, client.h, bg);
+        assert!(
+            desktop
+                .replace_window_surface_diff(wid, s1)
+                .unwrap()
+                .is_none()
+        );
+        let _ = desktop.render();
+
+        // Mutate a small 64x24 text-box region inside the 640x480 window.
+        let mut s2 = Surface::new(client.w, client.h, bg);
+        s2.fill_rect(Rect::new(100, 80, 64, 24), Color::WHITE);
+        let prev = desktop.replace_window_surface_diff(wid, s2).unwrap();
+        assert!(prev.is_some());
+
+        let expected = Rect::new(client.x + 100, client.y + 80, 64, 24);
+        assert_eq!(desktop.damage().rects(), &[expected]);
+
+        // Identical redraw produces zero damage.
+        let _ = desktop.render();
+        let mut s3 = prev.unwrap();
+        s3.clear(bg);
+        s3.fill_rect(Rect::new(100, 80, 64, 24), Color::WHITE);
+        let _ = desktop.replace_window_surface_diff(wid, s3).unwrap();
+        assert!(!desktop.damage().is_dirty());
     }
 }

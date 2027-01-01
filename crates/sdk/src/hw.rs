@@ -529,6 +529,116 @@ mod guest {
             core::sync::atomic::fence(core::sync::atomic::Ordering::Release);
         }
 
+        /// Writes a contiguous `w x h` rectangle of 32-bit pixels into the write-combining
+        /// framebuffer starting at `(dst_x, dst_y)` using a single SSE2 `movntdq` streaming asm
+        /// block across all `h` rows (saving/restoring XMM registers once per rect; caller calls
+        /// [`Self::flush`] once per frame).
+        #[allow(clippy::too_many_arguments)]
+        pub fn write_rect_u32_wc(
+            &self,
+            dst_x: usize,
+            dst_y: usize,
+            pitch_bytes: usize,
+            src: &[u32],
+            src_stride: usize,
+            w: usize,
+            h: usize,
+        ) -> Result<(), Error> {
+            self.write_rect_u32_dimmed_wc(dst_x, dst_y, pitch_bytes, src, src_stride, w, h, 256)
+        }
+
+        /// Writes a `w x h` rectangle of 32-bit pixels dimmed in-register by `scale_0_256 / 256`
+        /// directly into the write-combining framebuffer using a single SSE2 `pmullw` + `movntdq`
+        /// asm block across all `h` rows with zero heap allocation (caller calls [`Self::flush`]
+        /// once per frame).
+        #[allow(clippy::too_many_arguments)]
+        pub fn write_rect_u32_dimmed_wc(
+            &self,
+            dst_x: usize,
+            dst_y: usize,
+            pitch_bytes: usize,
+            src: &[u32],
+            src_stride: usize,
+            w: usize,
+            h: usize,
+            scale_0_256: u32,
+        ) -> Result<(), Error> {
+            if w == 0 || h == 0 {
+                return Ok(());
+            }
+            if !pitch_bytes.is_multiple_of(4) || src_stride < w {
+                return Err(Error::Address);
+            }
+            let dst_stride = pitch_bytes / 4;
+            if dst_x.checked_add(w).is_none_or(|end| end > dst_stride) {
+                return Err(Error::Address);
+            }
+            let start_off = dst_y
+                .checked_mul(pitch_bytes)
+                .and_then(|r| dst_x.checked_mul(4).and_then(|x| r.checked_add(x)))
+                .ok_or(Error::Address)?;
+            let last_row_off = (h - 1)
+                .checked_mul(pitch_bytes)
+                .and_then(|r| start_off.checked_add(r))
+                .and_then(|r| w.checked_mul(4).and_then(|wb| r.checked_add(wb)))
+                .ok_or(Error::Size)?;
+            if last_row_off > self.len {
+                return Err(Error::Address);
+            }
+            let src_needed = (h - 1)
+                .checked_mul(src_stride)
+                .and_then(|r| r.checked_add(w))
+                .ok_or(Error::Size)?;
+            if src_needed > src.len() {
+                return Err(Error::Size);
+            }
+            // SAFETY: Bounds checks above prove every written pixel lies within `[0, self.len)`
+            // of the mapped WC framebuffer (4-byte aligned, disjoint from `src`) and every read
+            // pixel lies within `src[..src_needed]`.
+            unsafe {
+                let dst_base = self.ptr.as_ptr().add(start_off).cast::<u32>();
+                #[cfg(target_arch = "x86_64")]
+                if scale_0_256 >= 256 {
+                    super::wc_blit::write_rect_u32_wc(
+                        dst_base,
+                        dst_stride,
+                        src.as_ptr(),
+                        src_stride,
+                        w,
+                        h,
+                    );
+                } else {
+                    super::wc_blit::write_rect_u32_dimmed_wc(
+                        dst_base,
+                        dst_stride,
+                        src.as_ptr(),
+                        src_stride,
+                        w,
+                        h,
+                        scale_0_256,
+                    );
+                }
+                #[cfg(not(target_arch = "x86_64"))]
+                for row in 0..h {
+                    let s_row = &src[row * src_stride..row * src_stride + w];
+                    let d_row = dst_base.add(row * dst_stride);
+                    if scale_0_256 >= 256 {
+                        core::ptr::copy_nonoverlapping(s_row.as_ptr(), d_row, w);
+                    } else {
+                        for (i, &px) in s_row.iter().enumerate() {
+                            let r = (((px >> 16) & 0xFF) * scale_0_256) >> 8;
+                            let g = (((px >> 8) & 0xFF) * scale_0_256) >> 8;
+                            let b = ((px & 0xFF) * scale_0_256) >> 8;
+                            d_row
+                                .add(i)
+                                .write((px & 0xFF00_0000) | (r << 16) | (g << 8) | b);
+                        }
+                    }
+                }
+            }
+            Ok(())
+        }
+
         /// Writes a contiguous row of 32-bit pixels at 4-byte-aligned `byte_offset` into the
         /// write-combining framebuffer using SSE2 non-temporal streaming bursts (caller invokes
         /// [`Self::flush`] once per frame).
@@ -932,6 +1042,263 @@ mod wc_blit {
             }
         }
     }
+
+    /// Blits a `w x h` 32-bit pixel rectangle into a write-combining framebuffer using ONE SSE2
+    /// `movntdq` asm block over all `h` rows, saving and restoring `xmm0..xmm3` once per rect.
+    ///
+    /// # Safety
+    /// Caller guarantees `dst_base` is valid for `h` rows of `w` `u32` elements spaced by
+    /// `dst_stride` `u32`s, `src` is valid for `h` rows of `w` `u32` elements spaced by
+    /// `src_stride` `u32`s, 4-byte aligned, non-overlapping, and SSE2 is enabled.
+    pub(super) unsafe fn write_rect_u32_wc(
+        dst_base: *mut u32,
+        dst_stride: usize,
+        src: *const u32,
+        src_stride: usize,
+        w: usize,
+        h: usize,
+    ) {
+        if w == 0 || h == 0 {
+            return;
+        }
+        let mut xmm_save = [0u8; 64];
+        let params: [usize; 3] = [w, src_stride * 4, dst_stride * 4];
+        // SAFETY: Caller guarantees valid disjoint `src` and `dst_base` rectangles for `w x h`
+        // pixels with strides `src_stride` and `dst_stride`, and SSE2 availability; `xmm0..xmm3`
+        // are saved and restored once around the entire multi-row loop.
+        unsafe {
+            core::arch::asm!(
+                "movdqu [{save}], xmm0",
+                "movdqu [{save} + 16], xmm1",
+                "movdqu [{save} + 32], xmm2",
+                "movdqu [{save} + 48], xmm3",
+                // Outer row loop: {h} rows remaining
+                "2:",
+                "mov {cs}, {rs}",
+                "mov {cd}, {rd}",
+                "mov {rem}, qword ptr [{params}]",
+                // Align {cd} up to 16 bytes (0..3 scalar u32 stores)
+                "3:",
+                "test {rem}, {rem}",
+                "jz 8f",
+                "test {cd}, 15",
+                "jz 4f",
+                "mov {tmp:e}, dword ptr [{cs}]",
+                "mov dword ptr [{cd}], {tmp:e}",
+                "add {cs}, 4",
+                "add {cd}, 4",
+                "dec {rem}",
+                "jmp 3b",
+                // 16-pixel (64-byte) streaming bursts
+                "4:",
+                "cmp {rem}, 16",
+                "jb 5f",
+                "movdqu xmm0, [{cs}]",
+                "movdqu xmm1, [{cs} + 16]",
+                "movdqu xmm2, [{cs} + 32]",
+                "movdqu xmm3, [{cs} + 48]",
+                "movntdq [{cd}], xmm0",
+                "movntdq [{cd} + 16], xmm1",
+                "movntdq [{cd} + 32], xmm2",
+                "movntdq [{cd} + 48], xmm3",
+                "add {cs}, 64",
+                "add {cd}, 64",
+                "sub {rem}, 16",
+                "jmp 4b",
+                // 4-pixel (16-byte) streaming bursts
+                "5:",
+                "cmp {rem}, 4",
+                "jb 6f",
+                "movdqu xmm0, [{cs}]",
+                "movntdq [{cd}], xmm0",
+                "add {cs}, 16",
+                "add {cd}, 16",
+                "sub {rem}, 4",
+                "jmp 5b",
+                // 0..3 scalar tail
+                "6:",
+                "test {rem}, {rem}",
+                "jz 8f",
+                "7:",
+                "mov {tmp:e}, dword ptr [{cs}]",
+                "mov dword ptr [{cd}], {tmp:e}",
+                "add {cs}, 4",
+                "add {cd}, 4",
+                "dec {rem}",
+                "jnz 7b",
+                "8:",
+                "add {rs}, qword ptr [{params} + 8]",
+                "add {rd}, qword ptr [{params} + 16]",
+                "dec {h}",
+                "jnz 2b",
+                "movdqu xmm0, [{save}]",
+                "movdqu xmm1, [{save} + 16]",
+                "movdqu xmm2, [{save} + 32]",
+                "movdqu xmm3, [{save} + 48]",
+                save = in(reg) xmm_save.as_mut_ptr(),
+                params = in(reg) params.as_ptr(),
+                rs = inout(reg) src => _,
+                rd = inout(reg) dst_base => _,
+                h = inout(reg) h => _,
+                cs = out(reg) _,
+                cd = out(reg) _,
+                rem = out(reg) _,
+                tmp = out(reg) _,
+                options(nostack),
+            );
+        }
+    }
+
+    /// Blits a `w x h` 32-bit pixel rectangle dimmed in-register by `scale_0_256 / 256`
+    /// (`RGB' = (RGB * scale_0_256) >> 8`, alpha preserved) directly into a write-combining
+    /// framebuffer using ONE SSE2 `pmullw` + `movntdq` asm block over all `h` rows with zero
+    /// intermediate buffer allocation.
+    ///
+    /// # Safety
+    /// Caller guarantees `dst_base` is valid for `h` rows of `w` `u32` elements spaced by
+    /// `dst_stride` `u32`s, `src` is valid for `h` rows of `w` `u32` elements spaced by
+    /// `src_stride` `u32`s, 4-byte aligned, non-overlapping, and SSE2 is enabled.
+    pub(super) unsafe fn write_rect_u32_dimmed_wc(
+        dst_base: *mut u32,
+        dst_stride: usize,
+        src: *const u32,
+        src_stride: usize,
+        w: usize,
+        h: usize,
+        scale_0_256: u32,
+    ) {
+        if w == 0 || h == 0 {
+            return;
+        }
+        if scale_0_256 >= 256 {
+            // SAFETY: Forwarding identical pointer/stride/SSE2 invariants to `write_rect_u32_wc`.
+            unsafe { write_rect_u32_wc(dst_base, dst_stride, src, src_stride, w, h) };
+            return;
+        }
+        let s = scale_0_256 as u16;
+        // Lane 3 & 7 use 256 so `(alpha * 256) >> 8 == alpha` (preserves alpha bit-for-bit).
+        let scale_vec: [u16; 8] = [s, s, s, 256, s, s, s, 256];
+        let mut xmm_save = [0u8; 6 * 16];
+        let params: [usize; 3] = [w, src_stride * 4, dst_stride * 4];
+        // SAFETY: Caller guarantees valid disjoint `src` and `dst_base` rectangles for `w x h`
+        // pixels with strides `src_stride` and `dst_stride`, and SSE2 availability; `xmm0..xmm5`
+        // are saved and restored once around the entire multi-row loop.
+        unsafe {
+            core::arch::asm!(
+                "movdqu [{save}], xmm0",
+                "movdqu [{save} + 16], xmm1",
+                "movdqu [{save} + 32], xmm2",
+                "movdqu [{save} + 48], xmm3",
+                "movdqu [{save} + 64], xmm4",
+                "movdqu [{save} + 80], xmm5",
+                "pxor xmm4, xmm4",
+                "movdqu xmm5, [{svec}]",
+                // Outer row loop: {h} rows remaining
+                "2:",
+                "mov {cs}, {rs}",
+                "mov {cd}, {rd}",
+                "mov {rem}, qword ptr [{params}]",
+                // Align {cd} up to 16 bytes (0..3 single-pixel dimmed stores)
+                "3:",
+                "test {rem}, {rem}",
+                "jz 8f",
+                "test {cd}, 15",
+                "jz 4f",
+                "movd xmm0, dword ptr [{cs}]",
+                "punpcklbw xmm0, xmm4",
+                "pmullw xmm0, xmm5",
+                "psrlw xmm0, 8",
+                "packuswb xmm0, xmm4",
+                "movd dword ptr [{cd}], xmm0",
+                "add {cs}, 4",
+                "add {cd}, 4",
+                "dec {rem}",
+                "jmp 3b",
+                // 8-pixel (32-byte) dimmed streaming bursts
+                "4:",
+                "cmp {rem}, 8",
+                "jb 5f",
+                "movdqu xmm0, [{cs}]",
+                "movdqa xmm1, xmm0",
+                "punpcklbw xmm0, xmm4",
+                "punpckhbw xmm1, xmm4",
+                "pmullw xmm0, xmm5",
+                "pmullw xmm1, xmm5",
+                "psrlw xmm0, 8",
+                "psrlw xmm1, 8",
+                "packuswb xmm0, xmm1",
+                "movdqu xmm2, [{cs} + 16]",
+                "movdqa xmm3, xmm2",
+                "punpcklbw xmm2, xmm4",
+                "punpckhbw xmm3, xmm4",
+                "pmullw xmm2, xmm5",
+                "pmullw xmm3, xmm5",
+                "psrlw xmm2, 8",
+                "psrlw xmm3, 8",
+                "packuswb xmm2, xmm3",
+                "movntdq [{cd}], xmm0",
+                "movntdq [{cd} + 16], xmm2",
+                "add {cs}, 32",
+                "add {cd}, 32",
+                "sub {rem}, 8",
+                "jmp 4b",
+                // 4-pixel (16-byte) dimmed streaming bursts
+                "5:",
+                "cmp {rem}, 4",
+                "jb 6f",
+                "movdqu xmm0, [{cs}]",
+                "movdqa xmm1, xmm0",
+                "punpcklbw xmm0, xmm4",
+                "punpckhbw xmm1, xmm4",
+                "pmullw xmm0, xmm5",
+                "pmullw xmm1, xmm5",
+                "psrlw xmm0, 8",
+                "psrlw xmm1, 8",
+                "packuswb xmm0, xmm1",
+                "movntdq [{cd}], xmm0",
+                "add {cs}, 16",
+                "add {cd}, 16",
+                "sub {rem}, 4",
+                "jmp 5b",
+                // 0..3 single-pixel dimmed tail
+                "6:",
+                "test {rem}, {rem}",
+                "jz 8f",
+                "7:",
+                "movd xmm0, dword ptr [{cs}]",
+                "punpcklbw xmm0, xmm4",
+                "pmullw xmm0, xmm5",
+                "psrlw xmm0, 8",
+                "packuswb xmm0, xmm4",
+                "movd dword ptr [{cd}], xmm0",
+                "add {cs}, 4",
+                "add {cd}, 4",
+                "dec {rem}",
+                "jnz 7b",
+                "8:",
+                "add {rs}, qword ptr [{params} + 8]",
+                "add {rd}, qword ptr [{params} + 16]",
+                "dec {h}",
+                "jnz 2b",
+                "movdqu xmm0, [{save}]",
+                "movdqu xmm1, [{save} + 16]",
+                "movdqu xmm2, [{save} + 32]",
+                "movdqu xmm3, [{save} + 48]",
+                "movdqu xmm4, [{save} + 64]",
+                "movdqu xmm5, [{save} + 80]",
+                save = in(reg) xmm_save.as_mut_ptr(),
+                params = in(reg) params.as_ptr(),
+                svec = in(reg) scale_vec.as_ptr(),
+                rs = inout(reg) src => _,
+                rd = inout(reg) dst_base => _,
+                h = inout(reg) h => _,
+                cs = out(reg) _,
+                cd = out(reg) _,
+                rem = out(reg) _,
+                options(nostack),
+            );
+        }
+    }
 }
 
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
@@ -999,6 +1366,91 @@ mod tests {
                 }
                 assert!(dst2[..dst_off].iter().all(|&v| v == 0xCAFE_BABE));
                 assert!(dst2[dst_off + len * 2..].iter().all(|&v| v == 0xCAFE_BABE));
+            }
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn sse2_wc_rect_and_dimmed_rect_match_scalar_across_alignments_strides_and_scales() {
+        let src_stride = 41usize;
+        let dst_stride = 47usize;
+        let h = 5usize;
+        let src: alloc::vec::Vec<u32> = (0..(src_stride * h))
+            .map(|i| {
+                let a = ((i * 31 + 7) & 0xFF) as u32;
+                let r = ((i * 17 + 13) & 0xFF) as u32;
+                let g = ((i * 53 + 29) & 0xFF) as u32;
+                let b = ((i * 97 + 3) & 0xFF) as u32;
+                (a << 24) | (r << 16) | (g << 8) | b
+            })
+            .collect();
+
+        for dst_x in 0..4usize {
+            for w in [0usize, 1, 3, 4, 7, 8, 15, 16, 17, 37] {
+                let mut dst = alloc::vec![0xDEAD_BEEFu32; dst_stride * h];
+                // SAFETY: Sub-rect `[dst_x..dst_x+w] x [0..h]` fits within `dst`, disjoint from `src`.
+                unsafe {
+                    wc_blit::write_rect_u32_wc(
+                        dst.as_mut_ptr().add(dst_x),
+                        dst_stride,
+                        src.as_ptr(),
+                        src_stride,
+                        w,
+                        h,
+                    );
+                    core::arch::asm!("sfence", options(nostack, preserves_flags));
+                }
+                for row in 0..h {
+                    let s_row = &src[row * src_stride..row * src_stride + w];
+                    let d_row = &dst[row * dst_stride + dst_x..row * dst_stride + dst_x + w];
+                    assert_eq!(d_row, s_row, "rect wc dst_x={dst_x} w={w} row={row}");
+                    assert!(
+                        dst[row * dst_stride..row * dst_stride + dst_x]
+                            .iter()
+                            .all(|&v| v == 0xDEAD_BEEF)
+                    );
+                    assert!(
+                        dst[row * dst_stride + dst_x + w..(row + 1) * dst_stride]
+                            .iter()
+                            .all(|&v| v == 0xDEAD_BEEF)
+                    );
+                }
+
+                for scale in [0u32, 1, 38, 128, 200, 255, 256] {
+                    let mut dst_dim = alloc::vec![0xCAFE_BABEu32; dst_stride * h];
+                    // SAFETY: Sub-rect fits within `dst_dim`, disjoint from `src`.
+                    unsafe {
+                        wc_blit::write_rect_u32_dimmed_wc(
+                            dst_dim.as_mut_ptr().add(dst_x),
+                            dst_stride,
+                            src.as_ptr(),
+                            src_stride,
+                            w,
+                            h,
+                            scale,
+                        );
+                        core::arch::asm!("sfence", options(nostack, preserves_flags));
+                    }
+                    for row in 0..h {
+                        for col in 0..w {
+                            let px = src[row * src_stride + col];
+                            let expected = if scale >= 256 {
+                                px
+                            } else {
+                                let r = (((px >> 16) & 0xFF) * scale) >> 8;
+                                let g = (((px >> 8) & 0xFF) * scale) >> 8;
+                                let b = ((px & 0xFF) * scale) >> 8;
+                                (px & 0xFF00_0000) | (r << 16) | (g << 8) | b
+                            };
+                            assert_eq!(
+                                dst_dim[row * dst_stride + dst_x + col],
+                                expected,
+                                "dimmed dst_x={dst_x} w={w} scale={scale} row={row} col={col}"
+                            );
+                        }
+                    }
+                }
             }
         }
     }

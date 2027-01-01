@@ -494,6 +494,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "rustic-simd-blit"
+version = "5.0.0"
+
+[[package]]
 name = "rustic-ssh"
 version = "5.0.0"
 dependencies = [
@@ -562,6 +566,9 @@ dependencies = [
 [[package]]
 name = "rustic-ui"
 version = "5.0.0"
+dependencies = [
+ "rustic-simd-blit",
+]
 
 [[package]]
 name = "rustic-v6-preview"

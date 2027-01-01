@@ -80,6 +80,8 @@ pub struct Desktop {
     last_damage: Vec<Rect>,
     pointer: PointerState,
     modifiers: Modifiers,
+    mod_keys: ModifierKeysState,
+    key_repeat: KeyRepeatState,
     /// Keyboard navigation is in use, so the focused control must show its ring.
     focus_visible: bool,
     keymap: Keymap,
@@ -175,6 +177,8 @@ impl Desktop {
             last_damage: Vec::new(),
             pointer: PointerState::default(),
             modifiers: Modifiers::default(),
+            mod_keys: ModifierKeysState::default(),
+            key_repeat: KeyRepeatState::default(),
             focus_visible: false,
             keymap: Keymap::Us,
             dead_key: None,
@@ -278,6 +282,11 @@ impl Desktop {
     /// Returns whether the centered `Alt+Tab` window switcher HUD is currently visible.
     pub const fn alt_tab_active(&self) -> bool {
         self.alt_tab.is_some()
+    }
+
+    /// Returns whether a repeatable key is currently held for software typematic key-repeat.
+    pub const fn has_active_key_repeat(&self) -> bool {
+        self.key_repeat.is_active()
     }
 
     /// Returns whether the native desktop wallpaper right-click menu is currently open.

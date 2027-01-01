@@ -104,7 +104,9 @@ pub(crate) fn fill_span_color(span: &mut [u32], color: Color) {
     }
     let argb = color.to_argb_u32();
     if color.a == 255 {
-        span.fill(argb);
+        rustic_simd_blit::fill_u32(span, argb);
+    } else if span_all_opaque(span) {
+        rustic_simd_blit::blend_solid_row(span, argb);
     } else {
         for px in span.iter_mut() {
             *px = blend_argb(argb, *px);
@@ -228,15 +230,77 @@ pub fn fill_rounded_rect_corners(
     if color.a == 0 || rect.is_empty() {
         return;
     }
+    let Some(vis) = visible_rect(surface, rect, clip) else {
+        return;
+    };
+    let clamped = clamp_radii(rect.w, rect.h, radii);
+    let stride = surface.width() as usize;
+    let pixels = surface.pixels_mut();
+    let lx0 = (vis.x as i64 - rect.x as i64) as u32;
+    let (lx1, ly0) = (lx0 + vis.w, (vis.y as i64 - rect.y as i64) as u32);
     let argb = color.to_argb_u32();
-    walk_rounded_rect(
-        surface,
-        rect,
-        radii,
-        clip,
-        |span, _, _, _, _| fill_span_color(span, color),
-        |px, _, _, _, _, cov| blend_argb_cov(px, argb, cov),
-    );
+    let mut cov_buf = [0u8; 128];
+
+    for row in 0..vis.h {
+        let (ly, dy) = (ly0 + row, (vis.y as usize) + (row as usize));
+        let row_base = dy * stride;
+        let (lr, ldy, rr, rdy) = row_corners(ly, rect.h, clamped);
+
+        if lr == 0 && rr == 0 {
+            let dx0 = vis.x as usize;
+            fill_span_color(
+                &mut pixels[row_base + dx0..row_base + dx0 + vis.w as usize],
+                color,
+            );
+            continue;
+        }
+        let mut l_cur = lx0;
+        let l_end = lr.min(lx1);
+        while l_cur < l_end {
+            let n = ((l_end - l_cur) as usize).min(cov_buf.len());
+            for (i, slot) in cov_buf[..n].iter_mut().enumerate() {
+                let lx = l_cur + i as u32;
+                *slot = corner_coverage(2 * (lr - 1 - lx) + 1, ldy, lr);
+            }
+            let d0 = row_base + (rect.x + l_cur as i32) as usize;
+            let dst_span = &mut pixels[d0..d0 + n];
+            if span_all_opaque(dst_span) {
+                rustic_simd_blit::blend_solid_cov_row(dst_span, &cov_buf[..n], argb);
+            } else {
+                for (px, &cov) in dst_span.iter_mut().zip(&cov_buf[..n]) {
+                    blend_argb_cov(px, argb, cov);
+                }
+            }
+            l_cur += n as u32;
+        }
+        let (mid0, mid1) = (lx0.max(lr), lx1.min(rect.w - rr));
+        if mid0 < mid1 {
+            let (dx0, dx1) = (
+                (rect.x + mid0 as i32) as usize,
+                (rect.x + mid1 as i32) as usize,
+            );
+            fill_span_color(&mut pixels[row_base + dx0..row_base + dx1], color);
+        }
+        let edge_x = rect.w - rr;
+        let mut r_cur = edge_x.max(lx0);
+        while r_cur < lx1 {
+            let n = ((lx1 - r_cur) as usize).min(cov_buf.len());
+            for (i, slot) in cov_buf[..n].iter_mut().enumerate() {
+                let lx = r_cur + i as u32;
+                *slot = corner_coverage(2 * (lx - edge_x) + 1, rdy, rr);
+            }
+            let d0 = row_base + (rect.x + r_cur as i32) as usize;
+            let dst_span = &mut pixels[d0..d0 + n];
+            if span_all_opaque(dst_span) {
+                rustic_simd_blit::blend_solid_cov_row(dst_span, &cov_buf[..n], argb);
+            } else {
+                for (px, &cov) in dst_span.iter_mut().zip(&cov_buf[..n]) {
+                    blend_argb_cov(px, argb, cov);
+                }
+            }
+            r_cur += n as u32;
+        }
+    }
 }
 
 /// Draws an inner anti-aliased rounded rectangle outline of `thickness` pixels with uniform `radius`.
@@ -642,7 +706,9 @@ pub fn blit_rounded(
             let s0 = (ly as usize) * src_stride + lx0 as usize;
             let src_span = &src_px[s0..s0 + n];
             if span_all_opaque(src_span) {
-                dst_span.copy_from_slice(src_span);
+                rustic_simd_blit::copy_u32(dst_span, src_span);
+            } else if span_all_opaque(dst_span) {
+                rustic_simd_blit::blend_argb_over_opaque_row(dst_span, src_span);
             } else {
                 for (d, &s) in dst_span.iter_mut().zip(src_span) {
                     if (s >> 24) == 0xFF {

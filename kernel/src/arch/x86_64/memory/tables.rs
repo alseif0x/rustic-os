@@ -2,6 +2,8 @@
 use super::{Error, physical::Physical};
 use rustic_kernel::memory::{PagePermissions, canonical};
 
+pub(super) const PAGE_SIZE_2M: u64 = 2 << 20;
+pub(super) const PAGES_PER_2M: u64 = PAGE_SIZE_2M / 4096;
 pub(super) const ADDRESS: u64 = 0x000f_ffff_ffff_f000;
 pub(super) const PRESENT: u64 = 1;
 pub(super) const WRITE: u64 = 2;
@@ -11,6 +13,8 @@ pub(super) const PCD: u64 = 1 << 4;
 pub(super) const HUGE: u64 = 1 << 7;
 /// Page Attribute Table selector in a 4 KiB leaf (same bit as `HUGE` in upper levels).
 pub(super) const PAT_4K: u64 = 1 << 7;
+/// Page Attribute Table selector in a 2 MiB PD leaf.
+pub(super) const PAT_2M: u64 = 1 << 12;
 pub(super) const GLOBAL: u64 = 1 << 8;
 pub(super) const NX: u64 = 1 << 63;
 
@@ -30,6 +34,14 @@ impl DeviceCaching {
         match self {
             Self::Uncached => PWT | PCD,
             Self::WriteCombining => PAT_4K | PWT,
+        }
+    }
+
+    /// 2 MiB PD leaf bits selecting `UC` (entry 3) or `WC` (entry 5) with `PS/HUGE` set.
+    pub(super) const fn leaf_bits_2m(self) -> u64 {
+        match self {
+            Self::Uncached => HUGE | PWT | PCD,
+            Self::WriteCombining => HUGE | PAT_2M | PWT,
         }
     }
 }
