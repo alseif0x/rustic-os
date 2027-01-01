@@ -78,7 +78,13 @@ impl Role {
             Some(Self::Container)
         } else if s.eq_ignore_ascii_case("image") {
             Some(Self::Image)
-        } else if s.eq_ignore_ascii_case("button") {
+        } else if s.eq_ignore_ascii_case("button")
+            || s.eq_ignore_ascii_case("slider")
+            || s.eq_ignore_ascii_case("switch")
+            || s.eq_ignore_ascii_case("checkbox")
+            || s.eq_ignore_ascii_case("tab")
+            || s.eq_ignore_ascii_case("menu_item")
+        {
             Some(Self::Button)
         } else if s.eq_ignore_ascii_case("form") {
             Some(Self::Form)

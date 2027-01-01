@@ -26,12 +26,8 @@ fn b_field(v: &Value, k: &str) -> bool {
 }
 
 fn parse_role(raw: &str) -> Role {
-    Role::from_str(raw).unwrap_or(match raw {
-        "text" | "status" => Role::Label,
-        "input" => Role::TextInput,
-        "region" | "dialog" | "canvas" => Role::Container,
-        "checkbox" => Role::Button,
-        _ => Role::Label,
+    Role::from_str(raw).unwrap_or_else(|| {
+        panic!("compositor wire decoder would reject unknown semantic role: '{raw}'")
     })
 }
 
