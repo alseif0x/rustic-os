@@ -292,7 +292,7 @@ impl VirtioGpuClient {
         }
     }
 
-    fn present_rect(&mut self, rect: Rect, surface: &Surface) -> bool {
+    fn present_rect(&mut self, rect: Rect, surface: &Surface, brightness_pct: u8) -> bool {
         if rect.w == 0 || rect.h == 0 || self.endpoint.is_none() {
             return false;
         }
@@ -306,6 +306,8 @@ impl VirtioGpuClient {
         let pixels = surface.pixels();
         let x0 = rect.x as usize;
         let cols = rect.w as usize;
+        let dim = brightness_pct < 100;
+        let scale = (u32::from(brightness_pct.clamp(15, 100)) * 256 + 50) / 100;
         let mut y_off = 0usize;
         while y_off < rect.h as usize {
             let strip_h = (rect.h as usize - y_off).min(max_rows);
@@ -323,11 +325,23 @@ impl VirtioGpuClient {
                     // Surface pixels are `0xAARRGGBB`; little-endian `0x00RRGGBB` is native BGRX32.
                     let dst_row = &mut dst[dst_row_start..dst_row_start + row_bytes];
                     let (dst_chunks, _) = dst_row.as_chunks_mut::<4>();
-                    for (dst_px, &argb) in dst_chunks
-                        .iter_mut()
-                        .zip(&pixels[src_start..src_start + cols])
-                    {
-                        *dst_px = (argb & 0x00FF_FFFF).to_le_bytes();
+                    if dim {
+                        for (dst_px, &argb) in dst_chunks
+                            .iter_mut()
+                            .zip(&pixels[src_start..src_start + cols])
+                        {
+                            let r = (((argb >> 16) & 0xFF) * scale) >> 8;
+                            let g = (((argb >> 8) & 0xFF) * scale) >> 8;
+                            let b = ((argb & 0xFF) * scale) >> 8;
+                            *dst_px = ((r << 16) | (g << 8) | b).to_le_bytes();
+                        }
+                    } else {
+                        for (dst_px, &argb) in dst_chunks
+                            .iter_mut()
+                            .zip(&pixels[src_start..src_start + cols])
+                        {
+                            *dst_px = (argb & 0x00FF_FFFF).to_le_bytes();
+                        }
                     }
                 }
             }
@@ -515,8 +529,9 @@ impl BlitSink for GuestSink {
     }
 
     fn present_rect(&mut self, rect: Rect, surface: &Surface) -> Option<bool> {
+        let brightness = self.brightness_pct;
         match &mut self.kind {
-            GuestSinkKind::VirtioGpu(gpu) => Some(gpu.present_rect(rect, surface)),
+            GuestSinkKind::VirtioGpu(gpu) => Some(gpu.present_rect(rect, surface, brightness)),
             GuestSinkKind::Gop(_) | GuestSinkKind::Headless => None,
         }
     }
@@ -670,6 +685,7 @@ pub fn run(client_ep: u64, expected_pid: u64, packed_driver_eps: u64) -> u64 {
     };
 
     let mut service = CompositorService::new_hidpi(width, height, display_scale, sink);
+    service.set_graceful_close_enabled(true);
     let mut last_input_tick: Option<u64> = None;
     let mut last_input_poll_tick: Option<u64> = None;
     let mut input_clients: Vec<InputClient> = Vec::with_capacity(input_eps.len());
@@ -763,6 +779,7 @@ pub fn run(client_ep: u64, expected_pid: u64, packed_driver_eps: u64) -> u64 {
         }
         if service.sync_clock_ms(now_tick.saturating_mul(10)) {
             pending_input_blit = true;
+            discrete_input = true;
         }
         if pending_input_blit
             && (discrete_input || now_tick.saturating_sub(last_blit_tick) >= VSYNC_PACING_TICKS)
@@ -772,12 +789,14 @@ pub fn run(client_ep: u64, expected_pid: u64, packed_driver_eps: u64) -> u64 {
             last_blit_tick = now_tick;
         }
         if service.has_active_animations() {
-            let dt_ms = (now_tick.saturating_sub(last_anim_tick) * 10).clamp(10, 100) as u32;
-            last_anim_tick = now_tick;
-            if service.tick_m92_animations(dt_ms) {
-                service.render_and_blit();
-                pending_input_blit = false;
-                last_blit_tick = now_tick;
+            if now_tick > last_anim_tick {
+                let dt_ms = (now_tick.saturating_sub(last_anim_tick) * 10).clamp(10, 100) as u32;
+                last_anim_tick = now_tick;
+                if service.tick_m92_animations(dt_ms) {
+                    service.render_and_blit();
+                    pending_input_blit = false;
+                    last_blit_tick = now_tick;
+                }
             }
         } else {
             last_anim_tick = now_tick;
@@ -871,7 +890,7 @@ pub fn run(client_ep: u64, expected_pid: u64, packed_driver_eps: u64) -> u64 {
                 .is_some_and(|t| now_tick.saturating_sub(t) < INPUT_ACTIVE_WINDOW_TICKS)
             {
                 INPUT_ACTIVE_WAIT_TICKS
-            } else if !input_clients.is_empty() {
+            } else if !input_clients.is_empty() || service.has_pending_hung_app_checks() {
                 INPUT_WAIT_TICKS
             } else {
                 IDLE_WAIT_TICKS

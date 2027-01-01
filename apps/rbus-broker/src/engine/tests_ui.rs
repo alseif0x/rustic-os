@@ -365,6 +365,20 @@ impl UiBackend for MockUi {
         Ok((640, 400, b"\x89PNG\r\n\x1a\nmock-png".to_vec()))
     }
 
+    fn set_display_mode(
+        &mut self,
+        width: u32,
+        height: u32,
+    ) -> Result<(u32, u32, u64), UiCallError> {
+        self.blits += 1;
+        Ok((width, height, self.blits))
+    }
+
+    fn set_scale(&mut self, scale_pct: Option<u16>) -> Result<(u16, u64), UiCallError> {
+        self.blits += 1;
+        Ok((scale_pct.unwrap_or(100), self.blits))
+    }
+
     fn keymap(&mut self, layout: Option<&str>) -> Result<String, UiCallError> {
         match layout {
             Some("us") => {

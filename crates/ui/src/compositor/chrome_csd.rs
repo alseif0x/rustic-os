@@ -234,6 +234,7 @@ pub(super) fn render_csd_window(
             client_rect,
             inner_radii,
             ctx.client_opaque,
+            ctx.scale_client,
             ctx.clip,
         );
     }

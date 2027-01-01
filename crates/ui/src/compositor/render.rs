@@ -150,12 +150,63 @@ pub(super) fn draw_frosted_card_clipped(
         }
         fill_rounded_rect_clipped(&mut desktop.surface, rect, r, pal.window_bg, clip);
     }
-    let bw = if desktop.a11y.high_contrast { 2 } else { 1 };
+    let bw = if desktop.a11y.high_contrast {
+        dp(2, desktop.chrome_scale_pct())
+    } else {
+        dp(1, desktop.chrome_scale_pct())
+    };
     stroke_rounded_rect(&mut desktop.surface, rect, r, bw, pal.border_active, clip);
 }
 
+/// Area-averaged (box/bilinear up to 4x4 stratified taps) thumbnail pixel sampler.
+/// Eliminates nearest-neighbor text aliasing in Mission Control, Snap Assist, and Alt+Tab.
+#[inline]
+fn sample_thumbnail_area(
+    src_px: &[u32],
+    sw: usize,
+    sh: usize,
+    lx: u32,
+    ly: u32,
+    dst_w: u32,
+    dst_h: u32,
+) -> u32 {
+    let sx0 = (((u64::from(lx) * sw as u64) / u64::from(dst_w)) as usize).min(sw - 1);
+    let sx1 = ((((u64::from(lx) + 1) * sw as u64) / u64::from(dst_w)) as usize).clamp(sx0 + 1, sw);
+    let sy0 = (((u64::from(ly) * sh as u64) / u64::from(dst_h)) as usize).min(sh - 1);
+    let sy1 = ((((u64::from(ly) + 1) * sh as u64) / u64::from(dst_h)) as usize).clamp(sy0 + 1, sh);
+    let span_x = sx1 - sx0;
+    let span_y = sy1 - sy0;
+    if span_x <= 1 && span_y <= 1 {
+        return src_px[sy0 * sw + sx0];
+    }
+    let step_x = (span_x / 4).max(1);
+    let step_y = (span_y / 4).max(1);
+    let (mut sum_a, mut sum_r, mut sum_g, mut sum_b, mut cnt) = (0u32, 0u32, 0u32, 0u32, 0u32);
+    let mut sy = sy0;
+    while sy < sy1 {
+        let row = sy * sw;
+        let mut sx = sx0;
+        while sx < sx1 {
+            let p = src_px[row + sx];
+            sum_a += (p >> 24) & 0xFF;
+            sum_r += (p >> 16) & 0xFF;
+            sum_g += (p >> 8) & 0xFF;
+            sum_b += p & 0xFF;
+            cnt += 1;
+            sx += step_x;
+        }
+        sy += step_y;
+    }
+    let half = cnt / 2;
+    let a = (sum_a + half) / cnt;
+    let r = (sum_r + half) / cnt;
+    let g = (sum_g + half) / cnt;
+    let b = (sum_b + half) / cnt;
+    (a << 24) | (r << 16) | (g << 8) | b
+}
+
 /// Renders a downsampled rounded-corner live preview thumbnail of `desktop.windows[win_idx]`
-/// into `dst` (for Mission Control Overview and Snap Assist).
+/// into `dst` (for Mission Control Overview, Snap Assist, and Alt+Tab).
 pub(super) fn draw_window_thumbnail(
     desktop: &mut Desktop,
     win_idx: usize,
@@ -168,13 +219,15 @@ pub(super) fn draw_window_thumbnail(
     }
     let clip = desktop.surface.bounds();
     let r = radius.min(dst.w / 2).min(dst.h / 2);
+    let bw = dp(1, desktop.chrome_scale_pct());
     fill_rounded_rect_clipped(&mut desktop.surface, dst, r, pal.window_bg, clip);
 
     if let Some(ref cs) = desktop.windows[win_idx].client_surface {
         let (sw, sh) = (cs.width(), cs.height());
         if sw > 0 && sh > 0 {
             let src_px = cs.pixels();
-            let src_stride = sw as usize;
+            let sw_u = sw as usize;
+            let sh_u = sh as usize;
             let dst_w = dst.w.max(1);
             let dst_h = dst.h.max(1);
             walk_rounded_rect(
@@ -183,22 +236,22 @@ pub(super) fn draw_window_thumbnail(
                 [r; 4],
                 clip,
                 |span, lx0, ly, _, _| {
-                    let sy = ((u64::from(ly) * u64::from(sh)) / u64::from(dst_h)) as usize;
-                    let sy = sy.min(sh as usize - 1);
-                    let row = sy * src_stride;
                     for (i, d) in span.iter_mut().enumerate() {
-                        let lx = lx0 + i as u32;
-                        let sx = ((u64::from(lx) * u64::from(sw)) / u64::from(dst_w)) as usize;
-                        let s = src_px[row + sx.min(sw as usize - 1)];
+                        let s = sample_thumbnail_area(
+                            src_px,
+                            sw_u,
+                            sh_u,
+                            lx0 + i as u32,
+                            ly,
+                            dst_w,
+                            dst_h,
+                        );
                         *d = blend_argb(s, *d);
                     }
                 },
                 |dst_px, lx, ly, _, _, cov| {
-                    let sy = (((u64::from(ly) * u64::from(sh)) / u64::from(dst_h)) as usize)
-                        .min(sh as usize - 1);
-                    let sx = (((u64::from(lx) * u64::from(sw)) / u64::from(dst_w)) as usize)
-                        .min(sw as usize - 1);
-                    blend_argb_cov(dst_px, src_px[sy * src_stride + sx], cov);
+                    let s = sample_thumbnail_area(src_px, sw_u, sh_u, lx, ly, dst_w, dst_h);
+                    blend_argb_cov(dst_px, s, cov);
                 },
             );
         }
@@ -233,7 +286,7 @@ pub(super) fn draw_window_thumbnail(
             );
         }
     }
-    stroke_rounded_rect(&mut desktop.surface, dst, r, 1, pal.border_inactive, clip);
+    stroke_rounded_rect(&mut desktop.surface, dst, r, bw, pal.border_inactive, clip);
 }
 
 impl Desktop {
@@ -287,6 +340,16 @@ impl Desktop {
 }
 
 pub(super) fn split_status_clock(status: &str) -> (&str, Option<&str>) {
+    let trimmed = status.trim();
+    if trimmed.len() == 5
+        && trimmed.as_bytes()[2] == b':'
+        && trimmed.as_bytes()[0].is_ascii_digit()
+        && trimmed.as_bytes()[1].is_ascii_digit()
+        && trimmed.as_bytes()[3].is_ascii_digit()
+        && trimmed.as_bytes()[4].is_ascii_digit()
+    {
+        return ("", Some(trimmed));
+    }
     if let Some((prefix, tail)) = status.rsplit_once(" | ")
         && tail.len() == 5
         && tail.as_bytes()[2] == b':'
@@ -369,6 +432,7 @@ pub(super) fn render_v5_window_complete(
     a11y: A11yConfig,
     scale_pct: u16,
     client_opaque: bool,
+    scale_client: bool,
     clip: Rect,
 ) {
     let scale = u32::from(scale_pct);
@@ -388,6 +452,7 @@ pub(super) fn render_v5_window_complete(
         interaction.hovered_btn,
         scale,
         client_opaque,
+        scale_client,
         clip,
     );
     let client_rect = if (win.flags & (WIN_FLAG_FRAMELESS | WIN_FLAG_FULLSCREEN | WIN_FLAG_OVERLAY))
@@ -409,7 +474,7 @@ pub(super) fn render_v5_window_complete(
     };
     if let Some(vis_client) = client_rect.intersect(clip) {
         if win.client_surface.is_some() {
-            if win.active {
+            if win.active && !scale_client {
                 render_client_interactive_state(
                     target,
                     win,
@@ -503,6 +568,7 @@ pub(super) fn render_v5_window_complete(
             hovered_btn: interaction.hovered_btn,
             scale_pct: scale,
             client_opaque,
+            scale_client,
             clip,
         };
         super::chrome_csd::overlay_csd_capsules_and_rim(target, icons, &csd_ctx, radii);
@@ -646,7 +712,8 @@ fn draw_text_input_caret(
             .0
     };
 
-    let inset_y = (abs.h / 5).clamp(3, 6) as i32;
+    let scale = u32::from(scale_pct);
+    let inset_y = (abs.h / 5).clamp(dp(3, scale), dp(6, scale)) as i32;
     let caret_y = abs.y.saturating_add(inset_y);
     let caret_h = abs
         .h

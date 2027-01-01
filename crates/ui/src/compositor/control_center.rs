@@ -73,16 +73,23 @@ impl Desktop {
             track.right().saturating_sub(knob_r as i32).max(track.x),
         );
         let knob_y = track.y + (track.h / 2) as i32;
-        let rim_col = if pal.is_light() {
-            Color::rgba(0, 0, 0, 56)
-        } else {
-            Color::rgba(0, 0, 0, 96)
-        };
+        let rim_w = dp(1, s);
+        if pal.is_light() {
+            fill_circle(
+                &mut self.surface,
+                knob_x,
+                knob_y + dp(1, s) as i32,
+                knob_r.saturating_add(rim_w),
+                Color::rgba(0, 0, 0, 44),
+                clip,
+            );
+        }
+        let rim_col = Color::rgba(0, 0, 0, 96);
         fill_circle(
             &mut self.surface,
             knob_x,
             knob_y,
-            knob_r.saturating_add(1),
+            knob_r.saturating_add(rim_w),
             rim_col,
             clip,
         );
@@ -132,6 +139,19 @@ impl Desktop {
         }
         self.mark_full_dirty();
         outcomes.push(DesktopOutcome::LaunchRequested(format!("vol_set:{next}")));
+    }
+
+    pub(crate) fn step_brightness_keyboard(
+        &mut self,
+        delta: i16,
+        outcomes: &mut Vec<DesktopOutcome>,
+    ) {
+        let next = (i16::from(self.brightness_pct()) + delta).clamp(15, 100) as u8;
+        self.set_brightness_pct(next);
+        self.mark_full_dirty();
+        outcomes.push(DesktopOutcome::LaunchRequested(format!(
+            "brightness_set:{next}"
+        )));
     }
 
     /// Returns the currently keyboard-focused Control Center control identifier, if any.
@@ -239,9 +259,12 @@ impl Desktop {
         );
         let count = self.m92.clipboard_history.len().min(MAX_CLIPBOARD_HISTORY);
         let badge = format!("{count}/{MAX_CLIPBOARD_HISTORY}");
-        let (bw, _) = self
-            .typography
-            .measure_text(FontFamily::Sans, dp(11, s), &badge);
+        let (bw, _) = self.typography.measure_text_weighted(
+            FontFamily::Sans,
+            FontWeight::Medium,
+            dp(11, s),
+            &badge,
+        );
         draw_vcentered(
             self,
             hdr,
@@ -310,9 +333,12 @@ impl Desktop {
                 clip,
             );
             let num_s = format!("{}", idx + 1);
-            let (nw, _) = self
-                .typography
-                .measure_text(FontFamily::Sans, dp(10, s), &num_s);
+            let (nw, _) = self.typography.measure_text_weighted(
+                FontFamily::Sans,
+                FontWeight::Bold,
+                dp(10, s),
+                &num_s,
+            );
             draw_vcentered(
                 self,
                 num_r,

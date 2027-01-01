@@ -194,6 +194,9 @@ fn quick_settings_v6_brightness_volume_sliders_and_2x3_pill_toggles() {
         o,
         DesktopOutcome::LaunchRequested(s) if s == "toggle_bt"
     )));
+    // Bluetooth closes Quick Settings so Settings Bluetooth isn't hidden behind the popover.
+    assert_eq!(desktop.active_overlay(), ShellOverlayKind::None);
+    desktop.set_shell_overlay(ShellOverlayKind::ControlCenter);
     let theme_r = desktop.control_center_item_rect("theme").unwrap();
     let theme_out = click_center(&mut desktop, theme_r);
     assert_eq!(desktop.theme(), ThemeMode::Light);

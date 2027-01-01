@@ -779,3 +779,92 @@ fn ui_trusted_prompt_actions_enforce_admin_only_authority_and_block_captures() {
         Some(true)
     );
 }
+
+#[test]
+fn ui_display_mode_2560x1600_scale_125_and_telemetry_wifi_ssid_brightness() {
+    let mut engine = seeded_engine();
+    engine.attach_ui(Box::new(MockUi::new()));
+
+    // 1. `ui.set_display_mode` accepts 2560x1600 and up to 3840x2160, rejecting >3840x2160.
+    let dm_2560 = engine.handle_call(
+        ADMIN,
+        &ui_req(
+            "set_display_mode",
+            alloc::vec![("width", Value::U64(2560)), ("height", Value::U64(1600))],
+        ),
+        1,
+    );
+    assert_eq!(dm_2560.status, Ok(()));
+
+    let dm_4k = engine.handle_call(
+        ADMIN,
+        &ui_req(
+            "set_display_mode",
+            alloc::vec![("width", Value::U64(3840)), ("height", Value::U64(2160))],
+        ),
+        2,
+    );
+    assert_eq!(dm_4k.status, Ok(()));
+
+    let dm_bad = engine.handle_call(
+        ADMIN,
+        &ui_req(
+            "set_display_mode",
+            alloc::vec![("width", Value::U64(4096)), ("height", Value::U64(2160))],
+        ),
+        3,
+    );
+    assert_eq!(dm_bad.status, Err(RBusError::Invalid));
+
+    // 2. `ui.set_scale` accepts 125% (100 | 125 | 150 | 200) and rejects 133%.
+    let sc_125 = engine.handle_call(
+        ADMIN,
+        &ui_req("set_scale", alloc::vec![("scale_pct", Value::U64(125))]),
+        4,
+    );
+    assert_eq!(sc_125.status, Ok(()));
+    assert_eq!(
+        sc_125.payload.get("scale_pct").and_then(Value::as_u64),
+        Some(125)
+    );
+
+    let sc_bad = engine.handle_call(
+        ADMIN,
+        &ui_req("set_scale", alloc::vec![("scale_pct", Value::U64(133))]),
+        5,
+    );
+    assert_eq!(sc_bad.status, Err(RBusError::Invalid));
+
+    // 3. `ui.set_telemetry` accepts optional `wifi_ssid` and `brightness_pct` (15..=100).
+    let tel = engine.handle_call(
+        ADMIN,
+        &ui_req(
+            "set_telemetry",
+            alloc::vec![
+                ("wifi_connected", Value::Bool(true)),
+                ("wifi_ssid", Value::Str(String::from("RusticLab-5G"))),
+                ("brightness_pct", Value::U64(65)),
+            ],
+        ),
+        6,
+    );
+    assert_eq!(tel.status, Ok(()));
+    assert_eq!(
+        tel.payload.get("wifi_ssid").and_then(Value::as_str),
+        Some("RusticLab-5G")
+    );
+    assert_eq!(
+        tel.payload.get("brightness_pct").and_then(Value::as_u64),
+        Some(65)
+    );
+
+    let bad_bright = engine.handle_call(
+        ADMIN,
+        &ui_req(
+            "set_telemetry",
+            alloc::vec![("brightness_pct", Value::U64(5))],
+        ),
+        7,
+    );
+    assert_eq!(bad_bright.status, Err(RBusError::Invalid));
+}

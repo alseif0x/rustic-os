@@ -172,6 +172,16 @@ impl Desktop {
     pub const fn chrome_scale_pct(&self) -> u32 {
         (self.display_scale as u32).saturating_mul(self.scale_pct as u32)
     }
+
+    /// Returns the minimum outer window width in physical pixels for the active display scale.
+    pub(super) const fn min_window_width_px(&self) -> u32 {
+        scale_u32(super::MIN_WINDOW_WIDTH, self.display_scale)
+    }
+
+    /// Returns the minimum outer window height in physical pixels for the active display scale.
+    pub(super) const fn min_window_height_px(&self) -> u32 {
+        scale_u32(super::MIN_WINDOW_HEIGHT, self.display_scale)
+    }
 }
 
 #[cfg(test)]

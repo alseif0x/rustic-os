@@ -11,16 +11,22 @@ use crate::compositor::{
 };
 use crate::input::{KeyKind, Keymap};
 
-/// Ordered keyboard focus targets inside the Control Center popover (`#284`).
-pub const CONTROL_CENTER_FOCUS_IDS: [&str; 11] = [
+/// Ordered keyboard focus targets inside the v6 Control Center / Quick Settings popover (`#284`).
+pub const CONTROL_CENTER_FOCUS_IDS: [&str; 17] = [
     "network",
     "bluetooth",
     "ssh",
     "theme",
     "vol_mute",
     "vol_slider",
+    "brightness_icon",
+    "brightness_slider",
+    "power_profile",
+    "dnd",
+    "screenshot",
     "keymap",
     "eject_usb",
+    "settings",
     "lock",
     "reboot",
     "power",
@@ -118,6 +124,7 @@ pub enum OverlayKeyAction {
     Close,
     Focus { idx: usize, id: &'static str },
     StepVolume { delta: i16 },
+    StepBrightness { delta: i16 },
     Activate { idx: usize, id: &'static str },
 }
 
@@ -144,6 +151,13 @@ pub fn plan_overlay_key_step(
                 delta: if kind == KeyKind::Right { 10 } else { -10 },
             }
         }
+        KeyKind::Left | KeyKind::Right
+            if cur.and_then(|i| items.get(i).copied()) == Some("brightness_slider") =>
+        {
+            OverlayKeyAction::StepBrightness {
+                delta: if kind == KeyKind::Right { 10 } else { -10 },
+            }
+        }
         KeyKind::Enter | KeyKind::Char(' ') => {
             let Some(idx) = cur else {
                 return OverlayKeyAction::Ignore;
@@ -153,6 +167,8 @@ pub fn plan_overlay_key_step(
             };
             if id == "vol_slider" {
                 OverlayKeyAction::StepVolume { delta: 10 }
+            } else if id == "brightness_slider" {
+                OverlayKeyAction::StepBrightness { delta: 10 }
             } else {
                 OverlayKeyAction::Activate { idx, id }
             }
@@ -196,6 +212,16 @@ pub fn control_center_item_sr_meta(
             String::from(if volume_pct == 0 { "Muted" } else { "Unmuted" }),
         ),
         "vol_slider" => ("slider", "Control Center Volume", format!("{volume_pct}%")),
+        "brightness_icon" => ("button", "Control Center Brightness Toggle", String::new()),
+        "brightness_slider" => ("slider", "Control Center Brightness", String::new()),
+        "power_profile" => (
+            "button",
+            "Control Center Power Profile",
+            String::from(t.power_profile.as_str()),
+        ),
+        "dnd" => ("button", "Control Center Do Not Disturb", String::new()),
+        "screenshot" => ("button", "Control Center Screenshot", String::new()),
+        "settings" => ("button", "Control Center Settings", String::new()),
         "keymap" => (
             "button",
             "Control Center Keymap",
@@ -285,6 +311,10 @@ pub(crate) fn step_overlay_key(
         OverlayKeyAction::StepVolume { delta } => {
             desktop.step_volume_keyboard(delta, out);
             announce_overlay_focus(desktop, is_drawer, "vol_slider");
+        }
+        OverlayKeyAction::StepBrightness { delta } => {
+            desktop.step_brightness_keyboard(delta, out);
+            announce_overlay_focus(desktop, is_drawer, "brightness_slider");
         }
         OverlayKeyAction::Activate { idx, id } => {
             let rect = if is_drawer {

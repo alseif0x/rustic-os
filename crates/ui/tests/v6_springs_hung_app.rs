@@ -14,7 +14,7 @@ use rustic_ui::compositor::{
     HUNG_APP_TIMEOUT_MS, HungAppButton, MAX_SPRING_ANIMS, SPRING_OMEGA_GEOM_Q16,
     SPRING_OMEGA_OPEN_Q16, SpringRect, scale_rect_centered,
 };
-use rustic_ui::input::{KEY_ENTER, KEY_ESC, KEY_F4, KEY_LEFTALT};
+use rustic_ui::input::{KEY_ENTER, KEY_ESC, KEY_F4, KEY_LEFT, KEY_LEFTALT, KEY_RIGHT, KEY_TAB};
 use rustic_ui::{
     Color, Desktop, DesktopOutcome, ExtendedSnapZone, InputEvent, MouseButton, Q16_ONE, Rect,
     ShellOverlayKind, Surface, ThemeMode, TrustedPromptKind, TrustedPromptRequest, WindowChrome,
@@ -512,7 +512,8 @@ fn hung_app_dialog_grace_timer_wait_rearm_force_close_and_immediate_close_preser
         )))
     );
 
-    // 7. Enter key on show_hung_app_dialog ALSO force-closes immediately and emits force_kill:<pid>!
+    // 7. Default keyboard focus on show_hung_app_dialog is safe `Wait`; pressing Tab/Right moves
+    //    focus to `ForceClose`, and pressing Enter then force-closes and emits force_kill:<pid>!
     let w_hung2 = desktop
         .open_window(
             99,
@@ -522,7 +523,28 @@ fn hung_app_dialog_grace_timer_wait_rearm_force_close_and_immediate_close_preser
         .unwrap();
     desktop.show_hung_app_dialog(w_hung2).unwrap();
     assert!(desktop.has_hung_app_prompt());
+    assert_eq!(desktop.hung_app_focused_button(), Some(HungAppButton::Wait));
     desktop.set_theme(ThemeMode::Light);
+    let _ = desktop.render();
+    let safe_enter = tap_key(&mut desktop, KEY_ENTER);
+    assert!(safe_enter.is_empty());
+    assert!(!desktop.has_hung_app_prompt());
+    assert!(desktop.window(w_hung2).is_some());
+
+    desktop.show_hung_app_dialog(w_hung2).unwrap();
+    assert_eq!(desktop.hung_app_focused_button(), Some(HungAppButton::Wait));
+    let _ = tap_key(&mut desktop, KEY_TAB);
+    assert_eq!(
+        desktop.hung_app_focused_button(),
+        Some(HungAppButton::ForceClose)
+    );
+    let _ = tap_key(&mut desktop, KEY_LEFT);
+    assert_eq!(desktop.hung_app_focused_button(), Some(HungAppButton::Wait));
+    let _ = tap_key(&mut desktop, KEY_RIGHT);
+    assert_eq!(
+        desktop.hung_app_focused_button(),
+        Some(HungAppButton::ForceClose)
+    );
     let _ = desktop.render();
     let enter_out = tap_key(&mut desktop, KEY_ENTER);
     assert!(!desktop.has_hung_app_prompt());

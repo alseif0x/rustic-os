@@ -42,13 +42,26 @@ impl SceneV5State {
         self.typography.get_or_insert_with(TypographyEngine::new)
     }
 
-    /// Rasterizes one M90 v5 [`SceneCmd`] onto `surface` clipped to `clip`, returning
-    /// `replaced_chars` count.
+    /// Rasterizes one M90 v5 [`SceneCmd`] onto `surface` clipped to `clip` at `1×` display scale,
+    /// returning `replaced_chars` count.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn rasterize_cmd(
         &mut self,
         surface: &mut Surface,
         cmd: SceneCmd,
         clip: Rect,
+    ) -> u64 {
+        self.rasterize_cmd_scaled(surface, cmd, clip, 1)
+    }
+
+    /// Rasterizes one M90 v5 [`SceneCmd`] onto `surface` clipped to `clip` at `display_scale`,
+    /// returning `replaced_chars` count.
+    pub(super) fn rasterize_cmd_scaled(
+        &mut self,
+        surface: &mut Surface,
+        cmd: SceneCmd,
+        clip: Rect,
+        display_scale: u8,
     ) -> u64 {
         match cmd {
             SceneCmd::RoundedRect {
@@ -121,8 +134,11 @@ impl SceneV5State {
             } => {
                 let rect = Rect::new(x, y, w, h);
                 if !rect.is_empty() && surface.bounds().intersect(clip).is_some() {
-                    let cache = self
-                        .shadow_cache_for(u32::from(radius), decode_shadow_elevation(elevation));
+                    let cache = self.shadow_cache_for(
+                        u32::from(radius),
+                        decode_shadow_elevation(elevation),
+                        display_scale,
+                    );
                     cache.draw(surface, rect, clip);
                 }
                 0
@@ -175,20 +191,26 @@ impl SceneV5State {
         }
     }
 
-    fn shadow_cache_for(&mut self, radius: u32, elevation: ShadowElevation) -> &ShadowCache {
+    fn shadow_cache_for(
+        &mut self,
+        radius: u32,
+        elevation: ShadowElevation,
+        display_scale: u8,
+    ) -> &ShadowCache {
         let clamped_r = radius.min(MAX_CACHED_SHADOW_RADIUS);
-        if let Some(pos) = self
-            .shadow_caches
-            .iter()
-            .position(|c| c.corner_radius() == clamped_r && c.elevation() == elevation)
-        {
+        let scale = display_scale.clamp(1, 4);
+        if let Some(pos) = self.shadow_caches.iter().position(|c| {
+            c.corner_radius() == clamped_r
+                && c.elevation() == elevation
+                && c.display_scale() == scale
+        }) {
             return &self.shadow_caches[pos];
         }
         if self.shadow_caches.len() >= MAX_SHADOW_CACHES {
             self.shadow_caches.remove(0);
         }
         self.shadow_caches
-            .push(ShadowCache::new(clamped_r, elevation));
+            .push(ShadowCache::new_scaled(clamped_r, elevation, scale));
         self.shadow_caches.last().expect("shadow cache non-empty")
     }
 }

@@ -141,6 +141,63 @@ impl Desktop {
             .map(|l| l.card)
     }
 
+    fn notification_list_geometry(&self, l: &NotificationCenterLayout) -> (Rect, usize, usize) {
+        let s = self.chrome_scale_pct();
+        let hdr_h = dp(22, s);
+        let list_y = l.inbox_pane.y + (hdr_h + dp(10, s)) as i32;
+        let list_bottom = l.dnd_btn.y - dp(10, s) as i32;
+        let list_h = list_bottom.saturating_sub(list_y).max(0) as u32;
+        let list_rect = Rect::new(l.inbox_pane.x, list_y, l.inbox_pane.w, list_h);
+        let card_h = dp(48, s);
+        let cgap = dp(6, s);
+        let max_vis = if list_h >= card_h {
+            (((list_h + cgap) / (card_h + cgap)) as usize).max(1)
+        } else {
+            1
+        };
+        let total = self.m92.notification_inbox.len();
+        let scroll = self
+            .m92
+            .notif_scroll_offset
+            .min(total.saturating_sub(max_vis));
+        (list_rect, max_vis, scroll)
+    }
+
+    fn notification_visible_rows(
+        &self,
+        l: &NotificationCenterLayout,
+    ) -> (Rect, usize, usize, Vec<(usize, Rect, Rect)>) {
+        let s = self.chrome_scale_pct();
+        let (list_rect, max_vis, scroll) = self.notification_list_geometry(l);
+        let total = self.m92.notification_inbox.len();
+        let show_bar = total > max_vis;
+        let row_w = if show_bar {
+            list_rect.w.saturating_sub(dp(7, s))
+        } else {
+            list_rect.w
+        };
+        let card_h = dp(48, s);
+        let cgap = dp(6, s);
+        let btn_sz = dp(18, s);
+        let mut cy = list_rect.y;
+        let mut rows = Vec::with_capacity(max_vis);
+        for inbox_idx in scroll..(scroll + max_vis).min(total) {
+            if cy + card_h as i32 > list_rect.bottom() {
+                break;
+            }
+            let nr = Rect::new(list_rect.x, cy, row_w, card_h);
+            let dismiss_r = Rect::new(
+                nr.right() - (btn_sz + dp(5, s)) as i32,
+                nr.y + dp(5, s) as i32,
+                btn_sz,
+                btn_sz,
+            );
+            rows.push((inbox_idx, nr, dismiss_r));
+            cy += (card_h + cgap) as i32;
+        }
+        (list_rect, max_vis, scroll, rows)
+    }
+
     /// Returns the clickable rectangle of `"dnd"` or `"clear_all"` inside the open Calendar &
     /// Notification Center popover.
     pub fn notification_center_item_rect(&self, id: &str) -> Option<Rect> {
@@ -155,18 +212,67 @@ impl Desktop {
         }
     }
 
+    /// Returns the clickable per-item dismiss (`×`) button rectangle for visible row `visible_idx`
+    /// inside the open Notification Center inbox.
+    pub fn notification_center_dismiss_rect(&self, visible_idx: usize) -> Option<Rect> {
+        if self.tray_popup != Some(TrayPopup::Calendar) {
+            return None;
+        }
+        let l = self.compute_notification_center_layout()?;
+        let (_, _, _, rows) = self.notification_visible_rows(&l);
+        rows.get(visible_idx).map(|&(_, _, dismiss_r)| dismiss_r)
+    }
+
+    /// Returns the current vertical scroll offset (first visible notification index) in the
+    /// Notification Center inbox.
+    pub const fn notification_center_scroll_offset(&self) -> usize {
+        self.m92.notif_scroll_offset
+    }
+
     pub(super) fn hit_calendar_popup_btn(&self, px: i32, py: i32) -> Option<u8> {
         if self.tray_popup != Some(TrayPopup::Calendar) {
             return None;
         }
         let l = self.compute_notification_center_layout()?;
         if l.dnd_btn.contains_point(px, py) {
-            Some(10)
-        } else if l.clear_btn.contains_point(px, py) {
-            Some(11)
-        } else {
-            None
+            return Some(10);
         }
+        if l.clear_btn.contains_point(px, py) {
+            return Some(11);
+        }
+        let (_, _, _, rows) = self.notification_visible_rows(&l);
+        for (vis_idx, &(_, _, dismiss_r)) in rows.iter().enumerate() {
+            if dismiss_r.contains_point(px, py) {
+                return Some(20u8.saturating_add(vis_idx as u8));
+            }
+        }
+        None
+    }
+
+    pub(super) fn handle_calendar_popup_scroll(&mut self, delta: i32) -> bool {
+        if self.tray_popup != Some(TrayPopup::Calendar) || delta == 0 {
+            return false;
+        }
+        let Some(l) = self.compute_notification_center_layout() else {
+            return false;
+        };
+        let (_, max_vis, cur_scroll) = self.notification_list_geometry(&l);
+        let max_scroll = self.m92.notification_inbox.len().saturating_sub(max_vis);
+        let next = if delta < 0 {
+            cur_scroll
+                .saturating_add(delta.unsigned_abs() as usize)
+                .min(max_scroll)
+        } else {
+            cur_scroll.saturating_sub(delta as usize)
+        };
+        if next != self.m92.notif_scroll_offset {
+            self.m92.notif_scroll_offset = next;
+            self.hovered_tray_popup_btn =
+                self.hit_calendar_popup_btn(self.pointer.x, self.pointer.y);
+            self.mark_shadowed_dirty(l.card, ShadowElevation::Floating);
+            return true;
+        }
+        false
     }
 
     pub(super) fn handle_calendar_popup_click(&mut self, px: i32, py: i32) -> bool {
@@ -186,6 +292,19 @@ impl Desktop {
             self.clear_notification_inbox();
             self.mark_shadowed_dirty(l.card, ShadowElevation::Floating);
             return true;
+        }
+        let (_, max_vis, _, rows) = self.notification_visible_rows(&l);
+        for (inbox_idx, _, dismiss_r) in rows {
+            if dismiss_r.contains_point(px, py) {
+                if inbox_idx < self.m92.notification_inbox.len() {
+                    self.m92.notification_inbox.remove(inbox_idx);
+                    let max_scroll = self.m92.notification_inbox.len().saturating_sub(max_vis);
+                    self.m92.notif_scroll_offset = self.m92.notif_scroll_offset.min(max_scroll);
+                    self.hovered_tray_popup_btn = self.hit_calendar_popup_btn(px, py);
+                    self.mark_shadowed_dirty(l.card, ShadowElevation::Floating);
+                }
+                return true;
+            }
         }
         false
     }
@@ -212,9 +331,10 @@ impl Desktop {
             return;
         };
 
-        // Optional vertical hairline divider between Inbox and Calendar panes.
+        // Optional vertical hairline divider between Inbox and Calendar panes (HiDPI-scaled).
         if let Some(dx) = l.divider_x
-            && let Some(sep) = Rect::new(dx, l.inbox_pane.y, 1, l.inbox_pane.h).intersect(clip)
+            && let Some(sep) =
+                Rect::new(dx, l.inbox_pane.y, dp(1, s), l.inbox_pane.h).intersect(clip)
         {
             self.surface.fill_rect(sep, pal.glass_border);
         }
@@ -263,7 +383,12 @@ impl Desktop {
         if inbox_len > 0 {
             let badge = format!("{inbox_len}");
             let fpx = dp(10, s);
-            let (bw, _) = self.typography.measure_text(FontFamily::Sans, fpx, &badge);
+            let (bw, _) = self.typography.measure_text_weighted(
+                FontFamily::Sans,
+                FontWeight::Bold,
+                fpx,
+                &badge,
+            );
             let pill_w = bw.saturating_add(dp(12, s)).max(dp(20, s));
             let pill_h = dp(18, s);
             let pill = Rect::new(
@@ -285,18 +410,16 @@ impl Desktop {
             );
         }
 
-        // Notification cards list area between header and bottom controls.
-        let list_y = hdr.bottom() + dp(10, s) as i32;
-        let list_bottom = l.dnd_btn.y - dp(10, s) as i32;
-        let list_h = list_bottom.saturating_sub(list_y).max(0) as u32;
-        let list_rect = Rect::new(pane.x, list_y, pane.w, list_h);
-
-        let items: Vec<(String, String)> = self
-            .m92
-            .notification_inbox
-            .iter()
-            .take(4)
-            .map(|n| (n.title.clone(), n.body.clone()))
+        // Scrollable notification cards list area between header and bottom controls.
+        let (list_rect, max_vis, scroll, rows) = self.notification_visible_rows(l);
+        let items: Vec<(usize, Rect, Rect, String, String)> = rows
+            .into_iter()
+            .filter_map(|(inbox_idx, nr, dismiss_r)| {
+                self.m92
+                    .notification_inbox
+                    .get(inbox_idx)
+                    .map(|n| (inbox_idx, nr, dismiss_r, n.title.clone(), n.body.clone()))
+            })
             .collect();
 
         if items.is_empty() {
@@ -320,14 +443,10 @@ impl Desktop {
                 clip,
             );
         } else {
-            let card_h = dp(48, s);
-            let cgap = dp(6, s);
-            let mut cy = list_rect.y;
-            for (title, body) in items {
-                if cy + card_h as i32 > list_rect.bottom() {
-                    break;
-                }
-                let nr = Rect::new(list_rect.x, cy, list_rect.w, card_h);
+            let (mpx, mpy) = (self.pointer.x, self.pointer.y);
+            let close_icon_sz = dp(10, s);
+            for (vis_idx, (_inbox_idx, nr, dismiss_r, title, body)) in items.into_iter().enumerate()
+            {
                 fill_rounded_rect_clipped(&mut self.surface, nr, dp(10, s), pal.capsule_bg, clip);
                 fill_rounded_rect_clipped(
                     &mut self.surface,
@@ -337,13 +456,14 @@ impl Desktop {
                         dp(3, s),
                         nr.h.saturating_sub(dp(16, s)),
                     ),
-                    2,
+                    dp(2, s),
                     pal.accent,
                     clip,
                 );
                 let tx = nr.x + dp(13, s) as i32;
-                let tw = nr.w.saturating_sub(dp(20, s));
-                if let Some(tc) = Rect::new(tx, nr.y, tw, nr.h).intersect(clip) {
+                let title_w = dismiss_r.x.saturating_sub(tx + dp(4, s) as i32).max(0) as u32;
+                let body_w = nr.w.saturating_sub(dp(20, s));
+                if let Some(tc) = Rect::new(tx, nr.y, title_w, dp(22, s)).intersect(clip) {
                     draw_text_w(
                         &mut self.surface,
                         &mut self.typography,
@@ -355,6 +475,15 @@ impl Desktop {
                         &title,
                         Some(tc),
                     );
+                }
+                if let Some(bc) = Rect::new(
+                    tx,
+                    nr.y + dp(22, s) as i32,
+                    body_w,
+                    nr.h.saturating_sub(dp(22, s)),
+                )
+                .intersect(clip)
+                {
                     draw_text_w(
                         &mut self.surface,
                         &mut self.typography,
@@ -364,10 +493,63 @@ impl Desktop {
                         nr.y + dp(25, s) as i32,
                         pal.text_secondary,
                         &body,
-                        Some(tc),
+                        Some(bc),
                     );
                 }
-                cy += (card_h + cgap) as i32;
+                // Per-item dismiss `×` button.
+                let btn_tag = 20u8.saturating_add(vis_idx as u8);
+                let x_hov = self.hovered_tray_popup_btn == Some(btn_tag)
+                    || dismiss_r.contains_point(mpx, mpy);
+                if x_hov {
+                    fill_rounded_rect_clipped(
+                        &mut self.surface,
+                        dismiss_r,
+                        dismiss_r.h / 2,
+                        pal.capsule_hover,
+                        clip,
+                    );
+                }
+                let ix = dismiss_r.x + (dismiss_r.w.saturating_sub(close_icon_sz) / 2) as i32;
+                let iy = dismiss_r.y + (dismiss_r.h.saturating_sub(close_icon_sz) / 2) as i32;
+                self.icon_atlas.draw_icon(
+                    &mut self.surface,
+                    IconId::Close,
+                    ix,
+                    iy,
+                    close_icon_sz,
+                    if x_hov {
+                        pal.text_primary
+                    } else {
+                        pal.text_muted
+                    },
+                    clip,
+                );
+            }
+            // Subtle vertical scrollbar thumb when more notifications exist than fit at once.
+            if inbox_len > max_vis && list_rect.h > dp(16, s) {
+                let sb_w = dp(3, s).max(2);
+                let sb_x = list_rect.right() - sb_w as i32;
+                let track = Rect::new(sb_x, list_rect.y, sb_w, list_rect.h);
+                fill_rounded_rect_clipped(
+                    &mut self.surface,
+                    track,
+                    sb_w / 2,
+                    pal.glass_border,
+                    clip,
+                );
+                let max_scroll = inbox_len.saturating_sub(max_vis).max(1);
+                let thumb_h = ((list_rect.h as usize * max_vis) / inbox_len)
+                    .max(dp(20, s) as usize)
+                    .min(list_rect.h as usize) as u32;
+                let travel = list_rect.h.saturating_sub(thumb_h);
+                let thumb_y = list_rect.y + ((travel as usize * scroll) / max_scroll) as i32;
+                fill_rounded_rect_clipped(
+                    &mut self.surface,
+                    Rect::new(sb_x, thumb_y, sb_w, thumb_h),
+                    sb_w / 2,
+                    pal.text_muted,
+                    clip,
+                );
             }
         }
 
@@ -444,7 +626,12 @@ impl Desktop {
         };
         let clr_lbl = "Clear All";
         let fpx = dp(11, s);
-        let (cw, _) = self.typography.measure_text(FontFamily::Sans, fpx, clr_lbl);
+        let (cw, _) = self.typography.measure_text_weighted(
+            FontFamily::Sans,
+            FontWeight::Medium,
+            fpx,
+            clr_lbl,
+        );
         draw_vcentered_clipped(
             self,
             l.clear_btn,
@@ -466,9 +653,12 @@ impl Desktop {
         let s = self.chrome_scale_pct();
         let hdr_px = dp(13, s);
         let header = format!("{} {}", month_name(self.cal_month), self.cal_year);
-        let (hw, _) = self
-            .typography
-            .measure_text(FontFamily::Sans, hdr_px, &header);
+        let (hw, _) = self.typography.measure_text_weighted(
+            FontFamily::Sans,
+            FontWeight::Bold,
+            hdr_px,
+            &header,
+        );
         draw_text_w(
             &mut self.surface,
             &mut self.typography,
@@ -492,7 +682,12 @@ impl Desktop {
             .enumerate()
         {
             let fg = if i >= 5 { pal.accent } else { pal.text_muted };
-            let (lw, _) = self.typography.measure_text(FontFamily::Sans, cell_px, lbl);
+            let (lw, _) = self.typography.measure_text_weighted(
+                FontFamily::Sans,
+                FontWeight::Medium,
+                cell_px,
+                lbl,
+            );
             let cx = gx + (i as i32) * col_w + ((col_w - lw as i32) / 2);
             draw_text_w(
                 &mut self.surface,
@@ -508,7 +703,7 @@ impl Desktop {
         }
 
         let sep_y = dow_y + dp(18, s) as i32;
-        if let Some(sep) = Rect::new(pane.x, sep_y, pane.w, 1).intersect(clip) {
+        if let Some(sep) = Rect::new(pane.x, sep_y, pane.w, dp(1, s)).intersect(clip) {
             self.surface.fill_rect(sep, pal.glass_border);
         }
 
@@ -539,16 +734,19 @@ impl Desktop {
             } else {
                 pal.text_primary
             };
-            let (dw, _) = self.typography.measure_text(FontFamily::Sans, cell_px, &ds);
+            let day_w = if today {
+                FontWeight::Bold
+            } else {
+                FontWeight::Regular
+            };
+            let (dw, _) =
+                self.typography
+                    .measure_text_weighted(FontFamily::Sans, day_w, cell_px, &ds);
             draw_vcentered_clipped(
                 self,
                 cell,
                 cell.x + (cell.w.saturating_sub(dw) / 2) as i32,
-                if today {
-                    FontWeight::Bold
-                } else {
-                    FontWeight::Regular
-                },
+                day_w,
                 cell_px,
                 fg,
                 &ds,
@@ -557,7 +755,8 @@ impl Desktop {
         }
 
         let fy = pane.bottom() - dp(20, s) as i32;
-        if let Some(sep) = Rect::new(pane.x, fy - dp(6, s) as i32, pane.w, 1).intersect(clip) {
+        if let Some(sep) = Rect::new(pane.x, fy - dp(6, s) as i32, pane.w, dp(1, s)).intersect(clip)
+        {
             self.surface.fill_rect(sep, pal.glass_border);
         }
         let (_, tok) = split_status_clock(&self.status_text);
@@ -569,7 +768,12 @@ impl Desktop {
             tok.unwrap_or("--:--")
         );
         let fpx = dp(11, s);
-        let (fw, _) = self.typography.measure_text(FontFamily::Sans, fpx, &footer);
+        let (fw, _) = self.typography.measure_text_weighted(
+            FontFamily::Sans,
+            FontWeight::Medium,
+            fpx,
+            &footer,
+        );
         draw_text_w(
             &mut self.surface,
             &mut self.typography,

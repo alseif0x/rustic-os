@@ -484,3 +484,129 @@ fn window_focus_blur_lifecycle_empty_space_blur_hidpi_and_input_backoff() {
     assert_eq!(backoff.consecutive_timeouts, 0);
     assert!(!backoff.is_backed_off(275));
 }
+
+#[test]
+fn wifi_ssid_ext_wire_roundtrip_and_self_caret_password_focus_preservation() {
+    use crate::wire::{ExtRequest, UI_OP_SET_WIFI_SSID};
+
+    let mut svc = CompositorService::new(640, 480, MockGopSink::new(640, 480));
+    let mut vmo = vec![0u8; 8192];
+
+    // 1. UI_OP_SET_WIFI_SSID (40) wire encode/decode + dispatch updates Desktop wifi_ssid.
+    let ssid = b"RusticLab-5G";
+    vmo[..ssid.len()].copy_from_slice(ssid);
+    let req = Request::Ext(ExtRequest::SetWifiSsid(0, ssid.len() as u64));
+    let words = req.encode();
+    assert_eq!(
+        u64::from_le_bytes(words[0..8].try_into().unwrap()),
+        UI_OP_SET_WIFI_SSID
+    );
+    assert_eq!(Request::decode(&words), Ok(req));
+    let rep = svc.dispatch(req, Some(&mut vmo));
+    assert_eq!(rep.status, UI_STATUS_OK);
+    assert_eq!(svc.desktop().wifi_ssid(), "RusticLab-5G");
+
+    // 2. self_caret + password field keeps empty node.value, queues "text" events, and preserves focus across set_scene.
+    let win = svc
+        .desktop
+        .open_window(55, String::from("Login"), Rect::new(40, 40, 400, 260))
+        .unwrap();
+    let mut root = SemanticNode::new(0, Role::Window, "Login", Rect::new(0, 0, 396, 224));
+    root.children = vec![10];
+    let mut pw = SemanticNode::new(10, Role::TextInput, "Password", Rect::new(20, 40, 220, 32));
+    pw.focused = true;
+    pw.actions = vec![
+        String::from("focus"),
+        String::from("click"),
+        String::from("drag"),
+        String::from("set_value"),
+        String::from("submit"),
+        String::from("password"),
+        String::from("self_caret"),
+    ];
+    let scene = encode_scene(&[root, pw], &[]).unwrap();
+    vmo[..scene.len()].copy_from_slice(&scene);
+    assert_eq!(
+        svc.dispatch(
+            Request::SetScene {
+                window_id: win,
+                caller_pid: 55,
+                is_admin: false,
+                in_offset: 0,
+                in_len: scene.len() as u64,
+            },
+            Some(&mut vmo),
+        )
+        .status,
+        UI_STATUS_OK
+    );
+
+    // Type 'a', 'b', 'c' (EV_KEY 30, 48, 46).
+    for key in [30u16, 48, 46] {
+        svc.handle_raw_evdev(rustic_ui::EV_KEY, key, 1);
+        svc.handle_raw_evdev(rustic_ui::EV_KEY, key, 0);
+    }
+    assert_eq!(
+        svc.desktop()
+            .window(win)
+            .unwrap()
+            .tree
+            .get(10)
+            .unwrap()
+            .value,
+        ""
+    );
+
+    // Re-pushing scene while `"text"` events are still queued preserves focus and does NOT wipe state.
+    vmo[..scene.len()].copy_from_slice(&scene);
+    assert_eq!(
+        svc.dispatch(
+            Request::SetScene {
+                window_id: win,
+                caller_pid: 55,
+                is_admin: false,
+                in_offset: 0,
+                in_len: scene.len() as u64,
+            },
+            Some(&mut vmo),
+        )
+        .status,
+        UI_STATUS_OK
+    );
+    assert_eq!(
+        svc.desktop().window(win).unwrap().tree.focused_node(),
+        Some(10)
+    );
+
+    let mut polled = Vec::new();
+    loop {
+        let r = svc.dispatch(
+            Request::PollEvent {
+                window_id: win,
+                caller_pid: 55,
+                is_admin: false,
+                out_offset: 4096,
+                out_cap: 2048,
+            },
+            Some(&mut vmo),
+        );
+        assert_eq!(r.status, UI_STATUS_OK);
+        if r.w1 == 0 {
+            break;
+        }
+        let (act, arg) = decode_action_payload(&vmo[4096..4096 + r.w3 as usize]).unwrap();
+        polled.push((r.w2 as u32, act, arg));
+    }
+    let text_events: Vec<_> = polled
+        .into_iter()
+        .filter(|(_, act, _)| act == "text" || act == "set_value")
+        .collect();
+    assert_eq!(
+        text_events,
+        vec![
+            (10, String::from("text"), String::from("a")),
+            (10, String::from("text"), String::from("b")),
+            (10, String::from("text"), String::from("c")),
+        ]
+    );
+}

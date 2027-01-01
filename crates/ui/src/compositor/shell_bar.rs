@@ -816,7 +816,7 @@ pub(super) fn top_bar_shadow_bounds(desktop: &Desktop) -> Option<Rect> {
     let expanded = if top_bar_is_docked(desktop) {
         bar
     } else {
-        ShadowElevation::Floating.expand_bounds(bar)
+        ShadowElevation::Floating.expand_bounds_scaled(bar, desktop.display_scale)
     };
     expanded.intersect(desktop.surface.bounds())
 }
@@ -824,7 +824,7 @@ pub(super) fn top_bar_shadow_bounds(desktop: &Desktop) -> Option<Rect> {
 pub(super) fn dock_shadow_bounds(desktop: &Desktop) -> Option<Rect> {
     let bar = dock_rect(desktop)?;
     let mut bounds = if desktop.shell_config.layout_mode == ShellLayoutMode::FloatingDock {
-        ShadowElevation::Floating.expand_bounds(bar)
+        ShadowElevation::Floating.expand_bounds_scaled(bar, desktop.display_scale)
     } else {
         bar
     };

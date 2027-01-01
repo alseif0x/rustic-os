@@ -64,6 +64,16 @@ impl<S: BlitSink> CompositorService<S> {
         self.desktop.tick_m92_animations(dt_ms)
     }
 
+    /// Enables or disables graceful-close hung-app tracking for live client windows.
+    pub fn set_graceful_close_enabled(&mut self, enabled: bool) {
+        self.desktop.set_graceful_close_enabled(enabled);
+    }
+
+    /// Returns `true` while any window has a pending graceful-close hung-app timeout armed.
+    pub fn has_pending_hung_app_checks(&self) -> bool {
+        self.desktop.pending_close_count() > 0
+    }
+
     pub(super) fn handle_trusted_prompt_show(
         &mut self,
         in_offset: u64,

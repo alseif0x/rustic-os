@@ -21,9 +21,7 @@ use crate::surface::Rect;
 use super::render::{draw_frosted_card_clipped, draw_vcentered_clipped};
 use super::shell_bar::is_window_maximized;
 use super::shell_theme::dp;
-use super::{
-    ActionEvent, Desktop, DesktopOutcome, WIN_FLAG_ALWAYS_ON_TOP, WORKSPACE_COUNT, WindowSnap,
-};
+use super::{Desktop, DesktopOutcome, WIN_FLAG_ALWAYS_ON_TOP, WORKSPACE_COUNT, WindowSnap};
 
 const WIN_MENU_W_DP: u32 = 232;
 const WIN_MENU_ROW_H_DP: u32 = 28;
@@ -309,13 +307,8 @@ impl Desktop {
 
     pub(super) fn open_window_menu(&mut self, window_id: WindowId, px: i32, py: i32) {
         self.dismiss_window_menu();
-        let menu = WindowContextMenu::at(
-            window_id,
-            px,
-            py,
-            self.work_area(),
-            u32::from(self.scale_pct),
-        );
+        let menu =
+            WindowContextMenu::at(window_id, px, py, self.work_area(), self.chrome_scale_pct());
         self.hovered_window_menu_item = menu.hit_action(px, py);
         self.window_menu = Some(menu);
         self.mark_shadowed_dirty(menu.rect, ShadowElevation::Floating);
@@ -375,15 +368,7 @@ impl Desktop {
                 let _ = self.move_window_to_workspace(win_id, ws);
             }
             WindowMenuAction::Close => {
-                if self.close_window(win_id).is_ok() {
-                    outcomes.push(DesktopOutcome::Action(ActionEvent {
-                        window_id: win_id,
-                        node_id: 0,
-                        action: String::from("close"),
-                        arg: String::new(),
-                    }));
-                    outcomes.push(DesktopOutcome::WindowClosed(win_id));
-                }
+                self.request_user_close(win_id, outcomes);
             }
         }
         true
@@ -402,7 +387,7 @@ impl Desktop {
             return;
         };
         if ShadowElevation::Floating
-            .expand_bounds(menu.rect)
+            .expand_bounds_scaled(menu.rect, self.display_scale)
             .intersect(clip)
             .is_none()
         {
@@ -514,7 +499,7 @@ impl Desktop {
                 menu.rect.x + dp(10, s) as i32,
                 sy,
                 menu.rect.w.saturating_sub(dp(20, s)),
-                1,
+                dp(1, s),
             );
             if let Some(vis) = sep.intersect(clip) {
                 self.surface.fill_rect(vis, pal.border_inactive);
@@ -556,11 +541,14 @@ impl Desktop {
                 } else {
                     pal.border_inactive
                 };
-                stroke_rounded_rect(&mut self.surface, pr, pill_r, 1, border, clip);
+                stroke_rounded_rect(&mut self.surface, pr, pill_r, dp(1, s), border, clip);
                 let lbl = format!("W{}", ws + 1);
-                let (lw, _) = self
-                    .typography
-                    .measure_text(FontFamily::Sans, pill_px, &lbl);
+                let (lw, _) = self.typography.measure_text_weighted(
+                    FontFamily::Sans,
+                    FontWeight::Bold,
+                    pill_px,
+                    &lbl,
+                );
                 let fg = if is_cur {
                     Color::WHITE
                 } else {
@@ -677,16 +665,8 @@ impl Desktop {
                 }
             }
             DockMenuAction::Close => {
-                if let Some(wid) = menu.target_win
-                    && self.close_window(wid).is_ok()
-                {
-                    outcomes.push(DesktopOutcome::Action(ActionEvent {
-                        window_id: wid,
-                        node_id: 0,
-                        action: String::from("close"),
-                        arg: String::new(),
-                    }));
-                    outcomes.push(DesktopOutcome::WindowClosed(wid));
+                if let Some(wid) = menu.target_win {
+                    self.request_user_close(wid, outcomes);
                 }
             }
         }

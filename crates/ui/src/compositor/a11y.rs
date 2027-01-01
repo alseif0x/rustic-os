@@ -101,10 +101,10 @@ impl A11yConfig {
     }
 }
 
-/// Validates a HiDPI scaling percentage (`100`, `150`, or `200`).
+/// Validates a HiDPI scaling percentage (`100`, `125`, `150`, or `200`).
 pub const fn normalize_scale_pct(scale_pct: u16) -> Option<u16> {
     match scale_pct {
-        100 | 150 | 200 => Some(scale_pct),
+        100 | 125 | 150 | 200 => Some(scale_pct),
         _ => None,
     }
 }
@@ -459,9 +459,10 @@ mod tests {
         let mut d = Desktop::new(800, 600);
         assert_eq!((d.scale_pct(), d.monitors().len()), (100, 1));
         assert_eq!(d.monitors()[0].name, "Primary-0");
+        assert_eq!((d.set_scale_pct(125), d.ui_font_px()), (Ok(125), 16));
         assert_eq!((d.set_scale_pct(150), d.ui_font_px()), (Ok(150), 19));
         assert_eq!((d.set_scale_pct(200), d.ui_font_px()), (Ok(200), 26));
-        assert_eq!(d.set_scale_pct(125), Err(UiError::InvalidGeometry));
+        assert_eq!(d.set_scale_pct(133), Err(UiError::InvalidGeometry));
 
         d.set_secondary_monitor(true, 1024, 768, 150).unwrap();
         assert_eq!((d.monitors().len(), d.monitors()[1].x), (2, 800));

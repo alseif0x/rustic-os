@@ -16,8 +16,8 @@ use super::render::{draw_frosted_card, draw_vcentered, draw_window_thumbnail};
 use super::shell_bar_draw::draw_centered_icon;
 use super::shell_theme::{ShellPalette, dp};
 use super::{
-    Desktop, DesktopOutcome, ExtendedSnapZone, MIN_WINDOW_HEIGHT, MIN_WINDOW_WIDTH, ResizeEdge,
-    ShellOverlayKind, SnapAssistState, UiError, WIN_FLAG_FULLSCREEN, WIN_FLAG_OVERLAY, WindowSnap,
+    Desktop, DesktopOutcome, ExtendedSnapZone, ResizeEdge, ShellOverlayKind, SnapAssistState,
+    UiError, WIN_FLAG_FULLSCREEN, WIN_FLAG_OVERLAY, WindowSnap,
 };
 
 const SEAM_SNAP_TOLERANCE_PX: i32 = 8;
@@ -117,13 +117,15 @@ pub(super) fn compute_edge_resize_bounds(
     dy: i32,
     desk_w: u32,
     work: Rect,
+    min_win_w: u32,
+    min_win_h: u32,
 ) -> Rect {
     let orig_l = start.x;
     let orig_r = start.right();
     let orig_t = start.y;
     let orig_b = start.bottom();
-    let min_w = MIN_WINDOW_WIDTH.min(desk_w.max(1)) as i32;
-    let min_h = MIN_WINDOW_HEIGHT.min(work.h.max(1)) as i32;
+    let min_w = min_win_w.min(desk_w.max(1)) as i32;
+    let min_h = min_win_h.min(work.h.max(1)) as i32;
     let max_r = (desk_w as i32).max(orig_l + min_w);
     let min_t = work.y.min(orig_t);
     let max_b = work.bottom().max(orig_t + min_h);
@@ -153,17 +155,20 @@ pub(super) fn compute_edge_resize_bounds(
 }
 
 /// Maps a pointer position during window titlebar drag to an edge/corner [`WindowSnap`].
-pub(super) fn edge_snap_at(px: i32, py: i32, work: Rect) -> Option<WindowSnap> {
+pub(super) fn edge_snap_at(px: i32, py: i32, work: Rect, scale_pct: u32) -> Option<WindowSnap> {
     let w = work.w as i32;
     let h = work.h as i32;
-    if w < 320 || h < 200 {
+    if w < dp(320, scale_pct) as i32 || h < dp(200, scale_pct) as i32 {
         return None;
     }
-    let at_left = px <= work.x + 10;
-    let at_right = px >= work.right() - 11;
-    let at_top = py <= work.y + 6;
-    let near_top = py <= work.y + 44;
-    let near_bottom = py >= work.bottom() - 44;
+    let edge_x = dp(10, scale_pct) as i32;
+    let edge_top = dp(6, scale_pct) as i32;
+    let corner_y = dp(44, scale_pct) as i32;
+    let at_left = px <= work.x + edge_x;
+    let at_right = px >= work.right() - edge_x - 1;
+    let at_top = py <= work.y + edge_top;
+    let near_top = py <= work.y + corner_y;
+    let near_bottom = py >= work.bottom() - corner_y;
     if at_left && near_top {
         Some(WindowSnap::TopLeft)
     } else if at_right && near_top {
@@ -188,10 +193,12 @@ impl Desktop {
     /// across all display resolutions (`1024x768` through `3840x2160`).
     pub fn extended_snap_bounds(&self, zone: ExtendedSnapZone) -> Rect {
         let work = self.work_area();
-        let desk_w = work.w.max(MIN_WINDOW_WIDTH);
-        let work_h = work.h.max(MIN_WINDOW_HEIGHT);
-        let min_w = MIN_WINDOW_WIDTH.min(desk_w);
-        let min_h = MIN_WINDOW_HEIGHT.min(work_h);
+        let min_win_w = self.min_window_width_px();
+        let min_win_h = self.min_window_height_px();
+        let desk_w = work.w.max(min_win_w);
+        let work_h = work.h.max(min_win_h);
+        let min_w = min_win_w.min(desk_w);
+        let min_h = min_win_h.min(work_h);
 
         let half_w = (desk_w / 2).max(min_w);
         let right_w = desk_w.saturating_sub(half_w).max(min_w);
@@ -344,7 +351,7 @@ impl Desktop {
         }
         ids.sort_unstable();
 
-        let s = u32::from(self.scale_pct);
+        let s = self.chrome_scale_pct();
         let gap = dp(8, s);
         let work = self.work_area();
         let ix = work.x + gap as i32;
@@ -409,11 +416,11 @@ impl Desktop {
     }
 
     fn compute_top_snap_bar_rect(&self) -> Rect {
-        let s = u32::from(self.scale_pct);
+        let s = self.chrome_scale_pct();
         let work = self.work_area();
         let pad = dp(10, s);
         let gap = dp(10, s);
-        let max_bar_w = work.w.saturating_sub(dp(16, s)).max(120);
+        let max_bar_w = work.w.saturating_sub(dp(16, s)).max(dp(120, s));
         let card_w = dp(78, s).min(max_bar_w.saturating_sub(pad * 2 + gap * 3) / 4);
         let card_h = dp(46, s);
         let bar_w = (card_w * 4 + gap * 3 + pad * 2).min(max_bar_w);
@@ -425,7 +432,7 @@ impl Desktop {
 
     fn top_snap_bar_slots(&self) -> Vec<ZoneSlot> {
         let bar = self.compute_top_snap_bar_rect();
-        let s = u32::from(self.scale_pct);
+        let s = self.chrome_scale_pct();
         let pad = dp(10, s);
         let gap = dp(10, s);
         let hdr_h = dp(18, s);
@@ -458,12 +465,12 @@ impl Desktop {
 
     pub(super) fn update_top_snap_bar_drag(&mut self, px: i32, py: i32) {
         let work = self.work_area();
-        let s = u32::from(self.scale_pct);
+        let s = self.chrome_scale_pct();
         let bar = self.compute_top_snap_bar_rect();
         let should_active = if self.m92.top_snap_bar_active {
             py <= bar.bottom() + dp(16, s) as i32
         } else {
-            py <= work.y + 12
+            py <= work.y + dp(12, s) as i32
         };
         let next_hover = if should_active {
             self.top_snap_bar_slots()
@@ -486,7 +493,7 @@ impl Desktop {
         let Some(bar) = self.top_snap_bar_rect() else {
             return;
         };
-        let s = u32::from(self.scale_pct);
+        let s = self.chrome_scale_pct();
         let pal = self.shell_palette();
         draw_frosted_card(self, bar, dp(12, s), ShadowElevation::Floating);
         let hdr = Rect::new(
@@ -522,15 +529,16 @@ impl Desktop {
         if self.m92.active_overlay != ShellOverlayKind::SnapLayoutsPicker {
             return None;
         }
-        let s = u32::from(self.scale_pct);
+        let s = self.chrome_scale_pct();
         let work = self.work_area();
-        let w = dp(248, s).min(work.w.saturating_sub(dp(16, s)).max(120));
-        let h = dp(164, s).min(work.h.saturating_sub(dp(16, s)).max(100));
-        let max_x = work.right().saturating_sub(w as i32 + dp(6, s) as i32);
-        let max_y = work.bottom().saturating_sub(h as i32 + dp(6, s) as i32);
+        let w = dp(248, s).min(work.w.saturating_sub(dp(16, s)).max(dp(120, s)));
+        let h = dp(164, s).min(work.h.saturating_sub(dp(16, s)).max(dp(100, s)));
+        let margin = dp(6, s) as i32;
+        let max_x = work.right().saturating_sub(w as i32 + margin);
+        let max_y = work.bottom().saturating_sub(h as i32 + margin);
         let (x, y) = if let Some(anchor) = self.m92.snap_picker_anchor {
-            let ax = (anchor.right() - w as i32).clamp(work.x + 6, max_x.max(work.x + 6));
-            let ay = (anchor.bottom() + dp(6, s) as i32).clamp(work.y + 6, max_y.max(work.y + 6));
+            let ax = (anchor.right() - w as i32).clamp(work.x + margin, max_x.max(work.x + margin));
+            let ay = (anchor.bottom() + margin).clamp(work.y + margin, max_y.max(work.y + margin));
             (ax, ay)
         } else {
             let cx = work.x + (work.w.saturating_sub(w) / 2) as i32;
@@ -544,7 +552,7 @@ impl Desktop {
         let Some(rect) = self.snap_picker_rect() else {
             return Vec::new();
         };
-        let s = u32::from(self.scale_pct);
+        let s = self.chrome_scale_pct();
         let pad = dp(12, s);
         let gap = dp(10, s);
         let hdr_h = dp(24, s);
@@ -574,11 +582,18 @@ impl Desktop {
             .map(|s| s.rect)
     }
 
+    pub(super) fn snap_picker_zone_at(&self, px: i32, py: i32) -> Option<ExtendedSnapZone> {
+        self.snap_picker_slots()
+            .into_iter()
+            .find(|s| s.rect.contains_point(px, py))
+            .map(|s| s.zone)
+    }
+
     pub(super) fn render_snap_layouts_picker(&mut self) {
         let Some(rect) = self.snap_picker_rect() else {
             return;
         };
-        let s = u32::from(self.scale_pct);
+        let s = self.chrome_scale_pct();
         let pal = self.shell_palette();
         draw_frosted_card(self, rect, dp(14, s), ShadowElevation::Floating);
         let hdr = Rect::new(
@@ -618,7 +633,7 @@ impl Desktop {
         hovered: Option<ExtendedSnapZone>,
         pal: &ShellPalette,
     ) {
-        let s = u32::from(self.scale_pct);
+        let s = self.chrome_scale_pct();
         let clip = self.surface.bounds();
         let r = dp(5, s);
         for slot in slots {
@@ -630,7 +645,7 @@ impl Desktop {
                 pal.border_active
             };
             fill_rounded_rect_clipped(&mut self.surface, slot.rect, r, bg, clip);
-            stroke_rounded_rect(&mut self.surface, slot.rect, r, 1, border, clip);
+            stroke_rounded_rect(&mut self.surface, slot.rect, r, dp(1, s), border, clip);
         }
     }
 
@@ -673,7 +688,7 @@ impl Desktop {
         if self.m92.active_overlay != ShellOverlayKind::None {
             return None;
         }
-        let s = u32::from(self.scale_pct);
+        let s = self.chrome_scale_pct();
         let zone_r = self.extended_snap_bounds(assist.target_zone);
         let inset = dp(10, s);
         if zone_r.w <= inset * 2 || zone_r.h <= inset * 2 {
@@ -704,7 +719,7 @@ impl Desktop {
         if valid.is_empty() {
             return Vec::new();
         }
-        let s = u32::from(self.scale_pct);
+        let s = self.chrome_scale_pct();
         let pad = dp(12, s);
         let hdr_h = dp(28, s);
         let gap = dp(10, s);
@@ -737,6 +752,13 @@ impl Desktop {
             .map(|(_, r)| r)
     }
 
+    pub(super) fn snap_assist_candidate_at(&self, px: i32, py: i32) -> Option<WindowId> {
+        self.snap_assist_candidate_rects()
+            .into_iter()
+            .find(|&(_, r)| r.contains_point(px, py))
+            .map(|(wid, _)| wid)
+    }
+
     pub(super) fn render_snap_assist(&mut self) {
         let Some(rect) = self.snap_assist_rect() else {
             return;
@@ -745,7 +767,7 @@ impl Desktop {
         if cards.is_empty() {
             return;
         }
-        let s = u32::from(self.scale_pct);
+        let s = self.chrome_scale_pct();
         let pal = self.shell_palette();
         let clip = self.surface.bounds();
         draw_frosted_card(self, rect, dp(14, s), ShadowElevation::Floating);
@@ -864,8 +886,9 @@ impl Desktop {
         outcomes: &mut Vec<DesktopOutcome>,
     ) {
         let work = self.work_area();
-        let min_w = MIN_WINDOW_WIDTH.min(self.width().max(1)) as i32;
-        let min_h = MIN_WINDOW_HEIGHT.min(work.h.max(1)) as i32;
+        let min_w = self.min_window_width_px().min(self.width().max(1)) as i32;
+        let min_h = self.min_window_height_px().min(work.h.max(1)) as i32;
+        let seam_tol = dp(SEAM_SNAP_TOLERANCE_PX as u32, self.chrome_scale_pct()) as i32;
         let ws = self.active_workspace;
 
         let partners: Vec<(WindowId, Rect)> = match edge {
@@ -880,7 +903,7 @@ impl Desktop {
                 })
                 .filter(|w| match edge {
                     ResizeEdge::East => {
-                        (w.bounds.x - old_bounds.right()).abs() <= SEAM_SNAP_TOLERANCE_PX
+                        (w.bounds.x - old_bounds.right()).abs() <= seam_tol
                             && spans_overlap(
                                 old_bounds.y,
                                 old_bounds.bottom(),
@@ -889,7 +912,7 @@ impl Desktop {
                             )
                     }
                     ResizeEdge::West => {
-                        (w.bounds.right() - old_bounds.x).abs() <= SEAM_SNAP_TOLERANCE_PX
+                        (w.bounds.right() - old_bounds.x).abs() <= seam_tol
                             && spans_overlap(
                                 old_bounds.y,
                                 old_bounds.bottom(),
@@ -898,7 +921,7 @@ impl Desktop {
                             )
                     }
                     ResizeEdge::South => {
-                        (w.bounds.y - old_bounds.bottom()).abs() <= SEAM_SNAP_TOLERANCE_PX
+                        (w.bounds.y - old_bounds.bottom()).abs() <= seam_tol
                             && spans_overlap(
                                 old_bounds.x,
                                 old_bounds.right(),
@@ -907,7 +930,7 @@ impl Desktop {
                             )
                     }
                     ResizeEdge::North => {
-                        (w.bounds.bottom() - old_bounds.y).abs() <= SEAM_SNAP_TOLERANCE_PX
+                        (w.bounds.bottom() - old_bounds.y).abs() <= seam_tol
                             && spans_overlap(
                                 old_bounds.x,
                                 old_bounds.right(),
@@ -1071,7 +1094,7 @@ impl Desktop {
             return false;
         };
         let target = self.extended_snap_bounds(zone);
-        let s = u32::from(self.scale_pct);
+        let s = self.chrome_scale_pct();
         let pal = self.shell_palette();
         let clip = self.surface.bounds();
         let r = dp(12, s);
@@ -1082,10 +1105,12 @@ impl Desktop {
             pal.accent.with_alpha(48),
             clip,
         );
-        stroke_rounded_rect(&mut self.surface, target, r, 2, pal.accent, clip);
+        stroke_rounded_rect(&mut self.surface, target, r, dp(2, s), pal.accent, clip);
         let label = zone.label();
         let px = dp(13, s);
-        let (lw, lh) = self.typography.measure_text(FontFamily::Sans, px, label);
+        let (lw, lh) =
+            self.typography
+                .measure_text_weighted(FontFamily::Sans, FontWeight::Medium, px, label);
         let pw = lw.saturating_add(dp(26, s)).min(target.w.saturating_sub(8));
         let ph = lh.saturating_add(dp(14, s));
         let pill = Rect::new(

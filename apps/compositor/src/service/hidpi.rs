@@ -352,7 +352,7 @@ pub(super) fn unscale_action_event(ev: &mut ActionEvent, ds: u8) {
                 ev.arg = format!("{}x{}", unscale_u32(w, ds), unscale_u32(h, ds));
             }
         }
-        "click" | "double_click" | "drag" | "context_menu" | "mouse_move" => {
+        "click" | "double_click" | "triple_click" | "drag" | "context_menu" | "mouse_move" => {
             let mut parts = ev.arg.splitn(3, ',');
             if let (Some(xs), Some(ys)) = (parts.next(), parts.next())
                 && let (Ok(x), Ok(y)) = (xs.parse::<i32>(), ys.parse::<i32>())

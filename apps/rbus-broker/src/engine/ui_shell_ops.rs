@@ -8,15 +8,15 @@ use alloc::vec::Vec;
 use rustic_rbus::{ActionDesc, ActionMask, CallRequest, ParamDesc, ParamType, RBusError, Value};
 
 use crate::ui_client::{
-    MAX_TRUSTED_PROMPT_DETAILS, SHELL_CFG_MASK_ACCENT, SHELL_CFG_MASK_CONTROLS,
-    SHELL_CFG_MASK_LAYOUT, SHELL_CFG_MASK_THEME, SHELL_CFG_MASK_THEME_PACK, SHELL_CFG_MASK_TOPBAR,
-    SHELL_CFG_MASK_WALLPAPER, SHELL_CTRL_QUERY, SHELL_CTRL_SET_DND, SHELL_CTRL_SET_OVERLAY,
-    SHELL_CTRL_SET_PERF_HUD, SHELL_CTRL_SET_REDUCED_MOTION, SHELL_CTRL_SET_TILING,
-    TRUSTED_PROMPT_ARMING_DELAY_MS, UiShellConfig, UiShellState, UiShellTelemetry,
-    UiTrustedPromptRequest, pack_shell_config_patch, parse_drawer_tab, parse_power_profile,
-    parse_shell_accent, parse_shell_controls, parse_shell_layout, parse_shell_overlay,
-    parse_shell_theme_opt, parse_shell_theme_pack, parse_shell_topbar, parse_shell_wallpaper,
-    parse_tiling_mode, parse_trusted_prompt_kind,
+    MAX_TRUSTED_PROMPT_DETAILS, MAX_WIFI_SSID_BYTES, SHELL_CFG_MASK_ACCENT,
+    SHELL_CFG_MASK_CONTROLS, SHELL_CFG_MASK_LAYOUT, SHELL_CFG_MASK_THEME,
+    SHELL_CFG_MASK_THEME_PACK, SHELL_CFG_MASK_TOPBAR, SHELL_CFG_MASK_WALLPAPER, SHELL_CTRL_QUERY,
+    SHELL_CTRL_SET_BRIGHTNESS, SHELL_CTRL_SET_DND, SHELL_CTRL_SET_OVERLAY, SHELL_CTRL_SET_PERF_HUD,
+    SHELL_CTRL_SET_REDUCED_MOTION, SHELL_CTRL_SET_TILING, TRUSTED_PROMPT_ARMING_DELAY_MS,
+    UiShellConfig, UiShellState, UiShellTelemetry, UiTrustedPromptRequest, pack_shell_config_patch,
+    parse_drawer_tab, parse_power_profile, parse_shell_accent, parse_shell_controls,
+    parse_shell_layout, parse_shell_overlay, parse_shell_theme_opt, parse_shell_theme_pack,
+    parse_shell_topbar, parse_shell_wallpaper, parse_tiling_mode, parse_trusted_prompt_kind,
 };
 
 use super::*;
@@ -65,6 +65,16 @@ pub(super) fn ui_m92_action_descs() -> Vec<ActionDesc> {
                 ("bt_enabled", Bool, "Whether Bluetooth is enabled"),
                 ("wifi_connected", Bool, "Whether Wi-Fi link is associated"),
                 ("wifi_rssi", Str, "Signed Wi-Fi RSSI in dBm (e.g. '-52')"),
+                (
+                    "wifi_ssid",
+                    Str,
+                    "Connected Wi-Fi network SSID (empty to clear)",
+                ),
+                (
+                    "brightness_pct",
+                    U64,
+                    "Display backlight brightness percentage (15..=100)",
+                ),
             ],
         ),
         m92_act(
@@ -333,14 +343,50 @@ impl<F: BrokerFs> BrokerEngine<F> {
                 .map_err(|_| ExecFailure::with_detail(RBusError::Invalid, "invalid_wifi_rssi"))?;
             t.wifi_rssi = parsed.clamp(-127, 0) as i8;
         }
+        let wifi_ssid = optional_str_arg(req, "wifi_ssid")?.map(String::from);
+        if let Some(ref ssid) = wifi_ssid
+            && ssid.len() > MAX_WIFI_SSID_BYTES
+        {
+            return Err(ExecFailure::with_detail(
+                RBusError::Invalid,
+                "invalid_wifi_ssid",
+            ));
+        }
+        let brightness_pct = match req.arg("brightness_pct") {
+            None | Some(Value::Null) => None,
+            Some(Value::U64(v)) if (15..=100).contains(v) => Some(*v as u8),
+            _ => {
+                return Err(ExecFailure::with_detail(
+                    RBusError::Invalid,
+                    "invalid_brightness_pct",
+                ));
+            }
+        };
         let ui = self
             .ui
             .as_deref_mut()
             .ok_or_else(|| ExecFailure::with_detail(RBusError::Unsupported, "ui_unavailable"))?;
         ui.set_shell_telemetry(t.pack_u64())
             .map_err(ExecFailure::from_ui)?;
+        if let Some(ref ssid) = wifi_ssid {
+            ui.set_wifi_ssid(ssid).map_err(ExecFailure::from_ui)?;
+        }
+        if let Some(bp) = brightness_pct {
+            let _ = ui
+                .shell_control(SHELL_CTRL_SET_BRIGHTNESS, u64::from(bp), 0)
+                .map_err(ExecFailure::from_ui)?;
+        }
         self.shell_telemetry = t;
-        Ok((None, shell_telemetry_payload(t), String::from("service:ui")))
+        let mut payload = shell_telemetry_payload(t);
+        if let Value::Map(ref mut entries) = payload {
+            if let Some(ssid) = wifi_ssid {
+                entries.push((String::from("wifi_ssid"), Value::Str(ssid)));
+            }
+            if let Some(bp) = brightness_pct {
+                entries.push((String::from("brightness_pct"), Value::U64(u64::from(bp))));
+            }
+        }
+        Ok((None, payload, String::from("service:ui")))
     }
 
     pub(super) fn exec_ui_shell_overlay(

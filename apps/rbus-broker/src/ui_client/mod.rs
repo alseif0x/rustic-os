@@ -487,6 +487,9 @@ pub trait UiBackend {
         let _ = UiShellTelemetry::unpack_u64(packed)?;
         Ok(())
     }
+    fn set_wifi_ssid(&mut self, _ssid: &str) -> Result<(), UiCallError> {
+        Ok(())
+    }
     fn shell_control(
         &mut self,
         sub_op: u64,

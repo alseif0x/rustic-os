@@ -124,7 +124,7 @@ pub struct Desktop {
     brightness_pct: u8,
     tray_popup: Option<TrayPopup>,
     last_titlebar_click: Option<(WindowId, u64, i32, i32)>,
-    last_client_click: Option<(WindowId, NodeId, u64, i32, i32)>,
+    last_client_click: Option<(WindowId, NodeId, u64, i32, i32, u8)>,
     text_caret: Option<(WindowId, NodeId, usize)>,
     text_select_all: bool,
     caret_blink_epoch_ms: u64,
@@ -312,8 +312,8 @@ impl Desktop {
         let pack_changed = cfg.theme_pack != self.shell_config.theme_pack;
         if cfg != self.shell_config {
             self.shell_config = cfg;
-            if pack_changed && cfg.theme_pack != ThemePack::Obsidian {
-                self.theme = cfg.theme_pack.theme_mode();
+            if pack_changed {
+                self.set_theme(cfg.theme_pack.theme_mode());
             }
             self.hovered_dock_idx = None;
             self.dock_edge_reveal = false;
@@ -562,8 +562,11 @@ impl Desktop {
             self.cal_day = d;
             changed = true;
         }
-        if changed && let Some(rect) = self.active_tray_popup_rect() {
-            self.mark_shadowed_dirty(rect, ShadowElevation::Floating);
+        if changed {
+            self.mark_shell_bars_dirty();
+            if let Some(rect) = self.active_tray_popup_rect() {
+                self.mark_shadowed_dirty(rect, ShadowElevation::Floating);
+            }
         }
     }
 
@@ -848,16 +851,18 @@ impl Desktop {
 
         let work = self.work_area();
         let work_h = work.h.max(80);
+        let min_w = self.min_window_width_px().min(width);
+        let min_h = self.min_window_height_px().min(work_h);
         for win in &mut self.windows {
             if (win.flags & WIN_FLAG_FULLSCREEN) != 0 {
                 win.bounds = Rect::new(0, 0, width, height);
                 continue;
             }
             if win.bounds.w > width {
-                win.bounds.w = width.max(MIN_WINDOW_WIDTH.min(width));
+                win.bounds.w = width.max(min_w);
             }
             if win.bounds.h > work_h {
-                win.bounds.h = work_h.max(MIN_WINDOW_HEIGHT.min(work_h));
+                win.bounds.h = work_h.max(min_h);
             }
             let max_x = width.saturating_sub(win.bounds.w) as i32;
             let max_y = work
@@ -991,6 +996,7 @@ impl Desktop {
             a11y,
             scale_pct,
             client_opaque,
+            false,
             iso_bounds,
         );
         self.windows[win_pos].bounds = orig_bounds;
@@ -1027,7 +1033,7 @@ impl Desktop {
 
     pub(super) fn mark_shell_bars_dirty(&mut self) {
         let scale = self.chrome_scale_pct();
-        let float_spec = ShadowElevation::Floating.spec();
+        let float_spec = ShadowElevation::Floating.spec_scaled(self.display_scale);
         let shadow_pad = float_spec
             .blur_radius
             .saturating_add(float_spec.spread.unsigned_abs());

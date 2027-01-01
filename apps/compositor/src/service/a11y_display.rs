@@ -132,6 +132,9 @@ impl<S: BlitSink> CompositorService<S> {
             ExtRequest::TrustedPromptDismiss(prompt_id) => {
                 self.handle_trusted_prompt_dismiss(prompt_id)
             }
+            ExtRequest::SetWifiSsid(in_off, in_len) => {
+                self.handle_set_wifi_ssid(in_off, in_len, vmo)
+            }
         }
     }
 
@@ -156,6 +159,24 @@ impl<S: BlitSink> CompositorService<S> {
         self.desktop.set_shell_telemetry(telemetry);
         self.render_and_blit();
         Reply::shell_telemetry(self.desktop.shell_telemetry().pack_u64(), self.blits)
+    }
+
+    fn handle_set_wifi_ssid(&mut self, in_off: u64, in_len: u64, vmo: Option<&mut [u8]>) -> Reply {
+        if in_len == 0 {
+            self.desktop.set_wifi_ssid("");
+            self.render_and_blit();
+            return Reply::ok();
+        }
+        let bytes = match vmo_slice(vmo, in_off, in_len) {
+            Ok(slice) => slice,
+            Err(st) => return Reply::error(st),
+        };
+        let Ok(ssid) = core::str::from_utf8(bytes) else {
+            return Reply::error(UI_STATUS_INVALID);
+        };
+        self.desktop.set_wifi_ssid(ssid);
+        self.render_and_blit();
+        Reply::ok()
     }
 
     fn handle_shell_control(&mut self, sub_op: u64, arg1: u64, arg2: u64) -> Reply {
@@ -464,9 +485,10 @@ mod tests {
         let cfg = ext(&mut svc, &mut vmo, ExtRequest::A11yConfig(2, 2, 150, 2));
         let all_flags = A11Y_FLAG_HIGH_CONTRAST | A11Y_FLAG_SCREEN_READER | A11Y_FLAG_FOCUS_RING;
         assert_eq!((cfg.status, cfg.w1, cfg.w2), (UI_STATUS_OK, all_flags, 150));
+        assert_eq!(ext(&mut svc, &mut vmo, ExtRequest::SetScale(125)).w1, 125);
         assert_eq!(ext(&mut svc, &mut vmo, ExtRequest::SetScale(150)).w1, 150);
         assert_eq!(
-            ext(&mut svc, &mut vmo, ExtRequest::SetScale(125)).status,
+            ext(&mut svc, &mut vmo, ExtRequest::SetScale(133)).status,
             UI_STATUS_INVALID
         );
 

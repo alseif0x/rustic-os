@@ -701,26 +701,24 @@ impl SceneBuilder {
         pal: &ThemePalette,
     ) {
         if active {
-            self.rounded_rect(x, y, w, h, 6, pal.bg_hover);
-            self.rounded_rect(x, y + h / 4, 3, h / 2, 1, pal.accent);
+            let active_bg = if pal.dark { pal.bg_hover } else { 0xFFD8_DCE4 };
+            self.rounded_rect(x, y, w, h, 6, active_bg);
+            self.rounded_rect(x + 2, y + h / 4, 3, h / 2, 1, pal.accent);
         }
         let fg = if active {
-            if pal.dark {
-                pal.text_primary
-            } else {
-                pal.accent
-            }
+            pal.text_primary
         } else {
             pal.text_secondary
         };
-        self.icon(x + 10, y + h.saturating_sub(16) / 2, 16, icon_id, fg);
+        let icon_fg = if active && !pal.dark { pal.accent } else { fg };
+        self.icon(x + 13, y + h.saturating_sub(16) / 2, 16, icon_id, icon_fg);
         let weight = if active {
             WEIGHT_MEDIUM
         } else {
             WEIGHT_REGULAR
         };
         self.text_px(
-            x + 34,
+            x + 37,
             center_text_y(y, h, 13),
             13,
             weight,

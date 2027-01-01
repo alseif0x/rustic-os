@@ -14,8 +14,9 @@ use crate::draw::{fill_rounded_rect_clipped, stroke_rounded_rect};
 use crate::glyph_atlas::{FontFamily, FontWeight};
 use crate::icons::{CursorShape, IconId};
 use crate::input::{
-    ABS_MAX, InputEvent, KEY_ENTER, KEY_ESC, KEY_KPENTER, KEY_LEFTALT, KEY_LEFTCTRL, KEY_LEFTMETA,
-    KEY_LEFTSHIFT, KEY_RIGHTALT, KEY_RIGHTCTRL, KEY_RIGHTMETA, KEY_RIGHTSHIFT, MouseButton,
+    ABS_MAX, InputEvent, KEY_ENTER, KEY_ESC, KEY_KPENTER, KEY_LEFT, KEY_LEFTALT, KEY_LEFTCTRL,
+    KEY_LEFTMETA, KEY_LEFTSHIFT, KEY_RIGHT, KEY_RIGHTALT, KEY_RIGHTCTRL, KEY_RIGHTMETA,
+    KEY_RIGHTSHIFT, KEY_TAB, MouseButton,
 };
 use crate::semantic::WindowId;
 use crate::shadow::ShadowElevation;
@@ -47,23 +48,33 @@ pub struct HungAppPrompt {
 }
 
 /// Compositor-owned state for pending graceful-close timers and the active hung-app dialog.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HungAppState {
     /// Bounded pending graceful close entries: `(win_id, owner_pid, title, deadline_ms)`.
     pub(super) pending_close: Vec<(WindowId, u64, String, u64)>,
     active_prompt: Option<HungAppPrompt>,
     hovered_button: Option<HungAppButton>,
+    focused_button: HungAppButton,
     virtual_clock_ms: u64,
+    graceful_close_enabled: bool,
+}
+
+impl Default for HungAppState {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl HungAppState {
-    /// Creates an empty idle hung-app tracker.
+    /// Creates an empty idle hung-app tracker with safe `Wait` default focus.
     pub const fn new() -> Self {
         Self {
             pending_close: Vec::new(),
             active_prompt: None,
             hovered_button: None,
+            focused_button: HungAppButton::Wait,
             virtual_clock_ms: 0,
+            graceful_close_enabled: false,
         }
     }
 
@@ -80,6 +91,11 @@ impl HungAppState {
     /// Returns the currently hovered button inside the hung-app dialog, if any.
     pub const fn hovered_button(&self) -> Option<HungAppButton> {
         self.hovered_button
+    }
+
+    /// Returns the currently keyboard-focused button inside the hung-app dialog (safe default: `Wait`).
+    pub const fn focused_button(&self) -> HungAppButton {
+        self.focused_button
     }
 }
 
@@ -192,6 +208,59 @@ impl Desktop {
         })
     }
 
+    /// Returns the currently keyboard-focused button inside the active hung-app dialog, if open.
+    pub const fn hung_app_focused_button(&self) -> Option<HungAppButton> {
+        if self.hung_app.is_active() {
+            Some(self.hung_app.focused_button)
+        } else {
+            None
+        }
+    }
+
+    /// Enables or disables graceful-close routing (`request_graceful_close` + `Action("close")`)
+    /// for live non-overlay client windows (`owner_pid > 0`).
+    pub fn set_graceful_close_enabled(&mut self, enabled: bool) {
+        self.hung_app.graceful_close_enabled = enabled;
+    }
+
+    /// Returns whether live user-initiated close actions route through graceful-close grace timers.
+    pub const fn graceful_close_enabled(&self) -> bool {
+        self.hung_app.graceful_close_enabled
+    }
+
+    /// Unified user-initiated close path shared across Close capsule, `Alt+F4`, titlebar menu,
+    /// dock menu, and Mission Control Overview.
+    pub(super) fn request_user_close(
+        &mut self,
+        win_id: WindowId,
+        outcomes: &mut Vec<DesktopOutcome>,
+    ) {
+        let use_graceful = self.hung_app.graceful_close_enabled
+            && self
+                .window(win_id)
+                .is_some_and(|w| w.owner_pid > 0 && (w.flags & super::WIN_FLAG_OVERLAY) == 0);
+        if use_graceful {
+            if self.request_graceful_close(win_id).is_ok() {
+                outcomes.push(DesktopOutcome::Action(super::ActionEvent {
+                    window_id: win_id,
+                    node_id: 0,
+                    action: String::from("close"),
+                    arg: String::new(),
+                }));
+            }
+            return;
+        }
+        if self.close_window(win_id).is_ok() {
+            outcomes.push(DesktopOutcome::Action(super::ActionEvent {
+                window_id: win_id,
+                node_id: 0,
+                action: String::from("close"),
+                arg: String::new(),
+            }));
+            outcomes.push(DesktopOutcome::WindowClosed(win_id));
+        }
+    }
+
     /// Marks window `win_id` as awaiting graceful close with the default [`HUNG_APP_TIMEOUT_MS`]
     /// (`4,000 ms`) grace period before showing the "App Not Responding" Force Close dialog.
     pub fn request_graceful_close(&mut self, win_id: WindowId) -> Result<(), UiError> {
@@ -251,6 +320,7 @@ impl Desktop {
             title,
         });
         self.hung_app.hovered_button = None;
+        self.hung_app.focused_button = HungAppButton::Wait;
         self.set_cursor_shape(CursorShape::Arrow);
         let card = HungAppLayout::compute(self).card;
         self.mark_shadowed_dirty(card, ShadowElevation::Floating);
@@ -463,9 +533,33 @@ impl Desktop {
                     KEY_ESC if pressed => {
                         let _ = self.dismiss_hung_app_prompt();
                     }
-                    KEY_ENTER | KEY_KPENTER if pressed => {
-                        self.force_close_active_hung_app(outcomes);
+                    KEY_TAB if pressed => {
+                        self.hung_app.focused_button = match self.hung_app.focused_button {
+                            HungAppButton::Wait => HungAppButton::ForceClose,
+                            HungAppButton::ForceClose => HungAppButton::Wait,
+                        };
+                        self.mark_shadowed_dirty(layout.card, ShadowElevation::Floating);
                     }
+                    KEY_LEFT if pressed => {
+                        if self.hung_app.focused_button != HungAppButton::Wait {
+                            self.hung_app.focused_button = HungAppButton::Wait;
+                            self.mark_shadowed_dirty(layout.card, ShadowElevation::Floating);
+                        }
+                    }
+                    KEY_RIGHT if pressed => {
+                        if self.hung_app.focused_button != HungAppButton::ForceClose {
+                            self.hung_app.focused_button = HungAppButton::ForceClose;
+                            self.mark_shadowed_dirty(layout.card, ShadowElevation::Floating);
+                        }
+                    }
+                    KEY_ENTER | KEY_KPENTER if pressed => match self.hung_app.focused_button {
+                        HungAppButton::Wait => {
+                            let _ = self.dismiss_hung_app_prompt();
+                        }
+                        HungAppButton::ForceClose => {
+                            self.force_close_active_hung_app(outcomes);
+                        }
+                    },
                     _ => {}
                 }
             }
@@ -543,7 +637,7 @@ impl Desktop {
             &mut self.surface,
             layout.icon_box,
             icon_r,
-            1,
+            dp(1, s),
             pal.warn.with_alpha(120),
             vis_card,
         );
@@ -605,8 +699,10 @@ impl Desktop {
 
         // 3. Two clean v6 action buttons: tonal "Wait" + crimson "Force Close".
         let hovered = self.hung_app.hovered_button;
+        let focused = self.hung_app.focused_button;
         let btn_r = dp(10, s);
         let btn_px = dp(13, s);
+        let bw = dp(1, s);
 
         let wait_bg = if hovered == Some(HungAppButton::Wait) {
             pal.capsule_hover
@@ -618,13 +714,20 @@ impl Desktop {
             &mut self.surface,
             layout.wait_btn,
             btn_r,
-            1,
-            pal.glass_border,
+            bw,
+            if focused == HungAppButton::Wait {
+                pal.accent
+            } else {
+                pal.glass_border
+            },
             vis_card,
         );
-        let (ww, _) = self
-            .typography
-            .measure_text(FontFamily::Sans, btn_px, "Wait");
+        let (ww, _) = self.typography.measure_text_weighted(
+            FontFamily::Sans,
+            FontWeight::Medium,
+            btn_px,
+            "Wait",
+        );
         draw_vcentered_clipped(
             self,
             layout.wait_btn,
@@ -650,9 +753,12 @@ impl Desktop {
             vis_card,
         );
         let force_lbl = "Force Close";
-        let (fw, _) = self
-            .typography
-            .measure_text(FontFamily::Sans, btn_px, force_lbl);
+        let (fw, _) = self.typography.measure_text_weighted(
+            FontFamily::Sans,
+            FontWeight::Bold,
+            btn_px,
+            force_lbl,
+        );
         draw_vcentered_clipped(
             self,
             layout.force_close_btn,
@@ -662,6 +768,25 @@ impl Desktop {
             Color::WHITE,
             force_lbl,
             vis_card,
+        );
+
+        // Clear accessible focus ring on the currently focused button (safe default: Wait).
+        let focus_rect = match focused {
+            HungAppButton::Wait => layout.wait_btn,
+            HungAppButton::ForceClose => layout.force_close_btn,
+        };
+        let ring_color = match focused {
+            HungAppButton::Wait => pal.accent,
+            HungAppButton::ForceClose => pal.danger.lighten(28),
+        };
+        let ring_scale = s.min(u32::from(u16::MAX)) as u16;
+        super::a11y::draw_focus_ring(
+            &mut self.surface,
+            focus_rect,
+            vis_card,
+            ring_color,
+            self.a11y,
+            ring_scale,
         );
     }
 }
