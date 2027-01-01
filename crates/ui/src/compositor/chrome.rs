@@ -120,6 +120,7 @@ pub(super) struct FrameCtx<'a> {
     pub(super) hovered_btn: Option<ChromeButton>,
     pub(super) scale_pct: u32,
     pub(super) client_opaque: bool,
+    pub(super) scale_client: bool,
     pub(super) clip: Rect,
 }
 
@@ -192,6 +193,7 @@ pub fn render_v5_window_with_mode(
         hovered_btn,
         scale_pct,
         false,
+        false,
         clip,
     );
 }
@@ -210,6 +212,7 @@ pub(super) fn render_v5_window_with_mode_opt(
     hovered_btn: Option<ChromeButton>,
     scale_pct: u32,
     client_opaque: bool,
+    scale_client: bool,
     clip: Rect,
 ) {
     if win.bounds.is_empty() || clip.is_empty() || surface.bounds().intersect(clip).is_none() {
@@ -224,6 +227,7 @@ pub(super) fn render_v5_window_with_mode_opt(
         hovered_btn,
         scale_pct,
         client_opaque,
+        scale_client,
         clip,
     };
     if (win.flags & WIN_FLAG_FULLSCREEN) != 0 {
@@ -280,7 +284,7 @@ pub(super) fn draw_frame_rim(surface: &mut Surface, radii: [u32; 4], ctx: &Frame
     } else {
         ctx.palette.border_inactive
     };
-    stroke_rounded_rect_corners(surface, b, radii, 1, border, ctx.clip);
+    stroke_rounded_rect_corners(surface, b, radii, dp(1, ctx.scale_pct), border, ctx.clip);
 }
 
 fn fill_titlebar_gradient_corners(
@@ -362,7 +366,15 @@ fn render_frameless(surface: &mut Surface, shadow_cache: &mut ShadowCache, ctx: 
     }
     fill_rounded_rect_corners(surface, b, radii, ctx.palette.window_bg, ctx.clip);
     if let Some(ref client) = ctx.win.client_surface {
-        blit_client_rounded(surface, client, b, radii, ctx.client_opaque, ctx.clip);
+        blit_client_rounded(
+            surface,
+            client,
+            b,
+            radii,
+            ctx.client_opaque,
+            ctx.scale_client,
+            ctx.clip,
+        );
     }
     draw_frame_rim(surface, radii, ctx);
 }
@@ -401,6 +413,7 @@ fn render_decorated(
         WindowChrome::v5_client_rect(b, ctx.scale_pct)
     };
     let client_covers = ctx.client_opaque
+        && !ctx.scale_client
         && !client_rect.is_empty()
         && ctx
             .win
@@ -505,6 +518,7 @@ fn render_decorated(
             client_rect,
             cr,
             ctx.client_opaque,
+            ctx.scale_client,
             ctx.clip,
         );
     }
@@ -523,6 +537,9 @@ fn render_title_content(
     icons: &mut IconAtlas,
     ctx: &FrameCtx<'_>,
 ) {
+    if ctx.win.bounds.w < dp(120, ctx.scale_pct) || ctx.win.bounds.h < dp(48, ctx.scale_pct) {
+        return;
+    }
     let content = WindowChrome::v5_title_content_rect(ctx.win.bounds, ctx.side, ctx.scale_pct);
     let Some(title_clip) = content.intersect(ctx.clip) else {
         return;
@@ -605,6 +622,10 @@ pub(super) fn render_forge_capsules_rects(
     ctx: &FrameCtx<'_>,
     btns: [(ChromeButton, Rect); 3],
 ) {
+    // Avoid cropped/squished Forge Capsules while shrinking toward the Dock during minimize/restore springs.
+    if ctx.win.bounds.w < dp(120, ctx.scale_pct) || ctx.win.bounds.h < dp(48, ctx.scale_pct) {
+        return;
+    }
     let capsule_r = dp(WindowChrome::V5_CAPSULE_RADIUS, ctx.scale_pct);
     let glyph_sz = dp(12, ctx.scale_pct).clamp(MIN_ICON_SIZE_PX, MAX_ICON_SIZE_PX);
     let max_icon =
@@ -653,13 +674,14 @@ const fn capsule_colors(
     } else if is_active {
         (palette.capsule_bg, palette.text_secondary)
     } else {
-        // Inactive windows mute Forge Capsules to 40% opacity (`102 / 255 ≈ 40%`).
+        // Inactive windows mute Forge Capsules (40% in dark mode; 65% in Alabaster light mode for contrast).
+        let alpha_scale = if palette.is_light() { 166 } else { 102 };
         let bg = palette
             .capsule_bg
-            .with_alpha(div255_round(palette.capsule_bg.a as u32 * 102));
+            .with_alpha(div255_round(palette.capsule_bg.a as u32 * alpha_scale));
         let fg = palette
             .text_secondary
-            .with_alpha(div255_round(palette.text_secondary.a as u32 * 102));
+            .with_alpha(div255_round(palette.text_secondary.a as u32 * alpha_scale));
         (bg, fg)
     }
 }
@@ -670,6 +692,7 @@ pub(super) fn blit_client_rounded(
     target: Rect,
     radii: [u32; 4],
     client_opaque: bool,
+    scale_to_fit: bool,
     clip: Rect,
 ) {
     let Some(vis_clip) = target
@@ -679,10 +702,54 @@ pub(super) fn blit_client_rounded(
         return;
     };
     let (src_w, src_h) = (src.width(), src.height());
-    if src_w == 0 || src_h == 0 {
+    if src_w == 0 || src_h == 0 || target.w == 0 || target.h == 0 {
         return;
     }
     let (src_stride, src_px) = (src_w as usize, src.pixels());
+
+    // During spring animations (open/minimize/restore/snap), scale the client surface to fit
+    // `target` cleanly instead of cropping at `(0, 0)` (zero division inside the pixel loop).
+    if scale_to_fit && (src_w != target.w || src_h != target.h) {
+        let x_step = ((u64::from(src_w)) << 16) / u64::from(target.w);
+        let y_step = ((u64::from(src_h)) << 16) / u64::from(target.h);
+        let max_sx = (src_w - 1) as usize;
+        let max_sy = (src_h - 1) as usize;
+        walk_rounded_rect(
+            dst,
+            target,
+            radii,
+            vis_clip,
+            |dst_span, lx0, ly, _, _| {
+                let sy = (((u64::from(ly) * y_step) >> 16) as usize).min(max_sy);
+                let row_off = sy * src_stride;
+                let mut fx = u64::from(lx0) * x_step;
+                if client_opaque {
+                    for d in dst_span.iter_mut() {
+                        let sx = ((fx >> 16) as usize).min(max_sx);
+                        *d = src_px[row_off + sx];
+                        fx += x_step;
+                    }
+                } else {
+                    for d in dst_span.iter_mut() {
+                        let sx = ((fx >> 16) as usize).min(max_sx);
+                        let s = src_px[row_off + sx];
+                        if (s >> 24) == 0xFF {
+                            *d = s;
+                        } else if (s >> 24) != 0 {
+                            *d = blend_argb(s, *d);
+                        }
+                        fx += x_step;
+                    }
+                }
+            },
+            |dst_px, lx, ly, _, _, cov| {
+                let sx = (((u64::from(lx) * x_step) >> 16) as usize).min(max_sx);
+                let sy = (((u64::from(ly) * y_step) >> 16) as usize).min(max_sy);
+                blend_argb_cov(dst_px, src_px[sy * src_stride + sx], cov);
+            },
+        );
+        return;
+    }
 
     // Fast path for verified opaque client surfaces with square top corners (all decorated
     // windows): direct row-by-row `copy_from_slice` across every row above the bottom corner

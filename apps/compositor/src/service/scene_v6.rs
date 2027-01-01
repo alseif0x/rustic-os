@@ -696,7 +696,7 @@ pub(super) fn rasterize_scene(
             }
             other => {
                 if !clip.is_empty() {
-                    let rep = scene_v5.rasterize_cmd(surface, other, clip);
+                    let rep = scene_v5.rasterize_cmd_scaled(surface, other, clip, ds);
                     replaced_chars = replaced_chars.saturating_add(rep);
                 }
             }

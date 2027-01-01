@@ -32,6 +32,10 @@ pub const UI_OP_SET_TELEMETRY: u64 = 34;
 pub const UI_OP_SHELL_CONTROL: u64 = 35;
 /// M102 full-resolution 1:1 dirty-tile surface presentation opcode (lockstep with `rbus-broker/src/ui_client/ext.rs`).
 pub const UI_OP_PRESENT_SURFACE_RECT: u64 = 39;
+/// Desktop v6 live Wi-Fi SSID label update opcode (lockstep with `rbus-broker/src/ui_client/ext.rs`).
+pub const UI_OP_SET_WIFI_SSID: u64 = 40;
+/// Maximum UTF-8 byte length accepted by `UI_OP_SET_WIFI_SSID`.
+pub const MAX_WIFI_SSID_BYTES: u64 = 64;
 
 /// Flag bits packed into word 3 of `UI_OP_PRESENT_SURFACE_RECT` (opcode 39).
 pub const PRESENT_RECT_FLAG_IS_ADMIN: u64 = 1 << 0;
@@ -362,6 +366,7 @@ pub enum ExtRequest {
     TrustedPromptShow(u64, u64),
     TrustedPromptPoll,
     TrustedPromptDismiss(u64),
+    SetWifiSsid(u64, u64),
 }
 
 impl ExtRequest {
@@ -406,6 +411,9 @@ impl ExtRequest {
             Self::TrustedPromptPoll => [UI_OP_TRUSTED_PROMPT_POLL, 0, 0, 0, 0, 0, 0, 0],
             Self::TrustedPromptDismiss(prompt_id) => {
                 [UI_OP_TRUSTED_PROMPT_DISMISS, prompt_id, 0, 0, 0, 0, 0, 0]
+            }
+            Self::SetWifiSsid(in_off, in_len) => {
+                [UI_OP_SET_WIFI_SSID, in_off, in_len, 0, 0, 0, 0, 0]
             }
         }
     }
@@ -471,6 +479,9 @@ impl ExtRequest {
             UI_OP_TRUSTED_PROMPT_SHOW if w[2] != 0 => Ok((Self::TrustedPromptShow(w[1], w[2]), 3)),
             UI_OP_TRUSTED_PROMPT_POLL => Ok((Self::TrustedPromptPoll, 1)),
             UI_OP_TRUSTED_PROMPT_DISMISS => Ok((Self::TrustedPromptDismiss(w[1]), 2)),
+            UI_OP_SET_WIFI_SSID if w[2] <= MAX_WIFI_SSID_BYTES => {
+                Ok((Self::SetWifiSsid(w[1], w[2]), 3))
+            }
             _ => Err(WireError::Invalid),
         }
     }

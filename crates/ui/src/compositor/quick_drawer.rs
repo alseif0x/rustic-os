@@ -70,12 +70,12 @@ impl Desktop {
         if !self.drawer_is_rendered() || self.width() == 0 || self.height() == 0 {
             return None;
         }
-        let s = u32::from(self.scale_pct);
+        let s = self.chrome_scale_pct();
         let work = self.work_area();
-        let drawer_w =
-            dp(QUICK_DRAWER_WIDTH_DP, s).min(self.width().saturating_sub(dp(12, s)).max(160));
+        let drawer_w = dp(QUICK_DRAWER_WIDTH_DP, s)
+            .min(self.width().saturating_sub(dp(12, s)).max(dp(160, s)));
         let margin_y = dp(6, s);
-        let drawer_h = work.h.saturating_sub(margin_y * 2).max(160);
+        let drawer_h = work.h.saturating_sub(margin_y * 2).max(dp(160, s));
         let start_x = self.width() as i32;
         let end_x = (self.width() as i32).saturating_sub(drawer_w as i32);
         let x = lerp_q16(start_x, end_x, self.m92.drawer_slide_q16());
@@ -130,7 +130,7 @@ impl Desktop {
     /// - `Focus`: `"dnd"`, `"focus_ring"`, `"reduced_motion"`, `"vol_mute"`, `"vol_slider"`
     pub fn quick_drawer_item_rect(&self, id: &str) -> Option<Rect> {
         let g = self.compute_drawer_geometry()?;
-        let s = u32::from(self.scale_pct);
+        let s = self.chrome_scale_pct();
         let gap = dp(10, s);
         let top_y = g.header.bottom() + dp(12, s) as i32;
         let bx = g.body.x;
@@ -190,7 +190,7 @@ impl Desktop {
                 let rm_y = ring_y + (row_h + gap) as i32;
                 let audio_lbl_y = rm_y + (row_h + gap + dp(4, s)) as i32;
                 let vol_y = audio_lbl_y + dp(20, s) as i32;
-                let vol_h = dp(28, s);
+                let vol_h = dp(32, s);
                 let mute_w = dp(32, s);
                 let vgap = dp(8, s);
                 match id {
@@ -215,11 +215,13 @@ impl Desktop {
         if !self.m92.perf_hud_enabled || self.width() == 0 || self.height() == 0 {
             return None;
         }
-        let s = u32::from(self.scale_pct);
+        let s = self.chrome_scale_pct();
         let work = self.work_area();
         let text = self.format_mini_perf_text();
         let fpx = dp(11, s);
-        let (tw, _) = self.typography.measure_text(FontFamily::Sans, fpx, &text);
+        let (tw, _) =
+            self.typography
+                .measure_text_weighted(FontFamily::Sans, FontWeight::Medium, fpx, &text);
         let pw = (tw + dp(28, s)).min(work.w.saturating_sub(dp(16, s)));
         let ph = dp(26, s);
         let margin = dp(10, s);
@@ -247,7 +249,7 @@ impl Desktop {
         let Some(rect) = self.mini_perf_hud_rect() else {
             return;
         };
-        let s = u32::from(self.scale_pct);
+        let s = self.chrome_scale_pct();
         let pal = self.shell_palette();
         let clip = self.surface.bounds();
         draw_frosted_card(self, rect, dp(10, s), ShadowElevation::Card);
@@ -283,7 +285,7 @@ impl Desktop {
         let Some(g) = self.compute_drawer_geometry() else {
             return;
         };
-        let s = u32::from(self.scale_pct);
+        let s = self.chrome_scale_pct();
         let pal = self.shell_palette();
         let clip = self.surface.bounds();
         let r = dp(16, s);
@@ -299,7 +301,7 @@ impl Desktop {
             Rect::new(
                 g.rail.right(),
                 g.panel.y + dp(10, s) as i32,
-                1,
+                dp(1, s),
                 g.panel.h.saturating_sub(dp(20, s)),
             ),
             pal.glass_border,
@@ -375,19 +377,20 @@ impl Desktop {
                 .and_then(|id| self.quick_drawer_focus_rect(id))
         {
             let clip = self.surface.bounds();
+            let ring_scale = self.chrome_scale_pct().min(u32::from(u16::MAX)) as u16;
             super::a11y::draw_focus_ring(
                 &mut self.surface,
                 r,
                 clip,
                 pal.accent,
                 self.a11y,
-                self.scale_pct,
+                ring_scale,
             );
         }
     }
 
     fn render_drawer_performance(&mut self, g: &DrawerGeometry, pal: &ShellPalette) {
-        let s = u32::from(self.scale_pct);
+        let s = self.chrome_scale_pct();
         let clip = self.surface.bounds();
         let gap = dp(10, s);
         let top_y = g.header.bottom() + dp(12, s) as i32;
@@ -487,7 +490,7 @@ impl Desktop {
     }
 
     fn render_drawer_ai_cow(&mut self, g: &DrawerGeometry, pal: &ShellPalette) {
-        let s = u32::from(self.scale_pct);
+        let s = self.chrome_scale_pct();
         let clip = self.surface.bounds();
         let top_y = g.header.bottom() + dp(12, s) as i32;
         let status_r = Rect::new(g.body.x, top_y, g.body.w, dp(46, s));
@@ -672,7 +675,7 @@ impl Desktop {
     }
 
     fn render_drawer_notifications(&mut self, g: &DrawerGeometry, pal: &ShellPalette) {
-        let s = u32::from(self.scale_pct);
+        let s = self.chrome_scale_pct();
         let clip = self.surface.bounds();
         let (px, py) = (self.pointer.x, self.pointer.y);
 
@@ -788,7 +791,7 @@ impl Desktop {
     }
 
     fn render_drawer_focus(&mut self, g: &DrawerGeometry, pal: &ShellPalette) {
-        let s = u32::from(self.scale_pct);
+        let s = self.chrome_scale_pct();
         if let Some(r) = self.quick_drawer_item_rect("dnd") {
             self.draw_drawer_toggle_row(r, "Do Not Disturb", self.m92.do_not_disturb, pal);
         }
@@ -845,7 +848,7 @@ impl Desktop {
         fill_c: Color,
         pal: &ShellPalette,
     ) {
-        let s = u32::from(self.scale_pct);
+        let s = self.chrome_scale_pct();
         let clip = self.surface.bounds();
         let clamped = pct.min(100);
         let lbl_r = Rect::new(rect.x, rect.y, rect.w, dp(18, s));
@@ -859,9 +862,12 @@ impl Desktop {
             label,
         );
         let pct_s = format!("{clamped}%");
-        let (pw, _) = self
-            .typography
-            .measure_text(FontFamily::Sans, dp(11, s), &pct_s);
+        let (pw, _) = self.typography.measure_text_weighted(
+            FontFamily::Sans,
+            FontWeight::Bold,
+            dp(11, s),
+            &pct_s,
+        );
         draw_vcentered(
             self,
             lbl_r,
@@ -889,7 +895,7 @@ impl Desktop {
     }
 
     fn draw_drawer_toggle_row(&mut self, rect: Rect, label: &str, on: bool, pal: &ShellPalette) {
-        let s = u32::from(self.scale_pct);
+        let s = self.chrome_scale_pct();
         let clip = self.surface.bounds();
         let hov = rect.contains_point(self.pointer.x, self.pointer.y);
         let bg = if hov {
@@ -898,7 +904,14 @@ impl Desktop {
             pal.capsule_bg
         };
         fill_rounded_rect_clipped(&mut self.surface, rect, dp(9, s), bg, clip);
-        stroke_rounded_rect(&mut self.surface, rect, dp(9, s), 1, pal.glass_border, clip);
+        stroke_rounded_rect(
+            &mut self.surface,
+            rect,
+            dp(9, s),
+            dp(1, s),
+            pal.glass_border,
+            clip,
+        );
         draw_vcentered(
             self,
             rect,

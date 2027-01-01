@@ -349,6 +349,8 @@ pub struct ShellOverlayState {
     pub workspace_space_owners: [Option<(u32, String)>; WORKSPACE_COUNT as usize],
     pub brightness_dragging: bool,
     pub wifi_ssid: String,
+    pub overlay_hover_key: Option<u32>,
+    pub notif_scroll_offset: usize,
 }
 
 impl Default for ShellOverlayState {
@@ -378,6 +380,8 @@ impl Default for ShellOverlayState {
             workspace_space_owners: [const { None }; WORKSPACE_COUNT as usize],
             brightness_dragging: false,
             wifi_ssid: String::new(),
+            overlay_hover_key: None,
+            notif_scroll_offset: 0,
         }
     }
 }
@@ -445,6 +449,7 @@ impl Desktop {
         if self.m92.drawer_tab != tab {
             self.m92.drawer_tab = tab;
             self.m92.overlay_focus_idx = None;
+            self.m92.overlay_hover_key = None;
             self.mark_full_dirty();
         }
     }
@@ -599,6 +604,7 @@ impl Desktop {
             .flatten();
         self.m92.active_overlay = kind;
         self.m92.overlay_focus_idx = None;
+        self.m92.overlay_hover_key = None;
         if kind == ShellOverlayKind::QuickAccessDrawer {
             let from = self.m92.drawer_slide_q16();
             let now = self.m92.anim_clock_ms;
@@ -695,6 +701,7 @@ impl Desktop {
     pub fn clear_notification_inbox(&mut self) {
         let changed = !self.m92.notification_inbox.is_empty() || !self.notifications.is_empty();
         self.m92.notification_inbox.clear();
+        self.m92.notif_scroll_offset = 0;
         self.notifications.clear();
         if changed {
             self.mark_full_dirty();
@@ -803,43 +810,106 @@ impl Desktop {
         }
     }
 
-    /// Handles pointer motion hover/drag repainting for active M92 overlays.
-    pub(super) fn handle_m92_pointer_move(&mut self, px: i32, py: i32) -> bool {
+    fn overlay_hover_key_at(&self, px: i32, py: i32) -> Option<u32> {
         match self.m92.active_overlay {
-            ShellOverlayKind::MissionControl => self.handle_mission_control_move(px, py),
             ShellOverlayKind::ControlCenter => {
-                if let Some(r) = self.control_center_visual_rect() {
-                    self.mark_shadowed_dirty(r, crate::shadow::ShadowElevation::Floating);
+                for (idx, &id) in super::control_center::CONTROL_CENTER_FOCUS_IDS
+                    .iter()
+                    .enumerate()
+                {
+                    if self
+                        .control_center_item_rect(id)
+                        .is_some_and(|r| r.contains_point(px, py))
+                    {
+                        return Some(idx as u32);
+                    }
                 }
-                false
+                None
             }
             ShellOverlayKind::QuickAccessDrawer => {
-                if let Some(r) = self.quick_drawer_rect() {
-                    self.mark_shadowed_dirty(r, crate::shadow::ShadowElevation::Floating);
+                for tab in [
+                    QuickDrawerTab::Performance,
+                    QuickDrawerTab::AiCow,
+                    QuickDrawerTab::Notifications,
+                    QuickDrawerTab::Focus,
+                ] {
+                    if self
+                        .quick_drawer_tab_rect(tab)
+                        .is_some_and(|r| r.contains_point(px, py))
+                    {
+                        return Some(tab as u32);
+                    }
                 }
-                false
+                let items: &[&str] = match self.m92.drawer_tab {
+                    QuickDrawerTab::Performance => &[
+                        "power_powersave",
+                        "power_balanced",
+                        "power_performance",
+                        "perf_hud",
+                    ],
+                    QuickDrawerTab::AiCow => &["cow_snapshot", "approvals", "copilot"],
+                    QuickDrawerTab::Notifications => &["clear_all"],
+                    QuickDrawerTab::Focus => &[
+                        "dnd",
+                        "focus_ring",
+                        "reduced_motion",
+                        "vol_mute",
+                        "vol_slider",
+                    ],
+                };
+                for (idx, &id) in items.iter().enumerate() {
+                    if self
+                        .quick_drawer_item_rect(id)
+                        .is_some_and(|r| r.contains_point(px, py))
+                    {
+                        return Some(10 + idx as u32);
+                    }
+                }
+                None
             }
             ShellOverlayKind::SnapLayoutsPicker => {
-                if let Some(r) = self.snap_picker_rect() {
-                    self.mark_shadowed_dirty(r, crate::shadow::ShadowElevation::Floating);
-                }
-                false
+                self.snap_picker_zone_at(px, py).map(|z| z as u32)
             }
             ShellOverlayKind::ClipboardHistory => {
-                if let Some(r) = self.clipboard_popup_rect() {
-                    self.mark_shadowed_dirty(r, crate::shadow::ShadowElevation::Floating);
+                let count = self.m92.clipboard_history.len().min(MAX_CLIPBOARD_HISTORY);
+                for idx in 0..count {
+                    if self
+                        .clipboard_entry_rect(idx)
+                        .is_some_and(|r| r.contains_point(px, py))
+                    {
+                        return Some(idx as u32);
+                    }
                 }
-                false
+                None
             }
-            ShellOverlayKind::None => {
-                if let Some(r) = self.snap_assist_rect()
-                    && r.contains_point(px, py)
-                {
-                    self.mark_shadowed_dirty(r, crate::shadow::ShadowElevation::Floating);
-                }
-                false
-            }
+            ShellOverlayKind::None => self.snap_assist_candidate_at(px, py),
+            ShellOverlayKind::MissionControl => None,
         }
+    }
+
+    /// Handles pointer motion hover/drag repainting for active M92 overlays.
+    /// Only invalidates the overlay region when the hovered control actually changes.
+    pub(super) fn handle_m92_pointer_move(&mut self, px: i32, py: i32) -> bool {
+        if self.m92.active_overlay == ShellOverlayKind::MissionControl {
+            return self.handle_mission_control_move(px, py);
+        }
+        let next_key = self.overlay_hover_key_at(px, py);
+        if next_key == self.m92.overlay_hover_key {
+            return false;
+        }
+        self.m92.overlay_hover_key = next_key;
+        let dirty_rect = match self.m92.active_overlay {
+            ShellOverlayKind::ControlCenter => self.control_center_visual_rect(),
+            ShellOverlayKind::QuickAccessDrawer => self.quick_drawer_rect(),
+            ShellOverlayKind::SnapLayoutsPicker => self.snap_picker_rect(),
+            ShellOverlayKind::ClipboardHistory => self.clipboard_popup_rect(),
+            ShellOverlayKind::None => self.snap_assist_rect(),
+            ShellOverlayKind::MissionControl => None,
+        };
+        if let Some(r) = dirty_rect {
+            self.mark_shadowed_dirty(r, crate::shadow::ShadowElevation::Floating);
+        }
+        false
     }
 
     /// Toggles per-workspace Auto-Tiling on the active workspace and returns the new state.

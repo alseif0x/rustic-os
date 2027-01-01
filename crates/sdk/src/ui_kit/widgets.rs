@@ -440,6 +440,9 @@ pub fn draw_switch(
         0xFFFF_FFFF
     };
     sb.circle(knob_cx, y + SW_H / 2, 9, knob_color);
+    if !pal.dark && !disabled && !checked {
+        sb.circle_stroke(knob_cx, y + SW_H / 2, 9, 1, 0x4800_0000);
+    }
 }
 
 /// `48dp` preferences row with a real `44×24dp` pill toggle switch (`rounded_rect` + `circle`).
@@ -587,8 +590,16 @@ impl<'a> SliderRow<'a> {
             } else {
                 0xFFFF_FFFF
             };
+            if !pal.dark && !self.disabled {
+                sb.circle(thumb_cx, rect.center_y().saturating_add(1), 8, 0x2800_0000);
+            }
             sb.circle(thumb_cx, rect.center_y(), 8, thumb_col);
-            sb.circle_stroke(thumb_cx, rect.center_y(), 8, 1, pal.border_strong);
+            let thumb_stroke = if !pal.dark && !self.disabled {
+                0x6000_0000
+            } else {
+                pal.border_strong
+            };
+            sb.circle_stroke(thumb_cx, rect.center_y(), 8, 1, thumb_stroke);
         }
 
         let hit = UiRect::new(track.x, rect.y + 8, track.w, rect.h.saturating_sub(16));

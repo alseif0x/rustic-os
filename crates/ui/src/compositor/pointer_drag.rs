@@ -39,7 +39,29 @@ impl Desktop {
         self.m92.top_snap_bar_active = false;
         self.m92.brightness_dragging = false;
         match self.drag.take() {
-            Some(DragMode::VolumeSlider { .. }) | Some(DragMode::CanvasSelect { .. }) => {}
+            Some(DragMode::VolumeSlider { .. }) => {}
+            Some(DragMode::CanvasSelect {
+                id,
+                node_id,
+                dragged,
+                ..
+            }) => {
+                if dragged {
+                    self.last_client_click = None;
+                } else if let Some((cx, cy)) = self.window(id).and_then(|win| {
+                    if !win.visible || win.workspace != self.active_workspace {
+                        return None;
+                    }
+                    let client = self.window_client_rect(win);
+                    client
+                        .contains_point(px, py)
+                        .then(|| (px.saturating_sub(client.x), py.saturating_sub(client.y)))
+                }) {
+                    self.record_client_click_streak(id, node_id, px, py, cx, cy, outcomes);
+                } else {
+                    self.last_client_click = None;
+                }
+            }
             Some(DragMode::Move {
                 id, origin_bounds, ..
             }) => {
@@ -154,33 +176,28 @@ impl Desktop {
                             .then(|| (px.saturating_sub(client.x), py.saturating_sub(client.y)))
                     });
                     if let Some((cx, cy)) = hit_rel {
+                        let wants_coords = self
+                            .window(pwid)
+                            .and_then(|w| w.tree.get(pnid))
+                            .is_some_and(|n| {
+                                n.actions.iter().any(|a| a == "self_caret" || a == "drag")
+                            });
+                        let click_arg = if wants_coords {
+                            if self.modifiers.shift {
+                                format!("{cx},{cy},shift")
+                            } else {
+                                format!("{cx},{cy}")
+                            }
+                        } else {
+                            String::new()
+                        };
                         outcomes.push(DesktopOutcome::Action(ActionEvent {
                             window_id: pwid,
                             node_id: pnid,
                             action: String::from("click"),
-                            arg: String::new(),
+                            arg: click_arg,
                         }));
-                        let now = self.clock_ms;
-                        let tol = 6i32.saturating_mul(i32::from(self.display_scale));
-                        let is_double =
-                            self.last_client_click.is_some_and(|(lw, ln, lms, lx, ly)| {
-                                lw == pwid
-                                    && ln == pnid
-                                    && now.saturating_sub(lms) <= 400
-                                    && (px - lx).abs() <= tol
-                                    && (py - ly).abs() <= tol
-                            });
-                        if is_double {
-                            self.last_client_click = None;
-                            outcomes.push(DesktopOutcome::Action(ActionEvent {
-                                window_id: pwid,
-                                node_id: pnid,
-                                action: String::from("double_click"),
-                                arg: format!("{cx},{cy}"),
-                            }));
-                        } else {
-                            self.last_client_click = Some((pwid, pnid, now, px, py));
-                        }
+                        self.record_client_click_streak(pwid, pnid, px, py, cx, cy, outcomes);
                     } else {
                         self.last_client_click = None;
                     }
@@ -548,6 +565,8 @@ impl Desktop {
                     }
                     let scale = self.chrome_scale_pct();
                     let work = self.work_area();
+                    let min_w = self.min_window_width_px();
+                    let min_h = self.min_window_height_px();
                     let saved = self
                         .windows
                         .iter_mut()
@@ -555,10 +574,10 @@ impl Desktop {
                         .and_then(|w| w.restore_bounds.take())
                         .unwrap_or_else(|| {
                             Rect::new(
-                                work.x + 60,
-                                work.y + 40,
-                                ((work.w * 2) / 3).max(MIN_WINDOW_WIDTH),
-                                ((work.h * 2) / 3).max(MIN_WINDOW_HEIGHT),
+                                work.x + dp(60, scale) as i32,
+                                work.y + dp(40, scale) as i32,
+                                ((work.w * 2) / 3).max(min_w),
+                                ((work.h * 2) / 3).max(min_h),
                             )
                         });
                     let rel_x =
@@ -609,7 +628,7 @@ impl Desktop {
                     outcomes.push(DesktopOutcome::WindowMoved { id, x: wx, y: wy });
                 }
                 self.update_top_snap_bar_drag(px, py);
-                let next_preview = edge_snap_at(px, py, self.work_area());
+                let next_preview = edge_snap_at(px, py, self.work_area(), self.chrome_scale_pct());
                 if next_preview != self.snap_preview {
                     self.snap_preview = next_preview;
                     self.mark_full_dirty();
@@ -630,8 +649,16 @@ impl Desktop {
                 let dx = px.saturating_sub(start_px);
                 let dy = py.saturating_sub(start_py);
                 let work = self.work_area();
-                let new_bounds =
-                    compute_edge_resize_bounds(start_bounds, edge, dx, dy, self.width(), work);
+                let new_bounds = compute_edge_resize_bounds(
+                    start_bounds,
+                    edge,
+                    dx,
+                    dy,
+                    self.width(),
+                    work,
+                    self.min_window_width_px(),
+                    self.min_window_height_px(),
+                );
                 self.apply_paired_edge_resize(id, edge, old_bounds, new_bounds, outcomes);
                 if let Some(actual) = self.window(id).map(|w| w.bounds) {
                     let (lw, lh) = last_resize_emit_size;
@@ -667,19 +694,30 @@ impl Desktop {
             Some(DragMode::CanvasSelect {
                 id,
                 node_id,
+                start_cx,
+                start_cy,
                 last_cx,
                 last_cy,
+                dragged,
             }) => {
                 if let Some(win) = self.window(id) {
                     let client = self.window_client_rect(win);
                     let cx = px.saturating_sub(client.x).clamp(0, client.w as i32);
                     let cy = py.saturating_sub(client.y).clamp(0, client.h as i32);
-                    if (cx - last_cx).abs() >= 4 || (cy - last_cy).abs() >= 6 {
+                    let step = 2i32.saturating_mul(i32::from(self.display_scale));
+                    let click_tol = 6i32.saturating_mul(i32::from(self.display_scale));
+                    if (cx - last_cx).abs() >= step || (cy - last_cy).abs() >= step {
+                        let now_dragged = dragged
+                            || (cx - start_cx).abs() > click_tol
+                            || (cy - start_cy).abs() > click_tol;
                         self.drag = Some(DragMode::CanvasSelect {
                             id,
                             node_id,
+                            start_cx,
+                            start_cy,
                             last_cx: cx,
                             last_cy: cy,
+                            dragged: now_dragged,
                         });
                         outcomes.push(DesktopOutcome::Action(ActionEvent {
                             window_id: id,
@@ -718,6 +756,54 @@ impl Desktop {
             }
             None => {
                 self.update_hover_states(px, py);
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record_client_click_streak(
+        &mut self,
+        win_id: WindowId,
+        node_id: NodeId,
+        px: i32,
+        py: i32,
+        cx: i32,
+        cy: i32,
+        outcomes: &mut Vec<DesktopOutcome>,
+    ) {
+        let now = self.clock_ms;
+        let tol = 6i32.saturating_mul(i32::from(self.display_scale));
+        let streak = self
+            .last_client_click
+            .and_then(|(lw, ln, lms, lx, ly, cnt)| {
+                (lw == win_id
+                    && ln == node_id
+                    && now.saturating_sub(lms) <= 400
+                    && (px - lx).abs() <= tol
+                    && (py - ly).abs() <= tol)
+                    .then_some(cnt)
+            });
+        match streak {
+            Some(1) => {
+                self.last_client_click = Some((win_id, node_id, now, px, py, 2));
+                outcomes.push(DesktopOutcome::Action(ActionEvent {
+                    window_id: win_id,
+                    node_id,
+                    action: String::from("double_click"),
+                    arg: format!("{cx},{cy}"),
+                }));
+            }
+            Some(2) => {
+                self.last_client_click = None;
+                outcomes.push(DesktopOutcome::Action(ActionEvent {
+                    window_id: win_id,
+                    node_id,
+                    action: String::from("triple_click"),
+                    arg: format!("{cx},{cy}"),
+                }));
+            }
+            _ => {
+                self.last_client_click = Some((win_id, node_id, now, px, py, 1));
             }
         }
     }

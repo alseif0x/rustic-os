@@ -103,7 +103,12 @@ pub(super) fn draw_glass_surface_clipped(
     } else {
         fill_rounded_rect_corners(&mut desktop.surface, rect, radii, palette.glass_tint, clip);
     }
-    let bw = if desktop.a11y.high_contrast { 2 } else { 1 };
+    let s = desktop.chrome_scale_pct();
+    let bw = if desktop.a11y.high_contrast {
+        dp(2, s)
+    } else {
+        dp(1, s)
+    };
     stroke_rounded_rect_corners(
         &mut desktop.surface,
         rect,
@@ -148,7 +153,9 @@ pub(super) fn draw_ws_dots_clipped(
             } else if has_win {
                 palette.text_secondary
             } else {
-                palette.text_muted.with_alpha(130)
+                palette
+                    .text_muted
+                    .with_alpha(if palette.is_light() { 200 } else { 130 })
             };
             fill_circle(
                 &mut desktop.surface,
@@ -182,7 +189,14 @@ pub(super) fn draw_tiling_pill_clipped(
     let fg = if hov { Color::WHITE } else { palette.accent };
     fill_rounded_rect_clipped(&mut desktop.surface, rect, r, bg, clip);
     if desktop.a11y.high_contrast {
-        stroke_rounded_rect(&mut desktop.surface, rect, r, 1, palette.glass_border, clip);
+        stroke_rounded_rect(
+            &mut desktop.surface,
+            rect,
+            r,
+            dp(1, s),
+            palette.glass_border,
+            clip,
+        );
     }
     let icon_sz = dp(12, s);
     let ix = rect.x + dp(5, s) as i32;
@@ -245,9 +259,12 @@ fn draw_battery_icon_clipped(
         let text_w = rect.w.saturating_sub(icon_w + dp(2, s));
         let pct_label = format!("{}%", pwr.battery_pct.min(100));
         let fpx = dp(11, s).min(rect.h.saturating_sub(4).max(8));
-        let (tw, _) = desktop
-            .typography
-            .measure_text(FontFamily::Sans, fpx, &pct_label);
+        let (tw, _) = desktop.typography.measure_text_weighted(
+            FontFamily::Sans,
+            FontWeight::Medium,
+            fpx,
+            &pct_label,
+        );
         let tx = rect.x + (text_w.saturating_sub(tw) / 2) as i32 + dp(2, s) as i32;
         let ty = rect.y
             + desktop
@@ -285,7 +302,7 @@ fn draw_battery_icon_clipped(
         &mut desktop.surface,
         body,
         dp(2, s),
-        1,
+        dp(1, s),
         pal.text_primary,
         clip,
     );
@@ -447,9 +464,10 @@ pub(super) fn draw_clock_pill_clipped(
         )
     };
     let px = dp(12, s).min(rect.h.saturating_sub(4).max(8));
-    let (tw, _) = desktop
-        .typography
-        .measure_text(FontFamily::Sans, px, &label);
+    let (tw, _) =
+        desktop
+            .typography
+            .measure_text_weighted(FontFamily::Sans, FontWeight::Medium, px, &label);
     let tx = rect.x + (rect.w.saturating_sub(tw) / 2) as i32;
     let ty = rect.y
         + desktop
@@ -570,7 +588,7 @@ fn draw_tile_clipped(
     if !running {
         return;
     }
-    let iy = (rect.bottom() + dp(2, s) as i32).min(bar.bottom() - dp(4, s) as i32);
+    let iy = (rect.bottom() + dp(2, s) as i32).min(bar.bottom() - dp(5, s) as i32);
     if full_tb {
         let (w, h) = (dp(if active { 16 } else { 8 }, s), dp(3, s).max(2));
         let ix = rect.x + (rect.w.saturating_sub(w) / 2) as i32;
@@ -666,8 +684,13 @@ pub(super) fn draw_app_tiles_clipped(
     }
     if let Some(dx) = tiles.divider_x {
         let py = dp(10, s).min(bar.h / 3);
-        if let Some(div_vis) =
-            Rect::new(dx, bar.y + py as i32, 1, bar.h.saturating_sub(py * 2)).intersect(clip)
+        if let Some(div_vis) = Rect::new(
+            dx,
+            bar.y + py as i32,
+            dp(1, s),
+            bar.h.saturating_sub(py * 2),
+        )
+        .intersect(clip)
         {
             desktop.surface.fill_rect(div_vis, pal.glass_border);
         }
@@ -732,9 +755,10 @@ pub(super) fn render_dock_tooltip_clipped(
     }
     let s = desktop.chrome_scale_pct();
     let px = dp(12, s);
-    let (tw, th) = desktop
-        .typography
-        .measure_text(FontFamily::Sans, px, &label);
+    let (tw, th) =
+        desktop
+            .typography
+            .measure_text_weighted(FontFamily::Sans, FontWeight::Medium, px, &label);
     let (pad_x, pad_y) = (dp(10, s), dp(5, s));
     let (pw, ph) = (
         tw.saturating_add(pad_x * 2)

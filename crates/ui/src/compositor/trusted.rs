@@ -252,7 +252,7 @@ struct TrustedPromptLayout {
 
 impl TrustedPromptLayout {
     fn compute(desktop: &Desktop, req: &TrustedPromptRequest) -> Self {
-        let s = u32::from(desktop.scale_pct);
+        let s = desktop.chrome_scale_pct();
         let dw = desktop.width();
         let dh = desktop.height();
         let pad = dp(20, s);
@@ -656,7 +656,7 @@ impl Desktop {
             return;
         };
         let layout = TrustedPromptLayout::compute(self, &req);
-        let s = u32::from(self.scale_pct);
+        let s = self.chrome_scale_pct();
         let pal = self.shell_palette();
         let clip = self.surface.bounds();
         let now_ms = self.trusted_prompt.now_ms;

@@ -17,10 +17,9 @@ use super::damage_render::{
     resolve_window_bounds, validate_window_bounds_with_flags,
 };
 use super::{
-    ActionEvent, Desktop, DesktopOutcome, DragMode, MAX_WINDOWS, MIN_WINDOW_HEIGHT,
-    MIN_WINDOW_WIDTH, UiError, WIN_FLAG_ALWAYS_ON_TOP, WIN_FLAG_CENTERED, WIN_FLAG_FRAMELESS,
-    WIN_FLAG_FULLSCREEN, WIN_FLAG_OVERLAY, WORKSPACE_COUNT, Window, WindowChrome, WindowSnap,
-    WindowSummary, chrome,
+    ActionEvent, Desktop, DesktopOutcome, DragMode, MAX_WINDOWS, UiError, WIN_FLAG_ALWAYS_ON_TOP,
+    WIN_FLAG_CENTERED, WIN_FLAG_FRAMELESS, WIN_FLAG_FULLSCREEN, WIN_FLAG_OVERLAY, WORKSPACE_COUNT,
+    Window, WindowChrome, WindowSnap, WindowSummary, chrome,
 };
 
 impl Desktop {
@@ -101,13 +100,14 @@ impl Desktop {
     /// Computes exact target desktop bounds for any [`WindowSnap`] tiling zone inside [`Self::work_area`].
     pub fn snap_bounds(&self, snap: WindowSnap) -> Rect {
         let work = self.work_area();
-        let desk_w = work.w.max(MIN_WINDOW_WIDTH);
-        let work_h = work.h.max(MIN_WINDOW_HEIGHT);
-        let half_w = (desk_w / 2).max(MIN_WINDOW_WIDTH);
-        let right_w = desk_w.saturating_sub(half_w).max(MIN_WINDOW_WIDTH);
+        let (min_w, min_h) = (self.min_window_width_px(), self.min_window_height_px());
+        let desk_w = work.w.max(min_w);
+        let work_h = work.h.max(min_h);
+        let half_w = (desk_w / 2).max(min_w);
+        let right_w = desk_w.saturating_sub(half_w).max(min_w);
         let right_x = work.x + desk_w.saturating_sub(right_w) as i32;
-        let half_h = (work_h / 2).max(MIN_WINDOW_HEIGHT);
-        let bot_h = work_h.saturating_sub(half_h).max(MIN_WINDOW_HEIGHT);
+        let half_h = (work_h / 2).max(min_h);
+        let bot_h = work_h.saturating_sub(half_h).max(min_h);
         let bot_y = work.y + work_h.saturating_sub(bot_h) as i32;
         match snap {
             WindowSnap::Left => Rect::new(work.x, work.y, half_w, work_h),
@@ -487,7 +487,7 @@ impl Desktop {
         }
         if self
             .last_client_click
-            .is_some_and(|(wid, _, _, _, _)| wid == id)
+            .is_some_and(|(wid, _, _, _, _, _)| wid == id)
         {
             self.last_client_click = None;
         }
@@ -731,9 +731,9 @@ impl Desktop {
         let origin_y = old_bounds.y.max(0) as u32;
         let usable_bottom = work.bottom().max(0) as u32;
 
-        let min_w = MIN_WINDOW_WIDTH.min(desktop_w);
+        let min_w = self.min_window_width_px().min(desktop_w);
         let max_w = desktop_w.saturating_sub(origin_x).clamp(min_w, desktop_w);
-        let min_h = MIN_WINDOW_HEIGHT.min(usable_bottom);
+        let min_h = self.min_window_height_px().min(usable_bottom);
         let max_h = usable_bottom
             .saturating_sub(origin_y)
             .clamp(min_h, usable_bottom);

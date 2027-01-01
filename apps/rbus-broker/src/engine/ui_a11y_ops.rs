@@ -131,7 +131,7 @@ fn opt_u32_arg(req: &CallRequest, key: &str) -> Result<Option<u32>, ExecFailure>
 fn parse_scale_opt(req: &CallRequest, key: &str) -> Result<Option<u16>, ExecFailure> {
     match req.arg(key) {
         None | Some(Value::Null) => Ok(None),
-        Some(Value::U64(v)) if matches!(*v, 100 | 150 | 200) => Ok(Some(*v as u16)),
+        Some(Value::U64(v)) if matches!(*v, 100 | 125 | 150 | 200) => Ok(Some(*v as u16)),
         _ => Err(inv("invalid_scale")),
     }
 }

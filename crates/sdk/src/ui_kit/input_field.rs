@@ -854,6 +854,7 @@ impl TextFieldState {
                 "focus",
                 "click",
                 "double_click",
+                "triple_click",
                 "drag",
                 "set_value",
                 "submit",
@@ -867,6 +868,7 @@ impl TextFieldState {
                 "focus",
                 "click",
                 "double_click",
+                "triple_click",
                 "drag",
                 "set_value",
                 "submit",
@@ -1238,5 +1240,35 @@ mod tests {
         let out = f.handle_action("focus_changed", "0", || None, |_| {});
         assert_eq!(out, TextFieldOutcome::FocusChanged(false));
         assert!(!f.focused);
+    }
+
+    #[test]
+    fn password_text_events_and_triple_click_never_wipe_secret() {
+        let mut pw = TextFieldState::password("Passphrase");
+        pw.focused = true;
+        for ch in ["s", "e", "c", "r", "e", "t"] {
+            assert_eq!(
+                pw.handle_action("text", ch, || None, |_| {}),
+                TextFieldOutcome::Changed
+            );
+        }
+        assert_eq!(pw.text, "secret");
+        assert_eq!(pw.display_text(), "••••••");
+
+        assert_eq!(
+            pw.handle_action("key", "Shift+Left", || None, |_| {}),
+            TextFieldOutcome::Changed
+        );
+        assert_eq!(
+            pw.handle_action("key", "Backspace", || None, |_| {}),
+            TextFieldOutcome::Changed
+        );
+        assert_eq!(pw.text, "secre");
+
+        assert_eq!(
+            pw.handle_action("triple_click", "24,14", || None, |_| {}),
+            TextFieldOutcome::Changed
+        );
+        assert_eq!(pw.selection_range(), Some((0, 5)));
     }
 }

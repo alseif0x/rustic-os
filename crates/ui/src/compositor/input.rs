@@ -233,15 +233,7 @@ impl Desktop {
                         self.last_titlebar_click = None;
                         match btn {
                             ChromeButton::Close => {
-                                if self.close_window(win_id).is_ok() {
-                                    outcomes.push(DesktopOutcome::Action(ActionEvent {
-                                        window_id: win_id,
-                                        node_id: 0,
-                                        action: String::from("close"),
-                                        arg: String::new(),
-                                    }));
-                                    outcomes.push(DesktopOutcome::WindowClosed(win_id));
-                                }
+                                self.request_user_close(win_id, &mut outcomes);
                             }
                             ChromeButton::Maximize => {
                                 if self.active_window_id() != Some(win_id)
@@ -329,8 +321,7 @@ impl Desktop {
                             let hit_info = hit_node.and_then(|nid| {
                                 self.window(win_id).and_then(|w| w.tree.get(nid)).map(|n| {
                                     let interactive = is_interactive_client_node(n);
-                                    let canvas = n.role == Role::Document
-                                        && n.actions.iter().any(|a| a == "drag");
+                                    let draggable = n.actions.iter().any(|a| a == "drag");
                                     let file_path = if n.actions.iter().any(|a| a == "drag_file")
                                         && !n.href.is_empty()
                                     {
@@ -338,11 +329,11 @@ impl Desktop {
                                     } else {
                                         None
                                     };
-                                    (nid, interactive, canvas, n.role, file_path)
+                                    (nid, interactive, draggable, n.role, file_path)
                                 })
                             });
 
-                            if let Some((node_id, true, is_canvas_doc, role, drag_file_path)) =
+                            if let Some((node_id, true, is_draggable, role, drag_file_path)) =
                                 hit_info
                             {
                                 let prev_focused =
@@ -372,7 +363,15 @@ impl Desktop {
                                     self.mark_node_dirty(win_id, node_id);
                                 }
 
-                                if is_canvas_doc {
+                                if is_draggable {
+                                    if focus_changed && role != Role::Document {
+                                        outcomes.push(DesktopOutcome::Action(ActionEvent {
+                                            window_id: win_id,
+                                            node_id,
+                                            action: String::from("focus"),
+                                            arg: String::new(),
+                                        }));
+                                    }
                                     let click_arg = if self.modifiers.shift {
                                         format!("{cx},{cy},shift")
                                     } else {
@@ -381,8 +380,11 @@ impl Desktop {
                                     self.drag = Some(DragMode::CanvasSelect {
                                         id: win_id,
                                         node_id,
+                                        start_cx: cx,
+                                        start_cy: cy,
                                         last_cx: cx,
                                         last_cy: cy,
+                                        dragged: false,
                                     });
                                     outcomes.push(DesktopOutcome::Action(ActionEvent {
                                         window_id: win_id,
@@ -588,7 +590,8 @@ impl Desktop {
                         }));
                     }
                 } else {
-                    let menu = DesktopContextMenu::at(px, py, self.work_area());
+                    let menu =
+                        DesktopContextMenu::at(px, py, self.work_area(), self.chrome_scale_pct());
                     self.hovered_context_item = menu.hit_item_index(px, py);
                     self.mark_shadowed_dirty(menu.rect, crate::shadow::ShadowElevation::Floating);
                     self.context_menu = Some(menu);
@@ -616,6 +619,7 @@ impl Desktop {
         self.tray_popup = Some(popup);
         self.hovered_tray_popup_btn = self.hit_tray_popup_btn(self.pointer.x, self.pointer.y);
         if popup == TrayPopup::Calendar {
+            self.m92.notif_scroll_offset = 0;
             if let Some((from_r, to_r)) =
                 self.start_popover_spring(super::PopoverSpringKind::NotificationCenter)
             {
@@ -962,6 +966,12 @@ impl Desktop {
             }
         };
         if overlay_hits {
+            if action == "scroll"
+                && self.m92.active_overlay == ShellOverlayKind::None
+                && self.tray_popup == Some(TrayPopup::Calendar)
+            {
+                let _ = self.handle_calendar_popup_scroll(delta);
+            }
             return;
         }
         let target = self

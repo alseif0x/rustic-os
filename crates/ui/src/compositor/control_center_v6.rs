@@ -189,12 +189,15 @@ impl Desktop {
         cy += (util_h + gap + dp(1, s) + gap) as i32;
 
         let fgap = dp(6, s);
-        let fw = iw.saturating_sub(fgap * 3) / 4;
-        let fw4 = iw.saturating_sub(fgap * 3).saturating_sub(fw * 3);
-        let settings = Rect::new(ix, cy, fw, foot_h);
-        let lock = Rect::new(ix + (fw + fgap) as i32, cy, fw, foot_h);
-        let reboot = Rect::new(ix + ((fw + fgap) * 2) as i32, cy, fw, foot_h);
-        let power = Rect::new(ix + ((fw + fgap) * 3) as i32, cy, fw4, foot_h);
+        let avail_f = iw.saturating_sub(fgap * 3);
+        let sw = (avail_f * 29) / 100;
+        let lw = (avail_f * 22) / 100;
+        let rw = (avail_f * 24) / 100;
+        let pw = avail_f.saturating_sub(sw + lw + rw);
+        let settings = Rect::new(ix, cy, sw, foot_h);
+        let lock = Rect::new(settings.right() + fgap as i32, cy, lw, foot_h);
+        let reboot = Rect::new(lock.right() + fgap as i32, cy, rw, foot_h);
+        let power = Rect::new(reboot.right() + fgap as i32, cy, pw, foot_h);
 
         Some(ControlCenterLayout {
             card,
@@ -246,6 +249,10 @@ impl Desktop {
     /// `"reboot"`, or `"power"`.
     pub fn control_center_item_rect(&self, id: &str) -> Option<Rect> {
         let l = self.compute_control_center_layout()?;
+        Self::control_center_layout_item(&l, id)
+    }
+
+    fn control_center_layout_item(l: &ControlCenterLayout, id: &str) -> Option<Rect> {
         match id {
             "network" | "wifi" => Some(l.wifi),
             "bluetooth" => Some(l.bluetooth),
@@ -307,9 +314,12 @@ impl Desktop {
             };
             if !bat_lbl.is_empty() {
                 let fpx = dp(11, s);
-                let (bw, _) = self
-                    .typography
-                    .measure_text(FontFamily::Sans, fpx, &bat_lbl);
+                let (bw, _) = self.typography.measure_text_weighted(
+                    FontFamily::Sans,
+                    FontWeight::Medium,
+                    fpx,
+                    &bat_lbl,
+                );
                 let pill_w = bw + dp(28, s);
                 let pill = Rect::new(
                     l.header.right() - pill_w as i32,
@@ -457,7 +467,7 @@ impl Desktop {
             if is_dark { IconId::Moon } else { IconId::Sun },
             "Theme",
             pack_sub,
-            is_dark,
+            false,
             l.theme.contains_point(px, py),
             &pal,
         );
@@ -514,10 +524,10 @@ impl Desktop {
             &pal,
         );
 
-        // Subtle hairline divider above footer.
+        // Subtle hairline divider above footer (scaled for HiDPI).
         let div_y = l.lock.y - dp(9, s) as i32;
         self.surface.fill_rect(
-            Rect::new(l.header.x, div_y, l.header.w, 1),
+            Rect::new(l.header.x, div_y, l.header.w, dp(1, s)),
             pal.glass_border,
         );
 
@@ -562,7 +572,7 @@ impl Desktop {
         if (self.focus_visible || self.a11y.high_contrast)
             && let Some(r) = self
                 .control_center_focused_item()
-                .and_then(|id| self.control_center_item_rect(id))
+                .and_then(|id| Self::control_center_layout_item(&l, id))
         {
             let ring_scale = self.chrome_scale_pct().min(u32::from(u16::MAX)) as u16;
             super::a11y::draw_focus_ring(
@@ -646,16 +656,23 @@ impl Desktop {
             track.right().saturating_sub(knob_r as i32).max(track.x),
         );
         let knob_y = track.y + (track.h / 2) as i32;
-        let rim_col = if pal.is_light() {
-            Color::rgba(0, 0, 0, 56)
-        } else {
-            Color::rgba(0, 0, 0, 96)
-        };
+        let rim_w = dp(1, s);
+        if pal.is_light() {
+            fill_circle(
+                &mut self.surface,
+                knob_x,
+                knob_y + dp(1, s) as i32,
+                knob_r.saturating_add(rim_w),
+                Color::rgba(0, 0, 0, 44),
+                clip,
+            );
+        }
+        let rim_col = Color::rgba(0, 0, 0, 96);
         fill_circle(
             &mut self.surface,
             knob_x,
             knob_y,
-            knob_r.saturating_add(1),
+            knob_r.saturating_add(rim_w),
             rim_col,
             clip,
         );
@@ -669,9 +686,12 @@ impl Desktop {
         );
 
         let fpx = dp(11, s);
-        let (lw, _) = self
-            .typography
-            .measure_text(FontFamily::Sans, fpx, pct_label);
+        let (lw, _) = self.typography.measure_text_weighted(
+            FontFamily::Sans,
+            FontWeight::Medium,
+            fpx,
+            pct_label,
+        );
         draw_vcentered(
             self,
             pct_r,
@@ -714,7 +734,7 @@ impl Desktop {
         };
         fill_rounded_rect_clipped(&mut self.surface, rect, r, bg, clip);
         if self.a11y.high_contrast && !active {
-            stroke_rounded_rect(&mut self.surface, rect, r, 1, pal.glass_border, clip);
+            stroke_rounded_rect(&mut self.surface, rect, r, dp(1, s), pal.glass_border, clip);
         }
         let fg_main = if active {
             Color::WHITE
@@ -722,7 +742,9 @@ impl Desktop {
             pal.text_primary
         };
         let fg_sub = if active {
-            Color::WHITE.with_alpha(220)
+            Color::WHITE.with_alpha(228)
+        } else if pal.is_light() {
+            pal.text_secondary
         } else {
             pal.text_muted
         };
@@ -773,7 +795,11 @@ impl Desktop {
         let bg = if danger && hovered {
             pal.capsule_close_hover
         } else if danger {
-            pal.danger.with_alpha(40)
+            if pal.is_light() {
+                pal.danger.with_alpha(38)
+            } else {
+                pal.danger.with_alpha(72)
+            }
         } else if active {
             if hovered {
                 pal.accent_hover
@@ -786,22 +812,35 @@ impl Desktop {
             pal.capsule_bg
         };
         fill_rounded_rect_clipped(&mut self.surface, rect, r, bg, clip);
-        if self.a11y.high_contrast {
-            stroke_rounded_rect(&mut self.surface, rect, r, 1, pal.glass_border, clip);
+        if danger && !hovered {
+            let rim_c = if pal.is_light() {
+                pal.danger.with_alpha(110)
+            } else {
+                pal.danger.with_alpha(150)
+            };
+            stroke_rounded_rect(&mut self.surface, rect, r, dp(1, s), rim_c, clip);
+        } else if self.a11y.high_contrast {
+            stroke_rounded_rect(&mut self.surface, rect, r, dp(1, s), pal.glass_border, clip);
         }
         let fg = if (danger && hovered) || active {
             Color::WHITE
         } else if danger {
-            pal.danger
+            if pal.is_light() {
+                Color::rgb(0x9E, 0x13, 0x1F)
+            } else {
+                pal.danger.lighten(38)
+            }
         } else {
             pal.text_primary
         };
         let icon_sz = dp(13, s);
         let fpx = dp(11, s);
-        let (lw, _) = self.typography.measure_text(FontFamily::Sans, fpx, label);
+        let (lw, _) =
+            self.typography
+                .measure_text_weighted(FontFamily::Sans, FontWeight::Medium, fpx, label);
         let gap = dp(4, s);
         let total_w = icon_sz + gap + lw;
-        if total_w + dp(8, s) <= rect.w {
+        if total_w + dp(6, s) <= rect.w {
             let sx = rect.x + (rect.w.saturating_sub(total_w) / 2) as i32;
             draw_centered_icon(
                 self,
@@ -874,7 +913,7 @@ impl Desktop {
             outcomes.push(DesktopOutcome::LaunchRequested(String::from("toggle_net")));
         } else if l.bluetooth.contains_point(px, py) {
             self.m92.telemetry.bt_enabled = !self.m92.telemetry.bt_enabled;
-            self.mark_full_dirty();
+            self.set_shell_overlay(ShellOverlayKind::None);
             outcomes.push(DesktopOutcome::LaunchRequested(String::from("toggle_bt")));
         } else if l.power_profile.contains_point(px, py) {
             let next = next_power_profile(self.m92.telemetry.power_profile);

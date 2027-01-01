@@ -8,6 +8,8 @@ use super::{
     WIN_FLAG_OVERLAY, Window, WindowCornerMode, WindowId, WindowInteractionState, chrome,
     render::render_v5_window_complete, shell_bar, shell_theme,
 };
+use crate::anim::Q16_ONE;
+use crate::color::blend_argb;
 use crate::shadow::ShadowElevation;
 use crate::surface::{DamageTracker, Rect, Surface};
 
@@ -17,8 +19,51 @@ struct VisibleWindowPass {
     corner_mode: WindowCornerMode,
     shadow_b: Rect,
     client_opaque: bool,
+    animating: bool,
+    alpha_u8: u8,
     inner: Option<Rect>,
     interaction: WindowInteractionState,
+}
+
+fn alpha_q16_to_u8(alpha_q16: i32) -> u8 {
+    let clamped = alpha_q16.clamp(0, Q16_ONE);
+    ((clamped * 255 + (Q16_ONE / 2)) / Q16_ONE).clamp(0, 255) as u8
+}
+
+fn save_surface_rect(surface: &Surface, rect: Rect) -> Vec<u32> {
+    let stride = surface.width() as usize;
+    let src = surface.pixels();
+    let x0 = rect.x as usize;
+    let y0 = rect.y as usize;
+    let cols = rect.w as usize;
+    let rows = rect.h as usize;
+    let mut saved = Vec::with_capacity(cols.saturating_mul(rows));
+    for row in y0..(y0 + rows) {
+        let start = row * stride + x0;
+        saved.extend_from_slice(&src[start..start + cols]);
+    }
+    saved
+}
+
+fn blend_surface_rect_alpha(surface: &mut Surface, rect: Rect, saved: &[u32], alpha_u8: u8) {
+    let stride = surface.width() as usize;
+    let dst = surface.pixels_mut();
+    let x0 = rect.x as usize;
+    let y0 = rect.y as usize;
+    let cols = rect.w as usize;
+    let rows = rect.h as usize;
+    let a_mask = u32::from(alpha_u8) << 24;
+    for row in 0..rows {
+        let d_start = (y0 + row) * stride + x0;
+        let s_start = row * cols;
+        for col in 0..cols {
+            let bg = saved[s_start + col];
+            let fg = dst[d_start + col];
+            if fg != bg {
+                dst[d_start + col] = blend_argb(a_mask | (fg & 0x00FF_FFFF), bg);
+            }
+        }
+    }
 }
 
 impl Desktop {
@@ -183,6 +228,10 @@ impl Desktop {
                         return None;
                     }
                     let visual_bounds = self.window_render_bounds(win);
+                    let alpha_u8 = alpha_q16_to_u8(self.window_visual_alpha_q16(win.id));
+                    if alpha_u8 == 0 {
+                        return None;
+                    }
                     let animating = visual_bounds != win.bounds || minimizing;
                     let corner_mode = if animating && (win.flags & WIN_FLAG_FULLSCREEN) == 0 {
                         WindowCornerMode::Floating
@@ -201,7 +250,7 @@ impl Desktop {
                     )
                     .intersect(screen)?;
                     let client_opaque = self.is_client_opaque(win.id);
-                    let inner = if animating {
+                    let inner = if animating || alpha_u8 < 255 {
                         None
                     } else {
                         self.window_opaque_inner_rect(win, corner_mode)
@@ -213,6 +262,8 @@ impl Desktop {
                         corner_mode,
                         shadow_b,
                         client_opaque,
+                        animating,
+                        alpha_u8,
                         inner,
                         interaction,
                     })
@@ -227,7 +278,7 @@ impl Desktop {
                 .flatten();
             let ctx_bounds = self.context_menu.and_then(|m| {
                 ShadowElevation::Floating
-                    .expand_bounds(m.rect)
+                    .expand_bounds_scaled(m.rect, self.display_scale)
                     .intersect(screen)
             });
             let wmenu_bounds = self.window_menu.and_then(|m| {
@@ -285,6 +336,8 @@ impl Desktop {
                     if occluded {
                         continue;
                     }
+                    let saved_bg =
+                        (pass.alpha_u8 < 255).then(|| save_surface_rect(&self.surface, win_vis));
                     let orig_bounds = self.windows[pass.win_idx].bounds;
                     if pass.visual_bounds != orig_bounds {
                         self.windows[pass.win_idx].bounds = pass.visual_bounds;
@@ -302,10 +355,14 @@ impl Desktop {
                         a11y,
                         scale_pct,
                         pass.client_opaque,
-                        clip,
+                        pass.animating,
+                        win_vis,
                     );
                     if pass.visual_bounds != orig_bounds {
                         self.windows[pass.win_idx].bounds = orig_bounds;
+                    }
+                    if let Some(ref bg) = saved_bg {
+                        blend_surface_rect_alpha(&mut self.surface, win_vis, bg, pass.alpha_u8);
                     }
                 }
                 if resize_pill_bounds.is_some_and(|b| b.intersect(clip).is_some()) {
@@ -371,13 +428,27 @@ impl Desktop {
             let a11y = self.a11y;
             let scale_pct = self.chrome_scale_pct().min(u32::from(u16::MAX)) as u16;
             let controls_side = self.shell_config.controls_side;
-            let modes: Vec<(usize, Rect, WindowCornerMode, bool, WindowInteractionState)> = self
+            let pad = shell_theme::dp(48, u32::from(scale_pct)) as i32;
+            let full_clip = self.surface.bounds();
+            let modes: Vec<(
+                usize,
+                Rect,
+                WindowCornerMode,
+                bool,
+                bool,
+                u8,
+                WindowInteractionState,
+            )> = self
                 .windows
                 .iter()
                 .enumerate()
                 .filter_map(|(idx, w)| {
                     let minimizing = !w.visible && self.is_window_minimizing_anim(w.id);
                     if (!w.visible && !minimizing) || w.workspace != self.active_workspace {
+                        return None;
+                    }
+                    let alpha_u8 = alpha_q16_to_u8(self.window_visual_alpha_q16(w.id));
+                    if alpha_u8 == 0 {
                         return None;
                     }
                     let visual_bounds = self.window_render_bounds(w);
@@ -392,12 +463,38 @@ impl Desktop {
                         visual_bounds,
                         corner_mode,
                         self.is_client_opaque(w.id),
+                        animating,
+                        alpha_u8,
                         self.window_interaction_state(w),
                     ))
                 })
                 .collect();
-            let full_clip = self.surface.bounds();
-            for (win_idx, visual_bounds, corner_mode, client_opaque, interaction) in modes {
+            for (
+                win_idx,
+                visual_bounds,
+                corner_mode,
+                client_opaque,
+                animating,
+                alpha_u8,
+                interaction,
+            ) in modes
+            {
+                let fade_rect = (alpha_u8 < 255)
+                    .then(|| {
+                        Rect::new(
+                            visual_bounds.x.saturating_sub(pad),
+                            visual_bounds.y.saturating_sub(pad),
+                            visual_bounds
+                                .w
+                                .saturating_add((pad as u32).saturating_mul(2)),
+                            visual_bounds
+                                .h
+                                .saturating_add((pad as u32).saturating_mul(2)),
+                        )
+                        .intersect(full_clip)
+                    })
+                    .flatten();
+                let saved_bg = fade_rect.map(|r| save_surface_rect(&self.surface, r));
                 let orig_bounds = self.windows[win_idx].bounds;
                 if visual_bounds != orig_bounds {
                     self.windows[win_idx].bounds = visual_bounds;
@@ -415,10 +512,14 @@ impl Desktop {
                     a11y,
                     scale_pct,
                     client_opaque,
-                    full_clip,
+                    animating,
+                    fade_rect.unwrap_or(full_clip),
                 );
                 if visual_bounds != orig_bounds {
                     self.windows[win_idx].bounds = orig_bounds;
+                }
+                if let (Some(r), Some(ref bg)) = (fade_rect, saved_bg) {
+                    blend_surface_rect_alpha(&mut self.surface, r, bg, alpha_u8);
                 }
             }
             self.render_resize_dimension_pill();

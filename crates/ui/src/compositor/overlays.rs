@@ -23,30 +23,36 @@ impl Desktop {
     /// Returns the bounding rectangle of the Volume tray popup anchored to the Volume icon.
     pub fn volume_popup_rect(&self) -> Option<Rect> {
         let vol_btn = self.tray_icon_rect(2)?;
-        let scale = u32::from(self.scale_pct);
+        let scale = self.chrome_scale_pct();
+        let pop_w = dp(VOL_POPUP_W, scale);
+        let pop_h = dp(VOL_POPUP_H, scale);
+        let margin = dp(6, scale);
         let gap = dp(6, scale) as i32;
         let center_x = vol_btn.x + (vol_btn.w as i32 / 2);
-        let max_x = self.surface.width().saturating_sub(VOL_POPUP_W + 6) as i32;
-        let x = (center_x - (VOL_POPUP_W as i32 / 2)).clamp(6, max_x.max(6));
+        let max_x = self.surface.width().saturating_sub(pop_w + margin) as i32;
+        let x = (center_x - (pop_w as i32 / 2)).clamp(margin as i32, max_x.max(margin as i32));
         let y = if self.shell_config.layout_mode == ShellLayoutMode::FloatingDock {
             let anchor_b = self.top_bar_rect().map_or(vol_btn.bottom(), |b| b.bottom());
             anchor_b.saturating_add(gap)
         } else {
             let anchor_y = self.dock_rect().map_or(vol_btn.y, |b| b.y);
-            anchor_y.saturating_sub(VOL_POPUP_H as i32 + gap).max(6)
+            anchor_y
+                .saturating_sub(pop_h as i32 + gap)
+                .max(margin as i32)
         };
-        Some(Rect::new(x, y, VOL_POPUP_W, VOL_POPUP_H))
+        Some(Rect::new(x, y, pop_w, pop_h))
     }
 
     /// Returns the clickable rectangle of `"vol_down"`, `"vol_mute"`, or `"vol_up"` inside the
     /// Volume tray popup.
     pub fn volume_popup_button_rect(&self, id: &str) -> Option<Rect> {
         let r = self.volume_popup_rect()?;
-        let (by, bh) = (r.y + 72, 30);
+        let s = self.chrome_scale_pct();
+        let (by, bh) = (r.y + dp(72, s) as i32, dp(30, s));
         match id {
-            "vol_down" => Some(Rect::new(r.x + 12, by, 56, bh)),
-            "vol_mute" => Some(Rect::new(r.x + 74, by, 64, bh)),
-            "vol_up" => Some(Rect::new(r.x + 144, by, 56, bh)),
+            "vol_down" => Some(Rect::new(r.x + dp(12, s) as i32, by, dp(56, s), bh)),
+            "vol_mute" => Some(Rect::new(r.x + dp(74, s) as i32, by, dp(64, s), bh)),
+            "vol_up" => Some(Rect::new(r.x + dp(144, s) as i32, by, dp(56, s), bh)),
             _ => None,
         }
     }
@@ -119,13 +125,15 @@ impl Desktop {
         if !win.visible || win.workspace != self.active_workspace {
             return None;
         }
-        let s = u32::from(self.scale_pct);
+        let s = self.chrome_scale_pct();
         let label = format!("{} × {}", win.bounds.w, win.bounds.h);
         let px = dp(13, s);
-        let (lw, lh) = self.typography.measure_text(FontFamily::Sans, px, &label);
+        let (lw, lh) =
+            self.typography
+                .measure_text_weighted(FontFamily::Sans, FontWeight::Bold, px, &label);
         let pw = lw
             .saturating_add(dp(24, s))
-            .min(win.bounds.w.saturating_sub(dp(12, s)).max(48));
+            .min(win.bounds.w.saturating_sub(dp(12, s)).max(dp(48, s)));
         let ph = lh.saturating_add(dp(12, s));
         let rect = Rect::new(
             win.bounds.x + (win.bounds.w.saturating_sub(pw) / 2) as i32,
@@ -139,7 +147,7 @@ impl Desktop {
     pub(super) fn resize_dimension_pill_shadow_bounds(&self) -> Option<Rect> {
         let (pill, _) = self.resize_dimension_pill_layout()?;
         ShadowElevation::Card
-            .expand_bounds(pill)
+            .expand_bounds_scaled(pill, self.display_scale)
             .intersect(self.surface.bounds())
     }
 
@@ -156,20 +164,22 @@ impl Desktop {
             return;
         };
         if ShadowElevation::Card
-            .expand_bounds(pill)
+            .expand_bounds_scaled(pill, self.display_scale)
             .intersect(clip)
             .is_none()
         {
             return;
         }
-        let s = u32::from(self.scale_pct);
+        let s = self.chrome_scale_pct();
         let pal = self.shell_palette();
         let px = dp(13, s);
         draw_frosted_card_clipped(self, pill, dp(10, s), ShadowElevation::Card, clip);
         if pill.intersect(clip).is_none() {
             return;
         }
-        let (lw, _) = self.typography.measure_text(FontFamily::Sans, px, &label);
+        let (lw, _) =
+            self.typography
+                .measure_text_weighted(FontFamily::Sans, FontWeight::Bold, px, &label);
         draw_vcentered_clipped(
             self,
             pill,
@@ -190,7 +200,7 @@ impl Desktop {
             return;
         };
         let target = self.snap_bounds(snap);
-        let s = u32::from(self.scale_pct);
+        let s = self.chrome_scale_pct();
         let pal = self.shell_palette();
         let clip = self.surface.bounds();
         let r = dp(12, s);
@@ -201,12 +211,16 @@ impl Desktop {
             pal.accent.with_alpha(44),
             clip,
         );
-        stroke_rounded_rect(&mut self.surface, target, r, 2, pal.accent, clip);
+        stroke_rounded_rect(&mut self.surface, target, r, dp(2, s), pal.accent, clip);
 
         let label = snap.label();
         let px = dp(13, s);
-        let (lw, lh) = self.typography.measure_text(FontFamily::Sans, px, label);
-        let pw = lw.saturating_add(dp(26, s)).min(target.w.saturating_sub(8));
+        let (lw, lh) =
+            self.typography
+                .measure_text_weighted(FontFamily::Sans, FontWeight::Medium, px, label);
+        let pw = lw
+            .saturating_add(dp(26, s))
+            .min(target.w.saturating_sub(dp(8, s)));
         let ph = lh.saturating_add(dp(14, s));
         let pill = Rect::new(
             target.x + (target.w.saturating_sub(pw) / 2) as i32,
@@ -237,7 +251,7 @@ impl Desktop {
             return;
         };
         let (px, py) = (self.pointer.x, self.pointer.y);
-        let s = u32::from(self.scale_pct);
+        let s = self.chrome_scale_pct();
         let pal = self.shell_palette();
         let clip = self.surface.bounds();
         if let Some(tb) = self
@@ -252,28 +266,43 @@ impl Desktop {
             })
             .map(|w| w.bounds)
         {
-            stroke_rounded_rect(&mut self.surface, tb, dp(12, s), 3, pal.accent, clip);
+            stroke_rounded_rect(&mut self.surface, tb, dp(12, s), dp(3, s), pal.accent, clip);
         }
         let label = format!("Drop: {}", path.rsplit('/').next().unwrap_or(&path));
         let fpx = dp(12, s);
-        let (lw, _) = self.typography.measure_text(FontFamily::Sans, fpx, &label);
+        let (lw, _) = self.typography.measure_text_weighted(
+            FontFamily::Sans,
+            FontWeight::Medium,
+            fpx,
+            &label,
+        );
         let bw = lw.saturating_add(dp(22, s)).clamp(dp(84, s), dp(260, s));
         let bh = dp(26, s);
         let work = self.work_area();
-        let bx = (px + 14).clamp(
-            work.x + 4,
-            work.right().saturating_sub(bw as i32 + 4).max(work.x + 4),
+        let margin = dp(4, s) as i32;
+        let bx = (px + dp(14, s) as i32).clamp(
+            work.x + margin,
+            work.right()
+                .saturating_sub(bw as i32 + margin)
+                .max(work.x + margin),
         );
-        let by = (py + 12).clamp(
-            work.y + 4,
-            work.bottom().saturating_sub(bh as i32 + 4).max(work.y + 4),
+        let by = (py + dp(12, s) as i32).clamp(
+            work.y + margin,
+            work.bottom()
+                .saturating_sub(bh as i32 + margin)
+                .max(work.y + margin),
         );
         let rect = Rect::new(bx, by, bw, bh);
         draw_frosted_card(self, rect, dp(8, s), ShadowElevation::Card);
         fill_rounded_rect_clipped(
             &mut self.surface,
-            Rect::new(bx + 3, by + 4, dp(3, s), bh.saturating_sub(8)),
-            2,
+            Rect::new(
+                bx + dp(3, s) as i32,
+                by + dp(4, s) as i32,
+                dp(3, s),
+                bh.saturating_sub(dp(8, s)),
+            ),
+            dp(2, s),
             pal.accent,
             clip,
         );
@@ -299,12 +328,12 @@ impl Desktop {
         }) else {
             return;
         };
-        let s = u32::from(self.scale_pct);
+        let s = self.chrome_scale_pct();
         let pal = self.shell_palette();
         let clip = self.surface.bounds();
         let work = self.work_area();
         let (hud_w, row_h, hdr_h) = (
-            dp(468, s).min(work.w.saturating_sub(24)),
+            dp(468, s).min(work.w.saturating_sub(dp(24, s))),
             dp(40, s),
             dp(36, s),
         );
@@ -352,10 +381,10 @@ impl Desktop {
             );
             let ry = rect.y + hdr_h as i32 + dp(4, s) as i32 + (idx as i32) * (row_h as i32);
             let rr = Rect::new(
-                rect.x + 8,
+                rect.x + dp(8, s) as i32,
                 ry,
-                hud_w.saturating_sub(16),
-                row_h.saturating_sub(4),
+                hud_w.saturating_sub(dp(16, s)),
+                row_h.saturating_sub(dp(4, s)),
             );
             let is_sel = Some(wid) == selected_id;
             let row_bg = if is_sel {
@@ -365,34 +394,27 @@ impl Desktop {
             };
             fill_rounded_rect_clipped(&mut self.surface, rr, row_r, row_bg, clip);
             if is_sel {
-                stroke_rounded_rect(&mut self.surface, rr, row_r, 1, pal.accent, clip);
+                stroke_rounded_rect(&mut self.surface, rr, row_r, dp(1, s), pal.accent, clip);
             }
-            let thumb = Rect::new(rr.x + 8, rr.y + 4, dp(44, s), rr.h.saturating_sub(8));
-            self.surface.fill_rect(thumb, pal.window_bg);
-            if let Some(ref cs) = self.windows[pos].client_surface {
-                let (sw, sh) = (cs.width().max(1), cs.height().max(1));
-                for ty in 0..thumb.h {
-                    let sy = (ty * sh) / thumb.h.max(1);
-                    for tx in 0..thumb.w {
-                        let sx = (tx * sw) / thumb.w.max(1);
-                        if let Some(c) = cs.get_pixel(sx as i32, sy as i32) {
-                            self.surface
-                                .set_pixel(thumb.x + tx as i32, thumb.y + ty as i32, c);
-                        }
-                    }
-                }
-            }
-            self.surface.draw_rect_outline(
-                thumb,
-                1,
-                if is_sel {
-                    pal.accent
-                } else {
-                    pal.border_inactive
-                },
+            let thumb = Rect::new(
+                rr.x + dp(8, s) as i32,
+                rr.y + dp(4, s) as i32,
+                dp(44, s),
+                rr.h.saturating_sub(dp(8, s)),
             );
+            super::render::draw_window_thumbnail(self, pos, thumb, dp(4, s), &pal);
+            if is_sel {
+                stroke_rounded_rect(
+                    &mut self.surface,
+                    thumb,
+                    dp(4, s),
+                    dp(1, s),
+                    pal.accent,
+                    clip,
+                );
+            }
             let wsb = Rect::new(
-                thumb.right() + 8,
+                thumb.right() + dp(8, s) as i32,
                 rr.y + (rr.h.saturating_sub(dp(18, s)) / 2) as i32,
                 dp(26, s),
                 dp(18, s),
@@ -411,9 +433,12 @@ impl Desktop {
             );
             let ws_lbl = format!("W{}", ws + 1);
             let ws_px = dp(11, s);
-            let (ww, _) = self
-                .typography
-                .measure_text(FontFamily::Sans, ws_px, &ws_lbl);
+            let (ww, _) = self.typography.measure_text_weighted(
+                FontFamily::Sans,
+                FontWeight::Bold,
+                ws_px,
+                &ws_lbl,
+            );
             draw_vcentered(
                 self,
                 wsb,
@@ -428,11 +453,11 @@ impl Desktop {
                 &ws_lbl,
             );
 
-            let text_x = wsb.right() + 8;
+            let text_x = wsb.right() + dp(8, s) as i32;
             let tclip = Rect::new(
                 text_x,
                 rr.y,
-                (rr.right() - text_x).saturating_sub(6).max(0) as u32,
+                (rr.right() - text_x).saturating_sub(dp(6, s) as i32).max(0) as u32,
                 rr.h,
             );
             let label = format!("{title}  ({}x{})", bounds.w, bounds.h);
@@ -458,14 +483,15 @@ impl Desktop {
             return;
         };
         if ShadowElevation::Floating
-            .expand_bounds(menu.rect)
+            .expand_bounds_scaled(menu.rect, self.display_scale)
             .intersect(clip)
             .is_none()
         {
             return;
         }
-        let s = u32::from(self.scale_pct);
+        let s = menu.scale_pct;
         let pal = self.shell_palette();
+        let font_px = dp(DEFAULT_UI_FONT_PX, s);
         draw_frosted_card_clipped(self, menu.rect, dp(12, s), ShadowElevation::Floating, clip);
         if menu.rect.intersect(clip).is_none() {
             return;
@@ -483,8 +509,13 @@ impl Desktop {
             let bar_c = if hov { pal.accent } else { pal.text_muted };
             fill_rounded_rect_clipped(
                 &mut self.surface,
-                Rect::new(ir.x + 4, ir.y + 7, 3, 12),
-                1,
+                Rect::new(
+                    ir.x + dp(4, s) as i32,
+                    ir.y + dp(7, s) as i32,
+                    dp(3, s),
+                    ir.h.saturating_sub(dp(14, s)).max(dp(4, s)),
+                ),
+                dp(1, s),
                 bar_c,
                 clip,
             );
@@ -496,9 +527,9 @@ impl Desktop {
             draw_vcentered_clipped(
                 self,
                 ir,
-                ir.x + 13,
+                ir.x + dp(13, s) as i32,
                 w,
-                DEFAULT_UI_FONT_PX,
+                font_px,
                 pal.text_primary,
                 item.label,
                 clip,
@@ -510,13 +541,13 @@ impl Desktop {
         if idx >= self.notifications.len() {
             return None;
         }
-        let s = u32::from(self.scale_pct);
+        let s = self.chrome_scale_pct();
         let work = self.work_area();
         let (cw, ch) = (
-            dp(348, s).min(self.surface.width().saturating_sub(24)),
+            dp(348, s).min(self.surface.width().saturating_sub(dp(24, s))),
             dp(56, s),
         );
-        if cw < 80 {
+        if cw < dp(80, s) {
             return None;
         }
         let x = (self.surface.width().saturating_sub(cw + dp(12, s))) as i32;
@@ -529,7 +560,8 @@ impl Desktop {
         let mut acc: Option<Rect> = None;
         for idx in 0..self.notifications.len() {
             if let Some(rect) = self.notification_rect_at(idx) {
-                let expanded = ShadowElevation::Floating.expand_bounds(rect);
+                let expanded =
+                    ShadowElevation::Floating.expand_bounds_scaled(rect, self.display_scale);
                 acc = Some(match acc {
                     Some(cur) => cur.union(expanded),
                     None => expanded,
@@ -551,7 +583,7 @@ impl Desktop {
         let Some(clip) = clip.intersect(self.surface.bounds()) else {
             return;
         };
-        let s = u32::from(self.scale_pct);
+        let s = self.chrome_scale_pct();
         let pal = self.shell_palette();
         let notifs: Vec<(Rect, String, String)> = self
             .notifications
@@ -560,7 +592,7 @@ impl Desktop {
             .filter_map(|(idx, n)| {
                 let rect = self.notification_rect_at(idx)?;
                 ShadowElevation::Floating
-                    .expand_bounds(rect)
+                    .expand_bounds_scaled(rect, self.display_scale)
                     .intersect(clip)
                     .map(|_| (rect, n.title.clone(), n.body.clone()))
             })
@@ -572,8 +604,13 @@ impl Desktop {
             }
             fill_rounded_rect_clipped(
                 &mut self.surface,
-                Rect::new(rect.x + 4, rect.y + 8, dp(3, s), rect.h.saturating_sub(16)),
-                2,
+                Rect::new(
+                    rect.x + dp(4, s) as i32,
+                    rect.y + dp(8, s) as i32,
+                    dp(3, s),
+                    rect.h.saturating_sub(dp(16, s)),
+                ),
+                dp(2, s),
                 pal.accent,
                 clip,
             );
@@ -631,14 +668,18 @@ impl Desktop {
             return;
         };
         if ShadowElevation::Floating
-            .expand_bounds(rect)
+            .expand_bounds_scaled(rect, self.display_scale)
             .intersect(clip)
             .is_none()
         {
             return;
         }
+        let s = self.chrome_scale_pct();
+        let font_px = dp(DEFAULT_UI_FONT_PX, s);
+        let pad_x = dp(12, s);
+        let pad_y = dp(10, s);
         let pal = self.shell_palette();
-        draw_frosted_card_clipped(self, rect, 14, ShadowElevation::Floating, clip);
+        draw_frosted_card_clipped(self, rect, dp(14, s), ShadowElevation::Floating, clip);
         let Some(vis_rect) = rect.intersect(clip) else {
             return;
         };
@@ -646,9 +687,9 @@ impl Desktop {
             &mut self.surface,
             &mut self.typography,
             FontWeight::Bold,
-            DEFAULT_UI_FONT_PX,
-            rect.x + 12,
-            rect.y + 10,
+            font_px,
+            rect.x + pad_x as i32,
+            rect.y + pad_y as i32,
             pal.text_primary,
             "Audio Volume",
             Some(vis_rect),
@@ -658,16 +699,19 @@ impl Desktop {
         } else {
             format!("{}%", self.volume_pct)
         };
-        let (pw, _) = self
-            .typography
-            .measure_text(FontFamily::Sans, DEFAULT_UI_FONT_PX, &pct_str);
+        let (pw, _) = self.typography.measure_text_weighted(
+            FontFamily::Sans,
+            FontWeight::Bold,
+            font_px,
+            &pct_str,
+        );
         draw_text_w(
             &mut self.surface,
             &mut self.typography,
             FontWeight::Bold,
-            DEFAULT_UI_FONT_PX,
-            rect.right() - pw as i32 - 12,
-            rect.y + 10,
+            font_px,
+            rect.right() - pw as i32 - pad_x as i32,
+            rect.y + pad_y as i32,
             if self.volume_pct == 0 {
                 pal.danger
             } else {
@@ -676,10 +720,17 @@ impl Desktop {
             &pct_str,
             Some(vis_rect),
         );
-        let track = Rect::new(rect.x + 12, rect.y + 38, rect.w.saturating_sub(24), 16);
-        fill_rounded_rect_clipped(&mut self.surface, track, 8, pal.capsule_bg, clip);
-        stroke_rounded_rect(&mut self.surface, track, 8, 1, pal.border_inactive, clip);
-        let fw = ((track.w.saturating_sub(2)) * u32::from(self.volume_pct)) / 100;
+        let track = Rect::new(
+            rect.x + pad_x as i32,
+            rect.y + dp(38, s) as i32,
+            rect.w.saturating_sub(pad_x * 2),
+            dp(16, s),
+        );
+        let tr = dp(8, s);
+        let bw = dp(1, s);
+        fill_rounded_rect_clipped(&mut self.surface, track, tr, pal.capsule_bg, clip);
+        stroke_rounded_rect(&mut self.surface, track, tr, bw, pal.border_inactive, clip);
+        let fw = ((track.w.saturating_sub(bw * 2)) * u32::from(self.volume_pct)) / 100;
         if fw > 0 {
             let fc = if self.volume_pct >= 70 {
                 pal.success
@@ -688,8 +739,13 @@ impl Desktop {
             };
             fill_rounded_rect_clipped(
                 &mut self.surface,
-                Rect::new(track.x + 1, track.y + 1, fw, track.h - 2),
-                7,
+                Rect::new(
+                    track.x + bw as i32,
+                    track.y + bw as i32,
+                    fw,
+                    track.h.saturating_sub(bw * 2),
+                ),
+                dp(7, s),
                 fc,
                 clip,
             );
@@ -722,21 +778,24 @@ impl Desktop {
                 } else {
                     pal.capsule_hover
                 };
-                fill_rounded_rect_clipped(&mut self.surface, br, 8, fill, clip);
+                fill_rounded_rect_clipped(&mut self.surface, br, dp(8, s), fill, clip);
                 let fg = if hov || is_acc || muted_btn {
                     Color::WHITE
                 } else {
                     pal.text_primary
                 };
-                let (lw, _) =
-                    self.typography
-                        .measure_text(FontFamily::Sans, DEFAULT_UI_FONT_PX, label);
+                let (lw, _) = self.typography.measure_text_weighted(
+                    FontFamily::Sans,
+                    FontWeight::Medium,
+                    font_px,
+                    label,
+                );
                 draw_vcentered_clipped(
                     self,
                     br,
                     br.x + (br.w.saturating_sub(lw) / 2) as i32,
                     FontWeight::Medium,
-                    DEFAULT_UI_FONT_PX,
+                    font_px,
                     fg,
                     label,
                     clip,
@@ -757,33 +816,50 @@ impl Desktop {
             label.push_str(" SR");
         }
         match self.scale_pct {
+            125 => label.push_str(" 1.25x"),
             150 => label.push_str(" 1.5x"),
             200 => label.push_str(" 2x"),
             _ => {}
         }
+        let s = self.chrome_scale_pct();
+        let fpx = dp(DEFAULT_UI_FONT_PX, s);
+        let pill_h = dp(A11Y_PILL_H, s);
         let pw = self
             .typography
-            .measure_text(FontFamily::Sans, DEFAULT_UI_FONT_PX, &label)
+            .measure_text(FontFamily::Sans, fpx, &label)
             .0
-            + 20;
+            + dp(20, s);
         let work = self.work_area();
-        let y = if self.notifications.is_empty() {
-            work.y + 8
+        let y = if let Some(last) = self
+            .notifications
+            .len()
+            .checked_sub(1)
+            .and_then(|idx| self.notification_rect_at(idx))
+        {
+            last.bottom() + dp(8, s) as i32
         } else {
-            work.y + 12 + (self.notifications.len() as i32) * 64
+            work.y + dp(8, s) as i32
         };
-        if pw + 24 > self.surface.width() || y + A11Y_PILL_H as i32 + 4 > work.bottom() {
+        if pw + dp(24, s) > self.surface.width()
+            || y + pill_h as i32 + dp(4, s) as i32 > work.bottom()
+        {
             return;
         }
-        let rect = Rect::new((self.surface.width() - pw - 12) as i32, y, pw, A11Y_PILL_H);
+        let rect = Rect::new(
+            (self.surface.width() - pw - dp(12, s)) as i32,
+            y,
+            pw,
+            pill_h,
+        );
         self.surface.fill_rect(rect, HC_DESKTOP_BG);
-        self.surface.draw_rect_outline(rect, 2, HC_STATUS_BORDER);
+        self.surface
+            .draw_rect_outline(rect, dp(2, s), HC_STATUS_BORDER);
         draw_vcentered(
             self,
             rect,
-            rect.x + 10,
+            rect.x + dp(10, s) as i32,
             FontWeight::Regular,
-            DEFAULT_UI_FONT_PX,
+            fpx,
             HC_STATUS_BORDER,
             &label,
         );

@@ -25,6 +25,9 @@ pub const UI_OP_SET_TELEMETRY: u64 = 34;
 pub const UI_OP_SHELL_CONTROL: u64 = 35;
 /// M102 full-resolution 1:1 dirty-tile surface presentation opcode (lockstep with `apps/compositor/src/wire/ext.rs`).
 pub const UI_OP_PRESENT_SURFACE_RECT: u64 = 39;
+/// Desktop v6 live Wi-Fi SSID label update opcode (lockstep with `apps/compositor/src/wire/ext.rs`).
+pub const UI_OP_SET_WIFI_SSID: u64 = 40;
+pub const MAX_WIFI_SSID_BYTES: usize = 64;
 
 /// Flag bits packed into word 3 of `UI_OP_PRESENT_SURFACE_RECT` (opcode 39).
 pub const PRESENT_RECT_FLAG_IS_ADMIN: u64 = 1 << 0;

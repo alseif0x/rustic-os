@@ -118,8 +118,8 @@ impl<F: BrokerFs> BrokerEngine<F> {
     ) -> Result<ExecSuccess, ExecFailure> {
         let width = require_u32_arg(req, "width")?;
         let height = require_u32_arg(req, "height")?;
-        if !(640..=1920).contains(&width)
-            || !(480..=1200).contains(&height)
+        if !(640..=3840).contains(&width)
+            || !(480..=2160).contains(&height)
             || !width.is_multiple_of(8)
             || !height.is_multiple_of(8)
         {

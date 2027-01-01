@@ -1080,6 +1080,26 @@ impl UiBackend for CompositorClient {
         Ok(())
     }
 
+    fn set_wifi_ssid(&mut self, ssid: &str) -> Result<(), UiCallError> {
+        let bytes = ssid.as_bytes();
+        if bytes.len() > MAX_WIFI_SSID_BYTES {
+            return Err(UiCallError::new(RBusError::TooLarge, "wifi_ssid_too_long"));
+        }
+        let (off, len) = if bytes.is_empty() {
+            (0, 0)
+        } else {
+            self.write_in(bytes)?
+        };
+        let reply = self.rpc(
+            [UI_OP_SET_WIFI_SSID, off, len, 0, 0, 0, 0, 0],
+            RPC_TIMEOUT_TICKS,
+        )?;
+        if reply[0] != UI_STATUS_OK {
+            return Err(map_ui_status(reply[0]));
+        }
+        Ok(())
+    }
+
     fn shell_control(
         &mut self,
         sub_op: u64,

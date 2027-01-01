@@ -751,8 +751,11 @@ pub(super) enum DragMode {
     CanvasSelect {
         id: WindowId,
         node_id: NodeId,
+        start_cx: i32,
+        start_cy: i32,
         last_cx: i32,
         last_cy: i32,
+        dragged: bool,
     },
     FileDrop {
         source_win: WindowId,
@@ -857,31 +860,39 @@ pub(super) const CTX_MENU_PAD: u32 = 6;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct DesktopContextMenu {
     pub(super) rect: Rect,
+    pub(super) scale_pct: u32,
 }
 
 impl DesktopContextMenu {
-    pub(super) fn at(px: i32, py: i32, work: Rect) -> Self {
-        let total_h = (DESKTOP_CONTEXT_ITEMS.len() as u32) * CTX_MENU_ROW_H + CTX_MENU_PAD * 2;
-        let min_x = work.x + 4;
-        let min_y = work.y + 4;
-        let max_x = work
-            .right()
-            .saturating_sub(CTX_MENU_W as i32 + 4)
-            .max(min_x);
-        let max_y = work.bottom().saturating_sub(total_h as i32 + 4).max(min_y);
+    pub(super) fn at(px: i32, py: i32, work: Rect, scale_pct: u32) -> Self {
+        let w = dp(CTX_MENU_W, scale_pct).min(work.w.saturating_sub(dp(8, scale_pct)).max(100));
+        let row_h = dp(CTX_MENU_ROW_H, scale_pct);
+        let pad = dp(CTX_MENU_PAD, scale_pct);
+        let margin = dp(4, scale_pct) as i32;
+        let total_h = (DESKTOP_CONTEXT_ITEMS.len() as u32) * row_h + pad * 2;
+        let min_x = work.x + margin;
+        let min_y = work.y + margin;
+        let max_x = work.right().saturating_sub(w as i32 + margin).max(min_x);
+        let max_y = work
+            .bottom()
+            .saturating_sub(total_h as i32 + margin)
+            .max(min_y);
         let x = px.clamp(min_x, max_x);
         let y = py.clamp(min_y, max_y);
         Self {
-            rect: Rect::new(x, y, CTX_MENU_W, total_h),
+            rect: Rect::new(x, y, w, total_h),
+            scale_pct,
         }
     }
 
     pub(super) fn item_rect(&self, idx: usize) -> Rect {
+        let pad = dp(CTX_MENU_PAD, self.scale_pct);
+        let row_h = dp(CTX_MENU_ROW_H, self.scale_pct);
         Rect::new(
-            self.rect.x + CTX_MENU_PAD as i32,
-            self.rect.y + CTX_MENU_PAD as i32 + (idx as i32) * (CTX_MENU_ROW_H as i32),
-            self.rect.w.saturating_sub(CTX_MENU_PAD * 2),
-            CTX_MENU_ROW_H,
+            self.rect.x + pad as i32,
+            self.rect.y + pad as i32 + (idx as i32) * (row_h as i32),
+            self.rect.w.saturating_sub(pad * 2),
+            row_h,
         )
     }
 

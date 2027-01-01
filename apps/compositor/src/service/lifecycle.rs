@@ -129,18 +129,37 @@ impl<S: BlitSink> CompositorService<S> {
             let mut pending_blur = false;
             for queued in self.events.get(&window_id).into_iter().flatten() {
                 let ev = &queued.event;
-                if ev.action == "focus" || ev.action == "click" {
-                    preserve_focus = true;
-                    pending_blur = false;
+                if matches!(
+                    ev.action.as_str(),
+                    "focus"
+                        | "click"
+                        | "double_click"
+                        | "triple_click"
+                        | "drag"
+                        | "text"
+                        | "key"
+                        | "paste"
+                        | "select_all"
+                        | "clipboard_cut"
+                ) {
+                    if explicit_focus.is_none() {
+                        preserve_focus = true;
+                        pending_blur = false;
+                    }
                 } else if ev.action == "focus_changed" && ev.arg == "0" {
-                    preserve_focus = true;
-                    pending_blur = true;
+                    if explicit_focus.is_none() {
+                        preserve_focus = true;
+                        pending_blur = true;
+                    }
                 } else if ev.action == "set_value" {
-                    preserve_focus = true;
+                    if explicit_focus.is_none() {
+                        preserve_focus = true;
+                    }
                     if let Some(old_node) = old_win.tree.get(ev.node_id)
                         && old_node.role == Role::TextInput
                         && let Some(new_node) = tree.get_mut(ev.node_id)
                         && new_node.role == Role::TextInput
+                        && !new_node.actions.iter().any(|a| a == "self_caret")
                     {
                         new_node.value = old_node.value.clone();
                     }

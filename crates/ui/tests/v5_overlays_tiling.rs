@@ -133,6 +133,8 @@ fn control_center_toggles_volume_slider_keymap_usb_and_footer_actions() {
     let out = click_center(&mut desktop, bt_r);
     assert!(desktop.shell_telemetry().bt_enabled);
     assert!(out.contains(&DesktopOutcome::LaunchRequested(String::from("toggle_bt"))));
+    assert_eq!(desktop.active_overlay(), ShellOverlayKind::None);
+    desktop.set_shell_overlay(ShellOverlayKind::ControlCenter);
 
     assert!(!desktop.shell_telemetry().ssh_active);
     let ssh_r = desktop.control_center_item_rect("ssh").unwrap();
