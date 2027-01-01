@@ -16,12 +16,17 @@ path = "src/main.rs"
 workspace = true
 
 [dependencies]
+rustic-approvals = { path = "../../apps/approvals" }
+rustic-assistant = { path = "../../apps/assistant" }
 rustic-browser-tab = { path = "../../apps/browser-tab" }
 rustic-compositor = { path = "../../apps/compositor" }
 rustic-desktop-term = { path = "../../apps/desktop-term" }
+rustic-editor-gui = { path = "../../apps/editor-gui" }
 rustic-files = { path = "../../apps/files" }
 rustic-launcher = { path = "../../apps/launcher" }
 rustic-login-gui = { path = "../../apps/login-gui" }
 rustic-sdk = { path = "../../crates/sdk" }
 rustic-settings = { path = "../../apps/settings" }
+rustic-store = { path = "../../apps/store" }
+rustic-sysmon = { path = "../../apps/sysmon" }
 rustic-ui = { path = "../../crates/ui", features = ["bundled-fonts"] }

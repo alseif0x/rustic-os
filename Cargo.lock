@@ -567,14 +567,19 @@ version = "5.0.0"
 name = "rustic-v6-preview"
 version = "5.0.0"
 dependencies = [
+ "rustic-approvals",
+ "rustic-assistant",
  "rustic-browser-tab",
  "rustic-compositor",
  "rustic-desktop-term",
+ "rustic-editor-gui",
  "rustic-files",
  "rustic-launcher",
  "rustic-login-gui",
  "rustic-sdk",
  "rustic-settings",
+ "rustic-store",
+ "rustic-sysmon",
  "rustic-ui",
 ]
 
