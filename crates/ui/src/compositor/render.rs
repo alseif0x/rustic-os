@@ -431,7 +431,9 @@ pub(super) fn render_v5_window_complete(
                         node.bounds.h,
                     );
                     if abs.intersect(vis_client).is_some() {
+                        let self_caret = node.actions.iter().any(|a| a == "self_caret");
                         let show_ring = a11y.focus_ring
+                            && !self_caret
                             && (interaction.focus_visible
                                 || a11y.high_contrast
                                 || node.role == Role::TextInput);
@@ -445,7 +447,7 @@ pub(super) fn render_v5_window_complete(
                                 scale_pct,
                             );
                         }
-                        if node.role == Role::TextInput {
+                        if node.role == Role::TextInput && !self_caret {
                             let pos = if interaction.caret_node == Some(fid) {
                                 interaction.caret_pos
                             } else {

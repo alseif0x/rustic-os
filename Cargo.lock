@@ -567,6 +567,7 @@ version = "5.0.0"
 name = "rustic-v6-preview"
 version = "5.0.0"
 dependencies = [
+ "rustic-browser-tab",
  "rustic-compositor",
  "rustic-desktop-term",
  "rustic-files",

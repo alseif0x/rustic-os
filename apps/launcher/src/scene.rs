@@ -521,10 +521,10 @@ fn emit_spotlight_list(
         sb.rounded_rect(row_rect.x + 12, ry + 7, 30, 30, 8, badge_bg);
         sb.icon(row_rect.x + 19, ry + 14, 16, ico, icon_fg);
 
-        // Right side: optional subtle `Enter ↵` hint on selected row + optional domain/type badge.
+        // Right side: optional subtle Enter/Copy hint on selected row + optional domain/type badge.
         let mut right_cursor = row_rect.right().saturating_sub(10);
         if is_sel {
-            let hint_lbl = if is_calc { "Copy ↵" } else { "Enter ↵" };
+            let hint_lbl = if is_calc { "Copy" } else { "Enter" };
             let hint_w = text_width(hint_lbl, TYPE_CAPTION, WEIGHT_MEDIUM) + 4;
             let hint_x = right_cursor.saturating_sub(hint_w);
             draw_v6_text(

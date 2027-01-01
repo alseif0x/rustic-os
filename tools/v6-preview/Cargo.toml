@@ -16,6 +16,7 @@ path = "src/main.rs"
 workspace = true
 
 [dependencies]
+rustic-browser-tab = { path = "../../apps/browser-tab" }
 rustic-compositor = { path = "../../apps/compositor" }
 rustic-desktop-term = { path = "../../apps/desktop-term" }
 rustic-files = { path = "../../apps/files" }

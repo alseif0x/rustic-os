@@ -860,6 +860,7 @@ impl TextFieldState {
                 "paste",
                 "select_all",
                 "password",
+                "self_caret",
             ]
         } else {
             &[
@@ -871,6 +872,7 @@ impl TextFieldState {
                 "submit",
                 "paste",
                 "select_all",
+                "self_caret",
             ]
         };
         sb.push_node(

@@ -433,7 +433,7 @@ fn v6_scene_uses_borderless_grid_tiles_clipped_scrollable_list_and_all_theme_pac
         bus.last_cmds.iter().any(|c| {
             c.get("text")
                 .and_then(Value::as_str)
-                .is_some_and(|t| t == "Enter ↵")
+                .is_some_and(|t| t == "Enter")
         }),
         "selected list row must display subtle Enter hint"
     );

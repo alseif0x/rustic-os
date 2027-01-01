@@ -226,9 +226,9 @@ fn draw_display_power_group(
 
     // Row 2: Power Profile SegmentedControl + ACPI Suspend button.
     let r2 = rows[2];
-    let susp_w = 78u64;
+    let susp_w = 96u64;
     let susp_rect = UiRect::new(r2.right().saturating_sub(14 + susp_w), r2.y + 7, susp_w, 28);
-    let seg_w = r2.w.saturating_sub(susp_w + 116).clamp(150, 250);
+    let seg_w = r2.w.saturating_sub(susp_w + 108).clamp(150, 264);
     let seg_rect = UiRect::new(susp_rect.x.saturating_sub(seg_w + 8), r2.y + 7, seg_w, 28);
     sb.text_v6(
         r2.x + 14,
@@ -251,7 +251,7 @@ fn draw_display_power_group(
         SegmentOption {
             id: NODE_BTN_POWER_SAVER,
             name: "PowerSaver",
-            label: if seg_w >= 216 { "Power Saver" } else { "Saver" },
+            label: if seg_w >= 290 { "Power Saver" } else { "Saver" },
             icon_id: None,
         },
         SegmentOption {
@@ -263,7 +263,7 @@ fn draw_display_power_group(
         SegmentOption {
             id: NODE_BTN_POWER_PERF,
             name: "PowerPerf",
-            label: if seg_w >= 216 { "Performance" } else { "Perf" },
+            label: if seg_w >= 290 { "Performance" } else { "Perf" },
             icon_id: None,
         },
     ];
@@ -512,7 +512,7 @@ fn draw_browser_input_group(
         SegmentOption {
             id: NODE_BTN_BROWSER_AUTO,
             name: "BrowserAuto",
-            label: if seg_w >= 210 {
+            label: if seg_w >= 280 {
                 "Auto (Firefox)"
             } else {
                 "Auto"

@@ -1130,7 +1130,7 @@ pub fn build_preview_scene(snap: ShellThemeSnapshot, w: u32, h: u32) -> (Vec<Val
 
     let sample_html = format!(
         "<!DOCTYPE html><html><head><title>RusticOS Docs</title><style>\
-         body {{ background-color: {bg}; color: {text}; margin: 16px; }}\
+         html, body {{ background-color: {bg}; color: {text}; margin: 0; padding: 16px; }}\
          h1 {{ color: {text}; }}\
          h2 {{ color: {accent}; }}\
          p {{ color: {muted}; }}\

@@ -12,6 +12,7 @@ use std::fs;
 use std::path::PathBuf;
 use std::time::Instant;
 
+use rustic_browser_tab::build_preview_scene as build_browser_preview_scene;
 use rustic_compositor::service::{CompositorService, HeadlessSink};
 use rustic_compositor::wire::{
     ExtRequest, Request, SHELL_CFG_MASK_ACCENT, SHELL_CFG_MASK_THEME_PACK,
@@ -19,11 +20,15 @@ use rustic_compositor::wire::{
 };
 use rustic_desktop_term::term::{TermState, scene as term_scene};
 use rustic_files::app::{DirRow, FilesState};
+use rustic_launcher::app::{LauncherState, ResultTarget, SearchResult};
+use rustic_launcher::scene as launcher_scene;
 use rustic_login_gui::app::{LoginMode, LoginState, NODE_INPUT_PASS};
 use rustic_login_gui::scene as login_scene;
 use rustic_sdk::rbus::Value;
 use rustic_sdk::ui_kit::{AccentKind, ShellThemeSnapshot, ThemePack as SdkThemePack};
-use rustic_settings::app::{SettingsState, SettingsTab, WifiApRow, build_scene_client};
+use rustic_settings::app::{
+    PowerDomainState, SettingsState, SettingsTab, UpdatesState, WifiApRow, build_scene_client,
+};
 use rustic_ui::compositor::{ShellOverlayKind, ThemePack};
 use rustic_ui::{Rect, WindowId, encode_surface_png};
 
@@ -234,9 +239,89 @@ fn sample_settings(tab: SettingsTab, snap: ShellThemeSnapshot) -> SettingsState 
                 security: String::from("Open"),
             },
         ],
+        power: PowerDomainState {
+            brightness_pct: 82,
+            has_backlight: true,
+            ui_scale_pct: 100,
+            power_mode: String::from("balanced"),
+            ac_online: true,
+            battery_present: true,
+            battery_pct: 96,
+            charging: true,
+            discharging: false,
+            temp_deci_c: 510,
+            has_s3: true,
+            audio_muted: false,
+            last_unmuted_volume: 80,
+            mic_hw_present: true,
+            mic_capturing: true,
+            mic_peak_pct: 64,
+            mic_rms_pct: 42,
+            mic_frames: 4096,
+            ..PowerDomainState::default()
+        },
+        updates: UpdatesState {
+            os_version: String::from("6.0.0+v6"),
+            active_slot: String::from("B"),
+            pending_slot: String::from("-"),
+            boot_active_slot: String::from("B"),
+            boot_pending_slot: String::from("-"),
+            health_confirmed: true,
+            rollback_snapshot: String::from("pre-v6-5.3.0"),
+            esp_mounted: true,
+            ota_host: String::from("updates.rusticos.org"),
+            ota_state: String::from("up_to_date"),
+            checked_once: true,
+            ..UpdatesState::default()
+        },
         status_line: String::from("Connected to HEMMET_AJ (192.168.1.36)"),
         ..SettingsState::default()
     }
+}
+
+fn sample_launcher(snap: ShellThemeSnapshot) -> LauncherState {
+    let mut l = LauncherState::new(String::from("/home/joe"));
+    l.theme = if snap.dark {
+        String::from("dark")
+    } else {
+        String::from("light")
+    };
+    l.shell_theme = snap;
+    l.query = String::from("= 1280 * 2");
+    l.query_field.set_text("= 1280 * 2");
+    l.results = vec![
+        SearchResult {
+            badge: "CALC",
+            label: String::from("= 2560"),
+            detail: String::from("Press Enter to copy result to clipboard"),
+            target: ResultTarget::CalcCopy(String::from("2560")),
+        },
+        SearchResult {
+            badge: "APP",
+            label: String::from("Settings"),
+            detail: String::from("Display, Wi-Fi, Audio, Updates & Theme Packs"),
+            target: ResultTarget::App(String::from("settings")),
+        },
+        SearchResult {
+            badge: "APP",
+            label: String::from("Files"),
+            detail: String::from("File Manager & RusticFS CoW Snapshots"),
+            target: ResultTarget::App(String::from("files")),
+        },
+        SearchResult {
+            badge: "APP",
+            label: String::from("Terminal"),
+            detail: String::from("Multi-Tab POSIX & VT100 Terminal"),
+            target: ResultTarget::App(String::from("terminal")),
+        },
+        SearchResult {
+            badge: "APP",
+            label: String::from("RusticBrowser"),
+            detail: String::from("Isolated Web Browser + Firefox Handoff"),
+            target: ResultTarget::App(String::from("browser")),
+        },
+    ];
+    l
 }
 
 fn sample_files(snap: ShellThemeSnapshot, client_w: u32, client_h: u32) -> FilesState {
@@ -392,20 +477,89 @@ fn main() {
                 None,
             );
             save_shot(&mut svc, &tdir.join("02_quick_settings.png"));
+
+            // 12. Mission Control Overview over the exact same desktop.
+            let _ = svc.dispatch(
+                Request::Ext(ExtRequest::ShellControl(
+                    SHELL_CTRL_SET_OVERLAY,
+                    ShellOverlayKind::MissionControl as u64,
+                    0,
+                )),
+                None,
+            );
+            save_shot(&mut svc, &tdir.join("12_overview_mission_control.png"));
         }
 
-        // 3. Settings Network & Firewall focus shot.
-        {
+        // 3. Settings Wi-Fi focus shot.
+        for (fname, tab) in [
+            ("03_settings_wifi.png", SettingsTab::Wifi),
+            ("04_settings_appearance.png", SettingsTab::Appearance),
+            ("05_settings_updates.png", SettingsTab::Updates),
+            ("06_settings_general.png", SettingsTab::General),
+        ] {
             let mut svc = new_service(phys_w, phys_h, ds, pack, accent, wp);
-            let set_b = Rect::new(210, 64, 860, 620);
-            let set_st = sample_settings(SettingsTab::Network, snap.clone());
+            let set_b = Rect::new(190, 56, 900, 640);
+            let set_st = sample_settings(tab, snap.clone());
             let (sn, sc) =
                 build_scene_client(&set_st, u64::from(set_b.w - 2), u64::from(set_b.h - 36));
             open_and_set_scene(&mut svc, 12, "RusticOS Settings", set_b, 0, &sn, &sc);
-            save_shot(&mut svc, &tdir.join("03_settings_network.png"));
+            save_shot(&mut svc, &tdir.join(fname));
         }
 
-        // 4. Fullscreen Login screen.
+        // 7. Files Manager full window.
+        {
+            let mut svc = new_service(phys_w, phys_h, ds, pack, accent, wp);
+            let files_b = Rect::new(160, 56, 960, 640);
+            let files_st = sample_files(snap.clone(), files_b.w - 2, files_b.h - 36);
+            let (fnodes, fcmds) = files_st.encode_scene();
+            open_and_set_scene(&mut svc, 11, "RusticOS Files", files_b, 0, &fnodes, &fcmds);
+            save_shot(&mut svc, &tdir.join("07_files_manager.png"));
+        }
+
+        // 8. Terminal Multi-Tab full window.
+        {
+            let mut svc = new_service(phys_w, phys_h, ds, pack, accent, wp);
+            let term_b = Rect::new(200, 64, 880, 600);
+            let term_st = sample_terminal(snap.clone(), term_b.w - 2, term_b.h - 36);
+            let (tn, tc) = term_scene::encode_scene(&term_st);
+            open_and_set_scene(&mut svc, 10, "RusticOS Terminal", term_b, 0, &tn, &tc);
+            save_shot(&mut svc, &tdir.join("08_terminal_multitab.png"));
+        }
+
+        // 9. Walker / Spotlight Launcher palette.
+        {
+            let mut svc = new_service(phys_w, phys_h, ds, pack, accent, wp);
+            let launch_b = Rect::new(290, 96, 700, 480);
+            let launch_st = sample_launcher(snap.clone());
+            let (ln, lc) = launcher_scene::build_scene(
+                &launch_st,
+                u64::from(launch_b.w),
+                u64::from(launch_b.h),
+            );
+            open_and_set_scene(
+                &mut svc,
+                14,
+                "RusticOS Launcher",
+                launch_b,
+                rustic_ui::WIN_FLAG_FRAMELESS
+                    | rustic_ui::WIN_FLAG_OVERLAY
+                    | rustic_ui::WIN_FLAG_CENTERED,
+                &ln,
+                &lc,
+            );
+            save_shot(&mut svc, &tdir.join("09_launcher_palette.png"));
+        }
+
+        // 10. RusticBrowser v6 full window.
+        {
+            let mut svc = new_service(phys_w, phys_h, ds, pack, accent, wp);
+            let br_b = Rect::new(140, 52, 1000, 648);
+            let (bn, bc) = build_browser_preview_scene(snap.clone(), br_b.w - 2, br_b.h - 36);
+            open_and_set_scene(&mut svc, 15, "RusticBrowser", br_b, 0, &bn, &bc);
+            save_shot(&mut svc, &tdir.join("10_rustic_browser.png"));
+        }
+
+        // 11. Fullscreen Login screen.
         {
             let mut svc = new_service(phys_w, phys_h, ds, pack, accent, wp);
             let lw = phys_w / u32::from(ds);
@@ -447,7 +601,7 @@ fn main() {
                 &ln,
                 &lc,
             );
-            save_shot(&mut svc, &tdir.join("04_login_fullscreen.png"));
+            save_shot(&mut svc, &tdir.join("11_login_fullscreen.png"));
         }
     }
 }
